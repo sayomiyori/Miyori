@@ -1,4 +1,4 @@
-# DEVELOPMENT.md
+﻿# DEVELOPMENT.md
 
 ## Layout rules
 
@@ -103,6 +103,25 @@ a style preference.
    test guarded by `skipif(os.name ...)`.
 5. **A skipped test is a debt, not a pass.** The POSIX liveness test skips on Windows;
    it must run somewhere before the task is called done.
+
+## Security invariants
+
+1. **State-changing requests authenticated with Basic must carry `X-Miyori-Request`.**
+   It is enforced inside the auth dependency (`agent/security.py`), so a new route that
+   uses `Depends(auth)` inherits it. Bearer clients are exempt: the token is explicit,
+   not ambient.
+2. **Every outbound fetch goes through `security.guarded_get`.** It resolves the host,
+   refuses non-public answers, re-validates each redirect and pins the connection.
+   Calling `httpx` directly from a tool bypasses all of that. `MIYORI_FETCH_ALLOW` is an
+   exact hostname list: one entry never covers its subdomains, and a redirect is
+   validated on its own.
+3. **Never signal a pid without identity.** `stop()` compares the stored start time
+   before signalling and refuses when it cannot verify. Do not "fix" the refusal by
+   falling back to a plain kill.
+4. **Dependencies come from `constraints.txt`.** Installing without `-c constraints.txt`
+   means the test run no longer describes what a user gets.
+5. **Secrets and session state never enter the tree.** `auth.json`, `*.jsonl`, `.env` and
+   database files are ignored; a new artifact type gets an ignore rule in the same commit.
 
 Verification before claiming a platform fix:
 

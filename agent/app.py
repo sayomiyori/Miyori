@@ -22,6 +22,7 @@ from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel
 
 from . import core, status_report, store
+from .security import check_csrf
 
 try:
     from models import api as models_api
@@ -41,12 +42,13 @@ app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 security = HTTPBasic(auto_error=False)
 
 
-def auth(cred: HTTPBasicCredentials | None = Depends(security)) -> str:
+def auth(request: Request, cred: HTTPBasicCredentials | None = Depends(security)) -> str:
     if not PASS:
         raise HTTPException(503, "password is not configured")
     if cred is None or not (hmac.compare_digest(cred.username.encode(), USER.encode())
                             and hmac.compare_digest(cred.password.encode(), PASS.encode())):
         raise HTTPException(401, "auth required", headers={"WWW-Authenticate": "Basic"})
+    check_csrf(request)
     return cred.username
 
 
@@ -57,7 +59,12 @@ class ChatIn(BaseModel):
 
 
 def auth_openai(request: Request) -> str:
-    """Bearer for API clients, Basic for the browser and curl users."""
+    """Bearer for API clients, Basic for the browser and curl users.
+
+    Bearer is an explicit credential typed by the client, so it is not subject
+    to CSRF. Basic is ambient: the browser replays it, so a state-changing
+    request must also carry the CSRF header.
+    """
     header = request.headers.get("authorization", "")
     if header.lower().startswith("bearer "):
         token = header[7:].strip()
@@ -73,6 +80,7 @@ def auth_openai(request: Request) -> str:
             raise HTTPException(401, "bad basic") from None
         if (hmac.compare_digest(user.encode(), USER.encode())
                 and hmac.compare_digest(password.encode(), PASS.encode())):
+            check_csrf(request)
             return user
     raise HTTPException(401, "auth required", headers={"WWW-Authenticate": "Basic"})
 

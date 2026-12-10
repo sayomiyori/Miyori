@@ -13,6 +13,11 @@ import time
 from pathlib import Path
 from typing import Any
 
+WORKSPACE = Path(os.environ.get("MIYORI_WORKSPACE", Path.home() / "miyori" / "workspace"))
+
+def _cwd(explicit: str | None) -> str:
+    """MCP servers run in the workspace unless a config names another directory."""
+    return str(explicit) if explicit else str(WORKSPACE)
 PROTOCOL_VERSION = "2025-06-18"
 
 
@@ -46,7 +51,7 @@ class McpServer:
             self.proc = subprocess.Popen(
                 [self.command, *self.args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE, text=True, bufsize=1, env=environ,
-                cwd=self.cwd or str(Path.home()),
+                cwd=_cwd(self.cwd),
             )
         except OSError as exc:
             raise McpError(f"{self.name}: {exc}") from exc

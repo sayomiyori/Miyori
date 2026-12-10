@@ -133,23 +133,20 @@ def grep(pattern: str, path: str = ".", glob: str = "*", limit: int = 120) -> di
 
 
 def http_fetch(url: str, max_chars: int = 12000) -> dict:
-    import httpx
+    """Fetch a public URL. Private, loopback and link-local destinations are refused."""
+    from .security import guarded_get
 
-    try:
-        with httpx.Client(timeout=30, follow_redirects=True,
-                          headers={"User-Agent": "Mozilla/5.0 miyori-agent"}) as cli:
-            r = cli.get(url)
-    except httpx.HTTPError as exc:
-        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
-    ctype = r.headers.get("content-type", "")
-    body = r.text
-    if "html" in ctype:
+    result = guarded_get(url, max_bytes=max(max_chars * 4, 65536))
+    if "error" in result:
+        return {"ok": False, "error": result["error"]}
+    body = result["text"]
+    if "html" in (result.get("content_type") or ""):
         body = re.sub(r"(?is)<(script|style|noscript).*?</\1>", " ", body)
         body = re.sub(r"(?s)<[^>]+>", " ", body)
         body = html.unescape(re.sub(r"[ \t\r\f\v]+", " ", body))
         body = re.sub(r"\n\s*\n+", "\n\n", body).strip()
-    return {"ok": r.status_code < 400, "status": r.status_code, "url": str(r.url),
-            "content": body[:max_chars]}
+    return {"ok": bool(result.get("ok")), "status": result.get("status"),
+            "url": result.get("final_url"), "content": body[:max_chars]}
 
 
 def web_search(query: str, max_results: int = 8) -> dict:

@@ -26,6 +26,12 @@ Updated: 2026-12-10, Windows, branch `master`, 0 commits, 55 files staged, no re
 - T-1.7 analysis done: Docker is already installed (GPUStack runs in it); C needs
   approval, not installation. Publish ports on `127.0.0.1` only — DNAT bypasses ufw.
 - Docker readiness checklist written (analysis only, nothing installed).
+- **Security remediation (2026-12-11):** CSRF header + Origin guard on Basic
+  state-changing requests; SSRF destination pinning with per-hop redirect checks;
+  process identity verification before `stop()`; pinned dependencies
+  (`constraints.txt`) and LibreChat image digest; ignore rules for session state and
+  experiment data; escaped JSON in the hub page; tap refuses non-loopback binds; MCP
+  defaults to the workspace; docs corrected. 28 new tests.
 - `CURRENT-STATE.md`, `TASK-QUEUE.md`, `DECISIONS.md` (D11–D15), `ROADMAP.md`,
   `DEVELOPMENT.md` (platform rules), `PROJECT-MAP.md`, `AGENTS.md`, this file.
 - Outside the repo: the 0.2 harness (`experiments/02-three-way/`) with three
@@ -35,17 +41,16 @@ Updated: 2026-12-10, Windows, branch `master`, 0 commits, 55 files staged, no re
 
 ```
 Windows:
-python -m pytest -q                 -> 56 passed, 2 skipped in 6.8s
-python -m compileall -q ...         -> clean
-
-Linux (Python 3.12.3, isolated venv):
-python -m pytest -q                 -> 56 passed, 2 skipped in 0.96s
-runtime checks (T-1.4)              -> 17/17 passed, exit 0
-git ls-files -s                     -> identical to snapshot/before/index.txt (55)
+python -m pytest -q                 -> 102 passed, 4 skipped in 8.3s
+git ls-files -s                     -> unchanged index; worktree edits are the H1 fix,
+                                       the remediation and the docs
 ```
 
-Runtime detail: `launch(wait=False)` → pid+pgid equal, two children in the group;
-first `stop()` in 0.20 s with the whole group gone; second `stop()` returns
+Linux (before the remediation): 56 passed, 2 skipped, plus 17/17 runtime checks. The
+Linux suite needs one re-run after this change; the new tests are platform-independent.
+
+Runtime detail from T-1.4: `launch(wait=False)` → pid+pgid equal, two children in the
+group; first `stop()` in 0.20 s with the whole group gone; second `stop()` returns
 `stopped: false`; external `SIGKILL` detected and pruned; no leftovers.
 
 ## Not verified

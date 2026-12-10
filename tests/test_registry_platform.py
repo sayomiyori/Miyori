@@ -93,8 +93,10 @@ def test_terminate_dispatches_by_platform(monkeypatch):
 
 
 def test_stop_terminates_a_running_model(monkeypatch):
-    monkeypatch.setattr(registry, "running", lambda: {"m": {"pid": 4321}})
+    monkeypatch.setattr(registry, "running",
+                        lambda: {"m": {"pid": 4321, "identity": {"start": 1}}})
     monkeypatch.setattr(registry, "_alive", lambda pid, platform=None: True)
+    monkeypatch.setattr(registry, "_same_process", lambda pid, identity: True)
 
     seen = []
     monkeypatch.setattr(registry, "_terminate",

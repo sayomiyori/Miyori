@@ -89,7 +89,7 @@ blocked on **approval**, not on installation.
 **Network risk, confirmed by inspection.** Docker installs its own nftables/iptables
 chains and DNATs in `nat PREROUTING` before ufw's filter, so `-p 0.0.0.0:PORT:PORT`
 bypasses the ufw "deny incoming" policy entirely. The existing GPUStack mapping is the
-correct pattern: `-d 127.0.0.1/32 ... DNAT 172.17.0.2:80`.
+correct pattern: `-d 127.0.0.1/32 ... DNAT 172.17.x.x:80`.
 
 **Rules for any future container:** publish on `127.0.0.1` only; no `--network host`;
 verify with `ss -ltnp` and a probe from another host; phone access only over the existing

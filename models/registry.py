@@ -276,6 +276,61 @@ def _reap(pid: int) -> None:
         pass
 
 
+def _proc_starttime(pid: int, proc_root: str = "/proc") -> int | None:
+    """Field 22 of /proc/<pid>/stat: start time in clock ticks since boot."""
+    try:
+        raw = Path(f"{proc_root}/{int(pid)}/stat").read_text(encoding="utf-8", errors="replace")
+    except (OSError, ValueError):
+        return None
+    try:
+        fields = raw[raw.rindex(")") + 2:].split()
+        return int(fields[19])  # state is field 3, starttime is field 22
+    except (ValueError, IndexError):
+        return None
+
+
+def _win_creation_time(pid: int) -> int | None:
+    """Windows process creation time as a 64-bit FILETIME."""
+    import ctypes
+    from ctypes import wintypes
+
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.GetProcessTimes.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.FILETIME),
+                                         ctypes.POINTER(wintypes.FILETIME),
+                                         ctypes.POINTER(wintypes.FILETIME),
+                                         ctypes.POINTER(wintypes.FILETIME)]
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+    if not handle:
+        return None
+    try:
+        created, exited, kernel, user = (wintypes.FILETIME() for _ in range(4))
+        if not kernel32.GetProcessTimes(handle, ctypes.byref(created), ctypes.byref(exited),
+                                        ctypes.byref(kernel), ctypes.byref(user)):
+            return None
+        return (created.dwHighDateTime << 32) | created.dwLowDateTime
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _identity(pid: int) -> dict | None:
+    """A value that distinguishes this process from a later process with the same pid."""
+    start = _win_creation_time(pid) if os.name == "nt" else _proc_starttime(pid)
+    return {"start": start} if start else None
+
+
+def _same_process(pid: int, identity: dict | None) -> bool:
+    """Fail closed: no stored identity, or an unreadable current one, means no signal."""
+    if not isinstance(identity, dict) or not identity.get("start"):
+        return False
+    current = _identity(pid)
+    return bool(current) and current["start"] == identity["start"]
+
+
 def _alive_posix(pid: int) -> bool:
     if _proc_state(pid) == "Z":  # zombie: dead already, only waiting to be reaped
         return False
@@ -567,7 +622,8 @@ def launch(model: str, evict: bool | None = None, wait: bool = True) -> dict:
         data = _prune(_state())
         data["running"][model] = {"pid": proc.pid, "port": port,
                                   "gpus": [int(g) for g in gpu_ids],
-                                  "started": time.time(), "log": str(log)}
+                                  "started": time.time(), "log": str(log),
+                                  "identity": _identity(proc.pid)}
         _write_json(STATE, data)
 
     if not wait:
@@ -646,13 +702,27 @@ def _terminate(pid: int, timeout: float | None = None,
 
 
 def stop(model: str) -> dict:
+    """Stop a model, but only if the recorded pid still is that process.
+
+    Identity is the process start time captured at launch. A pid that now
+    belongs to something else is never signalled: the record is dropped and the
+    call reports an error. The verification-to-signal window cannot be closed
+    for a process-group signal, so this narrows the race instead of eliminating
+    it; when identity cannot be read, the call refuses rather than guessing.
+    """
     rec = running().get(model)
     if not rec:
         _forget(model)
         return {"ok": True, "model": model, "stopped": False}
     pid = int(rec.get("pid") or 0)
-    if _alive(pid):
-        _terminate(pid)
+    if not _alive(pid):
+        _forget(model)
+        return {"ok": True, "model": model, "stopped": False}
+    if not _same_process(pid, rec.get("identity")):
+        _forget(model)
+        return {"ok": False, "model": model, "stopped": False,
+                "error": "refusing to stop: the recorded pid no longer belongs to this model"}
+    _terminate(pid)
     _forget(model)
     return {"ok": True, "model": model, "stopped": True, "pid": pid}
 

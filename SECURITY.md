@@ -29,6 +29,22 @@ commands as the service user".
    they are not a security boundary.
 6. Log tool calls somewhere durable if more than one person can reach the agent.
 
+## Services without authentication
+
+Two helper processes deliberately have no credentials of their own and must stay on
+loopback:
+
+- `traceproxy/` — a transparent proxy that appends a speed footer. It relays whatever
+  `Authorization` header the client sends, so it is not an authentication boundary and
+  it must never be published. `run.sh` binds `127.0.0.1`; anything else is a deployment
+  mistake.
+- `experiments/02-three-way/tap.py` — the measuring tap. It refuses a non-loopback bind
+  unless `--allow-public` is passed explicitly.
+
+A local web page can still make a browser send requests to a loopback port. That is
+inherent to every local service without CSRF or a token; the mitigation is binding to
+loopback and not leaving such helpers running outside a measurement session.
+
 ## Known weaknesses (deliberate, tracked)
 
 - No per-tool permissions yet (ROADMAP Phase 3).

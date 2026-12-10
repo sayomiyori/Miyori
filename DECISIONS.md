@@ -1,4 +1,4 @@
-# DECISIONS.md — architecture decision record index
+﻿# DECISIONS.md — architecture decision record index
 
 Two kinds of records live here:
 
@@ -27,6 +27,7 @@ Two kinds of records live here:
 | D13 | Cross-platform is a goal; Windows is supported and tested | 2026-12-10 | accepted |
 | D14 | The 0.2 benchmark measures raw model / agent / external UI | 2026-12-10 | accepted |
 | D15 | The UI decision (Q2) waits for 0.2 numbers | 2026-12-10 | accepted |
+| D16 | Pre-publication hardening: CSRF, SSRF pinning, process identity, pinned inputs | 2026-12-11 | accepted |
 
 ### D11 — Miyori is both an application and a platform
 
@@ -98,6 +99,31 @@ numbers (agent leg + UI leg) and must be read together.
 
 **Consequences.** Both clients stay in place; no cleanup of `agent/ui.html` happens
 until the numbers are in.
+
+### D16 — Pre-publication hardening
+
+**Decision.** Before the first public push, seven Medium and five Low audit findings are
+fixed, not deferred. The security boundaries become explicit in code:
+
+- **CSRF.** State-changing requests that authenticate with Basic must carry
+  `X-Miyori-Request`; a present `Origin` must match the host or `MIYORI_ALLOWED_ORIGINS`.
+  Bearer credentials are explicit and exempt. Implemented once in `agent/security.py`
+  and called from both services' auth dependency, so a new route cannot forget it.
+- **SSRF.** `http_fetch` resolves the host, refuses the request if *any* answer is
+  non-public, re-validates every redirect hop, and connects to the validated address
+  with SNI kept at the hostname — a second DNS answer cannot move the connection.
+  `MIYORI_FETCH_ALLOW` is the only bypass: an exact hostname list, no subdomain
+  inheritance, re-checked on every redirect.
+- **Process identity.** Launch records the process start time; `stop()` refuses to
+  signal when the identity is missing or different. This narrows the pid-reuse window;
+  it does not eliminate the verification-to-signal race, and the code says so.
+- **Reproducibility.** `constraints.txt` pins the tested versions; the LibreChat image
+  is pinned by digest; `.gitignore` covers browser session state and experiment data.
+
+**Consequences.** A deployer must send the CSRF header from non-browser clients that use
+Basic auth; Bearer clients are unaffected. Fetching an internal service now requires an
+explicit allowlist entry, which is the intended default for a tool that executes model
+instructions.
 
 ## Adding a decision
 

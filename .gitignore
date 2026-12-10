@@ -28,6 +28,12 @@ config/miyori.env
 *token*
 *credentials*
 
+# Browser sessions and runtime artefacts from experiments
+auth.json
+*.jsonl
+experiments/**/data/
+experiments/**/librechat/data/
+
 # Workspace and model weights
 workspace/
 !workspace/README.md

@@ -59,7 +59,7 @@ silently truncated. 1M is an optional profile, not the platform default.
 git clone https://github.com/sayomiyori/miyori.git
 cd miyori
 python3 -m venv .venv && . .venv/bin/activate
-pip install -e ".[dev]"
+pip install -e ".[dev]" -c constraints.txt
 
 cp examples/miyori.env.example config/miyori.env
 # set MIYORI_PASS, MIYORI_USER, engine paths
@@ -89,8 +89,9 @@ For production use the units in `examples/systemd/`.
 - optional: `nvidia-smi` for GPU panels, `llama-server` and/or `vllm` for starting
   models, Node for `npx`-based MCP servers
 
-Windows and macOS can run the gateway, hub and model switchboard; the agent loses
-its shell tool there.
+Windows and Linux are tested: the gateway, hub and model switchboard run on both,
+and the registry's process handling has a Windows path with its own tests. The agent
+loses its `shell` tool where bash is absent. macOS is POSIX-compatible but untested.
 
 ## Security model
 

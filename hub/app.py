@@ -10,6 +10,7 @@ import json
 import os
 import sqlite3
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -30,6 +31,12 @@ try:  # model checks: the board and `miyori-model test` share one module
     from . import model_tests
 except ImportError:  # running as a script, outside the package
     import model_tests  # type: ignore[no-redef]
+
+try:
+    from agent.security import check_csrf
+except ImportError:  # running as a script from hub/, not as a module
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from agent.security import check_csrf  # type: ignore[no-redef]
 
 ROOT = Path(os.environ.get("MIYORI_ROOT", Path.home() / "miyori"))
 HUB = Path(os.environ.get("MIYORI_HUB_DIR", ROOT / "hub"))
@@ -94,7 +101,7 @@ app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 security = HTTPBasic(auto_error=False)
 
 
-def auth(cred: HTTPBasicCredentials | None = Depends(security)) -> str:
+def auth(request: Request, cred: HTTPBasicCredentials | None = Depends(security)) -> str:
     if not PASS:
         raise HTTPException(503, "hub password not configured")
     if cred is None:
@@ -103,6 +110,7 @@ def auth(cred: HTTPBasicCredentials | None = Depends(security)) -> str:
     ok_pass = hmac.compare_digest(cred.password.encode(), PASS.encode())
     if not (ok_user and ok_pass):
         raise HTTPException(401, "bad credentials", headers={"WWW-Authenticate": "Basic"})
+    check_csrf(request)
     return cred.username
 
 
@@ -159,10 +167,14 @@ def workspace_stats() -> dict:
 
 
 async def probe(target: dict) -> dict:
-    info = {"id": target["id"], "title": target["title"], "kind": target["kind"],
-            "model": target["model"], "note": target["note"], "online": False, "models": [],
-            "bench": bool(target["bench"])}
-    headers = {"Authorization": f"Bearer {CATALOG_TOKEN}"} if target["id"] == "manager" else {}
+    info = {"id": target["id"], "title": target.get("title", target["id"]),
+            "kind": target.get("kind", "custom"), "model": target.get("model", ""),
+            "note": target.get("note", ""), "online": False, "models": [],
+            "bench": bool(target.get("bench"))}
+    # Per-target credential, never a hard-coded branch for one known target.
+    token_env = target.get("api_key_env")
+    token = os.environ.get(token_env, "") if token_env else ""
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
     try:
         async with httpx.AsyncClient(timeout=6) as cli:
             r = await cli.get(f"{target['base']}/v1/models", headers=headers)
@@ -370,6 +382,11 @@ if models_api is not None:
     app.include_router(models_api.router, dependencies=[Depends(auth)])
 
 
+def embed_state(payload: str) -> str:
+    """Escape a JSON payload for a <script> block without changing its meaning."""
+    return payload.replace("</", "<\\/")
+
+
 @app.get("/")
 async def index(_: str = Depends(auth)) -> HTMLResponse:
     cards = [await probe(t) for t in TARGETS]
@@ -377,7 +394,7 @@ async def index(_: str = Depends(auth)) -> HTMLResponse:
     stats = workspace_stats()
     payload = json.dumps({"cards": cards, "gpu": gpu(), "links": LINKS,
                           "workspace": stats, "hist": hist}, ensure_ascii=False)
-    return HTMLResponse(PAGE.replace("__STATE__", payload))
+    return HTMLResponse(PAGE.replace("__STATE__", embed_state(payload)))
 
 
 @app.get("/app.css")

@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+﻿#!/usr/bin/env python3
 """Transparent measuring proxy for the LibreChat leg of scenario C.
 
 Sits between LibreChat and the Miyori agent, passes requests and the SSE stream
@@ -33,6 +33,14 @@ def _log(record: dict[str, Any]) -> None:
     record["ts"] = round(time.time(), 3)
     with LOG.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+LOOPBACK = {"127.0.0.1", "localhost", "::1"}
+
+
+def is_loopback(host: str) -> bool:
+    """Only loopback binds are allowed without an explicit opt-in."""
+    return (host or "") in LOOPBACK
 
 
 def _forward_headers(request: Request) -> dict[str, str]:
@@ -130,14 +138,20 @@ def main() -> None:
     global UPSTREAM, LOG
     parser = argparse.ArgumentParser(description="Miyori measuring tap")
     parser.add_argument("--listen", default="127.0.0.1:9100")
+    parser.add_argument("--allow-public", action="store_true",
+                        help="bind a non-loopback address (refused by default)")
     parser.add_argument("--upstream", default="http://127.0.0.1:9444")
     parser.add_argument("--log", default="tap.jsonl")
     args = parser.parse_args()
     UPSTREAM = args.upstream.rstrip("/")
     LOG = Path(args.log)
     host, _, port = args.listen.rpartition(":")
+    host = host or "127.0.0.1"
+    if not is_loopback(host) and not args.allow_public:
+        sys.exit("refusing to bind the tap to a non-loopback address; "
+                 "pass --allow-public if that is really intended")
     import uvicorn
-    uvicorn.run(app, host=host or "127.0.0.1", port=int(port), log_level="warning")
+    uvicorn.run(app, host=host, port=int(port), log_level="warning")
 
 
 if __name__ == "__main__":

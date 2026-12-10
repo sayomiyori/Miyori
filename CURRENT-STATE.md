@@ -1,4 +1,4 @@
-# CURRENT-STATE.md
+﻿# CURRENT-STATE.md
 
 **Version 0.1.0.** State of the public extraction, not a marketing page.
 
@@ -25,7 +25,7 @@ documentation pass. Nothing is pushed anywhere.
 | Gateway | works | prefix routing, WebSocket pass-through, `Connection: close` isolation |
 | Trace proxy | works, optional | appends elapsed / tok/s / TTFT / tokens to a stream |
 | Host report model | works | read-only OpenAI-compatible "model" that reports models, GPU memory, disks |
-| Test suite | **52 tests** (51 pass, 1 skipped by platform) | `python -m pytest -q` |
+| Test suite | **106 tests** (102 pass, 4 skipped by platform) | `python -m pytest -q` |
 | License | Apache-2.0 | `LICENSE`, `NOTICE`, `pyproject.toml` |
 | Three-way bench harness (0.2) | ready, **not run** | `raw` / `agent` / `tap` scenarios, VRAM sampling, p50/p95; lives outside the repo until the first commit |
 
@@ -46,20 +46,39 @@ documentation pass. Nothing is pushed anywhere.
 Windows:
 
 ```
-python -m pytest -q                    -> 56 passed, 2 skipped in 6.8s
+python -m pytest -q                    -> 102 passed, 4 skipped in 8.3s
 python -m compileall -q agent gateway models hub traceproxy bin tests  -> clean
 ```
 
-Linux (Python 3.12.3, isolated venv, repo copied as-is):
+Linux (Python 3.12.3, isolated venv, repo copied as-is — measured before the
+security remediation):
 
 ```
 python -m pytest -q                    -> 56 passed, 2 skipped in 0.96s
 runtime checks (T-1.4)                 -> 17/17 passed, exit 0
 ```
 
-The two skips are always the other platform's probes: Windows skips the POSIX ones,
-Linux skips the Windows ones. The POSIX liveness test and the process-tree/reap test
-did run on Linux.
+The Linux suite needs one re-run after the remediation commit; the new tests are
+platform-independent, but that run has not happened yet.
+
+### Security remediation (2026-12-11)
+
+Applied after the pre-publication audit; see D16 in `DECISIONS.md`.
+
+| Finding | Change |
+|---|---|
+| M1 | `hub/app.py`: the undefined `CATALOG_TOKEN` branch and the hard-coded "manager" target are gone; per-target creds come from `api_key_env` |
+| M2 | `agent/security.py`: state-changing requests authenticated with Basic must carry `X-Miyori-Request`; a present `Origin` must match the host or `MIYORI_ALLOWED_ORIGINS`. Bearer is an explicit credential and is exempt |
+| M3 | `http_fetch` resolves the host, refuses any non-public answer (loopback, private, link-local, reserved, multicast, IPv4-mapped), re-checks every redirect, and pins the connection to the validated address while keeping SNI at the hostname; `MIYORI_FETCH_ALLOW` is the only bypass and matches the hostname exactly (no subdomains) |
+| M4 | launch records the process start time; `stop()` refuses to signal when identity is missing or different. The verification-to-signal window is narrowed, not eliminated — see the docstring |
+| M5 | `constraints.txt` pins the tested versions; README installs with `-c constraints.txt` |
+| M6 | `.gitignore`: `auth.json`, `*.jsonl`, experiment `data/` directories |
+| M7 | LibreChat image pinned by multi-arch digest |
+| L2 | hub state JSON is escaped before it enters the `<script>` block |
+| L3 | the tap refuses non-loopback binds without `--allow-public` |
+| L4 | MCP servers start in the workspace, not `$HOME` |
+| L5 | macOS claim corrected in README |
+| L6 | literal container IP removed from the docs |
 
 ### 0.2 benchmark, scenarios A and B (2026-12-10)
 
@@ -138,6 +157,7 @@ catalog, without `nvidia-smi` and without a GPU.
 
 | Date | Change | Evidence |
 |---|---|---|
+| 2026-12-11 | Security remediation before the first public push: CSRF header + Origin guard, SSRF destination pinning with redirect re-checks, process identity before stop, pinned dependencies and image digest, ignore rules, escaping and safe defaults | 102 passed, 4 skipped; 28 new tests in `tests/test_security_ssrf.py`, `test_csrf.py`, `test_process_identity.py`, `test_publication_hardening.py` |
 | 2026-12-10 | **T-1.6 done:** MCP stdio 0.044 ms vs HTTP 0.462 ms per warm call; Naive HTTP without `TCP_NODELAY` measured 42 ms (Nagle artifact) | 20 warm calls each, 16 KB payloads, RSS, cleanup, shutdown behaviour; `snapshot/t16/` |
 | 2026-12-10 | **T-1.7 analysis done:** Docker is already installed and running GPUStack; C is blocked on approval, not installation; DNAT bypasses ufw input policy | `docker 29.1.3`, compose 2.40.3, nft/iptables rules, ufw status |
 | 2026-12-10 | **T-1.5 A+B done:** raw model vs agent measured on the rig; agent costs +2.0 s cold / +0.32 s warm TTFT, mostly a 13.8k-token system prompt | 3 cold + 3 warm per scenario, zero tool calls, VRAM unchanged; `snapshot/t15/` |
