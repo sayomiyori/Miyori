@@ -1,0 +1,6 @@
+{
+  "_comment": "LibreChat selectors change between releases. Calibrate once with --login and devtools.",
+  "composer": "form textarea",
+  "messages": "[data-testid='message']",
+  "model_label": "Miyori Agent"
+}

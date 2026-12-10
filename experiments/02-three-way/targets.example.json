@@ -1,0 +1,25 @@
+{
+  "_comment": [
+    "Copy to targets.json and fill the base URLs. Keys are read from the environment by name.",
+    "raw   = the engine directly, no loop, no UI.",
+    "agent = the Miyori agent's OpenAI-compatible endpoint.",
+    "tap   = the same agent, reached through tap.py (LibreChat points here).",
+    "The browser-side cost of LibreChat is measured separately by ui_bench.py."
+  ],
+  "targets": {
+    "raw": {
+      "base_url": "http://127.0.0.1:8003/v1",
+      "model": "qwen4-35b-a3b"
+    },
+    "agent": {
+      "base_url": "http://127.0.0.1:9444/v1",
+      "model": "miyori-agent",
+      "api_key_env": "MIYORI_PASS"
+    },
+    "tap": {
+      "base_url": "http://127.0.0.1:9100/v1",
+      "model": "miyori-agent",
+      "api_key_env": "MIYORI_PASS"
+    }
+  }
+}
