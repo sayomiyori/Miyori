@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# Build agent/mcp.json from workspace/mcp/servers.json plus local defaults.
+# Nothing secret lives here: credentials belong in the env file, not in JSON.
+set -euo pipefail
+ROOT="${MIYORI_ROOT:-$HOME/miyori}"
+WS="$ROOT/workspace"
+SRC="$WS/mcp/servers.json"
+DST="$ROOT/agent/mcp.json"
+PY="${PY:-$(command -v python3)}"
+
+export PATH="$ROOT/tools/node/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
+
+"$PY" - "$SRC" "$DST" "$WS" <<'PYEOF'
+import json, shutil, sys
+src, dst, ws = sys.argv[1], sys.argv[2], sys.argv[3]
+try:
+    servers = (json.load(open(src, encoding="utf-8")).get("servers") or {})
+except (OSError, ValueError):
+    servers = {}
+
+out = {"servers": {}}
+skipped = []
+for name, spec in servers.items():
+    if spec.get("disabled") or not spec.get("command"):
+        skipped.append(f"{name}: {spec.get('reason') or 'disabled'}")
+        continue
+    cmd = spec["command"]
+    if shutil.which(cmd) is None:
+        skipped.append(f"{name}: no binary {cmd}")
+        continue
+    out["servers"][name] = {"command": cmd, "args": spec.get("args") or [],
+                            "env": spec.get("env") or {}}
+
+# Local defaults that work without any external service.
+defs = {
+    "filesystem": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", ws]},
+    "memory": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-memory"]},
+}
+if shutil.which("npx"):
+    for name, spec in defs.items():
+        out["servers"].setdefault(name, spec)
+else:
+    skipped.append("filesystem/memory: no npx (node)")
+
+json.dump(out, open(dst, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+print("mcp enabled:", ", ".join(out["servers"]) or "none")
+for item in skipped:
+    print("  -", item)
+PYEOF
+
+if systemctl --user is-active miyori-agent.service >/dev/null 2>&1; then
+  systemctl --user restart miyori-agent.service
+  echo "agent restarted"
+fi

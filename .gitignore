@@ -1,0 +1,43 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Runtime state
+logs/
+*.log
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+models/state.json
+models/state.lock
+agent/mcp.json
+config/miyori.env
+*.env
+!examples/*.example
+
+# Secrets and keys
+*.pem
+*.key
+*.crt
+*token*
+*credentials*
+
+# Workspace and model weights
+workspace/
+!workspace/README.md
+weights/
+*.gguf
+*.safetensors
+*.pack
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
