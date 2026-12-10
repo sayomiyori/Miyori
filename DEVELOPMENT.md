@@ -23,7 +23,7 @@ Python 3.11+. The test suite does not need a GPU, a model or a network.
 ## Tests
 
 ```bash
-python -m pytest -q          # 38 tests
+python -m pytest -q          # 52 tests: 51 pass, 1 platform-skipped
 python -m compileall -q agent gateway models hub traceproxy bin
 ```
 
@@ -84,6 +84,32 @@ files and context blocks where `default > max`.
 
 New services take a port from a documented range and are added to `PROJECT-MAP.md`.
 Do not add a second proxy on the direct path: measure, then decide (ADR-0003).
+
+## Platform rules
+
+The registry drives real processes, so the platform split is a correctness rule, not
+a style preference.
+
+1. **Never probe a PID with signal 0 on Windows.** `os.kill(pid, 0)` is
+   `TerminateProcess` there: the check kills what it inspects. Use `_alive()`, which
+   dispatches to `OpenProcess` + `GetExitCodeProcess` on Windows.
+2. **Never call `os.killpg` unconditionally.** Use `_terminate()`; on Windows it goes
+   through `taskkill /PID /T /F`, on POSIX it signals the process group.
+3. **Process groups are platform-specific.** `_spawn_kwargs()` returns
+   `start_new_session` on POSIX and `CREATE_NEW_PROCESS_GROUP` on Windows. Adding a
+   hard-coded kwarg to `Popen` is a regression even if it "works here".
+4. **Platform code is tested by dispatch, not by hope.** A new platform branch ships
+   with a test that proves dispatch without touching the other platform, plus a real
+   test guarded by `skipif(os.name ...)`.
+5. **A skipped test is a debt, not a pass.** The POSIX liveness test skips on Windows;
+   it must run somewhere before the task is called done.
+
+Verification before claiming a platform fix:
+
+```bash
+python -m pytest -q                     # expect 51 passed, 1 skipped on Windows
+python -m compileall -q agent gateway models hub traceproxy bin tests
+```
 
 ## Commit messages
 

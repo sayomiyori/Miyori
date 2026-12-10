@@ -15,16 +15,25 @@ Exit criterion: `pytest` green, every documented feature traceable to a file.
 
 ## PHASE 1 — Model foundation *(in progress)*
 
-1. End-to-end run against a real local model from this tree; record TTFT, prefill,
-   decode, VRAM.
-2. `systemd` units installed and verified across a reboot, including engine
-   autostart for profiles marked `autostart: true`.
-3. `miyori-model check` used as a pre-flight gate in the service start path.
-4. Context policy validated against a real engine: request over the ceiling must be
-   refused by the platform *and* accepted/refused identically by the engine.
+Updated 2026-12-10: the order below is the current one; it is driven by two
+measurements that must exist before any UI or transport decision.
 
-Exit criterion: after a reboot, chat and agent work without a manual command; a
-benchmark report exists under `docs/benchmarks/`.
+| # | Item | State |
+|---|---|---|
+| 1 | Linux verification of the platform layer (`_alive_posix`, `_terminate_posix` on real process groups) | open — POSIX branch has mocks only |
+| 2 | Three-way benchmark: raw model / Miyori agent / agent through an external UI | harness ready, run pending |
+| 3 | MCP transport comparison (stdio vs persistent HTTP) | open |
+| 4 | End-to-end run against a real local model from this tree; record TTFT, prefill, decode, VRAM | open; may be closed by item 2 |
+| 5 | `systemd` units installed and verified across a reboot, including engine autostart for profiles marked `autostart: true` | open |
+| 6 | `miyori-model check` used as a pre-flight gate in the service start path | open |
+| 7 | Context policy validated against a real engine: a request over the ceiling is refused by the platform, and the engine agrees on `max_model_len` | open |
+
+Exit criterion: after a reboot, chat and agent work without a manual command; a dated
+benchmark report exists under `docs/benchmarks/`; the platform and the engine report
+the same context ceiling.
+
+Explicitly deferred until items 1–3 report: choosing between the bundled UI and an
+external client, and changing the MCP transport (ADR-0004 stays as is until then).
 
 ## PHASE 2 — Durable sessions
 

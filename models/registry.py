@@ -253,8 +253,31 @@ def _state() -> dict:
     return data
 
 
-def _alive(pid: int) -> bool:
-    if not pid:
+def _proc_state(pid: int, proc_root: str = "/proc") -> str | None:
+    """Process state letter from procfs: 'Z' is a zombie, None when unreadable."""
+    try:
+        raw = Path(f"{proc_root}/{int(pid)}/stat").read_text(encoding="utf-8", errors="replace")
+    except (OSError, ValueError):
+        return None
+    # the comm field may contain spaces and parentheses: state follows the last ')'
+    try:
+        return raw[raw.rindex(")") + 2]
+    except (ValueError, IndexError):
+        return None
+
+
+def _reap(pid: int) -> None:
+    """Collect our own dead child, if it is one. Harmless otherwise."""
+    if os.name == "nt" or not hasattr(os, "waitpid"):
+        return
+    try:
+        os.waitpid(int(pid), os.WNOHANG)
+    except (ChildProcessError, OSError):
+        pass
+
+
+def _alive_posix(pid: int) -> bool:
+    if _proc_state(pid) == "Z":  # zombie: dead already, only waiting to be reaped
         return False
     try:
         os.kill(pid, 0)
@@ -265,6 +288,54 @@ def _alive(pid: int) -> bool:
     except OSError:
         return False
     return True
+
+
+def _alive_windows(pid: int) -> bool:
+    """Windows has no signal 0: os.kill(pid, 0) terminates the process.
+
+    Ask the kernel for the exit code instead of probing with a signal.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    STILL_ACTIVE = 259
+    ERROR_ACCESS_DENIED = 5
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+    if not handle:
+        # access denied means the pid exists but belongs to another account
+        return ctypes.get_last_error() == ERROR_ACCESS_DENIED
+    try:
+        code = wintypes.DWORD()
+        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+            return True
+        return code.value == STILL_ACTIVE
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _alive(pid: int, platform: str | None = None) -> bool:
+    """Is this pid running? Never uses signal 0 where that would kill it."""
+    if not pid:
+        return False
+    if (platform or os.name) == "nt":
+        return _alive_windows(int(pid))
+    return _alive_posix(int(pid))
+
+
+def _spawn_kwargs(platform: str | None = None) -> dict:
+    """Process-group isolation: setsid on posix, process group on windows."""
+    if (platform or os.name) == "nt":
+        flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        return {"creationflags": flags} if flags else {}
+    return {"start_new_session": True}
 
 
 def _prune(data: dict) -> dict:
@@ -488,7 +559,7 @@ def launch(model: str, evict: bool | None = None, wait: bool = True) -> dict:
         try:
             proc = subprocess.Popen(cmd, stdout=fh, stderr=subprocess.STDOUT,
                                     stdin=subprocess.DEVNULL, env=env,
-                                    start_new_session=True, cwd=str(ROOT))
+                                    cwd=str(ROOT), **_spawn_kwargs())
         except OSError as exc:
             raise RegistryError(f"{binary} did not start: {exc}") from exc
 
@@ -532,6 +603,48 @@ def _tail(log: Path, limit: int = 1200) -> str:
     return body[-limit:]
 
 
+def _terminate_posix(pid: int, timeout: float) -> bool:
+    """SIGTERM the group, then SIGKILL if it is still there."""
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(os.getpgid(pid), sig)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                os.kill(pid, sig)
+            except OSError:
+                pass
+        wait = timeout if sig == signal.SIGTERM else max(5.0, timeout / 4)
+        deadline = time.time() + wait
+        while time.time() < deadline and _alive(pid, "posix"):
+            time.sleep(0.2)
+        _reap(pid)
+        if not _alive(pid, "posix"):
+            return True
+    return not _alive(pid, "posix")
+
+
+def _terminate_windows(pid: int, timeout: float) -> bool:
+    """Windows has no SIGTERM: taskkill the tree, then confirm it is gone."""
+    try:
+        subprocess.run(["taskkill", "/PID", str(int(pid)), "/T", "/F"],
+                       capture_output=True, timeout=max(5.0, timeout))
+    except (OSError, subprocess.SubprocessError):
+        return False
+    deadline = time.time() + max(3.0, timeout / 4)
+    while time.time() < deadline and _alive(pid, "nt"):
+        time.sleep(0.2)
+    return not _alive(pid, "nt")
+
+
+def _terminate(pid: int, timeout: float | None = None,
+               platform: str | None = None) -> bool:
+    """Stop a process tree portably. Returns True when the pid is gone."""
+    budget = float(STOP_TIMEOUT if timeout is None else timeout)
+    if (platform or os.name) == "nt":
+        return _terminate_windows(int(pid), budget)
+    return _terminate_posix(int(pid), budget)
+
+
 def stop(model: str) -> dict:
     rec = running().get(model)
     if not rec:
@@ -539,24 +652,7 @@ def stop(model: str) -> dict:
         return {"ok": True, "model": model, "stopped": False}
     pid = int(rec.get("pid") or 0)
     if _alive(pid):
-        try:
-            os.killpg(os.getpgid(pid), signal.SIGTERM)
-        except (ProcessLookupError, PermissionError, OSError):
-            try:
-                os.kill(pid, signal.SIGTERM)
-            except OSError:
-                pass
-        deadline = time.time() + STOP_TIMEOUT
-        while time.time() < deadline and _alive(pid):
-            time.sleep(0.3)
-        if _alive(pid):
-            try:
-                os.killpg(os.getpgid(pid), signal.SIGKILL)
-            except (ProcessLookupError, PermissionError, OSError):
-                try:
-                    os.kill(pid, signal.SIGKILL)
-                except OSError:
-                    pass
+        _terminate(pid)
     _forget(model)
     return {"ok": True, "model": model, "stopped": True, "pid": pid}
 

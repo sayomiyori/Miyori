@@ -1,11 +1,140 @@
-# TASK-QUEUE.md
+﻿# TASK-QUEUE.md
 
 One bounded task at a time. A task is done when its check is demonstrated, not when
 the code exists.
 
-## Now
+## Order of work (2026-12-10)
 
-### T-1.1 — End-to-end run against a real model from this tree
+| # | Task | Why it is here |
+|---|---|---|
+| 1 | ~~**T-1.4** Linux verification~~ **done 2026-12-10** | 56 passed on Linux, 17/17 runtime checks; found and fixed zombie handling |
+| 2 | **T-1.5** finish 0.2: A+B done, C blocked on Docker | numbers for the loop cost; UI question still open |
+| 3 | ~~**T-1.6** MCP transport comparison~~ **done 2026-12-10** | stdio 0.044 ms/call vs HTTP 0.46 ms/call; both negligible next to a 2 s model call |
+| 4 | T-1.2 systemd verification | reboot story: services must come back unaided |
+| 5 | T-1.1 end-to-end run from this tree | may be closed by T-1.5 if scenario B passes |
+| 6 | T-1.3 context policy against a real engine | platform and engine must agree on the ceiling |
+| 7 | ~~**T-1.7** Docker readiness analysis~~ **done 2026-12-10** | Docker is already installed; the open question is approval, not installation |
+
+Rule for this stretch: no UI decision, no transport decision, no new subsystem until
+the two measurements above exist.
+
+## T-1.4 — Linux verification of the platform layer *(done 2026-12-10)*
+
+**Result.** Linux host, Python 3.12.3, isolated venv in `/tmp`; repo copied as-is.
+
+```
+pytest -q                 -> 56 passed, 2 skipped   (the two skips are the Windows-only probes)
+runtime checks            -> 17/17 passed, exit 0
+```
+
+Runtime evidence, in order:
+
+1. `launch(wait=False)` started a stub engine: `pid=636059 pgid=636059`, `_alive` true,
+   two child processes visible in the same process group, `state.json` recorded the model.
+2. First `stop()` returned in **0.20 s**: parent and both children gone, process group
+   empty, `state.json` cleared.
+3. Second `stop()` returned `stopped: false`, raised nothing.
+4. External `SIGKILL` of the group: `_alive` false within 0.8 s, `running()` pruned the
+   record to `{}`.
+5. No leftover `stub-engine.sh` / `sleep` processes.
+
+**Defect found by this task.** `_alive_posix` used only `os.kill(pid, 0)`, which
+succeeds for a **zombie**: the process is dead but not yet reaped. Consequences:
+`stop()` waited the full 10 s + 5 s on an already-dead process before returning, and
+`running()` never pruned a record whose process died while its parent was still alive.
+
+**Fix.** `_proc_state()` reads the state letter from `/proc/<pid>/stat`; `'Z'` means
+dead. `_reap()` collects our own child with `waitpid(WNOHANG)` after termination
+(no-op on Windows). Two unit tests and one integration test cover it.
+
+**Lesson.** A mock proves dispatch, not reaping. The zombie window is why this task
+had to run on a real kernel.
+
+## T-1.5 — 0.2 three-way benchmark *(A+B done 2026-12-10, C blocked)*
+
+**Why.** The UI question must be answered with numbers: how much does our own loop
+cost, and how much does an external UI add on top.
+
+**Done: A and B.** Same model, GPU, prompt, `temperature=0.6` (the agent's fixed
+value), `max_tokens=3072`, thinking off, 3 cold + 3 warm, zero tool calls, VRAM
+unchanged at 20 218 MiB.
+
+| Scenario | Mode | TTFT med | Total | Engine prefill | Decode tok/s | prompt |
+|---|---|---:|---:|---:|---:|---:|
+| A raw | cold | 66.4 ms | 195.7 ms | 0.038 s | 752 | 81 |
+| A raw | warm | 25.4 ms | 152.8 ms | 0.000 s | 763 | 69 |
+| B agent | cold | 2091.4 ms | 2091.7 ms | 1.710 s | 473 | 13 854 |
+| B agent | warm | 343.9 ms | 344.2 ms | 0.001 s | 535 | 13 834 |
+
+Overhead: **+2025 ms cold**, **+318 ms warm**, almost all of it a ~13.8k-token system
+prompt. `cold` = cold prefix/KV cache, not an engine cold start. Full report with raw
+JSON: `benchmarks/0.2/ab-three-way.md`.
+
+**Remaining: C.** Agent through LibreChat as a client. Blocked: Docker is not installed
+on the rig and installing it is not approved. Before that, T-1.7 analysis.
+
+**Done when.** C exists in the same table and the report says whether the difference is
+inside the noise band. The UI decision is taken only after that.
+
+**Out of scope.** Judging answer quality, parallel load, and the effect of other GPU
+workloads. Those are separate measurements with their own reports.
+
+## T-1.7 — Docker readiness analysis *(analysis done 2026-12-10, nothing changed)*
+
+**Finding that changes the picture.** Docker is **already installed and running** on the
+rig: 29.1.3 with Compose 2.40.3, cgroup v2, overlayfs, and the GPUStack container on
+`127.0.0.1:18935`. The earlier note "no Docker on the host" was wrong. Scenario C is
+blocked on **approval**, not on installation.
+
+**Network risk, confirmed by inspection.** Docker installs its own nftables/iptables
+chains and DNATs in `nat PREROUTING` before ufw's filter, so `-p 0.0.0.0:PORT:PORT`
+bypasses the ufw "deny incoming" policy entirely. The existing GPUStack mapping is the
+correct pattern: `-d 127.0.0.1/32 ... DNAT 172.17.0.2:80`.
+
+**Rules for any future container:** publish on `127.0.0.1` only; no `--network host`;
+verify with `ss -ltnp` and a probe from another host; phone access only over the existing
+WireGuard.
+
+**Also observed, not changed:** ufw now allows 8003, 8095 and 8013 from the whole local
+LAN subnet in addition to the VPN. That widening predates this task and needs an
+explicit decision.
+
+Full checklist: kept privately by the maintainer (network rules, rollback, container policy);
+the summary lives in this task entry.
+
+## T-1.6 — MCP transport comparison (Q3) *(done 2026-12-10)*
+
+**Result.** One hand-rolled MCP server, two transports, identical tools and payloads.
+stdio measured with the repository client; HTTP with a minimal JSON-RPC client (we have
+no HTTP client yet, so that number is an optimistic lower bound).
+
+| Metric | stdio | HTTP |
+|---|---:|---:|
+| cold init (spawn + initialize + tools/list) | 41.7 ms | 4.2 ms (warm server) |
+| server boot | — | 72.8 ms |
+| first call | 0.3 ms | 0.6 ms |
+| warm call median (20) | **0.044 ms** | **0.462 ms** |
+| warm p95 | 0.069 ms | 0.569 ms |
+| 16 KB payload | 0.221 ms | 0.591 ms |
+| fresh connection per call | — | 1.4 ms |
+| server RSS | 19.6 MiB | 20.2 MiB |
+| cleanup after client exit | process gone | process gone |
+| call after shutdown | 0.0 ms, `McpError` | 0.3 ms, `ConnectError` |
+
+**Reading.** stdio is ~10x cheaper per call, but both are sub-millisecond and irrelevant
+next to a 1.7–2.1 s model call. HTTP pays one 73 ms boot per service and 1.4 ms per fresh
+connection, so a client must reuse connections. Memory is the same: the server process
+dominates, not the transport. Both fail fast and clean up.
+
+**Trap found.** A naive HTTP server without `TCP_NODELAY` measured **42 ms per call** on
+loopback — pure Nagle/delayed-ACK artifact. Anyone comparing transports without fixing
+that would wrongly conclude HTTP is 100x slower. Any HTTP MCP server we ship must set it.
+
+**Decision input:** transport cost is not a differentiator at this scale. The choice should
+be made on operational grounds (remote servers, auth, process lifetime), not on latency.
+ADR-0004 stays until that decision is written.
+
+## T-1.1 — End-to-end run against a real model from this tree
 
 **Why.** The extracted tree has never streamed a completion. Everything else is
 built on the assumption that it does.
@@ -19,16 +148,16 @@ built on the assumption that it does.
 5. Record TTFT, decode tok/s, and whether a tool call round-trips.
 
 **Done when.** Both endpoints stream, one tool call executes, and the numbers are in
-`docs/benchmarks/`.
+`docs/benchmarks/`. If T-1.5 scenario B passes, this is closed by that run.
 
-### T-1.2 — systemd verification
+## T-1.2 — systemd verification
 
 Install the three units from `examples/systemd/`, reboot, verify `/healthz` on 9443
 and 9444 and chat through 8775 without any manual step.
 
 **Done when.** A reboot is survivable with no shell commands.
 
-### T-1.3 — Context policy against a real engine
+## T-1.3 — Context policy against a real engine
 
 Send a request whose prompt plus `max_tokens` exceeds the profile ceiling. Expect
 `context_exceeds_model_limit` from the platform. Then raise the ceiling and confirm
@@ -45,6 +174,7 @@ the engine agrees (`max_model_len` in `/v1/models`).
 | T-2.2 | Cancellation across reconnects | client disconnect should stop the loop, not orphan it |
 | T-3.1 | Per-tool permissions | read-only / write / dangerous, with approval |
 | T-3.2 | MCP registry with health | today: a flat JSON file, no timers, no log |
+| T-3.3 | Decouple `models.registry` from fastapi | `models/__init__.py` imports the HTTP router, so `from models import registry` needs fastapi even when no server runs |
 | T-4.1 | Prometheus metrics | requests, tokens, TTFT, tool latency, VRAM |
 | T-4.2 | Benchmark CLI | one command, dated report, median + p95 |
 | T-5.1 | Device agent | outbound connection, pairing, capability manifest |
@@ -52,10 +182,14 @@ the engine agrees (`max_model_len` in `/v1/models`).
 
 ## Open questions
 
-1. `agent/ui.html` is a single-file UI kept for zero-build deployment. Keep it, or
-   fold it into the Phase 6 frontend and delete it?
+1. `agent/ui.html` is a single-file UI kept for zero-build deployment. Keep it as the
+   bundled client, or fold it into the Phase 6 frontend and delete it? **Decision waits
+   for T-1.5**; until then both the file and the external-client path stay.
 2. Should `traceproxy` stay a separate process, or become a middleware flag inside
    the gateway (one less port to watch)?
 3. Default engine: llama.cpp only, or ship vLLM profiles enabled?
-4. Copyright holder in `LICENSE` / `NOTICE` is the handle "Sayomi". Replace it with a
-   legal name? (Needed if the project is ever transferred or enforced.)
+4. After the transport measurement (T-1.6), ADR-0004 is either confirmed or
+   superseded — it is not amended in place.
+
+Resolved: the copyright holder question is closed — `Sayomi` stays, with no legal name
+in public files.

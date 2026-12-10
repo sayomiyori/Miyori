@@ -28,6 +28,9 @@ Claude Code, Cursor, OpenHands, ...) working on Miyori.
   justification in the commit body.
 - **Windows compatibility.** Code must import on Windows: guard `fcntl`, `os.killpg`
   and `bash` usage, or document the platform requirement where it cannot be guarded.
+- **Never probe a PID with signal 0 on Windows.** `os.kill(pid, 0)` is
+  `TerminateProcess` there: the liveness check kills the process. Use
+  `registry._alive()` and `registry._terminate()` instead of raw `os.kill`.
 
 ## Tests
 

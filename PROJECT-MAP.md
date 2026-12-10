@@ -44,7 +44,9 @@ miyori/
 │   ├── miyori.env.example     every environment variable, documented
 │   ├── mcp.example.json       filesystem, memory, git MCP servers
 │   └── systemd/               agent, hub, gateway units
-├── tests/                     pytest suite (38 tests, no network, no GPU)
+├── tests/                     pytest suite (52 tests, no network, no GPU, no live model)
+├── experiments/02-three-way/  latency harness: raw model / agent / LibreChat-through-tap
+├── benchmarks/0.2/            dated results: A+B summary, raw JSON, MCP transport table
 ├── docs/
 │   └── decisions/             ADR-0001..0004 + template
 └── .gitignore                 state, secrets, weights, workspace
