@@ -1,0 +1,312 @@
+# Miyori agent rig — LibreChat configuration
+# Mount as /app/librechat.yaml (CONFIG_PATH=/app/librechat.yaml).
+# Every ${VAR} here must exist in .env; a missing one fails at request time, not at boot.
+#
+# version: schema version. If the server logs "config version out of date", bump this to
+# the value printed in the release notes; nothing else in the file changes.
+
+version: 1.3.11
+cache: true
+fileStrategy: local
+
+interface:
+  customWelcome: 'Miyori rig online. Local card is warm, GPU-2 is on standby. What are we building?'
+  privacyPolicy:
+    externalUrl: ''
+    openNewTab: false
+  termsOfService:
+    externalUrl: ''
+    openNewTab: false
+  endpointsMenu: true
+  modelSelect: true
+  parameters: true
+  sidePanel: true
+  presets: true
+  prompts: true
+  bookmarks: true
+  multiConvos: true
+  runCode: true
+  agents: true
+  # Mobile: LibreChat ships a web app manifest, so "Add to home screen" installs a
+  # standalone shell on Android and iOS. Nothing to configure; the layout is responsive
+  # by default. Keep APP_ICON_URL set in .env so the installed icon is the rig's, not the
+  # stock one.
+  logo:
+    url: '${APP_LOGO_URL}'
+    darkUrl: '${APP_LOGO_URL}'
+    iconUrl: '${APP_ICON_URL}'
+
+registration:
+  socialLogins: []
+
+fileConfig:
+  endpoints:
+    assistants:
+      fileLimit: 5
+      fileSizeLimit: 20
+      totalSizeLimit: 50
+      supportedMimeTypes:
+        - '^image/'
+        - '^application/pdf'
+        - '^text/'
+        - '^application/vnd\.openxmlformats-officedocument\..*'
+        - '^application/vnd\.ms-excel.*'
+        - '^application/msword.*'
+        - '^video/'
+  imageGeneration:
+    percentage: 100
+  serverFileSizeLimit: 100
+  clientImageResize:
+    enabled: true
+    maxWidth: 2048
+    maxHeight: 2048
+    quality: 0.85
+
+endpoints:
+  # ---------------------------------------------------------------------------
+  # Agents: the orchestrator. Tool selection, approval policy, subagent fan-out.
+  # ---------------------------------------------------------------------------
+  agents:
+    recursionLimit: 12
+    maxRecursionLimit: 40
+    maxSubagents: 6
+    maxToolCallArgBytes: 65536
+    maxDeltaEventsPerTurn: 100000
+    disableBuilder: false
+
+    # Opt-in and default capabilities. deferred_tools is what keeps tool schemas out of
+    # the prompt until the model asks for them - the single biggest prefill saving here.
+    capabilities:
+      - deferred_tools
+      - execute_code
+      - file_search
+      - web_search
+      - artifacts
+      - subagents
+      - actions
+      - context
+      - skills
+      - memory
+      - ask_user_question
+      - tools
+      - ocr
+
+    # Destructive verbs are refused outright; anything that writes asks first.
+    toolApproval:
+      enabled: true
+      mode: default
+      deny:
+        - 'mcp:*:delete_*'
+        - 'mcp:*:drop_*'
+        - 'mcp:*:rm_*'
+      ask:
+        - 'mcp:onec:*'
+        - 'mcp:shell:*'
+        - 'mcp:docs:doc_write'
+
+    maxCitations: 30
+    maxCitationsPerFile: 7
+    minRelevanceScore: 0.45
+    titleTiming: immediate
+    activityLabel: true
+
+    skills:
+      maxCatalogSkills: 20
+
+    backgroundTasks:
+      completionWakeups: true
+      ordinaryToolCancellation: false
+
+    checkpointer:
+      type: mongo
+      ttl: 86400
+
+  # ---------------------------------------------------------------------------
+  # Custom endpoints. Local first, paid second. Neither of these is on the other's path.
+  # ---------------------------------------------------------------------------
+  custom:
+    - name: 'Miyori Local'
+      apiKey: '${MIYORI_PASS}'
+      baseURL: '${MIYORI_BASE}'
+      models:
+        # Must list at least one even with fetch: true.
+        default:
+          - 'miyori-agent'
+          - 'miyori_host_report'
+        fetch: true
+      titleConvo: true
+      titleTiming: immediate
+      titleModel: 'miyori-agent'
+      modelDisplayLabel: 'Miyori'
+      maxToolResultChars: 30000
+      # Streaming is the model's own pace; do not throttle it here.
+      # streamRate: 20
+
+    - name: 'Miyori Review'
+      apiKey: '${LITELLM_KEY}'
+      baseURL: '${LITELLM_BASE}'
+      models:
+        default:
+          - 'qwen4-review'
+          - 'qwen4-review-fast'
+        fetch: true
+      titleConvo: true
+      titleTiming: immediate
+      titleModel: 'qwen4-review-fast'
+      modelDisplayLabel: 'Review (API)'
+      maxToolResultChars: 30000
+
+# -----------------------------------------------------------------------------
+# MCP. Framework servers run as stdio inside the api container; our own run as
+# persistent HTTP sidecars so the handshake happens once, not per call.
+# -----------------------------------------------------------------------------
+mcpSettings:
+  allowedAddresses:
+    - 'host.docker.internal:8775'   # Miyori gateway
+    - 'mcp-docs:9101'
+    - 'mcp-browser:3000'
+    - 'mcp-comfy:9102'
+    - 'mcp-onec:9103'
+    - 'mcp-media:9104'
+    - 'mcp-shell:9105'
+    - 'litellm:4000'
+  catalogRecovery:
+    enabled: true
+
+mcpServers:
+  browser:
+    type: stdio
+    command: npx
+    args:
+      - '-y'
+      - '@playwright/mcp@0.0.86'
+      - '--headless'
+    timeout: 60000
+    initTimeout: 60000
+    serverInstructions: 'Read-only browsing by default. Never submit a form, sign in, or complete a purchase without confirming with the user first.'
+
+  # Rust engine, no Chromium process. Faster page loads, smaller tool surface, but an
+  # independent engine: long-tail CSS, media playback and WebGL differ from Chrome.
+  # Use it for search and reading; fall back to `browser` when a page must look right.
+  browser-fast:
+    type: streamable-http
+    url: 'http://mcp-browser:3000/mcp'
+    headers:
+      Authorization: 'Bearer ${OBSCURA_MCP_TOKEN}'
+    timeout: 60000
+    initTimeout: 30000
+    serverInstructions: 'Navigate first, then snapshot. One live page per session; call browser_close when done. Do not use for pixel-exact review.'
+
+  files:
+    type: stdio
+    command: npx
+    args:
+      - '-y'
+      - '@modelcontextprotocol/server-filesystem@2.4.2'
+      - '/workspace'
+    timeout: 30000
+    initTimeout: 30000
+
+  docs:
+    type: streamable-http
+    url: 'http://mcp-docs:9101/mcp'
+    timeout: 120000
+    initTimeout: 30000
+    serverInstructions: 'Document work. doc_read converts pdf/docx/xlsx/pptx/html to text before you see it. Prefer doc_write with format=md for anything the user will keep.'
+
+  comfy:
+    type: streamable-http
+    url: 'http://mcp-comfy:9102/mcp'
+    timeout: 300000
+    initTimeout: 30000
+    serverInstructions: 'Image and video generation on the second GPU. Call comfy_status before heavy batches; one image is usually one call.'
+
+  onec:
+    type: streamable-http
+    url: 'http://mcp-onec:9103/mcp'
+    timeout: 120000
+    initTimeout: 30000
+    serverInstructions: 'Production 1C through OData. Read first, name the entity and the filter you used. Write tools exist but are refused unless explicitly enabled on the server.'
+
+  media:
+    type: streamable-http
+    url: 'http://mcp-media:9104/mcp'
+    timeout: 180000
+    initTimeout: 30000
+    serverInstructions: 'Vision. Give a file path or URL; frames are sampled and sent to the vision model. Ask for a summary, not a transcript, unless the user asks for a transcript.'
+
+  shell:
+    type: streamable-http
+    url: 'http://mcp-shell:9105/mcp'
+    timeout: 300000
+    initTimeout: 30000
+    serverInstructions: 'Server work. Commands run inside the shell sidecar, or on a named SSH target. Never touch card-1 services, never stop a model backend, never touch a production database without the user naming it first.'
+
+# -----------------------------------------------------------------------------
+# Model specs = the menu the user actually sees. One row per job.
+# -----------------------------------------------------------------------------
+modelSpecs:
+  prioritize: true
+  list:
+    - name: 'rig-agent'
+      label: 'Rig — agent (local)'
+      description: 'Local model, full tool fleet, subagents on.'
+      preset:
+        endpoint: 'agents'
+        model: 'qwen4-35b-agent'
+        modelLabel: 'Miyori agent'
+      mcpServers:
+        - docs
+        - files
+        - browser
+        - browser-fast
+        - media
+        - shell
+        - onec
+      executeCode: true
+      webSearch: true
+      deferLoading: true
+
+    - name: 'rig-chat'
+      label: 'Rig — chat (local, no tools)'
+      description: 'Fastest path. Direct model, nothing in between.'
+      preset:
+        endpoint: 'Miyori Local'
+        model: 'miyori-agent'
+
+    - name: 'rig-media'
+      label: 'Rig — content generation (GPU-2)'
+      description: 'Image and video generation on the second card.'
+      preset:
+        endpoint: 'agents'
+        model: 'qwen4-35b-agent'
+      mcpServers:
+        - comfy
+        - media
+        - docs
+      deferLoading: true
+
+    - name: 'rig-review'
+      label: 'Rig — code review (qwen4 API)'
+      description: 'Paid model for review passes. Subagents allowed, local tools limited to files and code.'
+      preset:
+        endpoint: 'agents'
+        model: 'qwen4-review'
+        modelLabel: 'qwen4 (API)'
+      mcpServers:
+        - files
+        - docs
+      executeCode: true
+      deferLoading: true
+
+    - name: 'rig-inspect'
+      label: 'Rig — vision'
+      description: 'Look at an image or a video and describe what is in it.'
+      preset:
+        endpoint: 'agents'
+        model: 'qwen-vl-media'
+        modelLabel: 'Miyori vision'
+      mcpServers:
+        - media
+        - files
+      deferLoading: true

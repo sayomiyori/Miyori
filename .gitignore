@@ -1,0 +1,12 @@
+# Secrets and runtime data. Nothing in this list is ever committed.
+.env
+config/librechat/.env
+config/miyori/miyori.env
+config/mcp/.env
+
+# Runtime state
+config/librechat/data/
+config/mcp/workflows/local_*.json
+
+__pycache__/
+*.pyc

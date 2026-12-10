@@ -1,0 +1,66 @@
+{
+  "_comment": [
+    "Template for the image workflow. Replace this with a real API-format export from",
+    "your own ComfyUI (Workflow -> Export (API)) and keep the __TOKENS__ where values",
+    "belong. Node ids and class_types must match the models actually installed on the",
+    "content card; the graph below is the shape, not a promise that those weights exist.",
+    "Token contract: __PROMPT__ __NEGATIVE__ __SEED__ __STEPS__ __WIDTH__ __HEIGHT__ __CFG__"
+  ],
+  "3": {
+    "class_type": "KSampler",
+    "inputs": {
+      "seed": "__SEED__",
+      "steps": "__STEPS__",
+      "cfg": "__CFG__",
+      "sampler_name": "euler",
+      "scheduler": "normal",
+      "denoise": 1.0,
+      "model": ["4", 0],
+      "positive": ["6", 0],
+      "negative": ["7", 0],
+      "latent_image": ["5", 0]
+    }
+  },
+  "4": {
+    "class_type": "CheckpointLoaderSimple",
+    "inputs": {
+      "ckpt_name": "FILL_image_model.safetensors"
+    }
+  },
+  "5": {
+    "class_type": "EmptyLatentImage",
+    "inputs": {
+      "width": "__WIDTH__",
+      "height": "__HEIGHT__",
+      "batch_size": 1
+    }
+  },
+  "6": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "text": "__PROMPT__",
+      "clip": ["4", 1]
+    }
+  },
+  "7": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "text": "__NEGATIVE__",
+      "clip": ["4", 1]
+    }
+  },
+  "8": {
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": ["3", 0],
+      "vae": ["4", 2]
+    }
+  },
+  "9": {
+    "class_type": "SaveImage",
+    "inputs": {
+      "filename_prefix": "miyori",
+      "images": ["8", 0]
+    }
+  }
+}

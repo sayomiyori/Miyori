@@ -1,0 +1,8 @@
+# Line-ending normalisation. Without this, Git on Windows would commit CRLF and the
+# shell scripts would arrive on Linux broken. Matches the contract in the Miyori repo.
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.webp binary
+*.mp4 binary
+*.safetensors binary

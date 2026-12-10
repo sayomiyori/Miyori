@@ -1,0 +1,173 @@
+# Side-by-side lab: topology A and topology B at the same time, different ports.
+#
+#   cd config/librechat
+#   docker compose -f docker-compose.lab.yml up -d
+#
+#   topology A (LibreChat owns the loop)  -> http://<host>:8090
+#   topology B (OpenClaw owns the loop)   -> http://<host>:8091
+#
+# OpenClaw itself is NOT in this file. It runs on the host (npm install -g openclaw),
+# and api-b reaches it at host.docker.internal:18789.
+#
+# Both UIs share one MCP fleet on the lab network: the tools are identical, only the
+# loop differs. That is the whole point of the experiment.
+#
+# Tear down with data:  docker compose -f docker-compose.lab.yml down -v
+#                     && rm -rf data-lab ../openclaw-lab
+
+name: miyori-lab
+
+x-librechat: &librechat-base
+  image: ghcr.io/danny-avila/librechat:latest
+  restart: unless-stopped
+  depends_on:
+    - meilisearch
+  extra_hosts:
+    - 'host.docker.internal:host-gateway'
+  environment:
+    HOST: 0.0.0.0
+    PORT: 3080
+    MEILI_HOST: http://meilisearch:7700
+  volumes:
+    - ./data-lab/logs:/app/api/logs
+
+services:
+  meilisearch:
+    image: getmeili/meilisearch:v1.12
+    restart: unless-stopped
+    environment:
+      MEILI_NO_ANALYTICS: 'true'
+      MEILI_MASTER_KEY: ${MEILI_MASTER_KEY}
+    volumes:
+      - ./data-lab/meili:/meili_data
+
+  # ---------------- topology A ----------------
+  mongo-a:
+    image: mongo:7
+    restart: unless-stopped
+    command: mongod --noauth
+    volumes:
+      - ./data-lab/mongo-a:/data/db
+
+  api-a:
+    <<: *librechat-base
+    depends_on:
+      - meilisearch
+      - mongo-a
+    ports:
+      - '8090:3080'
+    env_file:
+      - .env
+    environment:
+      HOST: 0.0.0.0
+      PORT: 3080
+      CONFIG_PATH: /app/librechat.yaml
+      MONGO_URI: mongodb://mongo-a:27017/LibreChat
+      MEILI_HOST: http://meilisearch:7700
+    volumes:
+      - ./librechat.yaml:/app/librechat.yaml:ro
+      - ./data-lab/a/uploads:/app/uploads
+      - ./data-lab/logs:/app/api/logs
+      - ${MIYORI_WORKSPACE:-./data-lab/workspace}:/workspace
+
+  # ---------------- topology B ----------------
+  mongo-b:
+    image: mongo:7
+    restart: unless-stopped
+    command: mongod --noauth
+    volumes:
+      - ./data-lab/mongo-b:/data/db
+
+  api-b:
+    <<: *librechat-base
+    depends_on:
+      - meilisearch
+      - mongo-b
+    ports:
+      - '8091:3080'
+    env_file:
+      - .env
+    environment:
+      HOST: 0.0.0.0
+      PORT: 3080
+      CONFIG_PATH: /app/librechat.openclaw.yaml
+      MONGO_URI: mongodb://mongo-b:27017/LibreChat
+      MEILI_HOST: http://meilisearch:7700
+    volumes:
+      - ./librechat.openclaw.yaml:/app/librechat.openclaw.yaml:ro
+      - ./data-lab/b/uploads:/app/uploads
+      - ./data-lab/logs:/app/api/logs
+
+  # ---------------- shared tool fleet ----------------
+  mcp-docs:
+    build:
+      context: ../mcp
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    command: ['python', '-m', 'miyori_mcp.docs_srv']
+    env_file:
+      - ../mcp/.env
+    volumes:
+      - ${MIYORI_WORKSPACE:-./data-lab/workspace}:/workspace
+
+  mcp-comfy:
+    build:
+      context: ../mcp
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    command: ['python', '-m', 'miyori_mcp.comfy_srv']
+    env_file:
+      - ../mcp/.env
+    extra_hosts:
+      - 'host.docker.internal:host-gateway'
+    volumes:
+      - ${COMFY_OUTPUT_DIR:-./data-lab/comfy}:/out
+
+  mcp-onec:
+    build:
+      context: ../mcp
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    command: ['python', '-m', 'miyori_mcp.onec_srv']
+    env_file:
+      - ../mcp/.env
+
+  mcp-media:
+    build:
+      context: ../mcp
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    command: ['python', '-m', 'miyori_mcp.media_srv']
+    env_file:
+      - ../mcp/.env
+    extra_hosts:
+      - 'host.docker.internal:host-gateway'
+    volumes:
+      - ${MIYORI_WORKSPACE:-./data-lab/workspace}:/workspace:ro
+
+  mcp-shell:
+    build:
+      context: ../mcp
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    command: ['python', '-m', 'miyori_mcp.shell_srv']
+    env_file:
+      - ../mcp/.env
+    volumes:
+      - ${MIYORI_WORKSPACE:-./data-lab/workspace}:/workspace
+
+  mcp-browser:
+    image: h4ckf0r0day/obscura
+    restart: unless-stopped
+    command:
+      - obscura
+      - mcp
+      - --http
+      - --host
+      - 0.0.0.0
+      - --port
+      - '3000'
+      - --slim
+    environment:
+      OBSCURA_MCP_TOKEN: ${OBSCURA_MCP_TOKEN}
+      OBSCURA_ALLOW_PRIVATE_NETWORK: 'false'

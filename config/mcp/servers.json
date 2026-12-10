@@ -1,0 +1,70 @@
+{
+  "_comment": [
+    "Single source of truth for the tool fleet. LibreChat reads the same list through",
+    "librechat.yaml:mcpServers (kept in sync by hand, five entries, on purpose).",
+    "Miyori's agent reads stdio only (ADR-0004): bin/sync-mcp.sh filters this file down",
+    "to its 'stdio' entries and writes agent/mcp.json.",
+    "name -> transport -> endpoint. Nothing else is invented at runtime."
+  ],
+  "version": 1,
+  "servers": {
+    "browser": {
+      "transport": "stdio",
+      "command": "npx",
+      "args": ["-y", "@playwright/mcp@0.0.86", "--headless"],
+      "purpose": "read pages, click, screenshot, review, research",
+      "timeout_ms": 60000
+    },
+    "files": {
+      "transport": "stdio",
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem@2.4.2", "/workspace"],
+      "purpose": "list, read, move files inside the workspace",
+      "timeout_ms": 30000
+    },
+    "browser-fast": {
+      "transport": "streamable-http",
+      "url": "http://mcp-browser:3000/mcp",
+      "purpose": "Rust headless engine, no Chromium; search and read, not pixel review",
+      "auth": "Bearer ${OBSCURA_MCP_TOKEN}",
+      "timeout_ms": 60000
+    },
+    "docs": {
+      "transport": "streamable-http",
+      "url": "http://mcp-docs:9101/mcp",
+      "purpose": "read and write documents, pdf/docx/xlsx/pptx conversion",
+      "timeout_ms": 120000
+    },
+    "comfy": {
+      "transport": "streamable-http",
+      "url": "http://mcp-comfy:9102/mcp",
+      "purpose": "image and video generation on card-2",
+      "timeout_ms": 300000
+    },
+    "onec": {
+      "transport": "streamable-http",
+      "url": "http://mcp-onec:9103/mcp",
+      "purpose": "1C production OData, read-only by default",
+      "timeout_ms": 120000
+    },
+    "media": {
+      "transport": "streamable-http",
+      "url": "http://mcp-media:9104/mcp",
+      "purpose": "vision over images and sampled video frames",
+      "timeout_ms": 180000
+    },
+    "shell": {
+      "transport": "streamable-http",
+      "url": "http://mcp-shell:9105/mcp",
+      "purpose": "server work, local container or named SSH targets",
+      "timeout_ms": 300000
+    }
+  },
+  "profiles": {
+    "rig-agent": ["files", "docs", "browser", "media", "shell", "onec"],
+    "rig-media": ["comfy", "media", "docs"],
+    "rig-review": ["files", "docs"],
+    "rig-inspect": ["media", "files"],
+    "rig-chat": []
+  }
+}

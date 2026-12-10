@@ -1,0 +1,66 @@
+# Miyori rig — LiteLLM router. Paid API models only.
+#
+# This file exists for one job: give the review lane a stable model name that survives
+# a provider hiccup. Local models never come through here - they go client -> gateway ->
+# backend (Miyori ADR-0003).
+#
+# Start: see docker-compose.yml (command is fixed to this path).
+
+model_list:
+  # Fast, cheap pass for "did this diff break anything obvious".
+  - model_name: qwen4-review-fast
+    litellm_params:
+      model: openai/${QWEN_REVIEW_FAST_MODEL}
+      api_base: ${QWEN_API_BASE}
+      api_key: os.environ/QWEN_API_KEY
+      timeout: 120
+      stream_timeout: 120
+      max_retries: 1
+    model_info:
+      mode: chat
+      max_input_tokens: 262144
+      max_output_tokens: 16384
+
+  # The heavy pass: whole-file reasoning, test-gap hunting, refusal to hand-wave.
+  - model_name: qwen4-review
+    litellm_params:
+      model: openai/${QWEN_REVIEW_MODEL}
+      api_base: ${QWEN_API_BASE}
+      api_key: os.environ/QWEN_API_KEY
+      timeout: 600
+      stream_timeout: 300
+      max_retries: 1
+      rpm: 60
+    model_info:
+      mode: chat
+      max_input_tokens: 524288
+      max_output_tokens: 32768
+
+litellm_settings:
+  # One retry, short cooldown. A review that cannot run must fail loudly and fast,
+  # not sit in a retry loop while a build waits.
+  num_retries: 1
+  request_timeout: 600
+  allowed_fails: 2
+  cooldown_time: 30
+  # Caching off: review requests are unique, and a cache hit would silently hide a
+  # provider outage.
+  cache: false
+  drop_params: true
+  set_verbose: false
+
+router_settings:
+  routing_strategy: simple-shuffle
+  enable_pre_call_checks: true
+  retry_after: 5
+  allowed_fails_policy:
+    BadRequestErrorAllowedFails: 0
+    TimeoutErrorAllowedFails: 3
+    RateLimitErrorAllowedFails: 2
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+  # No database: this router keeps no spend logs and no keys of its own. Budget
+  # tracking belongs to the provider account, not to a self-hosted hop.
+  disable_spend_logs: true
+  disable_error_logs: false

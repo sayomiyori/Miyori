@@ -1,0 +1,88 @@
+# Miyori rig — LibreChat as UI ONLY, with OpenClaw owning the agent loop.
+# Topology B. Mount this INSTEAD of librechat.yaml:
+#     CONFIG_PATH=/app/librechat.openclaw.yaml
+#
+# What is deliberately absent here: mcpServers, endpoints.agents capabilities, modelSpecs
+# with tools. When OpenClaw owns the loop, tools and policy live in
+# config/openclaw/gateway.json5. Two tool registries on one session is how you get double
+# approvals and a silent context bill.
+#
+# Session behaviour of the Gateway endpoint (documented): stateless per request unless the
+# request carries an OpenAI `user` string. LibreChat sends the whole message array on each
+# turn, so history is correct either way; the `user` field only decides whether OpenClaw
+# keeps its own server-side session too.
+
+version: 1.3.11
+cache: true
+fileStrategy: local
+
+interface:
+  customWelcome: 'Miyori rig. Loop is on the server, UI is here.'
+  endpointsMenu: false
+  modelSelect: true
+  parameters: true
+  sidePanel: true
+  presets: true
+  prompts: true
+  bookmarks: true
+  multiConvos: true
+  runCode: false
+  agents: false
+  logo:
+    url: '${APP_LOGO_URL}'
+    darkUrl: '${APP_LOGO_URL}'
+    iconUrl: '${APP_ICON_URL}'
+
+registration:
+  socialLogins: []
+
+fileConfig:
+  endpoints:
+    assistants:
+      fileLimit: 5
+      fileSizeLimit: 20
+      totalSizeLimit: 50
+      supportedMimeTypes:
+        - '^image/'
+        - '^application/pdf'
+        - '^text/'
+        - '^application/vnd\.openxmlformats-officedocument\..*'
+        - '^video/'
+  imageGeneration:
+    percentage: 100
+  serverFileSizeLimit: 100
+  clientImageResize:
+    enabled: true
+    maxWidth: 2048
+    maxHeight: 2048
+    quality: 0.85
+
+endpoints:
+  custom:
+    # One endpoint, many agent targets. `openclaw/<agentId>` is how the Gateway names its
+    # agent targets on /v1/models; the bare `openclaw/default` follows the Gateway default.
+    - name: 'OpenClaw'
+      apiKey: '${OPENCLAW_GATEWAY_TOKEN}'
+      baseURL: '${OPENCLAW_BASE}'
+      models:
+        default:
+          - 'openclaw/default'
+          - 'openclaw/research'
+          - 'openclaw/media'
+          - 'openclaw/review'
+        fetch: true
+      titleConvo: true
+      titleTiming: immediate
+      # Titles must not cost a local generation. The Gateway routes utility work to
+      # agents.defaults.utilityModel, so this model name is only a label here.
+      titleModel: 'openclaw/default'
+      modelDisplayLabel: 'OpenClaw'
+      # Tool results come from the Gateway as normal assistant text; nothing to cap here.
+      maxToolResultChars: 40000
+      # LibreChat would otherwise send `user` and pin every conversation to one OpenClaw
+      # session. Dropping it keeps the endpoint per-request stateless, which is what we
+      # want when LibreChat already replays the message array.
+      dropParams:
+        - 'user'
+        - 'frequency_penalty'
+        - 'presence_penalty'

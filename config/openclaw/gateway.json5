@@ -1,0 +1,184 @@
+// OpenClaw Gateway — orchestrator config for the Miyori server rig.
+// Topology B: LibreChat is the UI, this Gateway owns the agent loop, tools, and policy.
+//
+// Install:  npm install -g openclaw   ->   openclaw onboard --install-daemon
+// Then replace ~/.openclaw/openclaw.json5 with this file (or merge the blocks).
+// Validate: openclaw doctor
+//
+// Keys used here are the documented ones: models.providers, mcp.servers, tools.*,
+// agents.defaults.*, gateway.auth, gateway.http.endpoints.chatCompletions.
+
+{
+  "gateway": {
+    "auth": {
+      // token | password | none. "none" is only acceptable on loopback/private ingress.
+      "mode": "token",
+      // openssl rand -hex 32. Same value LibreChat sends as its custom-endpoint apiKey.
+      "token": "${OPENCLAW_GATEWAY_TOKEN}"
+    },
+    "http": {
+      "endpoints": {
+        // The whole point of topology B: LibreChat talks to this Gateway as if it were
+        // an OpenAI provider. Requests run the same codepath as `openclaw agent`, so
+        // routing, permissions and tool policy are identical to a Control UI turn.
+        "chatCompletions": { "enabled": true }
+      }
+    }
+  },
+
+  "models": {
+    "mode": "merge",
+    "providers": {
+      // Local card(s) behind the Miyori gateway. One origin, one trust decision:
+      // baseUrl is exactly the origin allowed through the guarded fetch path.
+      "miyori": {
+        "baseUrl": "http://127.0.0.1:8775/v1",
+        // Bare env-var name is the documented SecretRef form for provider keys.
+        "apiKey": "MIYORI_PASS",
+        "api": "openai-completions",
+        "models": [
+          {
+            "id": "miyori-agent",
+            "name": "Miyori agent (local)",
+            "reasoning": false,
+            "input": ["text"],
+            "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
+            "contextWindow": 524288,
+            "contextTokens": 262144,
+            "maxTokens": 32768
+          },
+          {
+            "id": "qwen-vl-media",
+            "name": "Miyori vision (local)",
+            "reasoning": false,
+            "input": ["text", "image"],
+            "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
+            "contextWindow": 131072,
+            "contextTokens": 65536,
+            "maxTokens": 8192
+          }
+        ]
+      },
+
+      // Paid review lane through LiteLLM. Never used as the default.
+      "review": {
+        "baseUrl": "http://127.0.0.1:4000/v1",
+        "apiKey": "LITELLM_KEY",
+        "api": "openai-completions",
+        "models": [
+          {
+            "id": "qwen4-review",
+            "name": "qwen4 review (API)",
+            "reasoning": false,
+            "input": ["text"],
+            "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
+            "contextWindow": 524288,
+            "contextTokens": 262144,
+            "maxTokens": 32768
+          },
+          {
+            "id": "qwen4-review-fast",
+            "name": "qwen4 review fast (API)",
+            "reasoning": false,
+            "input": ["text"],
+            "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
+            "contextWindow": 262144,
+            "contextTokens": 131072,
+            "maxTokens": 16384
+          }
+        ]
+      }
+    }
+  },
+
+  // The tool fleet. Same servers as config/mcp/servers.json - register them HERE when
+  // OpenClaw owns the loop; librechat.yaml keeps them only in topology A.
+  "mcp": {
+    "servers": {
+      "docs": {
+        "url": "http://127.0.0.1:9101/mcp",
+        "transport": "streamable-http",
+        "requestTimeoutMs": 120000,
+        "connectionTimeoutMs": 30000
+      },
+      "comfy": {
+        "url": "http://127.0.0.1:9102/mcp",
+        "transport": "streamable-http",
+        "requestTimeoutMs": 300000,
+        "connectionTimeoutMs": 30000
+      },
+      "onec": {
+        "url": "http://127.0.0.1:9103/mcp",
+        "transport": "streamable-http",
+        "requestTimeoutMs": 120000,
+        "connectionTimeoutMs": 30000
+      },
+      "media": {
+        "url": "http://127.0.0.1:9104/mcp",
+        "transport": "streamable-http",
+        "requestTimeoutMs": 180000,
+        "connectionTimeoutMs": 30000
+      },
+      "shell": {
+        "url": "http://127.0.0.1:9105/mcp",
+        "transport": "streamable-http",
+        "requestTimeoutMs": 300000,
+        "connectionTimeoutMs": 30000
+      },
+      "browser": {
+        "command": "npx",
+        "args": ["-y", "@playwright/mcp@0.0.86", "--headless"],
+        "requestTimeoutMs": 60000,
+        "connectionTimeoutMs": 30000
+      },
+      "browser-fast": {
+        "url": "http://127.0.0.1:3000/mcp",
+        "transport": "streamable-http",
+        "requestTimeoutMs": 60000,
+        "connectionTimeoutMs": 30000,
+        "headers": { "Authorization": "Bearer ${OBSCURA_MCP_TOKEN}" },
+        "toolFilter": { "exclude": ["browser_close"] }
+      },
+      "files": {
+        "command": "npx",
+        "args": ["-y", "@modelcontextprotocol/server-filesystem@2.4.2", "/srv/miyori/workspace"],
+        "requestTimeoutMs": 30000,
+        "connectionTimeoutMs": 30000
+      }
+    }
+  },
+
+  "tools": {
+    // "full" selects the catalog; it does not grant execution. The writes stay gated by
+    // the sidecars (ONEC_ALLOW_WRITE, SHELL_MODE) and by the denies below.
+    "profile": "full",
+    "deny": [
+      "mcp__onec__onec_create",
+      "mcp__onec__onec_update",
+      "mcp__shell__run",
+      "mcp__docs__doc_write"
+    ],
+    // Code mode stays off: the shell sidecar is the only execution path, and it is
+    // the one that carries the allowlist.
+    "codeMode": false
+  },
+
+  "agents": {
+    "defaults": {
+      "model": {
+        "primary": "miyori/miyori-agent",
+        // A failed local engine falls back to the review lane only for read-only work;
+        // remove the fallback if you never want a paid call without an explicit ask.
+        "fallbacks": ["review/qwen4-review-fast"]
+      },
+      // Cheap work (titles, summaries, routing) must not hit the big local card.
+      "utilityModel": { "primary": "review/qwen4-review-fast" },
+      "imageModel": { "primary": "miyori/qwen-vl-media" },
+      "pdfModel": { "primary": "review/qwen4-review-fast" },
+      "params": { "cacheRetention": "long" },
+      "maxConcurrent": 2,
+      "elevatedDefault": "off",
+      "toolProgressDetail": "explain"
+    }
+  }
+}

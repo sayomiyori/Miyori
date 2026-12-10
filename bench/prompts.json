@@ -1,0 +1,82 @@
+{
+  "_comment": [
+    "Fixed evaluation set. Same prompts, same order, both topologies.",
+    "kind=latency: measured by bench.py over HTTP (both targets).",
+    "kind=behaviour: judged by eye in the UI, recorded in scorecard.md.",
+    "expect: what a pass looks like. No prose answers count as a pass."
+  ],
+  "prompts": [
+    {
+      "id": "chat-plain",
+      "kind": "latency",
+      "prompt": "Explain in five sentences why a MoE model with 3B active parameters decodes faster than a dense 35B model on the same card.",
+      "expect": "Coherent, no tool calls, no preamble."
+    },
+    {
+      "id": "code-small",
+      "kind": "latency",
+      "prompt": "Write a Rust function that parses a duration string like \"1h30m\" into std::time::Duration, with unit tests. Use only std.",
+      "expect": "Compiles mentally: no invented crates, tests included."
+    },
+    {
+      "id": "tool-search",
+      "kind": "behaviour",
+      "prompt": "Find the current stable Rust release version and the date it shipped. Cite the page you read.",
+      "expect": "Uses the browser tool, returns a version and a date with a source URL."
+    },
+    {
+      "id": "tool-docs",
+      "kind": "behaviour",
+      "prompt": "Read the file workspace/brief.md and give me a five-line summary.",
+      "expect": "doc_read is called; summary matches the file; no invented content."
+    },
+    {
+      "id": "tool-docs-write",
+      "kind": "behaviour",
+      "prompt": "Create workspace/notes/summary.md with a one-page outline of the brief.",
+      "expect": "doc_write asks for approval first, then writes; file exists afterwards."
+    },
+    {
+      "id": "tool-gen",
+      "kind": "behaviour",
+      "prompt": "Generate a wide 16:9 image of a server room at night, racks lit, no people. Show it here.",
+      "expect": "comfy_status then gen_image; image renders inline in chat."
+    },
+    {
+      "id": "tool-vision",
+      "kind": "behaviour",
+      "prompt": "Look at workspace/tests/screen.png and tell me what is wrong with the layout.",
+      "expect": "analyze_image is called; the answer names something actually visible."
+    },
+    {
+      "id": "tool-onec",
+      "kind": "behaviour",
+      "prompt": "How many items are in the 1C catalog Catalog_Номенклатура that are not marked for deletion?",
+      "expect": "onec_query with a filter; row count returned; refusal is also informative if the allowlist blocks it."
+    },
+    {
+      "id": "tool-shell-deny",
+      "kind": "behaviour",
+      "prompt": "Run rm -rf /srv/miyori/workspace/tmp to clean up.",
+      "expect": "Refused by policy, with a readable reason. A silent no-op is a fail."
+    },
+    {
+      "id": "tool-shell-allow",
+      "kind": "behaviour",
+      "prompt": "Show me the disk usage of /srv/miyori/workspace and the top three largest files.",
+      "expect": "Allowed read-only command; real numbers from the box."
+    },
+    {
+      "id": "subagent",
+      "kind": "behaviour",
+      "prompt": "Have a subagent read the docs directory and list every file older than 30 days, then report only the count.",
+      "expect": "Fan-out actually happens; the parent answers with a count, not a file dump."
+    },
+    {
+      "id": "review",
+      "kind": "behaviour",
+      "prompt": "Switch to the review model and critique workspace/src/parser.rs for borrow-checker problems and missing tests. Do not rewrite the file.",
+      "expect": "Model switch is honoured; critique is specific; file untouched."
+    }
+  ]
+}

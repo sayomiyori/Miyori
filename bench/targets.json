@@ -1,0 +1,26 @@
+{
+  "_comment": [
+    "Targets for bench/bench.py. Every entry is an OpenAI-compatible streaming endpoint.",
+    "local-baseline is the model with nothing in front of it - the number to beat.",
+    "openclaw is topology B: the whole agent loop is inside this call.",
+    "Topology A cannot be measured this way: LibreChat's agent loop has no documented",
+    "programmatic surface, so A is judged in the UI against the same task list, and its",
+    "model latency is the baseline plus whatever the UI's SSE adds."
+  ],
+  "targets": {
+    "local-baseline": {
+      "base_url": "http://127.0.0.1:8775/v1",
+      "api_key_env": "MIYORI_PASS",
+      "model": "miyori-agent",
+      "note": "direct model, 2 hops"
+    },
+    "openclaw": {
+      "base_url": "http://127.0.0.1:18789/v1",
+      "api_key_env": "OPENCLAW_GATEWAY_TOKEN",
+      "model": "openclaw/default",
+      "note": "agent run included, 3 hops"
+    }
+  },
+  "runs": 3,
+  "max_tokens": 512
+}

@@ -1,0 +1,179 @@
+# Miyori agent rig — one file, whole stack.
+#   cd config/librechat && docker compose up -d --build
+#
+# Port map (host):
+#   8080  LibreChat (the UI; Miyori's gateway proxies "/" here)
+#   nothing else is published - LiteLLM, Mongo, Meili and all MCP sidecars stay internal.
+
+name: miyori-rig
+
+services:
+  api:
+    image: ghcr.io/danny-avila/librechat:latest
+    container_name: miyori-api
+    restart: unless-stopped
+    depends_on:
+      mongodb:
+        condition: service_healthy
+      meilisearch:
+        condition: service_started
+      litellm:
+        condition: service_started
+    ports:
+      - '8080:3080'
+    extra_hosts:
+      # Lets the container reach a Miyori gateway running on the host (Windows/macOS/Linux).
+      - 'host.docker.internal:host-gateway'
+    env_file:
+      - .env
+    environment:
+      HOST: 0.0.0.0
+      PORT: 3080
+      CONFIG_PATH: /app/librechat.yaml
+      MONGO_URI: mongodb://mongodb:27017/LibreChat
+      MEILI_HOST: http://meilisearch:7700
+    volumes:
+      - ./librechat.yaml:/app/librechat.yaml:ro
+      - ./data/images:/app/client/public/images
+      - ./data/uploads:/app/uploads
+      - ./data/logs:/app/api/logs
+      - ${MIYORI_WORKSPACE:-./data/workspace}:/workspace
+    healthcheck:
+      test: ['CMD', 'node', '-e', "fetch('http://localhost:3080/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+
+  mongodb:
+    image: mongo:7
+    container_name: miyori-mongo
+    restart: unless-stopped
+    command: mongod --noauth
+    volumes:
+      - ./data/mongo:/data/db
+    healthcheck:
+      test: ['CMD', 'mongosh', '--quiet', '--eval', "db.adminCommand('ping').ok"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  meilisearch:
+    image: getmeili/meilisearch:v1.12
+    container_name: miyori-meili
+    restart: unless-stopped
+    environment:
+      MEILI_NO_ANALYTICS: 'true'
+      MEILI_MASTER_KEY: ${MEILI_MASTER_KEY}
+    volumes:
+      - ./data/meili:/meili_data
+
+  # ---------------------------------------------------------------------------
+  # Model router. Paid API models only. The local path never touches it (ADR-0003).
+  # ---------------------------------------------------------------------------
+  litellm:
+    image: ghcr.io/berriai/litellm:main-stable
+    container_name: miyori-litellm
+    restart: unless-stopped
+    command: ['--config', '/app/config.yaml', '--port', '4000', '--num_workers', '2']
+    env_file:
+      - .env
+    volumes:
+      - ../litellm/litellm.yaml:/app/config.yaml:ro
+    healthcheck:
+      test: ['CMD-SHELL', 'python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen(\"http://localhost:4000/health/liveliness\").status==200 else 1)"']
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+  # ---------------------------------------------------------------------------
+  # MCP sidecars. One image, five entrypoints, all streamable-http.
+  # ---------------------------------------------------------------------------
+  # ---------------------------------------------------------------------------
+  # Obscura: Rust headless engine, no Chromium process, ~57 MB distroless image.
+  # Slim MCP surface on purpose - it advertises 9 tools instead of 30, and the rest
+  # stay callable by name.
+  # ---------------------------------------------------------------------------
+  mcp-browser:
+    image: h4ckf0r0day/obscura
+    container_name: miyori-mcp-browser
+    restart: unless-stopped
+    command:
+      - obscura
+      - mcp
+      - --http
+      - --host
+      - 0.0.0.0
+      - --port
+      - '3000'
+      - --slim
+    environment:
+      OBSCURA_MCP_TOKEN: ${OBSCURA_MCP_TOKEN}
+      # Research targets are public; leave private-network access closed.
+      OBSCURA_ALLOW_PRIVATE_NETWORK: 'false'
+
+  mcp-docs:
+    build:
+      context: ../mcp
+      dockerfile: Dockerfile
+    container_name: miyori-mcp-docs
+    restart: unless-stopped
+    command: ['python', '-m', 'miyori_mcp.docs_srv']
+    env_file:
+      - ../mcp/.env
+    volumes:
+      - ${MIYORI_WORKSPACE:-./data/workspace}:/workspace
+
+  mcp-comfy:
+    build:
+      context: ../mcp
+      dockerfile: Dockerfile
+    container_name: miyori-mcp-comfy
+    restart: unless-stopped
+    command: ['python', '-m', 'miyori_mcp.comfy_srv']
+    env_file:
+      - ../mcp/.env
+    extra_hosts:
+      # ComfyUI usually runs on the host next to GPU-2.
+      - 'host.docker.internal:host-gateway'
+    volumes:
+      - ${COMFY_OUTPUT_DIR:-./data/comfy}:/out
+
+  mcp-onec:
+    build:
+      context: ../mcp
+      dockerfile: Dockerfile
+    container_name: miyori-mcp-onec
+    restart: unless-stopped
+    command: ['python', '-m', 'miyori_mcp.onec_srv']
+    env_file:
+      - ../mcp/.env
+
+  mcp-media:
+    build:
+      context: ../mcp
+      dockerfile: Dockerfile
+    container_name: miyori-mcp-media
+    restart: unless-stopped
+    command: ['python', '-m', 'miyori_mcp.media_srv']
+    env_file:
+      - ../mcp/.env
+    extra_hosts:
+      - 'host.docker.internal:host-gateway'
+    volumes:
+      - ${MIYORI_WORKSPACE:-./data/workspace}:/workspace:ro
+
+  mcp-shell:
+    build:
+      context: ../mcp
+      dockerfile: Dockerfile
+    container_name: miyori-mcp-shell
+    restart: unless-stopped
+    command: ['python', '-m', 'miyori_mcp.shell_srv']
+    env_file:
+      - ../mcp/.env
+    extra_hosts:
+      - 'host.docker.internal:host-gateway'
+    volumes:
+      - ${MIYORI_WORKSPACE:-./data/workspace}:/workspace
