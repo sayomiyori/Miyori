@@ -174,21 +174,35 @@ that would wrongly conclude HTTP is 100x slower. Any HTTP MCP server we ship mus
 be made on operational grounds (remote servers, auth, process lifetime), not on latency.
 ADR-0004 stays until that decision is written.
 
-## T-1.1 — End-to-end run against a real model from this tree
+## T-1.1 — End-to-end run against a real model from this tree *(done 2026-12-11)*
 
-**Why.** The extracted tree has never streamed a completion. Everything else is
-built on the assumption that it does.
+**Result.** The chain works, measured from this tree, on the bench:
 
-**Steps**
+```
+LibreChat (127.0.0.1:8080) -> agent (127.0.0.1:9444) -> seppia (192.168.88.202:8003)
+```
 
-1. Start `llama-server` (or any OpenAI-compatible backend) with a small model.
-2. `MIYORI_MODEL_BASE=... MIYORI_PASS=... python -m uvicorn agent.app:app --port 9444`
-3. `curl -u user:pass -N -X POST localhost:9444/api/chat -d '{"text":"say hi"}'`
-4. Same through `/v1/chat/completions` with `"stream": true`.
-5. Record TTFT, decode tok/s, and whether a tool call round-trips.
+Evidence, in order:
 
-**Done when.** Both endpoints stream, one tool call executes, and the numbers are in
-`docs/benchmarks/`. If T-1.5 scenario B passes, this is closed by that run.
+1. `GET :9444/healthz` -> `{"ok":true,"model":"qwen4-35b-a3b"}`.
+2. `GET :9444/v1/models` -> `miyori-agent`, `miyori_host_report`.
+3. Streaming `POST :9444/v1/chat/completions` answered `"The workspace root is empty"` —
+   the model had called `list_dir` on an empty workspace.
+4. A second turn asked for `write_file`; the agent wrote
+   `workspace/notes.md` (20 bytes, `hello from the agent`) and answered
+   `Done — notes.md contains exactly "hello from the agent"`. **One tool call executed,
+   on disk, not in the transcript.**
+5. `GET :8080/api/models` lists `"Miyori Agent": ["miyori-agent","miyori_host_report"]`
+   fetched live from the agent through LibreChat's custom endpoint.
+
+**Defect found on the way.** `MIYORI_MODEL_BASE` must not carry `/v1`: the agent appends
+`/v1/chat/completions` itself, so `.../8003/v1` produced
+`no route for POST /v1/v1/chat/completions`. `config/miyori/miyori.env.example` had it
+wrong and now says so in a comment. The engine answers `max_model_len: 524288` — which is
+also the input for T-1.3.
+
+**Still open in this task:** the numbers (TTFT, prefill, decode) are not recorded here;
+`run-c.sh` produces them and T-1.5C is the run that writes them down.
 
 ## T-1.2 — systemd verification
 

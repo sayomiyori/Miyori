@@ -39,6 +39,10 @@ commits) and the local rig overlay (`config/`, `experiments/`, `docs/`).
   regardless of the firewall.
 - **T-3.3 done.** `models/__init__.py` imports `api`/`registry` lazily, so
   `from models import registry` no longer needs FastAPI. Three tests.
+- **T-1.1 done.** LibreChat -> agent -> seppia streamed and executed a tool call
+  (`write_file` produced `workspace/notes.md`). Found on the way: `MIYORI_MODEL_BASE`
+  must not carry `/v1` — the agent appends it, and `.../8003/v1` gave
+  `no route for POST /v1/v1/chat/completions`.
 - Docs: `TASK-QUEUE.md` (`T-1.5C` as baseline, `T-1.8`, `T-3.3`, `T-3.4`), `ROADMAP.md`
   (Phase 1 rows, Phase 6 rewritten to LibreChat), `PROJECT-MAP.md`, `DEVELOPMENT.md`
   two-machine rules, `CURRENT-STATE.md`, `DECISIONS.md` (D17), `docs/07-RIG.md`.
@@ -112,3 +116,4 @@ files: `DEVELOPMENT.md`, section "Two machines".
 | a JSON written by PowerShell reads as empty | `Set-Content` writes a UTF-8 BOM, `json.loads` rejects it | `encoding="utf-8-sig"` in every file reader that may see a Windows writer |
 | a merge reports a conflict in `.gitattributes` | unrelated histories both added the file | resolve as a superset and keep `eol=lf` for the tree |
 | `.env` edits change nothing in a running container | `docker compose restart` keeps the old environment; only `up -d` recreates | after editing `.env`, run `docker compose up -d <service>`, not `restart` |
+| engine answers `no route for POST /v1/v1/chat/completions` | `MIYORI_MODEL_BASE` already ended in `/v1` and the agent appends its own path | base URL without `/v1`; LibreChat custom endpoints DO take the `/v1` |

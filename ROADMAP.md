@@ -23,10 +23,10 @@ measurements that must exist before any UI or transport decision.
 | 1 | Linux verification of the platform layer (`_alive_posix`, `_terminate_posix` on real process groups) | open — POSIX branch has mocks only |
 | 2 | Three-way benchmark: raw model / Miyori agent / agent through an external UI | A+B measured 2026-12-10; **C is a baseline now, not a gate** — the UI is decided (ADR-0005), so C records agent leg + UI overhead for regression |
 | 3 | MCP transport comparison (stdio vs persistent HTTP) | measured 2026-12-10: 0.044 ms vs 0.462 ms per warm call; the decision is operational, ADR-0004 stands until it is written |
-| 4 | End-to-end run against a real local model from this tree; record TTFT, prefill, decode, VRAM | open; may be closed by item 2 |
+| 4 | End-to-end run against a real local model from this tree; record TTFT, prefill, decode, VRAM | **closed 2026-12-11**: LibreChat -> agent -> seppia streamed and wrote a file through a tool call; the timing numbers land with T-1.5C |
 | 5 | `systemd` units installed and verified across a reboot, including engine autostart for profiles marked `autostart: true` | open |
 | 6 | `miyori-model check` used as a pre-flight gate in the service start path | open |
-| 7 | Context policy validated against a real engine: a request over the ceiling is refused by the platform, and the engine agrees on `max_model_len` | open |
+| 7 | Context policy validated against a real engine: a request over the ceiling is refused by the platform, and the engine agrees on `max_model_len` | engine side confirmed live (`max_model_len: 524288`); the refusal test is open |
 
 Exit criterion: after a reboot, chat and agent work without a manual command; a dated
 benchmark report exists under `docs/benchmarks/`; the platform and the engine report
