@@ -8,13 +8,15 @@ Read order:
 
 | File | What it decides |
 |---|---|
-''s agent owns the loop |
+| `docs/08-STACK-BOM.md` | **the approved stack**: exact versions, ports, hosts, what starts what |
+| `docs/decisions/ADR-0005-librechat-is-the-ui.md` | the boundary: LibreChat is the UI, the agent owns the loop |
+| `docs/decisions/ADR-0006-one-model-name.md` | one model id in the menu; review and vision are the agent's tools |
 | `docs/00-STACK.md` | why LibreChat + LiteLLM + MCP fleet, with the evidence |
 | `docs/01-WIRING.md` | ports, request paths, tool-latency budget |
 | `docs/03-BEFORE-PUSH.md` | what blocks the commit, and every value it needs |
 | `docs/05-THINKING.md` | reasoning-model handling on the engine side |
 | `docs/06-ONEC-RELAY.md` | 1C relay over the tunnel |
-| `config/librechat/librechat.yaml` | the UI: two custom endpoints, no loop, no tools |
+| `config/librechat/librechat.yaml` | the UI: one custom endpoint, no loop, no tools |
 | `config/librechat/docker-compose.yml` | the whole stack in one file |
 | `config/librechat/.env.example` | every secret, named and blank |
 | `config/litellm/litellm.yaml` | API-model routing, fallbacks, cooldowns |
