@@ -21,7 +21,8 @@ Read order:
 | `config/miyori/profiles.json` | GPU->model catalog defaults (512K policy) |
 | `config/miyori/miyori.env.example` | daemon environment |
 | `config/mcp/servers.json` | single source of truth for MCP servers |
-| `config/mcp/` | four self-hosted MCP servers + Dockerfile |
+| `config/mcp/docker-compose.yml` | the fleet stack: five Python sidecars + Obscura, no ports published |
+| `config/mcp/` | the sidecars themselves + Dockerfile |
 | `experiments/02-three-way/` | the measurement: agent leg through `tap.py`, browser leg, dated report |
 
 Retired material — the A-vs-B orchestration question, the OpenClaw variant, the old
@@ -34,8 +35,13 @@ cp config/librechat/.env.example config/librechat/.env
 cp config/mcp/.env.example     config/mcp/.env
 cp config/miyori/miyori.env.example config/miyori/miyori.env
 # fill secrets in all three, chmod 600, then
-cd config/librechat && docker compose up -d --build
+cd config/librechat && docker compose up -d --build     # the UI only
+cd config/mcp      && docker compose up -d --build      # the tool fleet
 ```
+
+Two stacks on purpose: the UI is a client of the agent (ADR-0005) and mounts no MCP
+servers; the fleet is the agent's tool surface and publishes nothing. Bringing up the
+UI alone is a valid state — that is how it runs while the agent is being built.
 
 The agent UI lands on `http://<host>:8080`; Miyori's gateway keeps `:8775` as the only
 public entry and proxies `/` there, so the existing deployment shape does not change.

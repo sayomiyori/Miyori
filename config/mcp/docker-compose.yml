@@ -1,0 +1,100 @@
+# Miyori MCP fleet — one image, five entrypoints, all streamable HTTP.
+#
+# This stack is the agent's tool surface, not the UI's. LibreChat is a client of the
+# agent (ADR-0005), so it does not mount, configure or see any of these servers.
+#
+#   cd config/mcp && docker compose up -d --build
+#
+# Nothing is published to the host: the sidecars live on the compose network and the
+# agent reaches them by service name (`mcp-docs:9101`, `mcp-shell:9105`, ...).
+# ADR-0004 says the agent speaks stdio only today, so until T-3.4 lands these run for
+# the day the agent gets a streamable-HTTP client — or for a direct curl check.
+
+name: miyori-fleet
+
+services:
+  mcp-docs:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: miyori-mcp-docs
+    restart: unless-stopped
+    command: ['python', '-m', 'miyori_mcp.docs_srv']
+    env_file:
+      - .env
+    volumes:
+      - ${MIYORI_WORKSPACE:-./data/workspace}:/workspace
+
+  mcp-comfy:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: miyori-mcp-comfy
+    restart: unless-stopped
+    command: ['python', '-m', 'miyori_mcp.comfy_srv']
+    env_file:
+      - .env
+    extra_hosts:
+      # ComfyUI usually runs on the host next to GPU-2.
+      - 'host.docker.internal:host-gateway'
+    volumes:
+      - ${COMFY_OUTPUT_DIR:-./data/comfy}:/out
+
+  mcp-onec:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: miyori-mcp-onec
+    restart: unless-stopped
+    command: ['python', '-m', 'miyori_mcp.onec_srv']
+    env_file:
+      - .env
+
+  mcp-media:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: miyori-mcp-media
+    restart: unless-stopped
+    command: ['python', '-m', 'miyori_mcp.media_srv']
+    env_file:
+      - .env
+    extra_hosts:
+      - 'host.docker.internal:host-gateway'
+    volumes:
+      - ${MIYORI_WORKSPACE:-./data/workspace}:/workspace:ro
+
+  mcp-shell:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: miyori-mcp-shell
+    restart: unless-stopped
+    command: ['python', '-m', 'miyori_mcp.shell_srv']
+    env_file:
+      - .env
+    extra_hosts:
+      - 'host.docker.internal:host-gateway'
+    volumes:
+      - ${MIYORI_WORKSPACE:-./data/workspace}:/workspace
+
+  # Obscura: Rust headless engine, no Chromium process, ~57 MB distroless image.
+  # Slim MCP surface on purpose — it advertises 9 tools instead of 30, and the rest
+  # stay callable by name.
+  mcp-browser:
+    image: h4ckf0r0day/obscura
+    container_name: miyori-mcp-browser
+    restart: unless-stopped
+    command:
+      - obscura
+      - mcp
+      - --http
+      - --host
+      - 0.0.0.0
+      - --port
+      - '3000'
+      - --slim
+    environment:
+      OBSCURA_MCP_TOKEN: ${OBSCURA_MCP_TOKEN}
+      # Research targets are public; leave private-network access closed.
+      OBSCURA_ALLOW_PRIVATE_NETWORK: 'false'

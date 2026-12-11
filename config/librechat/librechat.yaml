@@ -7,10 +7,12 @@
 # `mcpServers:` block and no tool approval here on purpose — a second loop would mean
 # two tool policies, two histories and two context budgets for one turn.
 #
-# version: schema version. If the server logs "config version out of date", bump this
-# to the value printed in the release notes; nothing else in the file changes.
+# version: schema version. The server prints both values if they differ:
+#   Outdated Config version: X  /  Latest version: Y
+# Bump to Y; nothing else in the file changes. Verified against the pinned image:
+# Latest version: 1.3.13.
 
-version: 1.3.11
+version: 1.3.13
 cache: true
 fileStrategy: local
 
@@ -26,7 +28,8 @@ interface:
   modelSelect: true
   parameters: true
   sidePanel: true
-  presets: true
+  # modelSpecs own the menu; presets would compete with them (the server warns).
+  presets: false
   prompts: true
   bookmarks: true
   multiConvos: true
