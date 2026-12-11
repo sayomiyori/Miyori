@@ -1,4 +1,4 @@
-﻿# DEVELOPMENT.md
+# DEVELOPMENT.md
 
 ## Layout rules
 
@@ -56,7 +56,7 @@ Rules that keep the two trees from fighting:
 ## Tests
 
 ```bash
-python -m pytest -q          # 112 tests: 108 pass, 4 platform-skipped (Windows, 2026-12-11)
+python -m pytest -q          # 115 tests: 111 pass, 4 platform-skipped (Windows, 2026-12-11)
 python -m compileall -q agent gateway models hub traceproxy bin
 ```
 

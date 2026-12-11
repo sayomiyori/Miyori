@@ -205,6 +205,25 @@ the engine agrees (`max_model_len` in `/v1/models`).
 **Done when.** Platform and engine report the same ceiling for two profiles (512K and
 1M).
 
+## T-3.3 — Decouple `models.registry` from fastapi *(done 2026-12-11)*
+
+**Why.** `models/__init__.py` imported both `api` and `registry`, so `from models import
+registry` — the CLI, `agent/tools.py`, `agent/core.py`, `agent/status_report.py` and
+three test files — needed FastAPI installed even when no HTTP server was involved.
+
+**Fix.** `models/__init__.py` resolves `api` and `registry` lazily through `__getattr__`
+and `importlib`; `__dir__` still lists both. Asking for `models.registry` imports the
+registry only.
+
+**Evidence.** `tests/test_models_import.py` runs a subprocess that imports
+`models.registry` and asserts `'fastapi' in sys.modules` is `False`; two more tests pin
+the attribute resolution and the AttributeError for an unknown name.
+
+```
+python -m pytest -q tests/test_models_import.py   -> 3 passed
+python -m pytest -q                              -> 111 passed, 4 skipped
+```
+
 ## Next
 
 | # | Task | Notes |
@@ -213,7 +232,6 @@ the engine agrees (`max_model_len` in `/v1/models`).
 | T-2.2 | Cancellation across reconnects | client disconnect should stop the loop, not orphan it |
 | T-3.1 | Per-tool permissions | read-only / write / dangerous, with approval |
 | T-3.2 | MCP registry with health | today: a flat JSON file, no timers, no log |
-| T-3.3 | Decouple `models.registry` from fastapi | `models/__init__.py` imports the HTTP router, so `from models import registry` needs fastapi even when no server runs |
 | T-4.1 | Prometheus metrics | requests, tokens, TTFT, tool latency, VRAM |
 | T-4.2 | Benchmark CLI | one command, dated report, median + p95 |
 | T-5.1 | Device agent | outbound connection, pairing, capability manifest |
