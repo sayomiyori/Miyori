@@ -267,6 +267,7 @@ def main() -> int:
     parser.add_argument("--timeout", type=float, default=900.0)
     parser.add_argument("--gpu", type=int, default=0)
     parser.add_argument("--json", help="write the report here")
+    parser.add_argument("--prompt", help="override targets._prompt; use the same string for ui_bench.py")
     parser.add_argument("--check", action="store_true", help="only verify targets answer /v1/models")
     args = parser.parse_args()
 
@@ -292,12 +293,13 @@ def main() -> int:
                 print(f"{name:<10} unreachable: {type(exc).__name__}: {exc}")
         return 0
 
-    prompt = targets.get("_prompt") or (
+    prompt = args.prompt or targets.get("_prompt") or (
         "Write a Python function that merges two sorted lists into one sorted list. "
         "Return the code only, with a short docstring."
     )
     report: dict[str, Any] = {"mode": args.mode, "runs": args.runs,
-                              "max_tokens": args.max_tokens, "scenarios": {}}
+                              "max_tokens": args.max_tokens, "prompt": prompt,
+                              "scenarios": {}}
 
     for name in wanted:
         target = targets.get(name)
