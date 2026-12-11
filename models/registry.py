@@ -846,8 +846,7 @@ def status() -> dict:
             "args": prof.get("args") or [],
             "autostart": bool(prof.get("autostart")),
             "subcmd": prof.get("subcmd"),
-            "bin": _expand(prof.get("bin")) or
-                   (SEPPIA if backend == "seppia" else LLAMA),
+            "bin": _binary_for(prof)[0],
             "token_env": prof.get("token_env"),
             "gpu_util": prof.get("gpu_util"),
             "alias": prof.get("alias") or prof.get("served_name"),

@@ -73,7 +73,7 @@ conversation — keep them apart:
 
 | Word | What it is | Where it runs | Port |
 |---|---|---|---|
-| **engine** | `llama-server` (llama.cpp) or vLLM: the thing that loads weights and answers `/v1/chat/completions` | rig, one per GPU, started by `bin/miyori-model.py` or a systemd unit | 8003 (35B-A3B), 8013 (1M profile), 8188 (ComfyUI, not an LLM) |
+| **engine** | **seppia** (v0.6.4 cu134, engine of record) — or llama.cpp / vLLM for other profiles: the thing that loads weights and answers `/v1/chat/completions` | rig, one per GPU, started by `bin/miyori-model.py` or a systemd unit | 8003 (35B-A3B, 512K), 8013 (1M opt-in), 8188 (ComfyUI, not an LLM) |
 | **agent** | Miyori's own daemon, `agent/app.py` — the loop with tools and MCP, exposed as the model id `miyori-agent` | rig | 9444 |
 | hub | model board, bench history, test panel | rig | 9443 |
 | gateway | the only public entry; routes `/hub`, `/agent`, `/` | rig | 8775 |
