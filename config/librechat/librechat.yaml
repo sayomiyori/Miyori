@@ -45,7 +45,6 @@ interface:
 
 registration:
   socialLogins: []
-
 fileConfig:
   imageGeneration:
     percentage: 100
