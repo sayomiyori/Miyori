@@ -56,6 +56,7 @@ miyori/
 │   ├── 05-THINKING.md         rig: reasoning-model handling
 │   ├── 06-ONEC-RELAY.md       rig: 1C relay over the tunnel
 │   ├── 07-RIG.md              rig: read order and which file wins on conflict
+│   ├── 08-STACK-BOM.md        the approved stack: versions, ports, hosts, start order
 │   └── decisions/             ADR-0001..0005 + template
 ├── *.ps1                      Windows helpers: bios power, 1C tunnel install
 └── .gitignore                 state, secrets, weights, workspace

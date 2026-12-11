@@ -8,7 +8,7 @@ Read order:
 
 | File | What it decides |
 |---|---|
-| `docs/decisions/ADR-0005-librechat-is-the-ui.md` | the boundary: LibreChat is the UI, Miyori's agent owns the loop |
+''s agent owns the loop |
 | `docs/00-STACK.md` | why LibreChat + LiteLLM + MCP fleet, with the evidence |
 | `docs/01-WIRING.md` | ports, request paths, tool-latency budget |
 | `docs/03-BEFORE-PUSH.md` | what blocks the commit, and every value it needs |
