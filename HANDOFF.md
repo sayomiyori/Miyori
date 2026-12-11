@@ -47,17 +47,30 @@ commits) and the local rig overlay (`config/`, `experiments/`, `docs/`).
 
 ```
 Windows, .venv, Python 3.14:
-python -m pytest -q                 -> 116 passed, 4 skipped in 11.8s
+python -m pytest -q                 -> 116 passed, 4 skipped in 10.2s
 python -m compileall -q agent gateway models hub traceproxy bin   -> clean
 MIYORI_MODELS_FILE=config/miyori/profiles.json python -c "from models import registry as r; r.catalog()"
-                                    -> 5 profiles, roles, policy{1024,420}, ctx default 524288
-bin/miyori-model.py check           -> only FILL: weight paths remain, no port clash
-docker compose config -q              -> exit 0; resolved host_ip 127.0.0.1, published 8080
+                                    -> 3 profiles (seppia 512K, seppia 1M, comfyui), roles, policy{1024,420}
+bin/miyori-model.py check           -> on the rig: clean; on Windows: names the Linux paths
+docker compose config -q            -> exit 0 for both stacks; host_ip 127.0.0.1, published 8080
 docker manifest inspect <digest>    -> image index resolves; the pin is real, not invented
 bash -n experiments/02-three-way/run-c.sh                          -> clean
 report_c.py --agent/--ui synthetic  -> agent row + UI overhead table; missing input -> stated gap
-git push                            -> 8a30532..e607a87  main -> main
+git push                            -> main synced with origin/main after every commit
 ```
+
+Live engine, read from the rig on 2026-12-11:
+
+```
+GET http://192.168.88.202:8003/v1/models
+{"id":"qwen4-35b-a3b","owned_by":"seppia","max_model_len":524288,"input_modalities":["text"]}
+```
+
+Live UI on the Windows bench: `miyori-api` healthy on `127.0.0.1:8080`, config version
+1.3.13 accepted, both endpoints and three presets loaded, and the container reaches the
+rig engine (`docker exec miyori-api node -e "fetch('http://192.168.88.202:8003/v1/models')"`
+returns the same JSON). The five MCP sidecars were removed from that stack and moved to
+`config/mcp/docker-compose.yml`.
 
 Linux (before the remediation): 56 passed, 2 skipped, plus 17/17 runtime checks. The
 Linux suite still needs a re-run after the merge and the new tests.
@@ -98,3 +111,4 @@ files: `DEVELOPMENT.md`, section "Two machines".
 | `git status` shows `AM` on a staged file | working-tree edit on purpose, index kept | expected while the snapshot is frozen; do not `git add` |
 | a JSON written by PowerShell reads as empty | `Set-Content` writes a UTF-8 BOM, `json.loads` rejects it | `encoding="utf-8-sig"` in every file reader that may see a Windows writer |
 | a merge reports a conflict in `.gitattributes` | unrelated histories both added the file | resolve as a superset and keep `eol=lf` for the tree |
+| `.env` edits change nothing in a running container | `docker compose restart` keeps the old environment; only `up -d` recreates | after editing `.env`, run `docker compose up -d <service>`, not `restart` |
