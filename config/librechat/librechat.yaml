@@ -68,6 +68,10 @@ endpoints:
         default:
           - 'miyori-agent'
           - 'miyori_host_report'
+          # The engine of record answers to this id; MIYORI_BASE may point at the
+          # agent (miyori-agent) or straight at the engine while the agent is being
+          # built. Both are listed so the menu works either way.
+          - 'qwen4-35b-a3b'
         fetch: true
       titleConvo: true
       titleTiming: immediate
@@ -99,9 +103,17 @@ endpoints:
 modelSpecs:
   prioritize: true
   list:
+    - name: 'qwen4-35b-a3b'
+      label: 'Qwen4-35B-A3B (seppia, 512K)'
+      description: 'The engine of record, straight from the rig. No loop yet: the agent is being built.'
+      preset:
+        endpoint: 'Miyori Local'
+        model: 'qwen4-35b-a3b'
+        modelLabel: 'qwen4-35b-a3b'
+
     - name: 'miyori-agent'
       label: 'Miyori — agent'
-      description: 'Local model with the full tool fleet, looped by the Miyori agent.'
+      description: 'Local model with the full tool fleet, looped by the Miyori agent. Needs the agent up on :9444.'
       preset:
         endpoint: 'Miyori Local'
         model: 'miyori-agent'
