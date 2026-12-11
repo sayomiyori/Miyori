@@ -48,7 +48,8 @@ python -m compileall -q agent gateway models hub traceproxy bin   -> clean
 MIYORI_MODELS_FILE=config/miyori/profiles.json python -c "from models import registry as r; r.catalog()"
                                     -> 5 profiles, roles, policy{1024,420}, ctx default 524288
 bin/miyori-model.py check           -> only FILL: weight paths remain, no port clash
-yaml.safe_load both compose files   -> ports are 127.0.0.1 only; LibreChat by digest
+docker compose config -q (both files) -> exit 0; resolved ports host_ip 127.0.0.1:8080/8090/8091
+docker manifest inspect <digest>    -> image index resolves; the pin is real, not invented
 bash -n experiments/02-three-way/run-c.sh                          -> clean
 report_c.py --agent/--ui synthetic  -> agent row + UI overhead table; missing input -> stated gap
 git push                            -> 8a30532..e607a87  main -> main
@@ -59,11 +60,10 @@ Linux suite still needs a re-run after the merge and the new tests.
 
 ## Not verified
 
-- **Scenario C itself** — no Docker and no live engine on the Windows bench. The
-  tooling is assembled and syntax-checked; the run belongs to the rig.
+- **Scenario C itself** — this Windows box does have Docker 29.9.3 and an RTX 2060
+  SUPER, but no model engine and no agent on it, so the timed legs belong to the rig
+  (`hardpro-llm`, 3x RTX 3090). The tooling is assembled and syntax-checked here.
 - `ui_bench.py` — Playwright selectors and the LibreChat login are rig-side.
-- `docker compose config` — Docker is not installed here; the files were validated by a
-  YAML parser only.
 - End-to-end model streaming from this tree (T-1.1), systemd units (T-1.2), the context
   ceiling against a real engine (T-1.3).
 - `litellm:main-stable` and `h4ckf0r0day/obscura` are still tag-pinned, not digest — no

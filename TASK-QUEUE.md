@@ -1,4 +1,4 @@
-﻿# TASK-QUEUE.md
+# TASK-QUEUE.md
 
 One bounded task at a time. A task is done when its check is demonstrated, not when
 the code exists.
@@ -82,7 +82,8 @@ workloads. Those are separate measurements with their own reports.
 ## T-1.5C — 0.2 scenario C: agent through LibreChat *(unblocked 2026-12-11)*
 
 **What changed.** The container side is no longer a proposal. `config/librechat/` ships
-a whole stack in one file, and it now obeys T-1.7 on both counts that mattered:
+a whole stack in one file, it resolves under `docker compose config -q`, and it now
+obeys T-1.7 on both counts that mattered:
 
 - `api` image pinned by digest, not `:latest` (matches the experiment compose and M7);
 - every published port bound to `127.0.0.1` — `8080`, and `8090`/`8091` in
