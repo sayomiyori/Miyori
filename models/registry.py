@@ -37,6 +37,9 @@ LOCK = Path(os.environ.get("MIYORI_MODELS_LOCK", MODELS_DIR / "state.lock"))
 LOG_DIR = Path(os.environ.get("MIYORI_MODELS_LOG", ROOT / "logs"))
 LLAMA = os.environ.get("MIYORI_LLAMA_BIN", str(ROOT / "bin" / "llama-server"))
 VLLM = os.environ.get("MIYORI_VLLM_BIN", str(Path.home() / ".local/share/miyori/vllm/bin/vllm"))
+# seppia is the engine of record for qwen4-35b-a3b on this rig (see the lab repo):
+# `seppia serve --drafter dflash2 --quant kv=seal2 --embed-host --ctx 524288`.
+SEPPIA = os.environ.get("MIYORI_SEPPIA_BIN", str(ROOT / "bin" / "seppia"))
 BOOT_TIMEOUT = int(os.environ.get("MIYORI_MODEL_BOOT_TIMEOUT", "300"))
 STOP_TIMEOUT = int(os.environ.get("MIYORI_MODEL_STOP_TIMEOUT", "20"))
 
@@ -486,6 +489,8 @@ def online(model: str) -> bool:
 
 
 def _cmd(prof: dict) -> list[str]:
+    if prof["backend"] == "seppia":
+        return _cmd_seppia(prof)
     if prof["backend"] == "vllm":
         return _cmd_vllm(prof)
     if prof["backend"] != "llamacpp":
@@ -517,6 +522,56 @@ def _cmd(prof: dict) -> list[str]:
     if isinstance(extra, list):
         cmd += [str(a) for a in extra]
     return cmd
+
+
+def _cmd_seppia(prof: dict) -> list[str]:
+    """seppia: serve, optional weights dir, drafter, KV quant, host-side engram table.
+
+    The lab's working 512K line is:
+
+        CUDA_VISIBLE_DEVICES=0 ./bin/seppia serve \
+          --drafter dflash2 --drafter-path /srv/models/weights/coding/dflash2-radix \
+          --quant kv=seal2 --embed-host --ctx 524288 --host 0.0.0.0 --port 8003
+
+    seppia finds its weights from the directory it is started in unless `--model` is
+    given, so a profile may declare `cwd` instead of `model_path`. The hidden levers
+    (`--profile`, `--draft-tokens`, `--min-confidence`) are left to `args`: the lab
+    measured them as already at the ceiling.
+    """
+    binary = str(_expand(prof.get("bin")) or SEPPIA)
+    if not (Path(binary).is_file() or shutil.which(binary)):
+        raise RegistryError(f"no seppia binary: {binary} (MIYORI_SEPPIA_BIN)")
+    cmd = [binary, "serve"]
+    path = _expand(prof.get("model_path"))
+    if path:
+        cmd += ["--model", path]
+    drafter = prof.get("drafter")
+    if drafter:
+        cmd += ["--drafter", str(drafter)]
+    drafter_path = _expand(prof.get("drafter_path"))
+    if drafter_path:
+        cmd += ["--drafter-path", drafter_path]
+    kv = prof.get("kv_quant")
+    if kv:
+        cmd += ["--quant", f"kv={kv}"]
+    if prof.get("embed_host"):
+        cmd += ["--embed-host"]
+    if prof.get("n_ctx"):
+        cmd += ["--ctx", str(int(prof["n_ctx"]))]
+    cmd += ["--host", "127.0.0.1", "--port", str(int(prof["port"]))]
+    extra = prof.get("args") or []
+    if isinstance(extra, list):
+        cmd += [str(a) for a in extra]
+    return cmd
+
+
+def _binary_for(prof: dict) -> tuple[str, str, str]:
+    """(path, env var name, short name) for the backend's launcher."""
+    if prof["backend"] == "seppia":
+        return str(_expand(prof.get("bin")) or SEPPIA), "MIYORI_SEPPIA_BIN", "seppia"
+    if prof["backend"] == "vllm":
+        return VLLM, "MIYORI_VLLM_BIN", "vllm"
+    return str(_expand(prof.get("bin")) or LLAMA), "MIYORI_LLAMA_BIN", Path(LLAMA).name
 
 
 def _cmd_vllm(prof: dict) -> list[str]:
@@ -569,9 +624,7 @@ def launch(model: str, evict: bool | None = None, wait: bool = True) -> dict:
         return {"ok": True, "model": model, "base": base_for(model), "port": port,
                 "gpus": prof["gpus"], "pid": rec.get("pid"), "evicted": [], "cached": True}
 
-    binary = VLLM if prof["backend"] == "vllm" else str(_expand(prof.get("bin")) or LLAMA)
-    bin_name = "vllm" if prof["backend"] == "vllm" else Path(binary).name
-    bin_env = "MIYORI_VLLM_BIN" if prof["backend"] == "vllm" else "MIYORI_LLAMA_BIN"
+    binary, bin_env, bin_name = _binary_for(prof)
     if not Path(binary).is_file() and not shutil.which(binary):
         raise RegistryError(f"missing {bin_name}: {binary} ({bin_env})")
 
@@ -607,6 +660,9 @@ def launch(model: str, evict: bool | None = None, wait: bool = True) -> dict:
         env["CUDA_VISIBLE_DEVICES"] = ",".join(str(int(g)) for g in gpu_ids)
     env.setdefault("LLAMA_ARG_NO_WEBUI", "1")
     log = _logfile(model)
+    cwd = str(_expand(prof.get("cwd")) or ROOT)
+    if not Path(cwd).is_dir():
+        raise RegistryError(f"{prof['id']}: working directory missing: {cwd}")
     with open(log, "ab") as fh:
         fh.write(f"\n=== {time.strftime('%Y-%m-%d %H:%M:%S')} {model} gpus={gpu_ids} "
                  f"port={port}\n{chr(10).join(cmd)}\n".encode())
@@ -614,7 +670,7 @@ def launch(model: str, evict: bool | None = None, wait: bool = True) -> dict:
         try:
             proc = subprocess.Popen(cmd, stdout=fh, stderr=subprocess.STDOUT,
                                     stdin=subprocess.DEVNULL, env=env,
-                                    cwd=str(ROOT), **_spawn_kwargs())
+                                    cwd=cwd, **_spawn_kwargs())
         except OSError as exc:
             raise RegistryError(f"{binary} did not start: {exc}") from exc
 
@@ -790,7 +846,8 @@ def status() -> dict:
             "args": prof.get("args") or [],
             "autostart": bool(prof.get("autostart")),
             "subcmd": prof.get("subcmd"),
-            "bin": _expand(prof.get("bin")) or LLAMA,
+            "bin": _expand(prof.get("bin")) or
+                   (SEPPIA if backend == "seppia" else LLAMA),
             "token_env": prof.get("token_env"),
             "gpu_util": prof.get("gpu_util"),
             "alias": prof.get("alias") or prof.get("served_name"),
@@ -802,7 +859,7 @@ def status() -> dict:
             "pid": rec.get("pid"),
             "base": base_for(mid) if (prof.get("base") or prof.get("port")) else None,
             "online": online(mid),
-            "startable": backend in ("llamacpp", "vllm"),
+            "startable": backend in ("llamacpp", "vllm", "seppia"),
         }
         cards.append(card)
     return {"roles": cat["roles"], "models": cards, "gpu": gpus(),
@@ -832,9 +889,16 @@ def switch_check() -> dict:
             seen_gpu[int(g)] = mid
         path = _expand(prof.get("model_path"))
         p = Path(path) if path else None
-        exists = p is not None and (p.is_file() or (prof["backend"] == "vllm" and p.is_dir()))
-        if not exists:
-            problems.append(f"{mid}: model missing at {path}")
+        if prof["backend"] == "seppia" and not path:
+            # seppia reads its weights from the directory it starts in.
+            cwd = _expand(prof.get("cwd"))
+            exists = bool(cwd) and Path(cwd).is_dir()
+            if not exists:
+                problems.append(f"{mid}: weights directory missing: {cwd or "unset"}.")
+        else:
+            exists = p is not None and (p.is_file() or (prof["backend"] == "vllm" and p.is_dir()))
+            if not exists:
+                problems.append(f"{mid}: model missing at {path}")
         try:
             context_limits(mid)
         except RegistryError as exc:

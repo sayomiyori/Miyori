@@ -25,7 +25,7 @@ documentation pass. Nothing is pushed anywhere.
 | Gateway | works | prefix routing, WebSocket pass-through, `Connection: close` isolation |
 | Trace proxy | works, optional | appends elapsed / tok/s / TTFT / tokens to a stream |
 | Host report model | works | read-only OpenAI-compatible "model" that reports models, GPU memory, disks |
-| Test suite | **115 tests** (111 pass, 4 skipped by platform) | `python -m pytest -q` |
+| Test suite | **120 tests** (116 pass, 4 skipped by platform) | `python -m pytest -q` |
 | License | Apache-2.0 | `LICENSE`, `NOTICE`, `pyproject.toml` |
 | Three-way bench harness (0.2) | ready, **not run** | `raw` / `agent` / `tap` scenarios, VRAM sampling, p50/p95; lives outside the repo until the first commit |
 

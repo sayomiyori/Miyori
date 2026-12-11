@@ -47,7 +47,7 @@ commits) and the local rig overlay (`config/`, `experiments/`, `docs/`).
 
 ```
 Windows, .venv, Python 3.14:
-python -m pytest -q                 -> 111 passed, 4 skipped in 8.3s
+python -m pytest -q                 -> 116 passed, 4 skipped in 11.8s
 python -m compileall -q agent gateway models hub traceproxy bin   -> clean
 MIYORI_MODELS_FILE=config/miyori/profiles.json python -c "from models import registry as r; r.catalog()"
                                     -> 5 profiles, roles, policy{1024,420}, ctx default 524288

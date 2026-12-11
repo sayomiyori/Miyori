@@ -1,12 +1,11 @@
 {
   "_comment": [
-    "Miyori model catalog defaults. Numbers here are policy: 524288 is the platform",
-    "context budget; a profile may raise context.max but never lower default above max.",
-    "gpus are indices as CUDA sees them. Card-1 (site assistant) and card-2 (content",
-    "generation) are declared with autostart:false so the registry never evicts them.",
-    "FILL markers are the only values that must come from the machine.",
-    "policy/defaults mirror models/profiles.json so the same switchboard code reads",
-    "the same numbers whichever catalog MIYORI_MODELS_FILE points at."
+    "Miyori model catalog. Numbers here are policy: 524288 is the platform context",
+    "budget; a profile may raise context.max but never lower default above max.",
+    "The engine of record is seppia v0.6.4 cu134 (see sayomiyori/qwen4-35b-a3b-lab):",
+    "stock UD-IQ4_XS + DFlash2 drafter, kv=seal2, engram table on host, 512K stable.",
+    "gpus are indices as CUDA sees them. ComfyUI is declared external so nothing",
+    "evicts it and the board shows who owns card-2."
   ],
   "policy": {
     "evict": true,
@@ -14,67 +13,46 @@
     "boot_timeout": 420
   },
   "defaults": {
-    "backend": "llamacpp",
-    "kv_offload": true
+    "backend": "seppia",
+    "embed_host": true,
+    "kv_quant": "seal2"
   },
   "profiles": {
-    "qwen4-35b-agent": {
-      "backend": "llamacpp",
+    "qwen4-35b-a3b": {
+      "backend": "seppia",
       "gpus": [0],
       "port": 8003,
-      "model_path": "FILL:/models/qwen4-35b-moe-Q4_K_M.gguf",
+      "bin": "/srv/models/weights/seppia/bin/seppia",
+      "cwd": "/srv/models/weights/seppia",
+      "drafter": "dflash2",
+      "drafter_path": "/srv/models/weights/coding/dflash2-radix",
+      "kv_quant": "seal2",
       "n_ctx": 524288,
-      "vram_mib": 22528,
-      "args": [
-        "--jinja",
-        "--flash-attn",
-        "--cache-type-k", "q2_K",
-        "--cache-type-v", "q2_K",
-        "--no-mmap",
-        "--parallel", "1",
-        "--threads", "16"
-      ],
+      "vram_mib": 21100,
       "context": { "default": 524288, "max": 524288 },
       "autostart": true,
-      "label": "Agent (local)",
-      "note": "Primary agent brain. 512K default; a 1M profile is an explicit opt-in, not a default."
+      "label": "Qwen4-35B-A3B (seppia, 512K)",
+      "note": "Engine of record. Lab: 640.9 tok/s short code, 541.2 on the B-tree, 7,688 tok/s prefill at 100K. No --model: seppia reads the weights from cwd. DFlash2 stays; MTP acceptance on this checkpoint is 0.01."
     },
-    "qwen4-35b-agent-1m": {
-      "backend": "llamacpp",
+    "qwen4-35b-a3b-1m": {
+      "backend": "seppia",
       "gpus": [0],
       "port": 8013,
-      "model_path": "FILL:/models/qwen4-35b-moe-Q4_K_M.gguf",
+      "bin": "/srv/models/weights/seppia/bin/seppia",
+      "cwd": "/srv/models/weights/seppia",
+      "drafter": "dflash2",
+      "drafter_path": "/srv/models/weights/coding/dflash2-radix",
+      "kv_quant": "seal2",
       "n_ctx": 1048576,
-      "vram_mib": 23552,
-      "args": [
-        "--jinja",
-        "--flash-attn",
-        "--cache-type-k", "q2_K",
-        "--cache-type-v", "q2_K",
-        "--no-mmap",
-        "--parallel", "1"
-      ],
-      "context": { "default": 1048576, "max": 1048576 },
+      "vram_mib": 21500,
+      "context": { "default": 524288, "max": 1048576 },
       "autostart": false,
-      "label": "Agent (1M, opt-in)",
-      "note": "TTFT ~266s at 1M. Exists for haystack work only."
-    },
-    "qwen-vl-media": {
-      "backend": "llamacpp",
-      "gpus": [2],
-      "port": 8004,
-      "model_path": "FILL:/models/qwen-vl-8b-Q5_K_M.gguf",
-      "n_ctx": 65536,
-      "vram_mib": 12288,
-      "args": ["--jinja", "--flash-attn", "--no-mmap", "--parallel", "2"],
-      "roles": ["media"],
-      "context": { "default": 65536, "max": 131072 },
-      "autostart": false,
-      "label": "Vision",
-      "note": "Serves the media sidecar. Shares card-2 with ComfyUI, which is why autostart is false."
+      "label": "Qwen4-35B-A3B (seppia, 1M opt-in)",
+      "note": "Opt-in only, and never on int8 KV: 1M on int8 crashes during generation; seal2 holds 1M with needles 2/2 at ~136 tok/s. Same card as the 512K profile, so they evict each other."
     },
     "comfyui": {
       "backend": "external",
+      "base": "http://127.0.0.1:8188",
       "gpus": [2],
       "port": 8188,
       "health_path": "/system_stats",
@@ -82,21 +60,10 @@
       "autostart": false,
       "label": "ComfyUI (content card)",
       "note": "Not a language model. Declared so the board shows who owns card-2, and so nothing evicts it."
-    },
-    "site-assistant": {
-      "backend": "external",
-      "gpus": [1],
-      "port": 8005,
-      "health_path": "/v1/models",
-      "context": { "default": 32768, "max": 32768 },
-      "autostart": false,
-      "label": "Site assistant (card-1)",
-      "note": "Production website assistant. Declared, never touched by this fleet."
     }
   },
   "roles": {
-    "agent": "qwen4-35b-agent",
-    "chat": "qwen4-35b-agent",
-    "media": "qwen-vl-media"
+    "agent": "qwen4-35b-a3b",
+    "chat": "qwen4-35b-a3b"
   }
 }

@@ -225,6 +225,53 @@ python -m pytest -q tests/test_models_import.py   -> 3 passed
 python -m pytest -q                              -> 111 passed, 4 skipped
 ```
 
+## T-1.8 — Engine configuration of record *(done 2026-12-11)*
+
+**Result.** The engine of record is **seppia v0.6.4 `cu134`**, stock `UD-IQ4_XS` with the
+`DFlash2` drafter, `kv=seal2`, engram table on the host, 512K profile. Taken from
+[`sayomiyori/qwen4-35b-a3b-lab`](https://github.com/sayomiyori/qwen4-35b-a3b-lab),
+`docs/seppia-512k-tuning.md`, which measured it:
+
+```
+cd /srv/models/weights/seppia
+CUDA_VISIBLE_DEVICES=0 ./bin/seppia serve \
+  --drafter dflash2 --drafter-path /srv/models/weights/coding/dflash2-radix \
+  --quant kv=seal2 --embed-host --ctx 524288 \
+  --host 0.0.0.0 --port 8003
+```
+
+Lab numbers for this line: **640.9 tok/s** short code, **541.2** on the 10.8K-token
+B-tree, **7,688 tok/s** prefill at 100K, TTFT 66 ms, 20.6 GiB VRAM at 262K and 512K.
+`DFlash2` stays — `--drafter mtp` acceptance on this checkpoint is **0.01**, i.e. slower
+than plain decode. `--profile`, `--draft-tokens` and `--min-confidence` are already at
+the ceiling, which is why the profile carries no such flags.
+
+**Live confirmation from the rig, 2026-12-11:**
+
+```
+GET http://192.168.88.202:8003/v1/models
+{"object":"list","data":[{"id":"qwen4-35b-a3b","owned_by":"seppia",
+  "max_model_len":524288,"input_modalities":["text"]}]}
+```
+
+**What changed in the tree.** `models/registry.py` gained a `seppia` backend
+(`_cmd_seppia`, `_binary_for`, `cwd` support, `MIYORI_SEPPIA_BIN`), because the engine is
+the one thing the switchboard has to be able to start. `config/miyori/profiles.json`
+declares `qwen4-35b-a3b` (512K, `autostart: true`) and `qwen4-35b-a3b-1m` (opt-in, same
+card, `seal2` only — 1M on `int8` KV crashes during generation).
+
+**Known gaps.** Vision is not declared: the lab does not claim vision for this
+checkpoint, and `qwen-vl-media` had no verified weights. The media sidecar has no model
+until one is picked. `qwen4-host-report` and other old entries are gone with D17.
+
+**Evidence.**
+
+```
+python -m pytest -q      -> 116 passed, 4 skipped   (5 new in tests/test_registry_seppia.py)
+miyori-model check        -> on the rig: no problems; on this Windows box: names the
+                             Linux paths and the missing binary instead of pretending
+```
+
 ## Next
 
 | # | Task | Notes |
@@ -234,7 +281,7 @@ python -m pytest -q                              -> 111 passed, 4 skipped
 | T-3.1 | Per-tool permissions | read-only / write / dangerous, with approval — now the *only* approval surface, since LibreChat has none (ADR-0005) |
 | T-3.2 | MCP registry with health | today: a flat JSON file, no timers, no log |
 | T-3.4 | Streamable-HTTP MCP client | the sidecar fleet in `config/mcp/` is HTTP and the agent is stdio-only; T-1.6 says latency does not decide it, so operations does: the fleet is already built |
-| T-1.8 | Engine configuration of record | the working qwen4-35b launch line lands in `config/miyori/profiles.json`: binary, `model_path` (first shard), args, `n_ctx`, port, and the measured tok/s that made it the chosen config |
+| ~~T-1.8~~ | Engine configuration of record | **done 2026-12-11** — seppia v0.6.4 cu134, stock UD-IQ4_XS + DFlash2, kv=seal2, 512K, port 8003; lab 640.9 tok/s; live `max_model_len: 524288` |
 | T-4.1 | Prometheus metrics | requests, tokens, TTFT, tool latency, VRAM |
 | T-4.2 | Benchmark CLI | one command, dated report, median + p95 — `run-c.sh` + `report_c.py` are the first half of it |
 | T-5.1 | Device agent | outbound connection, pairing, capability manifest |
