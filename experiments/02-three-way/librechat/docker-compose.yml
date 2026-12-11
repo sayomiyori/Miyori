@@ -1,0 +1,26 @@
+# LibreChat as a CLIENT of Miyori — scenario C.
+#
+# LibreChat's own agents endpoint is deliberately NOT used: the loop belongs to
+# Miyori. LibreChat only renders the stream that comes back from the tap, which
+# forwards to the Miyori agent unchanged.
+#
+#   browser -> librechat:8080 -> tap:9100 -> miyori agent:9444 -> model
+#
+# Pin the image tag you actually tested; "latest" is here only as a placeholder.
+services:
+  librechat:
+    # Pinned to the multi-arch index digest of the tag tested on 2026-12-10.
+    # Do not switch back to a floating tag: the container runs untrusted model output.
+    image: ghcr.io/danny-avila/librechat@sha256:c5db3331b845e1f289f8d04c0c77936c4bbe372f76730a804abc1c37e44d23a9
+    container_name: miyori-librechat
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:3080"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    env_file:
+      - .env
+    volumes:
+      - ./librechat.yaml:/app/librechat.yaml:ro
+      - ./data:/app/client/public/images
+    depends_on: []

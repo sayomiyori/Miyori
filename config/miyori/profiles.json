@@ -4,8 +4,19 @@
     "context budget; a profile may raise context.max but never lower default above max.",
     "gpus are indices as CUDA sees them. Card-1 (site assistant) and card-2 (content",
     "generation) are declared with autostart:false so the registry never evicts them.",
-    "FILL markers are the only values that must come from the machine."
+    "FILL markers are the only values that must come from the machine.",
+    "policy/defaults mirror models/profiles.json so the same switchboard code reads",
+    "the same numbers whichever catalog MIYORI_MODELS_FILE points at."
   ],
+  "policy": {
+    "evict": true,
+    "reserve_mib": 1024,
+    "boot_timeout": 420
+  },
+  "defaults": {
+    "backend": "llamacpp",
+    "kv_offload": true
+  },
   "profiles": {
     "qwen4-35b-agent": {
       "backend": "llamacpp",

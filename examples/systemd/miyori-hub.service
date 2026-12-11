@@ -1,0 +1,14 @@
+[Unit]
+Description=Miyori hub (model board, benchmarks)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/miyori
+EnvironmentFile=%h/miyori/config/miyori.env
+ExecStart=%h/miyori/.venv/bin/python -m uvicorn hub.app:app --host 127.0.0.1 --port 9443 --no-access-log
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target

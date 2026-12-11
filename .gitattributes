@@ -1,8 +1,15 @@
-# Line-ending normalisation. Without this, Git on Windows would commit CRLF and the
-# shell scripts would arrive on Linux broken. Matches the contract in the Miyori repo.
+# Normalise line endings: the deployment target is Linux.
 * text=auto eol=lf
+
+# Windows-only helpers keep CRLF.
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
+# Binary-ish artefacts.
 *.png binary
 *.jpg binary
 *.webp binary
 *.mp4 binary
+*.gguf binary
 *.safetensors binary

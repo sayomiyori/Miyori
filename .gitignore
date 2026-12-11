@@ -3,10 +3,55 @@
 config/librechat/.env
 config/miyori/miyori.env
 config/mcp/.env
+*.env
+!examples/*.example
+!**/*.env.example
 
 # Runtime state
 config/librechat/data/
 config/mcp/workflows/local_*.json
+logs/
+*.log
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+models/state.json
+models/state.lock
+agent/mcp.json
 
+# Python
 __pycache__/
-*.pyc
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Secrets and keys
+*.pem
+*.key
+*.crt
+*token*
+*credentials*
+
+# Browser sessions and runtime artefacts from experiments
+auth.json
+*.jsonl
+experiments/**/data/
+experiments/**/librechat/data/
+
+# Workspace and model weights
+workspace/
+!workspace/README.md
+weights/
+*.gguf
+*.safetensors
+*.pack
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

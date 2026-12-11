@@ -1,0 +1,20 @@
+# LibreChat as a client of Miyori.
+#
+# version: must match the LibreChat image you run; keep it in sync with the tag
+#          in docker-compose.yml. See LibreChat's own docs for the value of your
+#          release — do not copy this number blindly.
+version: "1.2.8"
+cache: false
+
+endpoints:
+  custom:
+    - name: "Miyori"
+      apiKey: "${MIYORI_PASS}"
+      baseURL: "${MIYORI_BASE}"
+      models:
+        default: ["miyori-agent"]
+        fetch: true
+      titleConvo: false
+      modelDisplayLabel: "Miyori Agent"
+      # One endpoint, one model: the agent decides which backend it uses.
+      # No agents endpoint here on purpose — the loop stays in Miyori.

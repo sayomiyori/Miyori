@@ -1,0 +1,325 @@
+{
+  "started": "2026-12-10T20:40:54+0000",
+  "params": {
+    "max_tokens": 3072,
+    "temperature": 0.6,
+    "thinking": "off",
+    "runs": 3,
+    "prompt": "Write a Python function merge_sorted(a, b) that merges two sorted lists of integers into one sorted list. Return only one code block with the function. Do not explain, do not call tools, do not run any command."
+  },
+  "scenarios": {
+    "raw": {
+      "cold": [
+        {
+          "ok": true,
+          "client_ttft_ms": 78.8,
+          "client_total_ms": 212.0,
+          "content_chunks": 14,
+          "tool_calls": 0,
+          "engine": {
+            "prompt_tokens": 79,
+            "completion_tokens": 98,
+            "finish": "stop",
+            "queue_s": 0.0,
+            "engine_ttft_s": 0.061,
+            "engine_tok_s": 730.7
+          },
+          "usage": {
+            "prompt_tokens": 79,
+            "completion_tokens": 98,
+            "total_tokens": 177,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0
+            }
+          },
+          "vram_mib": 20218,
+          "run": 1,
+          "mode": "cold",
+          "prompt_sha256": "2a1a4e385dc44dfb"
+        },
+        {
+          "ok": true,
+          "client_ttft_ms": 66.1,
+          "client_total_ms": 195.6,
+          "content_chunks": 14,
+          "tool_calls": 0,
+          "engine": {
+            "prompt_tokens": 81,
+            "completion_tokens": 98,
+            "finish": "stop",
+            "queue_s": 0.0,
+            "engine_ttft_s": 0.037,
+            "engine_tok_s": 752.0
+          },
+          "usage": {
+            "prompt_tokens": 81,
+            "completion_tokens": 98,
+            "total_tokens": 179,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0
+            }
+          },
+          "vram_mib": 20218,
+          "run": 2,
+          "mode": "cold",
+          "prompt_sha256": "9c8f03e453a05091"
+        },
+        {
+          "ok": true,
+          "client_ttft_ms": 66.4,
+          "client_total_ms": 195.7,
+          "content_chunks": 14,
+          "tool_calls": 0,
+          "engine": {
+            "prompt_tokens": 81,
+            "completion_tokens": 98,
+            "finish": "stop",
+            "queue_s": 0.0,
+            "engine_ttft_s": 0.036,
+            "engine_tok_s": 752.2
+          },
+          "usage": {
+            "prompt_tokens": 81,
+            "completion_tokens": 98,
+            "total_tokens": 179,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0
+            }
+          },
+          "vram_mib": 20218,
+          "run": 3,
+          "mode": "cold",
+          "prompt_sha256": "133c785ac5535650"
+        }
+      ],
+      "warm": [
+        {
+          "ok": true,
+          "client_ttft_ms": 25.4,
+          "client_total_ms": 152.8,
+          "content_chunks": 14,
+          "tool_calls": 0,
+          "engine": {
+            "prompt_tokens": 69,
+            "completion_tokens": 98,
+            "finish": "stop",
+            "queue_s": 0.0,
+            "engine_ttft_s": 0.0,
+            "engine_tok_s": 762.1
+          },
+          "usage": {
+            "prompt_tokens": 69,
+            "completion_tokens": 98,
+            "total_tokens": 167,
+            "prompt_tokens_details": {
+              "cached_tokens": 69
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0
+            }
+          },
+          "vram_mib": 20218,
+          "run": 1,
+          "mode": "warm",
+          "prompt_sha256": "1af68d32cffaf7b4"
+        },
+        {
+          "ok": true,
+          "client_ttft_ms": 35.7,
+          "client_total_ms": 194.2,
+          "content_chunks": 17,
+          "tool_calls": 0,
+          "engine": {
+            "prompt_tokens": 69,
+            "completion_tokens": 126,
+            "finish": "stop",
+            "queue_s": 0.0,
+            "engine_ttft_s": 0.0,
+            "engine_tok_s": 791.8
+          },
+          "usage": {
+            "prompt_tokens": 69,
+            "completion_tokens": 126,
+            "total_tokens": 195,
+            "prompt_tokens_details": {
+              "cached_tokens": 69
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0
+            }
+          },
+          "vram_mib": 20218,
+          "run": 2,
+          "mode": "warm",
+          "prompt_sha256": "1af68d32cffaf7b4"
+        },
+        {
+          "ok": true,
+          "client_ttft_ms": 15.1,
+          "client_total_ms": 142.9,
+          "content_chunks": 14,
+          "tool_calls": 0,
+          "engine": {
+            "prompt_tokens": 69,
+            "completion_tokens": 98,
+            "finish": "stop",
+            "queue_s": 0.0,
+            "engine_ttft_s": 0.0,
+            "engine_tok_s": 762.6
+          },
+          "usage": {
+            "prompt_tokens": 69,
+            "completion_tokens": 98,
+            "total_tokens": 167,
+            "prompt_tokens_details": {
+              "cached_tokens": 69
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0
+            }
+          },
+          "vram_mib": 20218,
+          "run": 3,
+          "mode": "warm",
+          "prompt_sha256": "1af68d32cffaf7b4"
+        }
+      ]
+    },
+    "agent": {
+      "cold": [
+        {
+          "ok": true,
+          "client_ttft_ms": 2064.9,
+          "client_total_ms": 2065.0,
+          "content_chunks": 1,
+          "tool_calls": 0,
+          "engine": {
+            "prompt_tokens": 13850,
+            "completion_tokens": 107,
+            "finish": "stop",
+            "queue_s": 0.0,
+            "engine_ttft_s": 1.708,
+            "engine_tok_s": 527.0
+          },
+          "usage": {},
+          "vram_mib": 20218,
+          "run": 1,
+          "mode": "cold",
+          "prompt_sha256": "53a6dff0a2c9c44a"
+        },
+        {
+          "ok": true,
+          "client_ttft_ms": 2144.6,
+          "client_total_ms": 2144.9,
+          "content_chunks": 1,
+          "tool_calls": 0,
+          "engine": {
+            "prompt_tokens": 13856,
+            "completion_tokens": 136,
+            "finish": "stop",
+            "queue_s": 0.0,
+            "engine_ttft_s": 1.714,
+            "engine_tok_s": 455.0
+          },
+          "usage": {},
+          "vram_mib": 20218,
+          "run": 2,
+          "mode": "cold",
+          "prompt_sha256": "e5198ec938ec9009"
+        },
+        {
+          "ok": true,
+          "client_ttft_ms": 2091.4,
+          "client_total_ms": 2091.7,
+          "content_chunks": 1,
+          "tool_calls": 0,
+          "engine": {
+            "prompt_tokens": 13854,
+            "completion_tokens": 116,
+            "finish": "stop",
+            "queue_s": 0.0,
+            "engine_ttft_s": 1.717,
+            "engine_tok_s": 473.1
+          },
+          "usage": {},
+          "vram_mib": 20218,
+          "run": 3,
+          "mode": "cold",
+          "prompt_sha256": "d118a20cf1110004"
+        }
+      ],
+      "warm": [
+        {
+          "ok": true,
+          "client_ttft_ms": 343.9,
+          "client_total_ms": 344.2,
+          "content_chunks": 1,
+          "tool_calls": 0,
+          "engine": {
+            "prompt_tokens": 13834,
+            "completion_tokens": 109,
+            "finish": "stop",
+            "queue_s": 0.0,
+            "engine_ttft_s": 0.001,
+            "engine_tok_s": 540.2
+          },
+          "usage": {},
+          "vram_mib": 20218,
+          "run": 1,
+          "mode": "warm",
+          "prompt_sha256": "1af68d32cffaf7b4"
+        },
+        {
+          "ok": true,
+          "client_ttft_ms": 359.4,
+          "client_total_ms": 359.8,
+          "content_chunks": 1,
+          "tool_calls": 0,
+          "engine": {
+            "prompt_tokens": 13834,
+            "completion_tokens": 119,
+            "finish": "stop",
+            "queue_s": 0.0,
+            "engine_ttft_s": 0.001,
+            "engine_tok_s": 534.6
+          },
+          "usage": {},
+          "vram_mib": 20218,
+          "run": 2,
+          "mode": "warm",
+          "prompt_sha256": "1af68d32cffaf7b4"
+        },
+        {
+          "ok": true,
+          "client_ttft_ms": 326.5,
+          "client_total_ms": 326.7,
+          "content_chunks": 1,
+          "tool_calls": 0,
+          "engine": {
+            "prompt_tokens": 13834,
+            "completion_tokens": 113,
+            "finish": "stop",
+            "queue_s": 0.0,
+            "engine_ttft_s": 0.0,
+            "engine_tok_s": 531.5
+          },
+          "usage": {},
+          "vram_mib": 20218,
+          "run": 3,
+          "mode": "warm",
+          "prompt_sha256": "1af68d32cffaf7b4"
+        }
+      ]
+    }
+  },
+  "finished": "2026-12-10T20:41:07+0000"
+}

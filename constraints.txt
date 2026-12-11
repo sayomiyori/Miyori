@@ -1,0 +1,9 @@
+# Tested dependency set. Install with:
+#   pip install -e ".[dev]" -c constraints.txt
+# Versions are the ones the test suite was last run against; they are not an
+# invitation to upgrade. Update them only together with a test run.
+fastapi==0.138.1
+uvicorn==0.49.0
+httpx==0.28.1
+pydantic==2.12.5
+pytest==9.1.1

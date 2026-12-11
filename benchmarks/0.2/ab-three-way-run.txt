@@ -1,0 +1,40 @@
+params: max_tokens=3072 temperature=0.6 thinking=off runs=3 cold+3 warm
+  safety: GPU0 20218 MiB, engine 200
+
+== raw / cold ==
+  safety: GPU0 20218 MiB, engine 200
+  run 1: ok=True ttft=78.8 ms total=212.0 ms prompt=79 completion=98 engine_ttft=0.061 s tok/s=730.7 tools=0 vram=20218
+  safety: GPU0 20218 MiB, engine 200
+  run 2: ok=True ttft=66.1 ms total=195.6 ms prompt=81 completion=98 engine_ttft=0.037 s tok/s=752.0 tools=0 vram=20218
+  safety: GPU0 20218 MiB, engine 200
+  run 3: ok=True ttft=66.4 ms total=195.7 ms prompt=81 completion=98 engine_ttft=0.036 s tok/s=752.2 tools=0 vram=20218
+
+== raw / warm ==
+  warm-up (not counted)
+  safety: GPU0 20218 MiB, engine 200
+  safety: GPU0 20218 MiB, engine 200
+  run 1: ok=True ttft=25.4 ms total=152.8 ms prompt=69 completion=98 engine_ttft=0.0 s tok/s=762.1 tools=0 vram=20218
+  safety: GPU0 20218 MiB, engine 200
+  run 2: ok=True ttft=35.7 ms total=194.2 ms prompt=69 completion=126 engine_ttft=0.0 s tok/s=791.8 tools=0 vram=20218
+  safety: GPU0 20218 MiB, engine 200
+  run 3: ok=True ttft=15.1 ms total=142.9 ms prompt=69 completion=98 engine_ttft=0.0 s tok/s=762.6 tools=0 vram=20218
+
+== agent / cold ==
+  safety: GPU0 20218 MiB, engine 200
+  run 1: ok=True ttft=2064.9 ms total=2065.0 ms prompt=13850 completion=107 engine_ttft=1.708 s tok/s=527.0 tools=0 vram=20218
+  safety: GPU0 20218 MiB, engine 200
+  run 2: ok=True ttft=2144.6 ms total=2144.9 ms prompt=13856 completion=136 engine_ttft=1.714 s tok/s=455.0 tools=0 vram=20218
+  safety: GPU0 20218 MiB, engine 200
+  run 3: ok=True ttft=2091.4 ms total=2091.7 ms prompt=13854 completion=116 engine_ttft=1.717 s tok/s=473.1 tools=0 vram=20218
+
+== agent / warm ==
+  warm-up (not counted)
+  safety: GPU0 20218 MiB, engine 200
+  safety: GPU0 20218 MiB, engine 200
+  run 1: ok=True ttft=343.9 ms total=344.2 ms prompt=13834 completion=109 engine_ttft=0.001 s tok/s=540.2 tools=0 vram=20218
+  safety: GPU0 20218 MiB, engine 200
+  run 2: ok=True ttft=359.4 ms total=359.8 ms prompt=13834 completion=119 engine_ttft=0.001 s tok/s=534.6 tools=0 vram=20218
+  safety: GPU0 20218 MiB, engine 200
+  run 3: ok=True ttft=326.5 ms total=326.7 ms prompt=13834 completion=113 engine_ttft=0.0 s tok/s=531.5 tools=0 vram=20218
+
+results -> /tmp/t15-results-2.json

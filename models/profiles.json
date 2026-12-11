@@ -1,0 +1,63 @@
+{
+  "policy": {
+    "evict": true,
+    "reserve_mib": 1024,
+    "boot_timeout": 420
+  },
+  "defaults": {
+    "backend": "llamacpp",
+    "kv_offload": true
+  },
+  "roles": {
+    "agent": "qwen4-local",
+    "chat": "qwen4-local",
+    "default": "qwen4-local"
+  },
+  "profiles": {
+    "qwen4-local": {
+      "label": "Qwen4 35B A3B (local, 512K)",
+      "backend": "llamacpp",
+      "gpus": [0],
+      "port": 8003,
+      "model_path": "/srv/models/weights/qwen4-35b-a3b/Qwen4-35B-A3B-IQ4_XS-00001-of-00002.gguf",
+      "n_gpu_layers": -1,
+      "n_ctx": 524288,
+      "vram_mib": 21000,
+      "context": {"default": 524288, "max": 524288},
+      "autostart": false,
+      "note": "Replace model_path and port with your own layout. The platform context default is 512K."
+    },
+    "qwen4-long": {
+      "label": "Qwen4 35B A3B (local, 1M - optional)",
+      "backend": "llamacpp",
+      "gpus": [1],
+      "port": 8013,
+      "model_path": "/srv/models/weights/qwen4-35b-a3b/Qwen4-35B-A3B-IQ4_XS-00001-of-00002.gguf",
+      "n_gpu_layers": -1,
+      "n_ctx": 1048576,
+      "vram_mib": 22000,
+      "context": {"default": 524288, "max": 1048576},
+      "autostart": false,
+      "note": "Verified 1M context profile. Costs TTFT: 266 s vs 92 s at 512K on one RTX 3090."
+    },
+    "reviewer-external": {
+      "label": "Reviewer (external, OpenAI-compatible)",
+      "backend": "external",
+      "base": "https://api.example.com",
+      "token_env": "MIYORI_REVIEWER_TOKEN",
+      "context": {"default": 131072, "max": 200000},
+      "note": "Point base at any OpenAI-compatible endpoint; the key is read from token_env."
+    },
+    "vision-vllm": {
+      "label": "Vision model (vLLM)",
+      "backend": "vllm",
+      "gpus": [2],
+      "port": 8080,
+      "model_path": "/srv/models/weights/vision-27b",
+      "n_ctx": 32768,
+      "gpu_util": 0.9,
+      "context": {"default": 32768, "max": 32768},
+      "autostart": false
+    }
+  }
+}
