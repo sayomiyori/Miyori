@@ -14,10 +14,16 @@ is recalled from memory.
 
 | Slot | Pick | Why it wins here |
 |---|---|---|
-| Front-end | **LibreChat** | Ships agents *and* subagents *and* native MCP *and* skills *and* artifacts in one process |
-| Orchestrator | **LibreChat Agents endpoint** (in-process) | Tool control, approval, deferred tools, subagent fan-out — no extra hop |
-| Model router | **LiteLLM** (Rust core) | Only for API models (qwen4 review); never on the local direct path |
-| Tool transport | **MCP, persistent, HTTP sidecars** | One long-lived process per server; no per-call spawn cost |
+| Front-end | **LibreChat** | one custom endpoint, one model id (ADR-0005, ADR-0006); no loop, no tools, no second policy |
+| Loop / orchestrator | **Miyori agent** (`agent/`) | tools, MCP, context policy, session store — and now the routing for review and vision (`ask_model`) |
+| Engine | **seppia v0.6.4 cu134** | qwen4-35b-a3b at 512K: 640.9 tok/s short code, 541.2 on the 10.8K B-tree, 7,688 tok/s prefill at 100K (`qwen4-35b-a3b-lab`) |
+| Model router | **LiteLLM** | only for API models (the review lane); never on the local direct path |
+| Tool transport | **MCP, persistent, HTTP sidecars** | one long-lived process per server; no per-call spawn cost |
+| Vision | **Qwen3.8-27B + mmproj** (llama.cpp, 8083) | the projector is already on the box; a capability of the agent, not a menu entry |
+
+The earlier row for this slot — LibreChat's `agents` endpoint as orchestrator — is
+superseded: it put tool policy inside a third-party UI. ADR-0005 moved the loop into
+Miyori, ADR-0006 collapsed the menu to one model id.
 
 Open WebUI was the other finalist and is rejected on one number: it has more stars and a
 prettier mobile story, but subagents are not a product feature there, and this rig needs

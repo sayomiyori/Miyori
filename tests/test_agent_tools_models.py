@@ -99,6 +99,37 @@ def test_dead_engine_is_a_tool_error(fake_httpx, catalog):
     assert "did not answer" in result["error"]
 
 
+def test_ask_model_autostarts_the_profile_it_needs(fake_httpx):
+    launched: list[str] = []
+
+    catalog = types.SimpleNamespace(
+        base_for=lambda model: "http://127.0.0.1:9999",
+        token_for=lambda model: "",
+        online=lambda model: False,
+        profiles=lambda: {"qwen-vl-27b": {"autostart": True}},
+        launch=lambda model: launched.append(model) or {"ok": True},
+    )
+    tools.register_models(catalog)
+    result = tools.call("ask_model", {"model": "qwen-vl-27b", "prompt": "what is this"})
+
+    assert result["ok"] is True
+    assert launched == ["qwen-vl-27b"], "a capability the agent owns must start on first use"
+
+
+def test_ask_model_leaves_a_profile_without_autostart_alone(fake_httpx):
+    launched: list[str] = []
+    catalog = types.SimpleNamespace(
+        base_for=lambda model: "http://127.0.0.1:9999",
+        token_for=lambda model: "",
+        online=lambda model: False,
+        profiles=lambda: {"qwen4-review": {"autostart": False}},
+        launch=lambda model: launched.append(model) or {"ok": True},
+    )
+    tools.register_models(catalog)
+    tools.call("ask_model", {"model": "qwen4-review", "prompt": "x"})
+    assert launched == []
+
+
 def test_tool_is_advertised_to_the_model():
     names = [s["function"]["name"] for s in tools.schemas()]
     assert "ask_model" in names

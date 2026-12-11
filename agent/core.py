@@ -247,7 +247,7 @@ async def _ensure_model_ready(name: str) -> str | None:
         if model_registry.online(name):
             return None
         prof = model_registry.profiles().get(name) or {}
-        if prof.get("backend") != "llamacpp" or not prof.get("autostart"):
+        if prof.get("backend") == "external" or not prof.get("autostart"):
             return None
         await asyncio.to_thread(model_registry.launch, name)
         return f"{name}: started on GPU {','.join(str(g) for g in prof.get('gpus') or [])}"

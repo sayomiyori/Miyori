@@ -60,10 +60,24 @@
       "autostart": false,
       "label": "ComfyUI (content card)",
       "note": "Not a language model. Declared so the board shows who owns card-2, and so nothing evicts it."
+    },
+    "qwen-vl-27b": {
+      "backend": "llamacpp",
+      "gpus": [1],
+      "port": 8083,
+      "model_path": "/srv/models/weights/coding/Qwen3.8-27B-UD-Q5_K_M.gguf",
+      "mmproj": "/srv/models/weights/hardpro-media/mmproj-qwen3.8-27b-f16.gguf",
+      "n_ctx": 32768,
+      "vram_mib": 20000,
+      "context": { "default": 32768, "max": 32768 },
+      "autostart": true,
+      "label": "Vision (Qwen3.8-27B + mmproj)",
+      "note": "The vision capability, not a menu entry (ADR-0006). Started by the agent on first ask_model call because autostart is true. Paths come from the 2026-12-10 host snapshot; re-check them on the box before the first launch. Port 8083 matches the old vision service."
     }
   },
   "roles": {
     "agent": "qwen4-35b-a3b",
-    "chat": "qwen4-35b-a3b"
+    "chat": "qwen4-35b-a3b",
+    "media": "qwen-vl-27b"
   }
 }

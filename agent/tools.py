@@ -331,6 +331,15 @@ def register_models(models_module) -> None:
             base = models_module.base_for(model)
         except Exception as exc:  # noqa: BLE001 - an unknown id is a normal mistake
             return {"ok": False, "error": f"unknown model: {model} ({exc})"}
+        # A capability the agent owns is started by the agent, not by the operator:
+        # a vision or review profile marked autostart comes up on first use.
+        try:
+            if not models_module.online(model):
+                prof = models_module.profiles().get(model) or {}
+                if prof.get("autostart"):
+                    models_module.launch(model)
+        except Exception:  # noqa: BLE001 - launch trouble shows up as the HTTP error below
+            pass
         body = {"model": model, "messages": [{"role": "user", "content": prompt}],
                 "max_tokens": int(max_tokens), "stream": False,
                 "chat_template_kwargs": {"enable_thinking": False}}
