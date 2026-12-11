@@ -64,3 +64,29 @@ around them. Where both trees name the same thing:
 `bios-power-on.ps1`, `install-tunnel.ps1`, `install-onec-link.ps1` and `onec-tunnel.ps1`
 are the Windows-side rig scripts. They are not part of the daemon and are not imported
 by any Python module.
+
+## Where each piece runs
+
+Nothing in this repository is *served* from the Windows bench. The bench edits, tests
+and validates config; the rig runs. Two different things are called "the agent" in
+conversation — keep them apart:
+
+| Word | What it is | Where it runs | Port |
+|---|---|---|---|
+| **engine** | `llama-server` (llama.cpp) or vLLM: the thing that loads weights and answers `/v1/chat/completions` | rig, one per GPU, started by `bin/miyori-model.py` or systemd | 8003 (35B-A3B), 8013 (1M profile), 8188 (ComfyUI, not an LLM) |
+| **agent** | Miyori's own daemon, `agent/app.py` — the loop with tools and MCP, exposed as the model id `miyori-agent` | rig, systemd `hardpro-agent` | 9444 |
+| hub | model board, bench history, test panel | rig, `hardpro-hub` | 9443 |
+| gateway | the only public entry; routes `/hub`, `/agent`, `/` | rig, `hardpro-gateway` | 8775 |
+| trace proxy | optional speed footer / tap | rig, `hardpro-trace` | 9090 |
+| **LibreChat** | the UI under test in scenario C | rig, container from `config/librechat/` | 8080 (free on the rig) |
+| bench | editor, `pytest`, `compileall`, `docker compose config`, `report_c.py` | Windows `HOME-PC` | — |
+
+So the Windows box needs Python, git and Docker-for-validating-compose — not an engine
+and not an agent. A bench run that needs a model points `targets.json` at the rig
+(`http://192.168.88.202:8003/v1`) instead of `127.0.0.1`.
+
+The one thing the rig does **not** have yet is LibreChat: it serves Open WebUI
+(`hardpro-openwebui`) today. Scenario C is exactly the measurement that says whether
+swapping that UI for LibreChat is worth it — LibreChat is the candidate, not the
+incumbent.
+

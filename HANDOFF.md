@@ -60,9 +60,9 @@ Linux suite still needs a re-run after the merge and the new tests.
 
 ## Not verified
 
-- **Scenario C itself** — this Windows box does have Docker 29.9.3 and an RTX 2060
-  SUPER, but no model engine and no agent on it, so the timed legs belong to the rig
-  (`hardpro-llm`, 3x RTX 3090). The tooling is assembled and syntax-checked here.
+- **Scenario C itself** — the timed legs run on the rig (`hardpro-llm`, 3x RTX 3090,
+  engine on 8003, agent on 9444). Nothing is served from this Windows box by design;
+  see `docs/07-RIG.md`, "Where each piece runs".
 - `ui_bench.py` — Playwright selectors and the LibreChat login are rig-side.
 - End-to-end model streaming from this tree (T-1.1), systemd units (T-1.2), the context
   ceiling against a real engine (T-1.3).
