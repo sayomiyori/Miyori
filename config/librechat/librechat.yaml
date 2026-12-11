@@ -56,24 +56,19 @@ fileConfig:
     quality: 0.85
 
 # -----------------------------------------------------------------------------
-# Two endpoints, both OpenAI-compatible. Nothing here owns a loop.
-#   Miyori Local  -> Miyori gateway -> agent (:9444) -> engine
-#   Miyori Review -> LiteLLM -> paid API model, for review passes
+# One endpoint, one model id (ADR-0006). The agent runs on the server, always, and
+# owns the tools, the review lane and vision. The UI never chooses a backend: if the
+# agent is down the endpoint is broken, and that is the honest state.
 # -----------------------------------------------------------------------------
 endpoints:
   custom:
-    - name: 'Miyori Local'
+    - name: 'Miyori'
       apiKey: '${MIYORI_PASS}'
       baseURL: '${MIYORI_BASE}'
       models:
         # Must list at least one even with fetch: true.
         default:
           - 'miyori-agent'
-          - 'miyori_host_report'
-          # The engine of record answers to this id; MIYORI_BASE may point at the
-          # agent (miyori-agent) or straight at the engine while the agent is being
-          # built. Both are listed so the menu works either way.
-          - 'qwen4-35b-a3b'
         fetch: true
       titleConvo: true
       titleTiming: immediate
@@ -83,62 +78,16 @@ endpoints:
       # Streaming is the model's own pace; do not throttle it here.
       # streamRate: 20
 
-    - name: 'Miyori Agent'
-      apiKey: '${MIYORI_AGENT_PASS}'
-      baseURL: '${MIYORI_AGENT_BASE}'
-      models:
-        default:
-          - 'miyori-agent'
-          - 'miyori_host_report'
-        fetch: true
-      titleConvo: true
-      titleTiming: immediate
-      titleModel: 'miyori-agent'
-      modelDisplayLabel: 'Miyori agent'
-      maxToolResultChars: 30000
-
-    - name: 'Miyori Review'
-      apiKey: '${LITELLM_KEY}'
-      baseURL: '${LITELLM_BASE}'
-      models:
-        default:
-          - 'qwen4-review'
-          - 'qwen4-review-fast'
-        fetch: true
-      titleConvo: true
-      titleTiming: immediate
-      titleModel: 'qwen4-review-fast'
-      modelDisplayLabel: 'Review (API)'
-      maxToolResultChars: 30000
-
 # -----------------------------------------------------------------------------
-# The menu the user sees. Presets only: they choose an endpoint and a model.
-# What the model can *do* is not decided here (ADR-0005), so a preset cannot hand
-# itself tools — the agent already has them.
+# The menu. One entry, because there is one assistant (ADR-0006).
 # -----------------------------------------------------------------------------
 modelSpecs:
   prioritize: true
   list:
-    - name: 'qwen4-35b-a3b'
-      label: 'Qwen4-35B-A3B (seppia, 512K)'
-      description: 'The engine of record, straight from the rig. No loop yet: the agent is being built.'
-      preset:
-        endpoint: 'Miyori Local'
-        model: 'qwen4-35b-a3b'
-        modelLabel: 'qwen4-35b-a3b'
-
     - name: 'miyori-agent'
-      label: 'Miyori — agent'
-      description: 'Local model with the full tool fleet, looped by the Miyori agent.'
+      label: 'Miyori'
+      description: 'The assistant: local model, full tool fleet, review and vision behind it.'
       preset:
-        endpoint: 'Miyori Agent'
+        endpoint: 'Miyori'
         model: 'miyori-agent'
-        modelLabel: 'Miyori agent'
-
-    - name: 'miyori-review'
-      label: 'Miyori — review (API)'
-      description: 'Paid model for a second pass. No tools: it reads what you paste.'
-      preset:
-        endpoint: 'Miyori Review'
-        model: 'qwen4-review-fast'
-        modelLabel: 'qwen4 (API)'
+        modelLabel: 'Miyori'

@@ -91,6 +91,12 @@ So the Windows box needs Python, git and Docker-for-validating-compose — not a
 and not an agent. A bench run that needs a model points `targets.json` at the rig
 (`http://192.168.88.202:8003/v1`) instead of `127.0.0.1`.
 
+**Nothing from this project is hosted on Windows.** The bench runs the stack only to
+test the UI against the rig; a container or an agent started there is a test instance and
+dies with the session. The deployment is the rig: engine, agent, gateway, hub, LibreChat,
+each a unit or a container with a restart policy. ADR-0006 says the agent is always up —
+which is only true if it is a service, not a terminal.
+
 The old `hardpro-*` deployment that used to sit on the rig is retired; its snapshot is in
 `archive/04-SERVER-FACTS-2026-12-10.md`, and nothing in the live tree depends on it.
 

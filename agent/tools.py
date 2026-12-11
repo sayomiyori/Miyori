@@ -288,6 +288,18 @@ SCHEMA: list[dict[str, Any]] = [
         "description": "Read the full body of a skill by name.",
         "parameters": {"type": "object", "properties": {"name": {"type": "string"}},
                        "required": ["name"]}}},
+    {"type": "function", "function": {
+        "name": "ask_model",
+        "description": ("Ask another model profile directly: a review pass on the paid "
+                        "lane, or any profile in the catalog. Use it when a second "
+                        "opinion is worth the tokens; it does not see this conversation."),
+        "parameters": {"type": "object", "properties": {
+            "model": {"type": "string",
+                      "description": "profile id from the catalog, e.g. qwen4-review"},
+            "prompt": {"type": "string",
+                       "description": "the full question, self-contained"},
+            "max_tokens": {"type": "integer"}},
+            "required": ["model", "prompt"]}}},
 ]
 
 REGISTRY: dict[str, Callable[..., dict]] = {
@@ -302,6 +314,44 @@ REGISTRY: dict[str, Callable[..., dict]] = {
     "model_list": model_list,
     "gpu_status": gpu_status,
 }
+
+
+def register_models(models_module) -> None:
+    """One model name in the UI; other engines reachable as tools.
+
+    The chat client picks `miyori-agent` and nothing else. Review passes and vision
+    belong to the agent, not to the menu (ADR-0006), so they are tools: the model asks
+    for a second opinion by naming the profile it wants.
+    """
+
+    def ask_model(model: str, prompt: str, max_tokens: int = 1024) -> dict:
+        import httpx
+
+        try:
+            base = models_module.base_for(model)
+        except Exception as exc:  # noqa: BLE001 - an unknown id is a normal mistake
+            return {"ok": False, "error": f"unknown model: {model} ({exc})"}
+        body = {"model": model, "messages": [{"role": "user", "content": prompt}],
+                "max_tokens": int(max_tokens), "stream": False,
+                "chat_template_kwargs": {"enable_thinking": False}}
+        headers = {"content-type": "application/json"}
+        token = models_module.token_for(model)
+        if token:
+            headers["authorization"] = f"Bearer {token}"
+        try:
+            with httpx.Client(timeout=600) as client:
+                resp = client.post(f"{base.rstrip('/')}/v1/chat/completions",
+                                   json=body, headers=headers)
+            if resp.status_code >= 400:
+                return {"ok": False, "error": f"model HTTP {resp.status_code}: {resp.text[:300]}"}
+            data = resp.json()
+        except Exception as exc:  # noqa: BLE001 - a dead engine is a tool result, not a crash
+            return {"ok": False, "error": f"{model} did not answer: {type(exc).__name__}: {exc}"}
+        text = ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+        return {"ok": True, "model": model, "content": _clip(text.strip()),
+                "usage": data.get("usage") or {}}
+
+    REGISTRY["ask_model"] = ask_model
 
 
 def register_skills(skills_module) -> None:

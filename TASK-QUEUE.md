@@ -295,7 +295,9 @@ miyori-model check        -> on the rig: no problems; on this Windows box: names
 | T-3.1 | Per-tool permissions | read-only / write / dangerous, with approval — now the *only* approval surface, since LibreChat has none (ADR-0005) |
 | T-3.2 | MCP registry with health | today: a flat JSON file, no timers, no log |
 | T-3.4 | Streamable-HTTP MCP client | the sidecar fleet in `config/mcp/` is HTTP and the agent is stdio-only; T-1.6 says latency does not decide it, so operations does: the fleet is already built |
-| ~~T-1.8~~ | Engine configuration of record | **done 2026-12-11** — seppia v0.6.4 cu134, stock UD-IQ4_XS + DFlash2, kv=seal2, 512K, port 8003; lab 640.9 tok/s; live `max_model_len: 524288` |
+| T-3.5 | Vision behind the agent | `ask_model` can reach any catalog profile, but no vision profile exists: qwen4-35b is text-only (`input_modalities: ["text"]`) and the lab claims no vision for it. Pick the vision model, declare it, point the media sidecar at it |
+| T-3.6 | Review lane through `ask_model` | the tool is registered from the catalog; needs a `qwen4-review` profile with a live LiteLLM key to be more than a shape |
+| T-1.8 | Engine configuration of record | **done 2026-12-11** — seppia v0.6.4 cu134, stock UD-IQ4_XS + DFlash2, kv=seal2, 512K, port 8003; lab 640.9 tok/s; live `max_model_len: 524288` |
 | T-4.1 | Prometheus metrics | requests, tokens, TTFT, tool latency, VRAM |
 | T-4.2 | Benchmark CLI | one command, dated report, median + p95 — `run-c.sh` + `report_c.py` are the first half of it |
 | T-5.1 | Device agent | outbound connection, pairing, capability manifest |

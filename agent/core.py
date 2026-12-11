@@ -263,6 +263,8 @@ async def run_turn(session_id: str, text: str, emit: Emit, model: str | None = N
         await emit({"type": "note", "text": note})
     skills_mod.ensure()
     tools.register_skills(skills_mod)
+    if model_registry is not None:
+        tools.register_models(model_registry)
     try:
         await init_mcp()
     except (OSError, mcp_mod.McpError) as exc:
