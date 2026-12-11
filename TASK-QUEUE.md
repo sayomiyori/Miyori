@@ -79,23 +79,24 @@ inside the noise band. The UI decision is taken only after that.
 **Out of scope.** Judging answer quality, parallel load, and the effect of other GPU
 workloads. Those are separate measurements with their own reports.
 
-## T-1.5C — 0.2 scenario C: agent through LibreChat *(unblocked 2026-12-11)*
+## T-1.5C — 0.2 scenario C: agent through LibreChat *(baseline, not a gate — 2026-12-11)*
 
-**What changed.** The container side is no longer a proposal. `config/librechat/` ships
-a whole stack in one file, it resolves under `docker compose config -q`, and it now
-obeys T-1.7 on both counts that mattered:
+**What changed twice.** First the container side stopped being a proposal: the stack is
+one file, it resolves under `docker compose config -q`, and it obeys T-1.7 on both counts
+that mattered — the image is pinned by digest, and every published port is bound to
+`127.0.0.1` (a bare `'8080:3080'` DNATs before ufw's filter and is reachable from the
+LAN). Then ADR-0005 decided the UI outright, so this task no longer chooses anything.
 
-- `api` image pinned by digest, not `:latest` (matches the experiment compose and M7);
-- every published port bound to `127.0.0.1` — `8080`, and `8090`/`8091` in
-  `docker-compose.lab.yml`. A bare `'8080:3080'` DNATs before ufw's filter and is
-  reachable from the LAN; that was a real hole, not a style point.
+**Why it still runs.** Two numbers that a future change is compared against: the agent
+leg through the tap, and the UI overhead on top of it. Without a recorded baseline,
+"the UI feels slower" is an opinion.
 
 **Run, in order.**
 
 1. `cp config/librechat/.env.example config/librechat/.env`, fill it, `chmod 600`.
 2. `cd config/librechat && docker compose up -d --build`; wait for the `api` healthcheck.
-3. Point LibreChat's endpoint at the Miyori gateway (`host.docker.internal:8775`), with
-   the tap in front of the engine so both legs are timestamped in one place.
+3. LibreChat's `Miyori Local` endpoint points at the gateway/agent (`MIYORI_BASE`), with
+   the tap in front of the agent so both legs are timestamped in one place.
 4. First time only: `python experiments/02-three-way/ui_bench.py --login` — the browser
    session is saved to `auth.json` (ignored by git).
 5. One command for the run itself:
@@ -112,9 +113,8 @@ obeys T-1.7 on both counts that mattered:
 6. Read two numbers per run, never one: the **agent leg** from the tap, and the **UI
    overhead** (browser TTFT minus tap TTFT). The gap is the UI cost.
 
-**Done when.** C sits in the same table as A and B, the report states whether the
-difference is inside the noise band, and the UI decision (bundled `agent/ui.html` vs
-LibreChat, open question 1) is written as an ADR either way.
+**Done when.** `benchmarks/0.3/` holds a dated report with both legs and the overhead
+median, produced by `run-c.sh` rather than typed by hand.
 
 **Do not** widen the port bindings to read the UI from another machine — tunnel in, or
 reach it through the gateway on `:8775`.
@@ -231,23 +231,26 @@ python -m pytest -q                              -> 111 passed, 4 skipped
 |---|---|---|
 | T-2.1 | Durable turn state | a restart must not leave a session "working" |
 | T-2.2 | Cancellation across reconnects | client disconnect should stop the loop, not orphan it |
-| T-3.1 | Per-tool permissions | read-only / write / dangerous, with approval |
+| T-3.1 | Per-tool permissions | read-only / write / dangerous, with approval — now the *only* approval surface, since LibreChat has none (ADR-0005) |
 | T-3.2 | MCP registry with health | today: a flat JSON file, no timers, no log |
+| T-3.4 | Streamable-HTTP MCP client | the sidecar fleet in `config/mcp/` is HTTP and the agent is stdio-only; T-1.6 says latency does not decide it, so operations does: the fleet is already built |
+| T-1.8 | Engine configuration of record | the working qwen4-35b launch line lands in `config/miyori/profiles.json`: binary, `model_path` (first shard), args, `n_ctx`, port, and the measured tok/s that made it the chosen config |
 | T-4.1 | Prometheus metrics | requests, tokens, TTFT, tool latency, VRAM |
-| T-4.2 | Benchmark CLI | one command, dated report, median + p95 |
+| T-4.2 | Benchmark CLI | one command, dated report, median + p95 — `run-c.sh` + `report_c.py` are the first half of it |
 | T-5.1 | Device agent | outbound connection, pairing, capability manifest |
-| T-6.1 | Web frontend | sessions, diffs, terminal, GPU panel |
+| T-6.1 | LibreChat parity checks | streaming, tool-call rendering, long transcripts, upload round-trip; the UI itself is decided (ADR-0005) |
 
 ## Open questions
 
-1. `agent/ui.html` is a single-file UI kept for zero-build deployment. Keep it as the
-   bundled client, or fold it into the Phase 6 frontend and delete it? **Decision waits
-   for T-1.5**; until then both the file and the external-client path stay.
+1. ~~`agent/ui.html` vs the external client~~ — **resolved 2026-12-11** (ADR-0005):
+   LibreChat is the UI; `ui.html` stays as the zero-build fallback served by the agent
+   when the stack is down.
 2. Should `traceproxy` stay a separate process, or become a middleware flag inside
    the gateway (one less port to watch)?
 3. Default engine: llama.cpp only, or ship vLLM profiles enabled?
 4. After the transport measurement (T-1.6), ADR-0004 is either confirmed or
-   superseded — it is not amended in place.
+   superseded — it is not amended in place. ADR-0005 sharpened it: with the UI out of
+   the MCP path, the agent is the only consumer left (T-3.4).
 
 Resolved: the copyright holder question is closed — `Sayomi` stays, with no legal name
 in public files.

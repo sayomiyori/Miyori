@@ -17,6 +17,7 @@ Two kinds of records live here:
 | [0002](docs/decisions/ADR-0002-context-512k.md) | Platform context default is 512K; profiles may declare a larger ceiling | accepted | 2026-12-09 |
 | [0003](docs/decisions/ADR-0003-no-proxy-on-direct-path.md) | No additional process on the direct path; the trace proxy is opt-in | accepted | 2026-12-09 |
 | [0004](docs/decisions/ADR-0004-stdio-mcp-first.md) | MCP over stdio first; HTTP transport raises a clear error | **under review** after the transport measurement (T-1.6) | 2026-12-09 |
+| [0005](docs/decisions/ADR-0005-librechat-is-the-ui.md) | LibreChat is the only UI; the loop, tools and approvals stay in Miyori's agent | accepted | 2026-12-11 |
 
 ## D-series
 
@@ -28,6 +29,25 @@ Two kinds of records live here:
 | D14 | The 0.2 benchmark measures raw model / agent / external UI | 2026-12-10 | accepted |
 | D15 | The UI decision (Q2) waits for 0.2 numbers | 2026-12-10 | accepted |
 | D16 | Pre-publication hardening: CSRF, SSRF pinning, process identity, pinned inputs | 2026-12-11 | accepted |
+| D17 | The old `hardpro-*` deployment is retired; the system is rebuilt on the chosen qwen4-35b configuration, and its snapshot is archived, not migrated | 2026-12-11 | accepted |
+
+### D17 — the old deployment is retired, not migrated
+
+**Decision.** The `hardpro-*` services on the rig (`hardpro-agent`, `hardpro-hub`,
+`hardpro-gateway`, `hardpro-openwebui`, admin panels and the rest) are not a migration
+target. They are frozen and archived. The new system is built on the chosen qwen4-35b
+engine configuration, with this repository as its source of truth.
+
+**Why.** Keeping a live predecessor in the picture means every port, unit name and
+config path has two owners, and the measurement of the new system keeps inheriting the
+old one's assumptions. A rebuild is only a rebuild if the old thing is allowed to be
+irrelevant.
+
+**Consequences.** `docs/04-SERVER-FACTS.md` moved to `archive/` as a dated snapshot.
+Ports it recorded as taken must be re-checked on the box, not trusted. Anything that
+still depends on a `hardpro-*` unit has to be re-pointed at a repo-defined service.
+Hardware facts worth keeping (three cards, weights tree) are re-stated where they are
+used, not carried as an inherited truth.
 
 ### D11 — Miyori is both an application and a platform
 

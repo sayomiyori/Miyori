@@ -5,7 +5,7 @@ handoff packs (for chat or another machine) are separate and do not replace this
 
 Updated: 2026-12-11, Windows bench, branch `main`, pushed to `origin/main` at `e607a87`
 (then the T-3.3 commit on top). Two trees welded: the home line (`origin/main`, four
-commits) and the local rig overlay (`config/`, `bench/`, `docs/00..07`).
+commits) and the local rig overlay (`config/`, `experiments/`, `docs/`).
 
 ## Done in this session
 
@@ -29,15 +29,19 @@ commits) and the local rig overlay (`config/`, `bench/`, `docs/00..07`).
   two JSONs. A failed leg is reported as `missing`, never as zero.
 - `bench_three.py`: `--prompt` (one string for both legs), prompt recorded in the JSON,
   `load_targets()` hoists the file-level `_prompt` instead of dropping it.
-- **Container hardening.** `config/librechat/docker-compose.yml`: LibreChat pinned by
-  digest (M7) and published on `127.0.0.1` only — a bare `'8080:3080'` DNATs before
-  ufw's filter, so the UI was LAN-reachable regardless of the firewall. Same digest and
-  loopback bindings for `8090`/`8091` in `docker-compose.lab.yml`.
+- **UI decided (ADR-0005).** LibreChat is the only UI; the loop, tools and approvals stay
+  in Miyori's agent. `librechat.yaml` lost the `agents` endpoint, `mcpServers`,
+  `modelSpecs` that ran a loop, and `toolApproval`; it keeps two custom endpoints and two
+  presets, and no longer executes JavaScript in the browser. Topology A/B, the OpenClaw
+  variant, the A-vs-B bench and the old deployment snapshot moved to `archive/`.
+- **Container hardening.** LibreChat pinned by digest (M7) and published on `127.0.0.1`
+  only — a bare `8080:3080` DNATs before ufw's filter, so the UI was LAN-reachable
+  regardless of the firewall.
 - **T-3.3 done.** `models/__init__.py` imports `api`/`registry` lazily, so
   `from models import registry` no longer needs FastAPI. Three tests.
-- Docs: `TASK-QUEUE.md` (`T-1.5C`, `T-3.3`), `ROADMAP.md` rows 1.2/1.3 with the
-  measurements that exist, `PROJECT-MAP.md`, `DEVELOPMENT.md` two-machine rules,
-  `CURRENT-STATE.md` test count.
+- Docs: `TASK-QUEUE.md` (`T-1.5C` as baseline, `T-1.8`, `T-3.3`, `T-3.4`), `ROADMAP.md`
+  (Phase 1 rows, Phase 6 rewritten to LibreChat), `PROJECT-MAP.md`, `DEVELOPMENT.md`
+  two-machine rules, `CURRENT-STATE.md`, `DECISIONS.md` (D17), `docs/07-RIG.md`.
 
 ## Verified
 
@@ -48,7 +52,7 @@ python -m compileall -q agent gateway models hub traceproxy bin   -> clean
 MIYORI_MODELS_FILE=config/miyori/profiles.json python -c "from models import registry as r; r.catalog()"
                                     -> 5 profiles, roles, policy{1024,420}, ctx default 524288
 bin/miyori-model.py check           -> only FILL: weight paths remain, no port clash
-docker compose config -q (both files) -> exit 0; resolved ports host_ip 127.0.0.1:8080/8090/8091
+docker compose config -q              -> exit 0; resolved host_ip 127.0.0.1, published 8080
 docker manifest inspect <digest>    -> image index resolves; the pin is real, not invented
 bash -n experiments/02-three-way/run-c.sh                          -> clean
 report_c.py --agent/--ui synthetic  -> agent row + UI overhead table; missing input -> stated gap

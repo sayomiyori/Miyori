@@ -121,7 +121,7 @@ modelSpecs:
 
 Three rows in the menu, one model. The user picks the budget, not the model.
 
-### OpenClaw (topology B)
+### An external orchestrator (retired: topology B moved to `archive/`)
 
 Per-agent model params in `agents.defaults` or per spec:
 
@@ -136,7 +136,8 @@ Per-agent model params in `agents.defaults` or per spec:
 }
 ```
 
-Keep `thinkingDefault: "off"` unless a dedicated deep agent overrides it.
+Keep `thinkingDefault: "off"` unless a dedicated deep agent overrides it. With the loop
+in Miyori
 
 ## How to verify a rig is wired right
 

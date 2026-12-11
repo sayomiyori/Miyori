@@ -1,5 +1,10 @@
 # 00 — STACK DECISION (2026-12-10)
 
+> **Narrowed on 2026-12-11 by ADR-0005.** LibreChat stays as the front-end; the
+> orchestrator row below is no longer LibreChat's `agents` endpoint — the loop is
+> Miyori's own agent. The comparison, the evidence and the measured badge stand; the
+> slot table's second row is history, kept so the reasoning is still readable.
+
 Badge and evidence for this decision come from the `last30days` run appended at the bottom.
 Facts marked **[measured]** were read from the live GitHub API on 2026-12-10; facts marked
 **[docs]** were read from the vendor's own documentation the same day. Nothing in this file

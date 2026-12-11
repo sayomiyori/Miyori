@@ -1,7 +1,7 @@
 {
   "_comment": [
-    "Single source of truth for the tool fleet. LibreChat reads the same list through",
-    "librechat.yaml:mcpServers (kept in sync by hand, five entries, on purpose).",
+    "Single source of truth for the tool fleet. LibreChat does NOT read this list any",
+    "more: the UI is a client of the agent, not an owner of tools (ADR-0005).",
     "Miyori's agent reads stdio only (ADR-0004): bin/sync-mcp.sh filters this file down",
     "to its 'stdio' entries and writes agent/mcp.json.",
     "name -> transport -> endpoint. Nothing else is invented at runtime."

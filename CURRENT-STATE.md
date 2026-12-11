@@ -135,8 +135,8 @@ catalog, without `nvidia-smi` and without a GPU.
 - **MCP servers via `npx`**: needs Node and network access at first start.
 - **systemd units**: written from the working deployment, not installed here.
 - **Windows `shell` tool**: absent by design (bash).
-- **LibreChat, OpenClaw, LiteLLM**: never installed or run; their configuration
-  templates are untested.
+- **LibreChat, LiteLLM**: never installed or run; their configuration templates are
+  untested. OpenClaw is retired (ADR-0005) and sits in `archive/`.
 
 ## 5. Known rough edges
 

@@ -21,7 +21,7 @@ measurements that must exist before any UI or transport decision.
 | # | Item | State |
 |---|---|---|
 | 1 | Linux verification of the platform layer (`_alive_posix`, `_terminate_posix` on real process groups) | open — POSIX branch has mocks only |
-| 2 | Three-way benchmark: raw model / Miyori agent / agent through an external UI | A+B measured 2026-12-10; **C unblocked** — `config/librechat/docker-compose.yml` is in-tree, digest-pinned and loopback-only (T-1.7 rules), so the container side is a config review, not an install |
+| 2 | Three-way benchmark: raw model / Miyori agent / agent through an external UI | A+B measured 2026-12-10; **C is a baseline now, not a gate** — the UI is decided (ADR-0005), so C records agent leg + UI overhead for regression |
 | 3 | MCP transport comparison (stdio vs persistent HTTP) | measured 2026-12-10: 0.044 ms vs 0.462 ms per warm call; the decision is operational, ADR-0004 stands until it is written |
 | 4 | End-to-end run against a real local model from this tree; record TTFT, prefill, decode, VRAM | open; may be closed by item 2 |
 | 5 | `systemd` units installed and verified across a reboot, including engine autostart for profiles marked `autostart: true` | open |
@@ -32,8 +32,9 @@ Exit criterion: after a reboot, chat and agent work without a manual command; a 
 benchmark report exists under `docs/benchmarks/`; the platform and the engine report
 the same context ceiling.
 
-Explicitly deferred until items 1–3 report: choosing between the bundled UI and an
-external client, and changing the MCP transport (ADR-0004 stays as is until then).
+Decided on 2026-12-11, ahead of the measurements: **LibreChat is the UI and Miyori's
+agent owns the loop** (ADR-0005). The transport question is now sharper, not closed —
+with the UI no longer holding the MCP fleet, the agent is its only consumer (T-3.4).
 
 ## PHASE 2 — Durable sessions
 
@@ -72,14 +73,18 @@ without reading logs.
 Exit criterion: a laptop behind NAT runs a command and transfers a file through the
 workspace without opening a port.
 
-## PHASE 6 — Frontend
+## PHASE 6 — Frontend *(decided: LibreChat is the UI, ADR-0005)*
 
-1. A proper web app (Next.js or similar) over the existing APIs: sessions, tasks,
-   diffs, terminals, GPU panel.
-2. Widget registry with typed inputs/outputs; no model-generated JS in the app.
-3. Mobile-usable layout and reconnect to a running session.
+1. LibreChat as the only UI: custom endpoint to the agent, presets, files, mobile PWA.
+   No agent builder, no tool approval, no MCP fleet inside the UI.
+2. Parity checks after each UI release: streaming, tool-call rendering, long transcripts,
+   file upload round-trip through the agent's workspace.
+3. The bespoke web app (Next.js or similar) stays a deferred option over the same API —
+   sessions, tasks, diffs, terminals, GPU panel — and is UI-only work, because the loop
+   is already behind the endpoint.
 
-Exit criterion: a session started on desktop can be followed on a phone.
+Exit criterion: a session started on desktop can be followed on a phone, with the same
+number of hops and the same tool policy on both.
 
 ## PHASE 7 — Memory and documents
 

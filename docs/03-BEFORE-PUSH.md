@@ -36,9 +36,9 @@ Nothing below can be guessed, and a guessed one is a silent failure later.
 | `CREDS_IV` | LibreChat `.env` | `openssl rand -hex 16` |
 | `MEILI_MASTER_KEY` | LibreChat `.env` | `openssl rand -hex 16` |
 | `LITELLM_MASTER_KEY` | LibreChat `.env` | `openssl rand -hex 32` |
-| `LITELLM_KEY` | LibreChat `.env` **and** OpenClaw env | same value in both |
+| `LITELLM_KEY` | LiteLLM server and LibreChat `.env` | same value in both |
 | `OBSCURA_MCP_TOKEN` | LibreChat `.env`, MCP `.env` | `openssl rand -hex 32` |
-| `OPENCLAW_GATEWAY_TOKEN` | LibreChat `.env` **and** OpenClaw config | same value in both |
+| `MIYORI_BASE` | LibreChat `.env` | gateway/agent URL as seen from inside the container |
 
 ### Reviews lane (paid models)
 
@@ -83,10 +83,10 @@ correct when Miyori runs on the same host. If the gateway runs on another machin
 To run the tests rather than describe them:
 
 1. A shell on the server with Docker and Compose v2.
-2. Node 24.22+ on the server (OpenClaw and the Playwright MCP require it).
+2. Node 24.22+ on the server only if an MCP server runs under `npx` (Playwright, filesystem).
 3. The model files on disk, or a running engine to point `MIYORI_BASE` at.
 4. Network from the server to the 1C publication and to the review provider.
-5. Confirmation that ports 8080, 8775, 9101-9105, 18789, 4000 are free on that host.
+5. Confirmation that ports 8080, 8775, 9101-9105 and 4000 are free on that host.
 
 ## Verification gates, in the repo's own terms
 
@@ -109,14 +109,15 @@ PY
 gitleaks dir . --redact
 
 # 3. the stack actually boots
-cd config/librechat && docker compose config -q && docker compose -f docker-compose.lab.yml config -q
+cd config/librechat && docker compose config -q
 
-# 4. both topologies answer
-curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8090/health
-curl -s -H "Authorization: Bearer $OPENCLAW_GATEWAY_TOKEN" http://127.0.0.1:18789/v1/models
+# 4. the three pieces answer: UI, agent, gateway
+curl -s -o /dev/null -w 'librechat %{http_code}\n' http://127.0.0.1:8080/
+curl -s -o /dev/null -w 'agent     %{http_code}\n' http://127.0.0.1:9444/v1/models
+curl -s -o /dev/null -w 'gateway   %{http_code}\n' http://127.0.0.1:8775/hub
 
 # 5. numbers, then behaviour
-python bench/bench.py --runs 5 --json bench/run.json
+AGENT=http://127.0.0.1:9444 UI=http://127.0.0.1:8080 RUNS=3 ./experiments/02-three-way/run-c.sh
 ```
 
 Gate 3 is the one that catches a YAML typo before it costs an hour. Gate 1 already passes

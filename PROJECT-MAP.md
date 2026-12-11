@@ -44,21 +44,19 @@ miyori/
 │   ├── miyori.env.example     every environment variable, documented
 │   ├── mcp.example.json       filesystem, memory, git MCP servers
 │   └── systemd/               agent, hub, gateway units
-├── tests/                     pytest suite (52 tests, no network, no GPU, no live model)
-├── experiments/02-three-way/  latency harness: raw model / agent / LibreChat-through-tap
+├── tests/                     pytest suite (115 tests, no network, no GPU, no live model)
+├── experiments/02-three-way/  the measurement: agent leg via tap.py, browser leg, run-c.sh
 ├── benchmarks/0.2/            dated results: A+B summary, raw JSON, MCP transport table
 ├── config/                    agent rig: LibreChat, LiteLLM, MCP fleet, daemon env, catalog
-├── bench/                     UI latency bench: targets, prompts, scorecard
+├── archive/                   retired: A-vs-B topologies, OpenClaw, old deployment snapshot
 ├── docs/
 │   ├── 00-STACK.md            rig: why LibreChat + LiteLLM + MCP fleet
 │   ├── 01-WIRING.md           rig: ports, request paths, tool latency budget
-│   ├── 02-ORCHESTRATION.md    rig: topology A vs B, who owns the loop
 │   ├── 03-BEFORE-PUSH.md      rig: what blocks the commit, and every value it needs
-│   ├── 04-SERVER-FACTS.md     rig: host facts the sizing is based on
 │   ├── 05-THINKING.md         rig: reasoning-model handling
 │   ├── 06-ONEC-RELAY.md       rig: 1C relay over the tunnel
 │   ├── 07-RIG.md              rig: read order and which file wins on conflict
-│   └── decisions/             ADR-0001..0004 + template
+│   └── decisions/             ADR-0001..0005 + template
 ├── *.ps1                      Windows helpers: bios power, 1C tunnel install
 └── .gitignore                 state, secrets, weights, workspace
 ```

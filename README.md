@@ -129,9 +129,9 @@ vendored into this repository. See `NOTICE` for the required notices.
 
 ## Rig overlay
 
-`config/`, `bench/`, `docs/00-STACK.md` ... `docs/06-ONEC-RELAY.md` and the
+`config/`, `experiments/`, `docs/00-STACK.md`, `docs/05-THINKING.md`, `docs/06-ONEC-RELAY.md` and the
 Windows helpers at the repo root are the agent rig: LibreChat front-end, LiteLLM
-review lane, the self-hosted MCP fleet and the UI latency bench. They plug into the
+review lane and the self-hosted MCP fleet. They plug into the
 five processes above without changing the deployment shape. Read
 [docs/07-RIG.md](docs/07-RIG.md) for what decides what, and which file wins where
 the two trees name the same thing.

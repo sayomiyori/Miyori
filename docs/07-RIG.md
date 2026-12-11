@@ -8,16 +8,13 @@ Read order:
 
 | File | What it decides |
 |---|---|
+| `docs/decisions/ADR-0005-librechat-is-the-ui.md` | the boundary: LibreChat is the UI, Miyori's agent owns the loop |
 | `docs/00-STACK.md` | why LibreChat + LiteLLM + MCP fleet, with the evidence |
 | `docs/01-WIRING.md` | ports, request paths, tool-latency budget |
-| `docs/02-ORCHESTRATION.md` | who owns the agent loop: topology A vs B |
 | `docs/03-BEFORE-PUSH.md` | what blocks the commit, and every value it needs |
-| `docs/04-SERVER-FACTS.md` | host facts the rig is sized against |
-| `docs/05-THINKING.md` | reasoning-model handling |
+| `docs/05-THINKING.md` | reasoning-model handling on the engine side |
 | `docs/06-ONEC-RELAY.md` | 1C relay over the tunnel |
-| `config/librechat/librechat.yaml` | endpoints, agents, model specs, MCP servers |
-| `config/librechat/librechat.openclaw.yaml` | UI-only variant: the loop lives in OpenClaw |
-| `config/openclaw/gateway.json5` | orchestrator: providers, MCP registry, tool policy |
+| `config/librechat/librechat.yaml` | the UI: two custom endpoints, no loop, no tools |
 | `config/librechat/docker-compose.yml` | the whole stack in one file |
 | `config/librechat/.env.example` | every secret, named and blank |
 | `config/litellm/litellm.yaml` | API-model routing, fallbacks, cooldowns |
@@ -25,8 +22,10 @@ Read order:
 | `config/miyori/miyori.env.example` | daemon environment |
 | `config/mcp/servers.json` | single source of truth for MCP servers |
 | `config/mcp/` | four self-hosted MCP servers + Dockerfile |
-| `config/librechat/docker-compose.lab.yml` | both topologies at once: A on 8090, B on 8091 |
-| `bench/` | latency script, task list, scorecard, decision rule |
+| `experiments/02-three-way/` | the measurement: agent leg through `tap.py`, browser leg, dated report |
+
+Retired material — the A-vs-B orchestration question, the OpenClaw variant, the old
+deployment snapshot — lives in `archive/` and is not wired into anything.
 
 Quick start (Linux server, Docker + compose v2):
 
@@ -45,8 +44,8 @@ public entry and proxies `/` there, so the existing deployment shape does not ch
 
 The rig is an overlay, not a fork. `agent/`, `models/`, `hub/`, `gateway/` and
 `traceproxy/` stay authoritative for the loop, the switchboard, the panels and the
-routing; `config/` and `bench/` add the front-end, the API router and the MCP fleet
-around them. Where both trees name the same thing:
+routing; `config/` adds the front-end, the API router and the MCP fleet around them.
+Where both trees name the same thing:
 
 - `config/miyori/profiles.json` mirrors `models/profiles.json`; the core file wins on
   conflict, the rig file carries the deployment defaults (GPU -> model mapping, 512K
@@ -56,8 +55,9 @@ around them. Where both trees name the same thing:
 - `config/mcp/servers.json` is the single source for MCP server definitions on the rig
   side; `agent/mcp.json` remains the agent's own runtime config (untracked, generated
   by `bin/sync-mcp.sh`).
-- `bench/` and `experiments/02-three-way/` are two harnesses for the same question; the
-  core experiment measures the three-way loop, the rig bench measures UI latency.
+- `experiments/02-three-way/` is the only harness. Its two legs — agent through
+  `tap.py`, browser through LibreChat — are recorded by `run-c.sh` into
+  `benchmarks/0.3/`, and the UI overhead is their difference.
 
 ## Windows helpers
 
@@ -73,20 +73,19 @@ conversation — keep them apart:
 
 | Word | What it is | Where it runs | Port |
 |---|---|---|---|
-| **engine** | `llama-server` (llama.cpp) or vLLM: the thing that loads weights and answers `/v1/chat/completions` | rig, one per GPU, started by `bin/miyori-model.py` or systemd | 8003 (35B-A3B), 8013 (1M profile), 8188 (ComfyUI, not an LLM) |
-| **agent** | Miyori's own daemon, `agent/app.py` — the loop with tools and MCP, exposed as the model id `miyori-agent` | rig, systemd `hardpro-agent` | 9444 |
-| hub | model board, bench history, test panel | rig, `hardpro-hub` | 9443 |
-| gateway | the only public entry; routes `/hub`, `/agent`, `/` | rig, `hardpro-gateway` | 8775 |
-| trace proxy | optional speed footer / tap | rig, `hardpro-trace` | 9090 |
-| **LibreChat** | the UI under test in scenario C | rig, container from `config/librechat/` | 8080 (free on the rig) |
-| bench | editor, `pytest`, `compileall`, `docker compose config`, `report_c.py` | Windows `HOME-PC` | — |
+| **engine** | `llama-server` (llama.cpp) or vLLM: the thing that loads weights and answers `/v1/chat/completions` | rig, one per GPU, started by `bin/miyori-model.py` or a systemd unit | 8003 (35B-A3B), 8013 (1M profile), 8188 (ComfyUI, not an LLM) |
+| **agent** | Miyori's own daemon, `agent/app.py` — the loop with tools and MCP, exposed as the model id `miyori-agent` | rig | 9444 |
+| hub | model board, bench history, test panel | rig | 9443 |
+| gateway | the only public entry; routes `/hub`, `/agent`, `/` | rig | 8775 |
+| trace proxy | optional speed footer / tap | rig | 9090 |
+| **LibreChat** | the only UI (ADR-0005) | rig, container from `config/librechat/` | 8080 |
+| bench | editor, `pytest`, `compileall`, `docker compose config`, `report_c.py` | the Windows box | — |
 
 So the Windows box needs Python, git and Docker-for-validating-compose — not an engine
 and not an agent. A bench run that needs a model points `targets.json` at the rig
 (`http://192.168.88.202:8003/v1`) instead of `127.0.0.1`.
 
-The one thing the rig does **not** have yet is LibreChat: it serves Open WebUI
-(`hardpro-openwebui`) today. Scenario C is exactly the measurement that says whether
-swapping that UI for LibreChat is worth it — LibreChat is the candidate, not the
-incumbent.
+The old `hardpro-*` deployment that used to sit on the rig is retired; its snapshot is in
+`archive/04-SERVER-FACTS-2026-12-10.md`, and nothing in the live tree depends on it.
+
 
