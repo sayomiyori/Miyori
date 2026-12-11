@@ -42,7 +42,7 @@
     "qwen4-35b-agent-1m": {
       "backend": "llamacpp",
       "gpus": [0],
-      "port": 8003,
+      "port": 8013,
       "model_path": "FILL:/models/qwen4-35b-moe-Q4_K_M.gguf",
       "n_ctx": 1048576,
       "vram_mib": 23552,
