@@ -8,7 +8,7 @@ the code exists.
 | # | Task | Why it is here |
 |---|---|---|
 | 1 | ~~**T-1.4** Linux verification~~ **done 2026-12-10** | 56 passed on Linux, 17/17 runtime checks; found and fixed zombie handling |
-| 2 | **T-1.5** finish 0.2: A+B done, C blocked on Docker | numbers for the loop cost; UI question still open |
+| 2 | **T-1.5** finish 0.2: A+B done, **C unblocked** | numbers for the loop cost; the container side is now in-tree and loopback-pinned |
 | 3 | ~~**T-1.6** MCP transport comparison~~ **done 2026-12-10** | stdio 0.044 ms/call vs HTTP 0.46 ms/call; both negligible next to a 2 s model call |
 | 4 | T-1.2 systemd verification | reboot story: services must come back unaided |
 | 5 | T-1.1 end-to-end run from this tree | may be closed by T-1.5 if scenario B passes |
@@ -78,6 +78,34 @@ inside the noise band. The UI decision is taken only after that.
 
 **Out of scope.** Judging answer quality, parallel load, and the effect of other GPU
 workloads. Those are separate measurements with their own reports.
+
+## T-1.5C — 0.2 scenario C: agent through LibreChat *(unblocked 2026-12-11)*
+
+**What changed.** The container side is no longer a proposal. `config/librechat/` ships
+a whole stack in one file, and it now obeys T-1.7 on both counts that mattered:
+
+- `api` image pinned by digest, not `:latest` (matches the experiment compose and M7);
+- every published port bound to `127.0.0.1` — `8080`, and `8090`/`8091` in
+  `docker-compose.lab.yml`. A bare `'8080:3080'` DNATs before ufw's filter and is
+  reachable from the LAN; that was a real hole, not a style point.
+
+**Run, in order.**
+
+1. `cp config/librechat/.env.example config/librechat/.env`, fill it, `chmod 600`.
+2. `cd config/librechat && docker compose up -d --build`; wait for the `api` healthcheck.
+3. Point LibreChat's endpoint at the Miyori gateway (`host.docker.internal:8775`), with
+   the tap in front of the engine so both legs are timestamped in one place.
+4. One new conversation, thinking off, `temperature=0.6`, `max_tokens=3072`, zero tools,
+   3 cold + 3 warm — the same prompt as A and B.
+5. Read two numbers per run, never one: the **agent leg** from the tap, and the **UI
+   leg** from the browser (first byte rendered). The gap between them is the UI cost.
+
+**Done when.** C sits in the same table as A and B, the report states whether the
+difference is inside the noise band, and the UI decision (bundled `agent/ui.html` vs
+LibreChat, open question 1) is written as an ADR either way.
+
+**Do not** widen the port bindings to read the UI from another machine — tunnel in, or
+reach it through the gateway on `:8775`.
 
 ## T-1.7 — Docker readiness analysis *(analysis done 2026-12-10, nothing changed)*
 

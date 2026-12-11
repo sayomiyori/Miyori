@@ -21,8 +21,8 @@ measurements that must exist before any UI or transport decision.
 | # | Item | State |
 |---|---|---|
 | 1 | Linux verification of the platform layer (`_alive_posix`, `_terminate_posix` on real process groups) | open — POSIX branch has mocks only |
-| 2 | Three-way benchmark: raw model / Miyori agent / agent through an external UI | harness ready, run pending |
-| 3 | MCP transport comparison (stdio vs persistent HTTP) | open |
+| 2 | Three-way benchmark: raw model / Miyori agent / agent through an external UI | A+B measured 2026-12-10; **C unblocked** — `config/librechat/docker-compose.yml` is in-tree, digest-pinned and loopback-only (T-1.7 rules), so the container side is a config review, not an install |
+| 3 | MCP transport comparison (stdio vs persistent HTTP) | measured 2026-12-10: 0.044 ms vs 0.462 ms per warm call; the decision is operational, ADR-0004 stands until it is written |
 | 4 | End-to-end run against a real local model from this tree; record TTFT, prefill, decode, VRAM | open; may be closed by item 2 |
 | 5 | `systemd` units installed and verified across a reboot, including engine autostart for profiles marked `autostart: true` | open |
 | 6 | `miyori-model check` used as a pre-flight gate in the service start path | open |

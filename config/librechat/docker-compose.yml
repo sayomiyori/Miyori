@@ -9,7 +9,7 @@ name: miyori-rig
 
 services:
   api:
-    image: ghcr.io/danny-avila/librechat:latest
+    image: ghcr.io/danny-avila/librechat@sha256:c5db3331b845e1f289f8d04c0c77936c4bbe372f76730a804abc1c37e44d23a9
     container_name: miyori-api
     restart: unless-stopped
     depends_on:
@@ -20,7 +20,9 @@ services:
       litellm:
         condition: service_started
     ports:
-      - '8080:3080'
+      # Loopback only. Docker DNATs in nat/PREROUTING before ufw's filter, so a bare
+      # '8080:3080' bypasses the host firewall entirely (see T-1.7).
+      - '127.0.0.1:8080:3080'
     extra_hosts:
       # Lets the container reach a Miyori gateway running on the host (Windows/macOS/Linux).
       - 'host.docker.internal:host-gateway'

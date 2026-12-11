@@ -18,7 +18,7 @@
 name: miyori-lab
 
 x-librechat: &librechat-base
-  image: ghcr.io/danny-avila/librechat:latest
+  image: ghcr.io/danny-avila/librechat@sha256:c5db3331b845e1f289f8d04c0c77936c4bbe372f76730a804abc1c37e44d23a9
   restart: unless-stopped
   depends_on:
     - meilisearch
@@ -55,7 +55,7 @@ services:
       - meilisearch
       - mongo-a
     ports:
-      - '8090:3080'
+      - '127.0.0.1:8090:3080'
     env_file:
       - .env
     environment:
@@ -84,7 +84,7 @@ services:
       - meilisearch
       - mongo-b
     ports:
-      - '8091:3080'
+      - '127.0.0.1:8091:3080'
     env_file:
       - .env
     environment:
