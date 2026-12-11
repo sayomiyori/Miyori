@@ -46,7 +46,13 @@ def load_targets() -> dict[str, dict[str, Any]]:
     for name in ("targets.json", "targets.example.json"):
         path = HERE / name
         if path.is_file():
-            return json.loads(path.read_text(encoding="utf-8"))["targets"]
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+            targets = dict(data["targets"])
+            # _prompt lives next to "targets", not inside a target; hoist it so
+            # --prompt has a file-based fallback and the report can record it.
+            if data.get("_prompt"):
+                targets["_prompt"] = data["_prompt"]
+            return targets
     sys.exit("targets.json is missing (copy targets.example.json and fill it)")
 
 

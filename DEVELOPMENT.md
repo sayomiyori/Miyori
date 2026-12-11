@@ -20,10 +20,43 @@ pip install -e ".[dev]"
 
 Python 3.11+. The test suite does not need a GPU, a model or a network.
 
+## Two machines
+
+The repository is edited from a Windows bench and run on a Linux rig. One branch,
+one line of history: `main`. Set this once per clone:
+
+```bash
+git config pull.rebase true
+git config rebase.autoStash true
+git branch -m master main          # only if the clone still says master
+git branch --set-upstream-to origin/main main
+```
+
+Rules that keep the two trees from fighting:
+
+- Start every session with `git pull --rebase`. End it with a commit and a push; an
+  unpushed evening is a divergent evening.
+- Never leave a machine with uncommitted edits and go work on the other one. Commit
+  or `git stash` before you close the lid; `rebase.autoStash` is a seatbelt, not a
+  workflow.
+- Break work by area, not by time: the rig owns measurements and run artifacts
+  (`benchmarks/`, `experiments/**/*.jsonl`), the bench owns code, docs and config.
+  Two machines editing one file in one day is the only real conflict source.
+- Machine-local, never committed: `config/*/.env`, `config/miyori/miyori.env`,
+  `config/librechat/data/`, `agent/mcp.json`, `models/state.json`, `*.log`,
+  `workspace/`. All of it is in `.gitignore`; if `git status` ever shows one of
+  these as tracked, that is a leak, not a file.
+- Line endings are normalised by `.gitattributes` (`eol=lf`, CRLF only for
+  `*.ps1/*.bat/*.cmd`), so a Windows checkout does not show the whole tree as
+  modified.
+- A measurement is only portable with its inputs: the dated report under
+  `benchmarks/` plus the raw JSON next to it, and the prompt recorded inside the
+  JSON. A number without its prompt is not evidence.
+
 ## Tests
 
 ```bash
-python -m pytest -q          # 52 tests: 51 pass, 1 platform-skipped
+python -m pytest -q          # 112 tests: 108 pass, 4 platform-skipped (Windows, 2026-12-11)
 python -m compileall -q agent gateway models hub traceproxy bin
 ```
 

@@ -95,10 +95,21 @@ a whole stack in one file, and it now obeys T-1.7 on both counts that mattered:
 2. `cd config/librechat && docker compose up -d --build`; wait for the `api` healthcheck.
 3. Point LibreChat's endpoint at the Miyori gateway (`host.docker.internal:8775`), with
    the tap in front of the engine so both legs are timestamped in one place.
-4. One new conversation, thinking off, `temperature=0.6`, `max_tokens=3072`, zero tools,
-   3 cold + 3 warm — the same prompt as A and B.
-5. Read two numbers per run, never one: the **agent leg** from the tap, and the **UI
-   leg** from the browser (first byte rendered). The gap between them is the UI cost.
+4. First time only: `python experiments/02-three-way/ui_bench.py --login` — the browser
+   session is saved to `auth.json` (ignored by git).
+5. One command for the run itself:
+
+   ```bash
+   AGENT=http://127.0.0.1:9444 UI=http://127.0.0.1:8080 RUNS=3 \
+     ./experiments/02-three-way/run-c.sh
+   ```
+
+   It preflights both ports, starts `tap.py`, runs the agent leg through the tap, runs
+   the browser leg against LibreChat, and writes `benchmarks/0.3/c-<date>.md` plus the
+   two raw JSONs and the tap log next to it. The same prompt string feeds both legs and
+   is recorded in the JSON.
+6. Read two numbers per run, never one: the **agent leg** from the tap, and the **UI
+   overhead** (browser TTFT minus tap TTFT). The gap is the UI cost.
 
 **Done when.** C sits in the same table as A and B, the report states whether the
 difference is inside the noise band, and the UI decision (bundled `agent/ui.html` vs
