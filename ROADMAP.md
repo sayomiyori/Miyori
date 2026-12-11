@@ -36,35 +36,38 @@ Decided on 2026-12-11, ahead of the measurements: **LibreChat is the UI and Miyo
 agent owns the loop** (ADR-0005). The transport question is now sharper, not closed —
 with the UI no longer holding the MCP fleet, the agent is its only consumer (T-3.4).
 
-## PHASE 2 — Durable sessions
+## PHASE 2 — Durable sessions *(engine: Temporal, ADR-0008)*
 
-1. Persist in-flight turns so a restart resumes or cleanly fails a task.
+1. Persist in-flight turns so a restart resumes or cleanly fails a task — Temporal
+   workflows, not a hand-rolled queue.
 2. Task ids and cancellation that survive a client disconnect.
 3. Bounded concurrency for subagents (today: single loop, one turn at a time).
 
 Exit criterion: kill the agent mid-turn; on restart the session shows a terminal
 state, never a hung "working".
 
-## PHASE 3 — Tools and MCP hardening
+## PHASE 3 — Tools and MCP hardening *(FastMCP + ToolHive, ADR-0008)*
 
 1. Per-tool permissions: read-only, write, dangerous; approval for the dangerous set.
-2. MCP server registry with health, timeouts and a call log.
-3. Isolation for third-party MCP servers (separate user or container).
+2. MCP servers rewritten on FastMCP; registry with health, timeouts and a call log.
+3. Isolation for third-party MCP servers — ToolHive, not a shared compose file.
 4. Skills versioning: a skill directory is a git subtree, validated by tests.
 
 Exit criterion: a malicious MCP server cannot read files outside the workspace, and
 every consequential tool call is in the log.
 
-## PHASE 4 — Observability
+## PHASE 4 — Observability *(OTel + Prometheus + Grafana + Langfuse)*
 
 1. Prometheus metrics: requests, tokens, TTFT, tool latency, GPU memory.
-2. Structured JSON logs with correlation ids per turn.
-3. Benchmark CLI: one command produces a dated report with median and p95.
+2. Structured JSON logs with correlation ids per turn; OTel traces across UI → agent →
+   engine.
+3. Langfuse for prompt/trace review; Grafana dashboards for the rig.
+4. Benchmark CLI: one command produces a dated report with median and p95.
 
 Exit criterion: a regression above 3% on the direct path is visible in a dashboard
 without reading logs.
 
-## PHASE 5 — Multi-device access
+## PHASE 5 — Multi-device access *(OpenClaw gateway, ADR-0008)*
 
 1. A device agent (Linux/Windows) that connects outbound; no inbound ports.
 2. Pairing, per-device tokens, capability manifest.
@@ -73,26 +76,50 @@ without reading logs.
 Exit criterion: a laptop behind NAT runs a command and transfers a file through the
 workspace without opening a port.
 
-## PHASE 6 — Frontend *(decided: LibreChat is the UI, ADR-0005)*
+## PHASE 6 — Frontend *(Next.js + AI SDK 7.1 + MCP Apps, ADR-0008)*
 
-1. LibreChat as the only UI: custom endpoint to the agent, presets, files, mobile PWA.
-   No agent builder, no tool approval, no MCP fleet inside the UI.
-2. Parity checks after each UI release: streaming, tool-call rendering, long transcripts,
-   file upload round-trip through the agent's workspace.
-3. The bespoke web app (Next.js or similar) stays a deferred option over the same API —
-   sessions, tasks, diffs, terminals, GPU panel — and is UI-only work, because the loop
-   is already behind the endpoint.
+1. The workspace app: sessions, tasks, diffs, terminals, GPU panel, mobile layout.
+2. MCP Apps for typed widgets; no model-generated JS in the app.
+3. LibreChat stays only as the bench UI until the app covers its three jobs: streaming
+   chat, transcripts, file round-trip.
 
 Exit criterion: a session started on desktop can be followed on a phone, with the same
-number of hops and the same tool policy on both.
+tool policy on both.
 
-## PHASE 7 — Memory and documents
+## PHASE 7 — Memory *(Hindsight + Cognee)*
 
-1. Retrieval over project files with citations.
-2. Document ingestion (PDF/DOCX) with page references.
-3. Memory categories: profile, project, session, procedural.
+1. Retrieval over project files with citations; Qwen3-Embedding + Qwen3-Reranker.
+2. Memory categories: profile, project, session, procedural.
+3. Temporal knowledge graph (Graphiti or the Cognee graph) once the flat memory works.
 
-Exit criterion: an answer cites the exact file and page it came from.
+Exit criterion: an answer cites the exact file and page it came from, and the same
+question a week later does not need the file pasted again.
+
+## PHASE 8 — Documents *(MinerU + PaddleOCR + Docling)*
+
+1. PDF and office ingestion with page references; MinerU primary, Docling as the check.
+2. OCR and layout for scans; PaddleOCR.
+3. The `docs` MCP sidecar becomes a FastMCP wrapper over these, not a converter library.
+
+Exit criterion: a 300-page scan is searchable with page-accurate citations.
+
+## PHASE 9 — Voice *(Pipecat + Qwen3-ASR/TTS)*
+
+1. Realtime voice session through the same agent, not a second brain.
+2. ASR and TTS as catalog profiles, started on demand like vision.
+3. Barge-in, cancellation and a hard latency budget measured before it ships.
+
+Exit criterion: a spoken question gets a spoken answer in under two seconds to first
+audio, on the same tools and the same policy as text.
+
+## PHASE 10 — Content *(ComfyUI 0.47 + Comfy-MCP)*
+
+1. Image and video generation on card 2 through Comfy-MCP.
+2. Workflow templates as data, one call per asset, results into the workspace.
+
+Exit criterion: "make me three variants" produces three files the agent can then edit,
+with the workflow named in the transcript.
+
 
 ## Non-goals
 
