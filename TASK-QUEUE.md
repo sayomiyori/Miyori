@@ -302,7 +302,7 @@ miyori-model check        -> on the rig: no problems; on this Windows box: names
 | T-4.1 | Prometheus metrics | requests, tokens, TTFT, tool latency, VRAM |
 | T-4.2 | Benchmark CLI | one command, dated report, median + p95 — `run-c.sh` + `report_c.py` are the first half of it |
 | T-5.1 | Device agent | outbound connection, pairing, capability manifest |
-| T-6.1 | LibreChat parity checks | superseded by upcoming custom Mobile-First PWA (`Next.js + assistant-ui + shadcn/ui + Vercel AI SDK`); UX patterns audited from `PurpleDoubleD/locally-uncensored` (keep `ComposerTune` bottom sheet, `keepFocus`, inline `ApprovalDialog`, collapsed 4-line `ThinkingBlock`, `ToolCallBand` keeping approval/media outside collapse, 512K `ContextMeter` without auto-compaction/silent truncation, no client VRAM handoff) |
+| T-6.1 | Mobile-First PWA UI (`assistant-ui` + dual white/muted-red theme) | spec locked in `docs/08-PWA-UI-SPEC.md`: Next.js + `assistant-ui` + `shadcn/ui` + Vercel AI SDK, warm white default + dark theme with muted-red accent, Projects, dedicated `Create` media/video chat on `GPU 2`, inspectable Memory + tone/font settings, `tok/s` + 512K `ContextMeter` with explicit `/compact` (no silent truncation) |
 
 ## T-1.9 — Core speed, native `GPU 0` Vision, `GPU 1` exclusion, HTTP MCP, and UI CSRF fixes *(done 2026-12-12)*
 

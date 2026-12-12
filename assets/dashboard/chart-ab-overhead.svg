@@ -1,28 +1,91 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1060" height="450" viewBox="0 0 1060 450" role="img" aria-label="Benchmark T-1.5: Raw seppia vs Miyori Agent TTFT and decode speed">
-  <title>Benchmark T-1.5: Raw seppia vs Miyori Agent Loop</title>
-  <desc>Measured on hardpro-llm GPU 0 (Qwen4-35B-A3B, 512K seal2, T=0.6, thinking off): cold and warm TTFT and decode speed</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="1060" height="510" viewBox="0 0 1060 510" role="img" aria-label="Benchmark T-1.5 before and after T-1.9: Cold TTFT dropped from 2091.4 ms to 723.3-733.9 ms and prompt shrank 81.3% from 13854 to 2588 tokens">
+  <title>Benchmark T-1.5: Before vs After T-1.9 Optimization</title>
+  <desc>Measured on hardpro-llm GPU 0 (seppia 512K seal2): Raw vs Pre-T-1.9 vs T-1.9 vs T-1.9 + Obscura --slim</desc>
   <style>
     .s { font-family: 'IBM Plex Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; }
     .m { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; }
   </style>
-  <rect width="1060" height="450" rx="10" fill="#060D1A"/>
-  <rect x="0.5" y="0.5" width="1059" height="449" rx="9.5" fill="none" stroke="#182C52" stroke-width="1"/>
+  <rect width="1060" height="510" rx="10" fill="#060D1A"/>
+  <rect x="0.5" y="0.5" width="1059" height="509" rx="9.5" fill="none" stroke="#182C52" stroke-width="1"/>
   <rect x="36" y="0" width="144" height="3" fill="#2563EB"/>
   <rect x="184" y="0" width="44" height="3" fill="#38BDF8"/>
-  <text x="36" y="42" class="s" font-size="20" font-weight="600" fill="#F0F6FF">Raw Model vs Miyori Agent Overhead (T-1.5 on GPU 0)</text>
-  <text x="36" y="64" class="m" font-size="11.5" fill="#89A7CF">Qwen4-35B-A3B · 512K seal2 · VRAM constant at 20,218 MiB · 3 cold + 3 warm runs (benchmarks/0.2/ab-three-way.md)</text>
+  <text x="36" y="42" class="s" font-size="20" font-weight="600" fill="#F0F6FF">Raw vs Miyori Agent Before &amp; After T-1.9 (GPU 0)</text>
+  <text x="36" y="64" class="m" font-size="11.5" fill="#89A7CF">Qwen4-35B-A3B · seppia 512K seal2 · 66 skills in workspace · benchmarks/0.2/t19-after-ab.md</text>
 
-  <rect x="24" y="88" width="510" height="254" rx="8" fill="#081226" stroke="#1A325E" stroke-width="1"/>
-  <text x="42" y="114" class="m" font-size="11.5" font-weight="600" fill="#38BDF8">TTFT MEDIAN (LOWER IS BETTER)</text>
-  <text x="34" y="148" class="s" font-size="12.5" font-weight="500" fill="#DCE9FA">Raw seppia (cold)</text><rect x="190" y="136" width="280" height="16" rx="2" fill="#0B1832"/><rect x="190" y="136" width="8.0" height="16" rx="2" fill="#38BDF8"/><text x="206.0" y="148" class="m" font-size="11.5" font-weight="700" fill="#F0F6FF">66.4 ms</text><text x="34" y="196" class="s" font-size="12.5" font-weight="500" fill="#DCE9FA">Raw seppia (warm)</text><rect x="190" y="184" width="280" height="16" rx="2" fill="#0B1832"/><rect x="190" y="184" width="8.0" height="16" rx="2" fill="#60A5FA"/><text x="206.0" y="196" class="m" font-size="11.5" font-weight="700" fill="#F0F6FF">25.4 ms</text><text x="34" y="244" class="s" font-size="12.5" font-weight="500" fill="#DCE9FA">Miyori Agent (warm)</text><rect x="190" y="232" width="280" height="16" rx="2" fill="#0B1832"/><rect x="190" y="232" width="33.8" height="16" rx="2" fill="#2563EB"/><text x="231.8" y="244" class="m" font-size="11.5" font-weight="700" fill="#F0F6FF">343.9 ms</text><text x="34" y="292" class="s" font-size="12.5" font-weight="500" fill="#DCE9FA">Miyori Agent (cold)</text><rect x="190" y="280" width="280" height="16" rx="2" fill="#0B1832"/><rect x="190" y="280" width="205.5" height="16" rx="2" fill="#1D4ED8"/><text x="403.5" y="292" class="m" font-size="11.5" font-weight="700" fill="#F0F6FF">2091.4 ms</text>
+  <!-- Left Panel: Cold & Warm TTFT (ms) scale 0..2900 -->
+  <rect x="24" y="88" width="510" height="314" rx="8" fill="#081226" stroke="#1A325E" stroke-width="1"/>
+  <text x="42" y="114" class="m" font-size="11.5" font-weight="600" fill="#38BDF8">TTFT MEDIAN (MS · LOWER IS BETTER)</text>
 
-  <rect x="546" y="88" width="490" height="254" rx="8" fill="#081226" stroke="#1A325E" stroke-width="1"/>
-  <text x="564" y="114" class="m" font-size="11.5" font-weight="600" fill="#60A5FA">DECODE MEDIAN (HIGHER IS BETTER)</text>
-  <text x="562" y="148" class="s" font-size="12.5" font-weight="500" fill="#DCE9FA">Raw seppia (cold)</text><rect x="716" y="136" width="270" height="16" rx="2" fill="#0B1832"/><rect x="716" y="136" width="188.0" height="16" rx="2" fill="#38BDF8"/><text x="912.0" y="148" class="m" font-size="11.5" font-weight="700" fill="#F0F6FF">752.0 t/s</text><text x="562" y="196" class="s" font-size="12.5" font-weight="500" fill="#DCE9FA">Raw seppia (warm)</text><rect x="716" y="184" width="270" height="16" rx="2" fill="#0B1832"/><rect x="716" y="184" width="190.7" height="16" rx="2" fill="#60A5FA"/><text x="914.6" y="196" class="m" font-size="11.5" font-weight="700" fill="#F0F6FF">762.6 t/s</text><text x="562" y="244" class="s" font-size="12.5" font-weight="500" fill="#DCE9FA">Miyori Agent (warm)</text><rect x="716" y="232" width="270" height="16" rx="2" fill="#0B1832"/><rect x="716" y="232" width="133.7" height="16" rx="2" fill="#2563EB"/><text x="857.6" y="244" class="m" font-size="11.5" font-weight="700" fill="#F0F6FF">534.6 t/s</text><text x="562" y="292" class="s" font-size="12.5" font-weight="500" fill="#DCE9FA">Miyori Agent (cold)</text><rect x="716" y="280" width="270" height="16" rx="2" fill="#0B1832"/><rect x="716" y="280" width="118.3" height="16" rx="2" fill="#1D4ED8"/><text x="842.3" y="292" class="m" font-size="11.5" font-weight="700" fill="#F0F6FF">473.1 t/s</text>
+  <text x="34" y="148" class="s" font-size="12" font-weight="500" fill="#DCE9FA">Raw seppia (warm)</text>
+  <rect x="206" y="136" width="268" height="16" rx="2" fill="#0B1832"/>
+  <rect x="206" y="136" width="8.0" height="16" rx="2" fill="#60A5FA"/>
+  <text x="222.0" y="148" class="m" font-size="11" font-weight="700" fill="#F0F6FF">37.9 ms</text>
 
-  <rect x="24" y="358" width="1012" height="72" rx="8" fill="#0A1730" stroke="#2563EB" stroke-width="1"/>
-  <rect x="24" y="358" width="4" height="72" fill="#38BDF8"/>
-  <text x="44" y="383" class="m" font-size="11.5" font-weight="600" fill="#38BDF8">Root cause &amp; T-1.9 fix (ADR-0009)</text>
-  <text x="44" y="403" class="s" font-size="13" fill="#DCE9FA">Pre-T-1.9 sent ~13.8K tokens on turn 1 (60 verbose skills + AGENTS.md), causing 1.71 s cold prefill (0.001 s warm prefix cache).</text>
-  <text x="44" y="421" class="s" font-size="12.5" fill="#93B4D8">T-1.9 adds prompt skill compaction (MIYORI_SKILL_PROMPT_LIMIT=30, 100 chars), enable_thinking=false, and max_tokens budget enforcement.</text>
+  <text x="34" y="192" class="s" font-size="12" font-weight="500" fill="#DCE9FA">Raw seppia (cold)</text>
+  <rect x="206" y="180" width="268" height="16" rx="2" fill="#0B1832"/>
+  <rect x="206" y="180" width="9.0" height="16" rx="2" fill="#38BDF8"/>
+  <text x="223.0" y="192" class="m" font-size="11" font-weight="700" fill="#F0F6FF">82.0 ms</text>
+
+  <text x="34" y="236" class="s" font-size="12" font-weight="600" fill="#BAE6FD">Agent T-1.9 (warm)</text>
+  <rect x="206" y="224" width="268" height="16" rx="2" fill="#0B1832"/>
+  <rect x="206" y="224" width="26.7" height="16" rx="2" fill="#38BDF8"/>
+  <text x="240.7" y="236" class="m" font-size="11" font-weight="700" fill="#F0F6FF">289.4 ms</text>
+
+  <text x="34" y="280" class="s" font-size="12" font-weight="600" fill="#BAE6FD">Agent T-1.9 + Obscura (cold)</text>
+  <rect x="206" y="268" width="268" height="16" rx="2" fill="#0B1832"/>
+  <rect x="206" y="268" width="66.8" height="16" rx="2" fill="#2563EB"/>
+  <text x="280.8" y="280" class="m" font-size="11" font-weight="700" fill="#F0F6FF">723.3 ms (-65%)</text>
+
+  <text x="34" y="324" class="s" font-size="12" font-weight="600" fill="#BAE6FD">Agent T-1.9 no-MCP (cold)</text>
+  <rect x="206" y="312" width="268" height="16" rx="2" fill="#0B1832"/>
+  <rect x="206" y="312" width="67.8" height="16" rx="2" fill="#3B82F6"/>
+  <text x="281.8" y="324" class="m" font-size="11" font-weight="700" fill="#F0F6FF">733.9 ms (-65%)</text>
+
+  <text x="34" y="368" class="s" font-size="12" font-weight="500" fill="#89A7CF">Pre-T-1.9 baseline (cold)</text>
+  <rect x="206" y="356" width="268" height="16" rx="2" fill="#0B1832"/>
+  <rect x="206" y="356" width="193.3" height="16" rx="2" fill="#334E7B"/>
+  <text x="407.3" y="368" class="m" font-size="11" font-weight="700" fill="#C4D8F3">2091.4 ms</text>
+
+  <!-- Right Panel: Prompt Tokens & Engine Decode -->
+  <rect x="546" y="88" width="490" height="314" rx="8" fill="#081226" stroke="#1A325E" stroke-width="1"/>
+  <text x="564" y="114" class="m" font-size="11.5" font-weight="600" fill="#60A5FA">PROMPT TOKENS &amp; DECODE (LOWER TOK · HIGHER T/S)</text>
+
+  <text x="562" y="148" class="s" font-size="12" font-weight="500" fill="#DCE9FA">Pre-T-1.9 prompt</text>
+  <rect x="720" y="136" width="290" height="16" rx="2" fill="#0B1832"/>
+  <rect x="720" y="136" width="212.0" height="16" rx="2" fill="#334E7B"/>
+  <text x="940.0" y="148" class="m" font-size="11" font-weight="700" fill="#C4D8F3">13,854 tok</text>
+
+  <text x="562" y="192" class="s" font-size="12" font-weight="600" fill="#BAE6FD">T-1.9 + Obscura (9t)</text>
+  <rect x="720" y="180" width="290" height="16" rx="2" fill="#0B1832"/>
+  <rect x="720" y="180" width="54.5" height="16" rx="2" fill="#2563EB"/>
+  <text x="782.5" y="192" class="m" font-size="11" font-weight="700" fill="#F0F6FF">3,562 tok (-74%)</text>
+
+  <text x="562" y="236" class="s" font-size="12" font-weight="600" fill="#BAE6FD">T-1.9 no MCP (13t)</text>
+  <rect x="720" y="224" width="290" height="16" rx="2" fill="#0B1832"/>
+  <rect x="720" y="224" width="39.6" height="16" rx="2" fill="#38BDF8"/>
+  <text x="767.6" y="236" class="m" font-size="11" font-weight="700" fill="#F0F6FF">2,588 tok (-81%)</text>
+
+  <line x1="564" y1="262" x2="1016" y2="262" stroke="#15284B" stroke-width="1"/>
+
+  <text x="562" y="294" class="s" font-size="12" font-weight="500" fill="#DCE9FA">Raw seppia decode</text>
+  <rect x="720" y="282" width="290" height="16" rx="2" fill="#0B1832"/>
+  <rect x="720" y="282" width="210.0" height="16" rx="2" fill="#60A5FA"/>
+  <text x="938.0" y="294" class="m" font-size="11" font-weight="700" fill="#F0F6FF">662.1 t/s</text>
+
+  <text x="562" y="336" class="s" font-size="12" font-weight="600" fill="#BAE6FD">T-1.9 no-MCP decode</text>
+  <rect x="720" y="324" width="290" height="16" rx="2" fill="#0B1832"/>
+  <rect x="720" y="324" width="207.4" height="16" rx="2" fill="#38BDF8"/>
+  <text x="935.4" y="336" class="m" font-size="11" font-weight="700" fill="#F0F6FF">653.8 t/s</text>
+
+  <text x="562" y="378" class="s" font-size="12" font-weight="600" fill="#BAE6FD">T-1.9 + Obscura decode</text>
+  <rect x="720" y="366" width="290" height="16" rx="2" fill="#0B1832"/>
+  <rect x="720" y="366" width="196.3" height="16" rx="2" fill="#2563EB"/>
+  <text x="924.3" y="378" class="m" font-size="11" font-weight="700" fill="#F0F6FF">619.0 t/s</text>
+
+  <!-- Bottom Verified Result Strip -->
+  <rect x="24" y="418" width="1012" height="72" rx="8" fill="#0A1730" stroke="#2563EB" stroke-width="1"/>
+  <rect x="24" y="418" width="4" height="72" fill="#38BDF8"/>
+  <text x="44" y="443" class="m" font-size="11.5" font-weight="600" fill="#38BDF8">Verified T-1.9 gains on hardpro-llm GPU 0 (2026-12-12)</text>
+  <text x="44" y="463" class="s" font-size="13" fill="#DCE9FA">Turn-1 prompt shrank 81.3% (13,854 to 2,588 tok); adding Obscura --slim costs only +974 tok (+78 ms prefill vs 11-14K for Playwright).</text>
+  <text x="44" y="481" class="s" font-size="12.5" fill="#93B4D8">Cold TTFT dropped 2.85x (2,091 to 723-734 ms); engine decode recovered from 473.1 to 653.8 tok/s (+38%). GPU 1/2 untouched.</text>
 </svg>

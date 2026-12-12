@@ -103,17 +103,17 @@ Every chart below reflects real measured numbers from `hardpro-llm` (`benchmarks
 ### 2. Agent Overhead & Prompt Tuning (`T-1.5` & `T-1.9`)
 
 <p align="center">
-  <a href="assets/dashboard/chart-ab-overhead.svg"><img src="assets/dashboard/chart-ab-overhead.svg" alt="Benchmark T-1.5: Raw seppia vs Miyori Agent cold/warm TTFT and decode throughput" width="100%" /></a>
+  <a href="assets/dashboard/chart-ab-overhead.svg"><img src="assets/dashboard/chart-ab-overhead.svg" alt="Benchmark T-1.5: Raw seppia vs Pre-T-1.9 vs Post-T-1.9 and Obscura --slim" width="100%" /></a>
 </p>
 
-| Scenario | Mode | TTFT med | TTFT p95 | Engine Prefill | Decode | Prompt tok | VRAM (`GPU 0`) |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **A: Raw `seppia` (`512K seal2`)** | cold | **66.4 ms** | 78.8 ms | 0.038 s | **752.0 tok/s** | 81 | 20,218 MiB |
-| **A: Raw `seppia` (`512K seal2`)** | warm | **25.4 ms** | 35.7 ms | 0.000 s | **762.6 tok/s** | 69 | 20,218 MiB |
-| **B: Miyori Agent (pre-T-1.9 13.8K)** | cold | 2,091.4 ms | 2,144.6 ms | 1.710 s | 473.1 tok/s | 13,854 | 20,218 MiB |
-| **B: Miyori Agent (pre-T-1.9 13.8K)** | warm | 343.9 ms | 359.4 ms | 0.001 s | 534.6 tok/s | 13,834 | 20,218 MiB |
+| Scenario | Mode | TTFT med | Engine Prefill | Engine Decode | Prompt tok | VRAM (`GPU 0`) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| **A: Raw `seppia` (`512K seal2`)** | cold / warm | **82.0** / **37.9 ms** | 0.038 / 0.000 s | **638.8** / **662.1 tok/s** | 81 | 20,225 MiB |
+| **B₀: Agent pre-T-1.9 (60 skills)** | cold / warm | 2,091.4 / 343.9 ms | 1.710 / 0.001 s | 473.1 / 534.6 tok/s | 13,854 | 20,218 MiB |
+| **B₁: Agent post-T-1.9 (`0 MCP`)** | cold / warm | **733.9** / **289.4 ms** | **0.350 s** | **653.8 tok/s** | **2,588 (−81.3%)** | 20,225–20,341 MiB |
+| **C₁: Agent post-T-1.9 + `Obscura --slim`** | cold / warm | **723.3** / **300.7 ms** | **0.428 s** | **619.0 tok/s** | **3,562 (+974 tok)** | 20,225–20,341 MiB |
 
-> **Why `T-1.9` trims turn-1 tax:** `T-1.5` proved that warm prefix-cache prefill already drops to **1 ms**, while cold overhead came from a 13.8K-token system prompt (60 verbose skills). `T-1.9` adds `MIYORI_SKILL_PROMPT_LIMIT=30`, `MIYORI_SKILL_DESC_MAX=100`, `chat_template_kwargs: {"enable_thinking": false}`, and explicit `max_tokens` budget enforcement.
+> **Verified `T-1.9` result (`benchmarks/0.2/t19-after-ab.md`):** compacting the 66-skill workspace prompt (`MIYORI_SKILL_PROMPT_LIMIT=30`, `100 chars`), enforcing `enable_thinking=false`, and using `Obscura --slim` (`9` tools, `+974 tok` vs `11–14K` for Playwright) cut turn-1 tokens by **74–81%** and cold TTFT by **2.85×**, while restoring engine decode from **473.1** to **653.8 tok/s**.
 
 ### 3. MCP Transport Latency (`T-1.6`)
 
@@ -206,7 +206,7 @@ python gateway/gateway.py                      # 127.0.0.1:8775
 
 - **Architecture & Decisions:** [ARCHITECTURE.md](ARCHITECTURE.md) · [DECISIONS.md](DECISIONS.md) · [ADR-0009 (Single-GPU Vision & Streamable-HTTP MCP)](docs/decisions/ADR-0009-streamable-http-mcp-and-single-gpu-vision.md) · [ADR-0002 (512K Context)](docs/decisions/ADR-0002-context-512k.md)
 - **State & Roadmap:** [CURRENT-STATE.md](CURRENT-STATE.md) · [TASK-QUEUE.md](TASK-QUEUE.md) · [ROADMAP.md](ROADMAP.md) · [PROJECT-MAP.md](PROJECT-MAP.md)
-- **Engineering & Operations:** [DEVELOPMENT.md](DEVELOPMENT.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md) · [docs/00-STACK.md](docs/00-STACK.md) · [docs/07-RIG.md](docs/07-RIG.md)
+- **Engineering & Operations:** [DEVELOPMENT.md](DEVELOPMENT.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md) · [docs/00-STACK.md](docs/00-STACK.md) · [docs/07-RIG.md](docs/07-RIG.md) · [docs/08-PWA-UI-SPEC.md](docs/08-PWA-UI-SPEC.md)
 - **Rig Overlay:** `config/`, `experiments/`, `docs/00-STACK.md`, `docs/05-THINKING.md`, `docs/06-ONEC-RELAY.md`, and `docs/07-RIG.md` wire `seppia` (`GPU 0`), `ComfyUI` (`GPU 2`), `Obscura --slim` + FastMCP sidecars, and upcoming `1C:Enterprise` MCP integration cleanly into the gateway without adding proxies on the inference path.
 
 </details>

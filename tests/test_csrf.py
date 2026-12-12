@@ -109,6 +109,10 @@ def test_ui_html_and_hub_send_csrf_header_and_support_seppia(monkeypatch, tmp_pa
 
     ui_text = (Path(__file__).resolve().parents[1] / "agent" / "ui.html").read_text(encoding="utf-8")
     assert ui_text.count("X-Miyori-Request") >= 2
+    assert "ResizeObserver" in ui_text
+    assert "ctxmeter" in ui_text and "524288" in ui_text
+    assert "toolband" in ui_text
+    assert "preventDefault" in ui_text
 
     monkeypatch.setenv("MIYORI_PASS", "secret")
     monkeypatch.setenv("MIYORI_USER", "user")

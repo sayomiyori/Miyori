@@ -103,17 +103,17 @@ flowchart LR
 ### 2. Стоимость цикла агента и оптимизация `T-1.9` (`T-1.5`)
 
 <p align="center">
-  <a href="assets/dashboard/chart-ab-overhead.svg"><img src="assets/dashboard/chart-ab-overhead.svg" alt="Бенчмарк T-1.5: голая модель seppia против цикла агента Miyori (TTFT и скорость генерации)" width="100%" /></a>
+  <a href="assets/dashboard/chart-ab-overhead.svg"><img src="assets/dashboard/chart-ab-overhead.svg" alt="Бенчмарк T-1.5: голая seppia против агента до T-1.9, после T-1.9 и с Obscura --slim" width="100%" /></a>
 </p>
 
-| Сценарий | Прогрев | TTFT мед. | TTFT p95 | Prefill движка | Генерация | Промпт (tok) | VRAM (`GPU 0`) |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **A: Чистая `seppia` (`512K seal2`)** | cold | **66.4 мс** | 78.8 мс | 0.038 с | **752.0 tok/s** | 81 | 20 218 MiB |
-| **A: Чистая `seppia` (`512K seal2`)** | warm | **25.4 мс** | 35.7 мс | 0.000 с | **762.6 tok/s** | 69 | 20 218 MiB |
-| **B: Агент Miyori (до T-1.9, 13.8K)** | cold | 2 091.4 мс | 2 144.6 мс | 1.710 с | 473.1 tok/s | 13 854 | 20 218 MiB |
-| **B: Агент Miyori (до T-1.9, 13.8K)** | warm | 343.9 мс | 359.4 мс | 0.001 с | 534.6 tok/s | 13 834 | 20 218 MiB |
+| Сценарий | Прогрев | TTFT мед. | Prefill движка | Генерация | Промпт (tok) | VRAM (`GPU 0`) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| **A: Чистая `seppia` (`512K seal2`)** | cold / warm | **82.0** / **37.9 мс** | 0.038 / 0.000 с | **638.8** / **662.1 tok/s** | 81 | 20 225 MiB |
+| **B₀: Агент до T-1.9 (60 скиллов)** | cold / warm | 2 091.4 / 343.9 мс | 1.710 / 0.001 с | 473.1 / 534.6 tok/s | 13 854 | 20 218 MiB |
+| **B₁: Агент после T-1.9 (`0 MCP`)** | cold / warm | **733.9** / **289.4 мс** | **0.350 с** | **653.8 tok/s** | **2 588 (−81.3%)** | 20 225–20 341 MiB |
+| **C₁: Агент T-1.9 + `Obscura --slim`** | cold / warm | **723.3** / **300.7 мс** | **0.428 с** | **619.0 tok/s** | **3 562 (+974 tok)** | 20 225–20 341 MiB |
 
-> **Зачем сделана правка `T-1.9`:** замеры `T-1.5` показали, что при тёплом prefix-cache префилл падает до **1 мс**, а вся задержка на первом шаге шла от ~13.8K токенов системного промпта (60 длинных скиллов). В `T-1.9` добавлено сжатие списка скиллов (`MIYORI_SKILL_PROMPT_LIMIT=30`, `MIYORI_SKILL_DESC_MAX=100`), явный `chat_template_kwargs: {"enable_thinking": false}` и принудительное соблюдение `max_tokens`.
+> **Подтверждённый эффект `T-1.9` (`benchmarks/0.2/t19-after-ab.md`):** сжатие индекса скиллов (при 66 файлах на диске), явный `enable_thinking=false` и замена Playwright на `Obscura --slim` (`9` тулов, `+974 tok`) сократили входной промпт первого хода на **74–81%**, снизили холодный TTFT в **2.85×** (с 2.09 с до 0.72 с) и вернули скорость генерации с **473.1** до **653.8 tok/s**.
 
 ### 3. Задержка MCP-транспорта (`T-1.6`)
 
@@ -206,7 +206,7 @@ python gateway/gateway.py                      # 127.0.0.1:8775
 
 - **Архитектура и решения:** [ARCHITECTURE.md](ARCHITECTURE.md) · [DECISIONS.md](DECISIONS.md) · [ADR-0009](docs/decisions/ADR-0009-streamable-http-mcp-and-single-gpu-vision.md) · [ADR-0002 (512K)](docs/decisions/ADR-0002-context-512k.md)
 - **Состояние и план работ:** [CURRENT-STATE.md](CURRENT-STATE.md) · [TASK-QUEUE.md](TASK-QUEUE.md) · [ROADMAP.md](ROADMAP.md) · [PROJECT-MAP.md](PROJECT-MAP.md)
-- **Разработка и эксплуатация:** [DEVELOPMENT.md](DEVELOPMENT.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md) · [docs/00-STACK.md](docs/00-STACK.md) · [docs/07-RIG.md](docs/07-RIG.md)
+- **Разработка и эксплуатация:** [DEVELOPMENT.md](DEVELOPMENT.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md) · [docs/00-STACK.md](docs/00-STACK.md) · [docs/07-RIG.md](docs/07-RIG.md) · [docs/08-PWA-UI-SPEC.md](docs/08-PWA-UI-SPEC.md)
 - **Слой стенда (`Rig Overlay`):** `config/`, `experiments/`, `docs/00-STACK.md`, `docs/05-THINKING.md`, `docs/06-ONEC-RELAY.md` и `docs/07-RIG.md` подключают `seppia` (`GPU 0`), `ComfyUI` (`GPU 2`), сайдкары `Obscura --slim` / FastMCP и будущую интеграцию с `1С:Предприятие` без лишних прокси на прямом пути инференса.
 
 </details>

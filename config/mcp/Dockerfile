@@ -5,9 +5,11 @@ ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1
 
-# ffmpeg for the media server (frame sampling). Nothing else needs a system package.
-RUN apt-get update \
- && apt-get install -y --no-install-recommends ffmpeg ca-certificates \
+# ffmpeg for the media server (frame sampling). Switch Debian sources to HTTPS first
+# because plain :80 HTTP mirrors may be blocked/timeout on restricted networks.
+RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g; s|http://security.debian.org|https://security.debian.org|g' /etc/apt/sources.list.d/debian.sources \
+ && apt-get update -o Acquire::ForceIPv4=true \
+ && apt-get install -y -o Acquire::ForceIPv4=true --no-install-recommends ffmpeg ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

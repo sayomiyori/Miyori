@@ -52,7 +52,7 @@
     "media": {
       "transport": "streamable-http",
       "disabled": true,
-      "reason": "optional fallback; GPU 0 seppia uses native --mmproj Vision in Host RAM (ADR-0009)",
+      "reason": "optional fallback; GPU 0 seppia uses native --vision in Host RAM (ADR-0009)",
       "url": "http://127.0.0.1:9104/mcp",
       "purpose": "vision over images and sampled video frames",
       "timeout_ms": 180000

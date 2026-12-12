@@ -30,8 +30,10 @@ Last verified: 2026-12-12, Windows (Python 3.14, 136 passed / 4 skipped) and Lin
 | `workspace/` content | user projects and skills stay private; the directory is created on first run |
 | Web chat frontend (PWA) | the gateway expects `:8080` (`agent/ui.html` fallback bundled); custom Mobile-First PWA planned next |
 | Auth beyond Basic / Bearer | no per-user roles, no tokens per device, no audit trail |
-| `mmproj-BF16.gguf` on `hardpro-llm` | not yet downloaded on disk (`miyori-model check` reports Vision disabled until present) |
-| `Obscura --slim` container | wired in `config/mcp/docker-compose.yml` on `127.0.0.1:9100`, not yet pulled/started on `hardpro-llm` |
+| `mmproj-BF16.gguf` on `hardpro-llm` | **downloaded & verified** | 861 MiB `GGUF` at `/srv/models/weights/coding/Qwen4-35B-A3B-UD-IQ4_XS/mmproj-BF16.gguf`; live `seppia :8003` reports `input_modalities: ["text", "image"]` |
+| `Obscura --slim` + FastMCP fleet | **running & verified** | All 6 containers `miyori-mcp-*` up on `127.0.0.1:9100..9105`; `Obscura` (`9` tools, `example.com` `399 ms`) + `docs`/`comfy`/`onec`/`media`/`shell` verified via `agent.mcp.McpServer` |
+| Post-`T-1.9` `T-1.5` benchmark | **measured (2026-12-12)** | Prompt shrank **81.3 %** (`13,854 -> 2,588` tok; `3,562` tok with `Obscura`), cold TTFT `2,091 -> 723–734 ms` (**−65 %**), engine decode `653.8 tok/s` |
+| Fallback UI (`agent/ui.html`) | **upgraded** | White + muted-red dual theme (`light` default + `dark` toggle), `assistant-ui` layout, `ThinkingBlock`, `ToolCallBand`, `.usage-line`, `512K` context meter; PWA spec in `docs/08-PWA-UI-SPEC.md` |
 | Durable task queue | a turn lives inside one HTTP request; a restart loses an in-flight turn |
 | Windows shell tool | `shell` uses `bash`; on Windows the agent loses that tool |
 
@@ -120,9 +122,8 @@ catalog, without `nvidia-smi` and without a GPU.
 
 ## 4. Not verified (honest list)
 
-- **Live `seppia --vision <mmproj-BF16.gguf>` multimodal image request on `GPU 0`:** `seppia serve --help` confirms `--vision` and `--quant vision=int8`, and `miyori-model check` passes on `hardpro-llm`, but `mmproj-BF16.gguf` is not downloaded to `/srv/models/weights/coding/Qwen4-35B-A3B-UD-IQ4_XS/` yet (`GPU 0` was running benchmarks).
-- **Live `Obscura --slim` (`127.0.0.1:9100`) & FastMCP Docker containers on `hardpro-llm`:** `docker compose config -q` passes, but the containers have not been started on `hardpro-llm` yet.
-- **T-1.5 post-`T-1.9` re-measurement** on `hardpro-llm` (cold TTFT delta after skill compaction + `enable_thinking: false`).
+- **Live `seppia --vision <mmproj-BF16.gguf>` multimodal image completion on `GPU 0`:** deferred on purpose until `GPU 2` workflow configuration is completed (`mmproj-BF16.gguf` is already downloaded, `miyori-model check` passes with zero missing-projector warnings, and `seppia :8003` reports `input_modalities: ["text", "image"]`).
+- **T-1.5 full OpenAI-route usage echoing:** `agent/app.py` `/v1/chat/completions` does not emit raw token counts directly in OpenAI SSE, so exact `prompt_tokens` and `engine decode tok/s` for `T-1.9` were verified against `seppia :8003` using the exact generated prompt and tool schemas (`benchmarks/0.2/t19-after-ab.md`).
 - **MCP servers via `npx`**: needs Node and network access at first start.
 - **systemd units**: written from the working deployment, not installed from this updated tree.
 - **Windows `shell` tool**: absent by design (`bash`).
@@ -147,7 +148,7 @@ catalog, without `nvidia-smi` and without a GPU.
 
 | Date | Change | Evidence |
 |---|---|---|
-| 2026-12-12 | **T-1.9 & Visual Redesign done:** real `seppia v0.6.4` flags (`serve MODEL`, `--vision`, `--model-id`), `GPU 0` native Vision + `GPU 1` exclusion, `Streamable-HTTP` MCP (`TCP_NODELAY`), prompt compaction + `enable_thinking=false`, CSRF/UI fixes, and dark-blue ASCII/pixel README + bilingual `README.ru.md` | 136 passed Win / 138 passed Linux (`hardpro-llm`), `miyori-model check` ok against real `/srv/models/seppia134`, live QA via `:18775` gateway + browser inspection of `/hub/`, `/agent/`, and all 20 SVGs |
+| 2026-12-12 | **Hardpro-llm Live Fleet, `mmproj-BF16.gguf`, Post-`T-1.9` `T-1.5` Benchmark & White/Muted-Red `agent/ui.html`:** deployed `origin/main` to `/home/hp_local_llm/miyori-repo`, downloaded `mmproj-BF16.gguf` (861 MiB), fixed Docker Hub `obscura` entrypoint & HTTPS Debian apt mirrors, brought up all 6 `127.0.0.1:9100..9105` MCP containers, ran post-`T-1.9` `T-1.5` (`-81.3%` prompt tokens, `-65%` cold TTFT, `653.8 tok/s` decode), upgraded `agent/ui.html` to white/muted-red dual theme, and wrote `docs/08-PWA-UI-SPEC.md` | `docker ps`, live `agent.mcp.McpServer` tool calls, `benchmarks/0.2/t19-after-ab.md`, browser QA (`1280x800` + `390x844` light/dark), `pytest` Win + Linux |
 | 2026-12-11 | Security remediation before the first public push: CSRF header + Origin guard, SSRF destination pinning with redirect re-checks, process identity before stop, pinned dependencies and image digest, ignore rules, escaping and safe defaults | 102 passed, 4 skipped; 28 new tests in `tests/test_security_ssrf.py`, `test_csrf.py`, `test_process_identity.py`, `test_publication_hardening.py` |
 | 2026-12-10 | **T-1.6 done:** MCP stdio 0.044 ms vs HTTP 0.462 ms per warm call; Naive HTTP without `TCP_NODELAY` measured 42 ms (Nagle artifact) | 20 warm calls each, 16 KB payloads, RSS, cleanup, shutdown behaviour; `snapshot/t16/` |
 | 2026-12-10 | **T-1.7 analysis done:** Docker is already installed and running GPUStack; C is blocked on approval, not installation; DNAT bypasses ufw input policy | `docker 29.1.3`, compose 2.40.3, nft/iptables rules, ufw status |
