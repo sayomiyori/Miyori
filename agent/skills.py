@@ -9,6 +9,8 @@ from pathlib import Path
 WORKSPACE = Path(os.environ.get("MIYORI_WORKSPACE", Path.home() / "miyori" / "workspace"))
 SKILLS_DIR = Path(os.environ.get("MIYORI_SKILLS_DIR", WORKSPACE / "skills"))
 MAX_BODY = 24000
+PROMPT_LIMIT = int(os.environ.get("MIYORI_SKILL_PROMPT_LIMIT", "30"))
+PROMPT_DESC_MAX = int(os.environ.get("MIYORI_SKILL_DESC_MAX", "100"))
 
 _cache: dict[str, dict[str, str]] = {}
 _loaded = False
@@ -75,13 +77,31 @@ def read(name: str) -> str:
     return item["body"] if item else ""
 
 
-def prompt_block(limit: int = 80) -> str:
-    items = index()[:limit]
-    if not items:
+def _prompt_limit() -> int:
+    raw = os.environ.get("MIYORI_SKILL_PROMPT_LIMIT")
+    return int(raw) if raw is not None else PROMPT_LIMIT
+
+
+def _prompt_desc_max() -> int:
+    raw = os.environ.get("MIYORI_SKILL_DESC_MAX")
+    return int(raw) if raw is not None else PROMPT_DESC_MAX
+
+
+def prompt_block(limit: int | None = None) -> str:
+    all_items = index()
+    if not all_items:
         return ""
+    cap = max(1, _prompt_limit() if limit is None else int(limit))
+    desc_max = max(20, _prompt_desc_max())
+    items = all_items[:cap]
     lines = ["Available skills (read the body with skill_read when needed):"]
     for it in items:
-        lines.append(f"- {it['name']}: {it['description']}")
+        desc = " ".join((it["description"] or "").split())
+        if len(desc) > desc_max:
+            desc = desc[: desc_max - 1].rstrip() + "…"
+        lines.append(f"- {it['name']}: {desc}" if desc else f"- {it['name']}")
+    if len(all_items) > len(items):
+        lines.append(f"... (+{len(all_items) - len(items)} more skills; call skill_list to browse)")
     return "\n".join(lines)
 
 

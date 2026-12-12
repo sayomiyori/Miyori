@@ -1,7 +1,7 @@
 # ADR-0004 — MCP over stdio first
 
 - Date: 2026-12-10
-- Status: accepted
+- Status: **superseded by ADR-0009** (streamable-http client landed in `agent/mcp.py`)
 
 ## Context
 

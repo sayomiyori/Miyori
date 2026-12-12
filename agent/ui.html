@@ -117,7 +117,7 @@ async function send(){
   try {
     const r = await fetch('api/chat', {
       method:'POST', signal: ctrl.signal,
-      headers:{'Content-Type':'application/json'},
+      headers:{'Content-Type':'application/json', 'X-Miyori-Request':'1'},
       body: JSON.stringify({text, session_id: sid, model: document.getElementById('model').value})
     });
     const reader = r.body.getReader();
@@ -191,7 +191,7 @@ document.getElementById('apply').onclick = async (e)=>{
   stateEl.textContent = model + ': loading';
   try{
     const r = await fetch('api/models/switch', {
-      method:'POST', headers:{'Content-Type':'application/json'},
+      method:'POST', headers:{'Content-Type':'application/json', 'X-Miyori-Request':'1'},
       body: JSON.stringify({role:'agent', model, start:true})
     });
     const d = await r.json();

@@ -16,10 +16,11 @@ Two kinds of records live here:
 | [0001](docs/decisions/ADR-0001-flat-packages.md) | Flat top-level packages, run from the repository root | accepted | 2026-12-09 |
 | [0002](docs/decisions/ADR-0002-context-512k.md) | Platform context default is 512K; profiles may declare a larger ceiling | accepted | 2026-12-09 |
 | [0003](docs/decisions/ADR-0003-no-proxy-on-direct-path.md) | No additional process on the direct path; the trace proxy is opt-in | accepted | 2026-12-09 |
-| [0004](docs/decisions/ADR-0004-stdio-mcp-first.md) | MCP over stdio first; HTTP transport raises a clear error | **under review** after the transport measurement (T-1.6) | 2026-12-09 |
+| [0004](docs/decisions/ADR-0004-stdio-mcp-first.md) | MCP over stdio first; HTTP transport raises a clear error | **superseded by 0009** | 2026-12-09 |
 | [0005](docs/decisions/ADR-0005-librechat-is-the-ui.md) | LibreChat is the only UI; the loop, tools and approvals stay in Miyori's agent | **superseded by 0008** — the boundary survives, the UI changes | 2026-12-11 |
 | [0006](docs/decisions/ADR-0006-one-model-name.md) | One model id in the menu; review and vision are the agent's tools | accepted | 2026-12-11 |
 | [0008](docs/decisions/ADR-0008-platform-stack.md) | Platform stack: OpenClaw gateway, PydanticAI + Temporal, Next.js UI, FastMCP + ToolHive, memory, voice, OTel | accepted | 2026-12-11 |
+| [0009](docs/decisions/ADR-0009-streamable-http-mcp-and-single-gpu-vision.md) | Streamable-HTTP MCP (`Obscura --slim`), native `seppia` Vision on `GPU 0`, and strict `GPU 1` exclusion | accepted | 2026-12-12 |
 
 ## D-series
 

@@ -36,10 +36,21 @@ except (OSError, ValueError):
 out = {"servers": {}}
 skipped = []
 for name, spec in servers.items():
-    if spec.get("disabled") or not spec.get("command"):
+    if spec.get("disabled"):
         skipped.append(f"{name}: {spec.get('reason') or 'disabled'}")
         continue
-    cmd = spec["command"]
+    url = spec.get("url")
+    if url:
+        entry = {"transport": spec.get("transport") or "streamable-http", "url": url}
+        for key in ("auth", "headers", "timeout_ms", "env"):
+            if spec.get(key):
+                entry[key] = spec[key]
+        out["servers"][name] = entry
+        continue
+    cmd = spec.get("command")
+    if not cmd:
+        skipped.append(f"{name}: missing command and url")
+        continue
     if shutil.which(cmd) is None:
         skipped.append(f"{name}: no binary {cmd}")
         continue

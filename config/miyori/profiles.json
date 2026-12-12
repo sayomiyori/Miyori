@@ -2,10 +2,10 @@
   "_comment": [
     "Miyori model catalog. Numbers here are policy: 524288 is the platform context",
     "budget; a profile may raise context.max but never lower default above max.",
-    "The engine of record is seppia v0.6.4 cu134 (see sayomiyori/qwen4-35b-a3b-lab):",
-    "stock UD-IQ4_XS + DFlash2 drafter, kv=seal2, engram table on host, 512K stable.",
-    "gpus are indices as CUDA sees them. ComfyUI is declared external so nothing",
-    "evicts it and the board shows who owns card-2."
+    "Strict card topology (ADR-0009):",
+    "  GPU 0 = seppia v0.6.4 cu134 (stock UD-IQ4_XS + DFlash2, kv=seal2, engram + mmproj ViT in Host RAM).",
+    "  GPU 1 = external website AI assistant (untouched and undeclared by Miyori).",
+    "  GPU 2 = ComfyUI content generation (declared external so nothing evicts it)."
   ],
   "policy": {
     "evict": true,
@@ -22,8 +22,12 @@
       "backend": "seppia",
       "gpus": [0],
       "port": 8003,
-      "bin": "/srv/models/weights/seppia/bin/seppia",
-      "cwd": "/srv/models/weights/seppia",
+      "bin": "/srv/models/seppia134/bin/seppia",
+      "cwd": "/srv/models/seppia134",
+      "model_path": "/srv/models/weights/coding/Qwen4-35B-A3B-UD-IQ4_XS/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+      "alias": "qwen4-35b-a3b",
+      "mmproj": "/srv/models/weights/coding/Qwen4-35B-A3B-UD-IQ4_XS/mmproj-BF16.gguf",
+      "vision_quant": "int8",
       "drafter": "dflash2",
       "drafter_path": "/srv/models/weights/coding/dflash2-radix",
       "kv_quant": "seal2",
@@ -32,14 +36,18 @@
       "context": { "default": 524288, "max": 524288 },
       "autostart": true,
       "label": "Qwen4-35B-A3B (seppia, 512K)",
-      "note": "Engine of record. Lab: 640.9 tok/s short code, 541.2 on the B-tree, 7,688 tok/s prefill at 100K. No --model: seppia reads the weights from cwd. DFlash2 stays; MTP acceptance on this checkpoint is 0.01."
+      "note": "Engine of record on GPU 0 with native --vision in Pinned Host RAM (+0 MiB permanent VRAM). Lab: 644.6 tok/s short code, 477.5 B-tree, 7,688 tok/s prefill at 100K."
     },
     "qwen4-35b-a3b-1m": {
       "backend": "seppia",
       "gpus": [0],
       "port": 8013,
-      "bin": "/srv/models/weights/seppia/bin/seppia",
-      "cwd": "/srv/models/weights/seppia",
+      "bin": "/srv/models/seppia134/bin/seppia",
+      "cwd": "/srv/models/seppia134",
+      "model_path": "/srv/models/weights/coding/Qwen4-35B-A3B-UD-IQ4_XS/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+      "alias": "qwen4-35b-a3b-1m",
+      "mmproj": "/srv/models/weights/coding/Qwen4-35B-A3B-UD-IQ4_XS/mmproj-BF16.gguf",
+      "vision_quant": "int8",
       "drafter": "dflash2",
       "drafter_path": "/srv/models/weights/coding/dflash2-radix",
       "kv_quant": "seal2",
@@ -59,25 +67,12 @@
       "context": { "default": 0, "max": 0 },
       "autostart": false,
       "label": "ComfyUI (content card)",
-      "note": "Not a language model. Declared so the board shows who owns card-2, and so nothing evicts it."
-    },
-    "qwen-vl-27b": {
-      "backend": "llamacpp",
-      "gpus": [1],
-      "port": 8083,
-      "model_path": "/srv/models/weights/coding/Qwen3.8-27B-UD-Q5_K_M.gguf",
-      "mmproj": "/srv/models/weights/hardpro-media/mmproj-qwen3.8-27b-f16.gguf",
-      "n_ctx": 32768,
-      "vram_mib": 20000,
-      "context": { "default": 32768, "max": 32768 },
-      "autostart": true,
-      "label": "Vision (Qwen3.8-27B + mmproj)",
-      "note": "The vision capability, not a menu entry (ADR-0006). Started by the agent on first ask_model call because autostart is true. Paths come from the 2026-12-10 host snapshot; re-check them on the box before the first launch. Port 8083 matches the old vision service."
+      "note": "Not a language model. Declared so the board shows who owns GPU 2, and so nothing evicts it."
     }
   },
   "roles": {
     "agent": "qwen4-35b-a3b",
     "chat": "qwen4-35b-a3b",
-    "media": "qwen-vl-27b"
+    "media": "qwen4-35b-a3b"
   }
 }

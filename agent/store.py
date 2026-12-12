@@ -39,6 +39,16 @@ def new_session(model: str, title: str = "") -> str:
     return sid
 
 
+def ensure_session(session_id: str, model: str, title: str = "") -> str:
+    now = time.time()
+    con = _con()
+    con.execute("insert or ignore into sessions values(?,?,?,?,?)",
+                (session_id, title, model, now, now))
+    con.commit()
+    con.close()
+    return session_id
+
+
 def touch(session_id: str, title: str | None = None) -> None:
     con = _con()
     con.execute("update sessions set updated=? where id=?", (time.time(), session_id))

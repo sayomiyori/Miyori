@@ -125,7 +125,10 @@ async def main() -> None:
           f"frontend {FRONTEND[1]}", flush=True)
     stop = asyncio.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
-        asyncio.get_running_loop().add_signal_handler(sig, stop.set)
+        try:
+            asyncio.get_running_loop().add_signal_handler(sig, stop.set)
+        except (NotImplementedError, AttributeError):
+            pass
     async with server:
         await stop.wait()
 

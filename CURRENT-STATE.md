@@ -2,12 +2,9 @@
 
 **Version 0.1.0.** State of the public extraction, not a marketing page.
 
-Last verified: 2026-12-11, Windows, Python 3.14, gitleaks 8.30.1.
+Last verified: 2026-12-12, Windows (Python 3.14, 136 passed / 4 skipped) and Linux `hardpro-llm` (Python 3.12.3, 138 passed / 2 skipped).
 
-**Repository state:** 55 files staged, 0 commits, no remote. The staged set is the
-frozen control snapshot. On top of it the working tree carries uncommitted work:
-the Windows platform fix in `models/registry.py`, its new test file, and this
-documentation pass. Nothing is pushed anywhere.
+**Repository state:** Active `main` branch tracking `https://github.com/sayomiyori/Miyori`. `.gitignore` excludes local secrets (`*.env`, `agent/mcp.json`, `auth.json`), model weights, SQLite files, and `.serena/`.
 
 ## 1. What works
 
@@ -15,17 +12,14 @@ documentation pass. Nothing is pushed anywhere.
 |---|---|---|
 | Agent loop with tool calls | works | runs in daily use on a local Qwen-class model; tool calls, streaming and step budget exercised |
 | Tool belt (12 tools) | works | `shell`, file tools, `grep`, `http_fetch`, `web_search`, `model_list`, `gpu_status`, skills |
-| MCP stdio client | works | JSON-RPC 2025-06-18; `initialize`, `tools/list`, `tools/call`; tools exposed as `mcp__server__tool` |
-| Skills index | works | `SKILL.md` front matter parsed, body read on demand, listed in the system prompt |
-| Session store | works | SQLite WAL, sessions + messages + tool traces |
-| Model switchboard | works | profiles, GPU pinning, eviction, roles, start/stop/restart, VRAM check, catalog check |
-| Process liveness and stop, cross-platform | works | POSIX and Windows paths split; verified on Windows (56 pass) and on Linux (56 pass, 17/17 runtime checks) |
-| Context policy (512K) | implemented | `context_limits` / `assert_fits`, enforced in the agent loop; covered by tests |
-| Hub (board + bench + tests) | works | live profiles, GPU panel, benchmark history in SQLite, model test panel |
-| Gateway | works | prefix routing, WebSocket pass-through, `Connection: close` isolation |
-| Trace proxy | works, optional | appends elapsed / tok/s / TTFT / tokens to a stream |
-| Host report model | works | read-only OpenAI-compatible "model" that reports models, GPU memory, disks |
-| Test suite | **120 tests** (116 pass, 4 skipped by platform) | `python -m pytest -q` |
+| MCP stdio + Streamable-HTTP client | works | JSON-RPC 2025-06-18; `stdio` and persistent `Streamable-HTTP` (`TCP_NODELAY=1`, `Mcp-Session-Id`, `${ENV_VAR}` header expansion, SSE + JSON parsing); `type: "image"` saved to `workspace/media/` |
+| Skills index | works | `SKILL.md` front matter parsed, compact prompt block (`MIYORI_SKILL_PROMPT_LIMIT=30`, `MIYORI_SKILL_DESC_MAX=100`), body read on demand |
+| Session store | works | SQLite WAL, sessions + messages + tool traces (`X-Miyori-Session-Id` reuse via `ensure_session`) |
+| Model switchboard | works | `seppia` (`serve MODEL --vision --quant kv=...,vision=... --model-id`), `vllm`, `llama.cpp`, `external` (`health_path`); strict `GPU 0` + `GPU 2` (`GPU 1` untouched) |
+| Process liveness and stop, cross-platform | works | POSIX and Windows paths split; verified on Windows (136 pass) and on Linux `hardpro-llm` (138 pass) |
+| Context policy (512K) | implemented | `context_limits` / `assert_fits` + `budget` `max_tokens` clamp + multimodal `image_url` (`2048` tok/image) |
+| Hub & Gateway | works | live profiles (`seppia` + `comfyui`), CSRF `X-Miyori-Request`, Windows `gateway.py`; browser QA verified on `:18775/hub/` and `:18775/agent/` |
+| Test suite | **140 tests** (136 pass Win / 138 pass Linux) | `python -m pytest -q` + `python -m compileall -q` |
 | License | Apache-2.0 | `LICENSE`, `NOTICE`, `pyproject.toml` |
 | Three-way bench harness (0.2) | ready, **not run** | `raw` / `agent` / `tap` scenarios, VRAM sampling, p50/p95; lives outside the repo until the first commit |
 
@@ -34,32 +28,32 @@ documentation pass. Nothing is pushed anywhere.
 | Missing | Why it matters |
 |---|---|
 | `workspace/` content | user projects and skills stay private; the directory is created on first run |
-| Web chat frontend | the gateway expects one at `:8080`; any OpenAI-compatible UI works |
+| Web chat frontend (PWA) | the gateway expects `:8080` (`agent/ui.html` fallback bundled); custom Mobile-First PWA planned next |
 | Auth beyond Basic / Bearer | no per-user roles, no tokens per device, no audit trail |
-| MCP transport other than stdio | `url` is accepted in config but raises a clear error |
+| `mmproj-BF16.gguf` on `hardpro-llm` | not yet downloaded on disk (`miyori-model check` reports Vision disabled until present) |
+| `Obscura --slim` container | wired in `config/mcp/docker-compose.yml` on `127.0.0.1:9100`, not yet pulled/started on `hardpro-llm` |
 | Durable task queue | a turn lives inside one HTTP request; a restart loses an in-flight turn |
 | Windows shell tool | `shell` uses `bash`; on Windows the agent loses that tool |
-| Vision / ASR / TTS | out of scope for 0.1.0 |
 
 ## 3. Verified on this extraction
 
-Windows:
+Windows (Python 3.14, 2026-12-12):
 
 ```
-python -m pytest -q                    -> 111 passed, 4 skipped in 8.3s
-python -m compileall -q agent gateway models hub traceproxy bin tests  -> clean
+python -m pytest -q                                                    -> 136 passed, 4 skipped
+python -m compileall -q agent gateway models hub traceproxy bin        -> exit 0
+docker compose -f config/mcp/docker-compose.yml config -q              -> exit 0
+Live local QA (:18775 gateway -> :19443 hub / :19444 agent / :19100)  -> CSRF 403->200, image_url preserved, Streamable-HTTP image saved, browser UI clean
 ```
 
-Linux (Python 3.12.3, isolated venv, repo copied as-is — measured before the
-security remediation):
+Linux (`hardpro-llm`, Python 3.12.3, isolated `/tmp/miyori-verify-venv`, 2026-12-12):
 
 ```
-python -m pytest -q                    -> 56 passed, 2 skipped in 0.96s
-runtime checks (T-1.4)                 -> 17/17 passed, exit 0
+python -m pytest -q                                                    -> 138 passed, 2 skipped in 2.96s
+python -m compileall -q agent gateway models hub traceproxy bin        -> exit 0
+MIYORI_MODELS_FILE=config/miyori/profiles.json bin/miyori-model.py check -> ok: true, problems: [] (verified against real /srv/models/seppia134 & GGUF)
+Live GPU 0 (:8003 seppia 512K) & GPU 2 (:8188 ComfyUI /system_stats)   -> OK (GPU 1 remained untouched)
 ```
-
-The Linux suite needs one re-run after the remediation commit; the new tests are
-platform-independent, but that run has not happened yet.
 
 ### Security remediation (2026-12-11)
 
@@ -126,17 +120,13 @@ catalog, without `nvidia-smi` and without a GPU.
 
 ## 4. Not verified (honest list)
 
-- **End-to-end request against a real model** from this tree: the backends live on a
-  separate host and were not touched during extraction. This exact tree has not
-  streamed a completion.
-- **0.2 three-way benchmark:** harness exists, no run yet — there is no live engine
-  on the machine where it was written.
-- **`launch()` with a real engine**: needs `llama-server`/`vllm` and real weights.
+- **Live `seppia --vision <mmproj-BF16.gguf>` multimodal image request on `GPU 0`:** `seppia serve --help` confirms `--vision` and `--quant vision=int8`, and `miyori-model check` passes on `hardpro-llm`, but `mmproj-BF16.gguf` is not downloaded to `/srv/models/weights/coding/Qwen4-35B-A3B-UD-IQ4_XS/` yet (`GPU 0` was running benchmarks).
+- **Live `Obscura --slim` (`127.0.0.1:9100`) & FastMCP Docker containers on `hardpro-llm`:** `docker compose config -q` passes, but the containers have not been started on `hardpro-llm` yet.
+- **T-1.5 post-`T-1.9` re-measurement** on `hardpro-llm` (cold TTFT delta after skill compaction + `enable_thinking: false`).
 - **MCP servers via `npx`**: needs Node and network access at first start.
-- **systemd units**: written from the working deployment, not installed here.
-- **Windows `shell` tool**: absent by design (bash).
-- **LibreChat, LiteLLM**: never installed or run; their configuration templates are
-  untested. OpenClaw is retired (ADR-0005) and sits in `archive/`.
+- **systemd units**: written from the working deployment, not installed from this updated tree.
+- **Windows `shell` tool**: absent by design (`bash`).
+- **LibreChat, LiteLLM**: templates live in `config/`; custom Mobile-First PWA is planned as the primary frontend. OpenClaw is retired (`archive/`).
 
 ## 5. Known rough edges
 
@@ -157,6 +147,7 @@ catalog, without `nvidia-smi` and without a GPU.
 
 | Date | Change | Evidence |
 |---|---|---|
+| 2026-12-12 | **T-1.9 & Visual Redesign done:** real `seppia v0.6.4` flags (`serve MODEL`, `--vision`, `--model-id`), `GPU 0` native Vision + `GPU 1` exclusion, `Streamable-HTTP` MCP (`TCP_NODELAY`), prompt compaction + `enable_thinking=false`, CSRF/UI fixes, and dark-blue ASCII/pixel README + bilingual `README.ru.md` | 136 passed Win / 138 passed Linux (`hardpro-llm`), `miyori-model check` ok against real `/srv/models/seppia134`, live QA via `:18775` gateway + browser inspection of `/hub/`, `/agent/`, and all 20 SVGs |
 | 2026-12-11 | Security remediation before the first public push: CSRF header + Origin guard, SSRF destination pinning with redirect re-checks, process identity before stop, pinned dependencies and image digest, ignore rules, escaping and safe defaults | 102 passed, 4 skipped; 28 new tests in `tests/test_security_ssrf.py`, `test_csrf.py`, `test_process_identity.py`, `test_publication_hardening.py` |
 | 2026-12-10 | **T-1.6 done:** MCP stdio 0.044 ms vs HTTP 0.462 ms per warm call; Naive HTTP without `TCP_NODELAY` measured 42 ms (Nagle artifact) | 20 warm calls each, 16 KB payloads, RSS, cleanup, shutdown behaviour; `snapshot/t16/` |
 | 2026-12-10 | **T-1.7 analysis done:** Docker is already installed and running GPUStack; C is blocked on approval, not installation; DNAT bypasses ufw input policy | `docker 29.1.3`, compose 2.40.3, nft/iptables rules, ufw status |

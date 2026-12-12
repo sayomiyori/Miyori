@@ -53,7 +53,7 @@ def model_lines() -> list[str]:
     with httpx.Client(timeout=2, trust_env=False) as client:
         for card in registry.status()["models"]:
             engine, port = card["backend"], card.get("port")
-            if not card["online"] or engine not in {"llamacpp", "vllm"} or port in ports:
+            if not card["online"] or engine not in {"llamacpp", "vllm", "seppia"} or port in ports:
                 continue
             ports.add(int(port))
             base = f"http://127.0.0.1:{int(port)}"
@@ -62,7 +62,7 @@ def model_lines() -> list[str]:
                     props = client.get(base + "/props").raise_for_status().json()
                     name = Path(props.get("model_path") or card["id"]).name
                     state = {True: "sleeping", False: "loaded"}.get(props.get("is_sleeping"))
-                else:
+                elif engine == "vllm":
                     metrics = client.get(base + "/metrics").raise_for_status().text
                     rows = re.findall(r'^vllm:engine_sleep_state\{([^}]+)\}\s+([\d.]+)', metrics, re.M)
                     awake = [float(value) for labels, value in rows if 'sleep_state="awake"' in labels]
@@ -73,6 +73,10 @@ def model_lines() -> list[str]:
                         state = "loaded" if all(awake) else "sleeping"
                         if any(awake) and not all(awake):
                             state = "partially in memory"
+                else:
+                    models_data = client.get(base + "/v1/models").raise_for_status().json().get("data") or []
+                    name = (models_data[0].get("id") if models_data and isinstance(models_data[0], dict) else None) or card["id"]
+                    state = "loaded"
                 lines.append(f"• {name} ({engine}) — {state or 'load state unknown'}")
             except (httpx.HTTPError, ValueError, TypeError):
                 lines.append(f"• {card['id']} — load state unknown")

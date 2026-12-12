@@ -108,6 +108,34 @@ async def v1_models(request: Request) -> JSONResponse:
         "owned_by": "miyori", "name": "Miyori Host Report"}]})
 
 
+def _normalize_content(content: object) -> tuple[str, str | list[dict] | None]:
+    """Extract plain text for storage while preserving multimodal image_url blocks."""
+    if isinstance(content, str):
+        return content, content
+    if isinstance(content, list):
+        texts: list[str] = []
+        parts: list[dict] = []
+        has_image = False
+        for part in content:
+            if not isinstance(part, dict):
+                continue
+            ptype = part.get("type")
+            if ptype == "image_url" and isinstance(part.get("image_url"), dict):
+                url = part["image_url"].get("url")
+                if isinstance(url, str) and url:
+                    has_image = True
+                    img = {"url": url}
+                    if part["image_url"].get("detail"):
+                        img["detail"] = str(part["image_url"]["detail"])
+                    parts.append({"type": "image_url", "image_url": img})
+            elif isinstance(part.get("text"), str):
+                texts.append(part["text"])
+                parts.append({"type": "text", "text": part["text"]})
+        plain = "\n".join(texts)
+        return plain, (parts if has_image else plain)
+    return "", None
+
+
 @app.post("/v1/chat/completions")
 async def v1_chat(request: Request) -> StreamingResponse:
     auth_openai(request)
@@ -120,26 +148,31 @@ async def v1_chat(request: Request) -> StreamingResponse:
     messages = body.get("messages") or []
     history: list[dict] = []
     text = ""
+    last_user_content: str | list[dict] | None = None
     for msg in messages:
         if not isinstance(msg, dict):
             continue
         role = msg.get("role")
-        content = msg.get("content")
-        if isinstance(content, list):
-            content = "\n".join(p.get("text", "") for p in content if isinstance(p, dict))
-        if not isinstance(content, str):
+        plain, normalized = _normalize_content(msg.get("content"))
+        if normalized is None:
             continue
         if role in ("user", "assistant"):
             if role == "user":
-                text = content
-                history.append({"role": "user", "content": content})
+                text = plain
+                last_user_content = normalized
+                history.append({"role": "user", "content": normalized})
             else:
-                history.append({"role": "assistant", "content": content})
+                history.append({"role": "assistant", "content": normalized})
     history = history[:-1] if history and history[-1].get("role") == "user" else history
-    if not text.strip():
+    has_images = isinstance(last_user_content, list) and any(
+        p.get("type") == "image_url" for p in last_user_content
+    )
+    if not text.strip() and not has_images:
         raise HTTPException(400, "no user message")
 
-    sid = store.new_session(default_model())
+    req_sid = (request.headers.get("x-miyori-session-id") or str(body.get("session_id") or "")).strip()
+    sid = store.ensure_session(req_sid, default_model()) if req_sid else store.new_session(default_model())
+    store_text = text if text.strip() else "[image]"
     stream = bool(body.get("stream"))
     queue: asyncio.Queue[dict | None] = asyncio.Queue()
 
@@ -148,7 +181,9 @@ async def v1_chat(request: Request) -> StreamingResponse:
 
     async def worker() -> None:
         try:
-            await core.run_turn(sid, text, emit, default_model(), history)
+            await core.run_turn(
+                sid, store_text, emit, default_model(), history, user_content=last_user_content
+            )
         except Exception as exc:
             log.exception("agent turn failed (v1)")
             await queue.put({"type": "error", "text": f"{type(exc).__name__}: {exc}"})
@@ -199,7 +234,8 @@ async def v1_chat(request: Request) -> StreamingResponse:
         yield "data: [DONE]\n\n"
 
     return StreamingResponse(events(), media_type="text/event-stream",
-                             headers={"Cache-Control": "no-store"})
+                             headers={"Cache-Control": "no-store",
+                                      "X-Accel-Buffering": "no"})
 
 
 @app.get("/", response_class=HTMLResponse)

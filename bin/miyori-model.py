@@ -94,7 +94,7 @@ def main(argv: list[str]) -> int:
         if cmd == "autostart":
             out = []
             for mid, prof in registry.profiles().items():
-                if prof.get("backend") != "llamacpp" or not prof.get("autostart"):
+                if prof.get("backend") == "external" or not prof.get("autostart"):
                     continue
                 try:
                     out.append(registry.launch(mid))

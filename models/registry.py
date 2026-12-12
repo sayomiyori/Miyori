@@ -189,6 +189,8 @@ def context_limits(model: str) -> dict[str, int]:
     declared = prof.get("context") or {}
     if not isinstance(declared, dict):
         raise RegistryError(f"{model}: context must be an object")
+    if prof["backend"] == "external" and declared.get("max") == 0 and declared.get("default") == 0:
+        return {"default": 0, "max": 0}
     try:
         limit_max = int(declared.get("max") or PLATFORM_CONTEXT_DEFAULT)
         limit_default = int(declared.get("default") or min(PLATFORM_CONTEXT_DEFAULT, limit_max))
@@ -484,7 +486,10 @@ def online(model: str) -> bool:
         base = str(prof.get("base") or "")
         if not base:
             return False
-        return _http_ok(f"{base.rstrip('/')}/v1/models", token_for(model))
+        health_path = str(prof.get("health_path") or "/v1/models")
+        if not health_path.startswith("/"):
+            health_path = "/" + health_path
+        return _http_ok(f"{base.rstrip('/')}{health_path}", token_for(model))
     return _health(int(prof["port"]))
 
 
@@ -525,18 +530,19 @@ def _cmd(prof: dict) -> list[str]:
 
 
 def _cmd_seppia(prof: dict) -> list[str]:
-    """seppia: serve, optional weights dir, drafter, KV quant, host-side engram table.
+    """seppia: serve [MODEL], drafter, Vision projector, KV quant, host-side engram.
 
-    The lab's working 512K line is:
+    The rig's working 512K command shape (from `bin/seppia-brain.sh`) is:
 
-        CUDA_VISIBLE_DEVICES=0 ./bin/seppia serve \
-          --drafter dflash2 --drafter-path /srv/models/weights/coding/dflash2-radix \
-          --quant kv=seal2 --embed-host --ctx 524288 --host 0.0.0.0 --port 8003
+        seppia serve /srv/models/weights/coding/Qwen4-35B-A3B-UD-IQ4_XS/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \\
+          --drafter dflash2 --drafter-path /srv/models/weights/coding/dflash2-radix \\
+          --vision /srv/models/weights/coding/Qwen4-35B-A3B-UD-IQ4_XS/mmproj-BF16.gguf \\
+          --quant kv=seal2,vision=int8 --embed-host --ctx 524288 \\
+          --model-id qwen4-35b-a3b --host 127.0.0.1 --port 8003
 
-    seppia finds its weights from the directory it is started in unless `--model` is
-    given, so a profile may declare `cwd` instead of `model_path`. The hidden levers
-    (`--profile`, `--draft-tokens`, `--min-confidence`) are left to `args`: the lab
-    measured them as already at the ceiling.
+    `MODEL` is a positional argument (`.gguf` file or Safetensors dir). When omitted,
+    seppia loads from `cwd`; `--vision PATH` enables the single-GPU Vision tower
+    in Pinned Host RAM when the mmproj sidecar exists.
     """
     binary = str(_expand(prof.get("bin")) or SEPPIA)
     if not (Path(binary).is_file() or shutil.which(binary)):
@@ -544,20 +550,34 @@ def _cmd_seppia(prof: dict) -> list[str]:
     cmd = [binary, "serve"]
     path = _expand(prof.get("model_path"))
     if path:
-        cmd += ["--model", path]
+        cmd.append(path)
     drafter = prof.get("drafter")
     if drafter:
         cmd += ["--drafter", str(drafter)]
     drafter_path = _expand(prof.get("drafter_path"))
     if drafter_path:
         cmd += ["--drafter-path", drafter_path]
+    mm = _expand(prof.get("mmproj"))
+    has_mm = bool(mm) and Path(mm).is_file()
+    if has_mm:
+        cmd += ["--vision", str(mm)]
     kv = prof.get("kv_quant")
-    if kv:
+    vq = prof.get("vision_quant")
+    if kv and vq and has_mm:
+        cmd += ["--quant", f"kv={kv},vision={vq}"]
+    elif kv:
         cmd += ["--quant", f"kv={kv}"]
+    elif vq and has_mm:
+        cmd += ["--quant", f"vision={vq}"]
     if prof.get("embed_host"):
         cmd += ["--embed-host"]
+    if prof.get("no_kv_grow"):
+        cmd += ["--no-kv-grow"]
     if prof.get("n_ctx"):
         cmd += ["--ctx", str(int(prof["n_ctx"]))]
+    alias = prof.get("alias") or prof.get("served_name")
+    if alias:
+        cmd += ["--model-id", str(alias)]
     cmd += ["--host", "127.0.0.1", "--port", str(int(prof["port"]))]
     extra = prof.get("args") or []
     if isinstance(extra, list):
@@ -822,7 +842,7 @@ def status() -> dict:
         backend = prof["backend"]
         path = _expand(prof.get("model_path"))
         path_ok = bool(path) and (Path(path).is_file() or
-                                  (backend == "vllm" and Path(path).is_dir()))
+                                  (backend in ("vllm", "seppia") and Path(path).is_dir()))
         try:
             context = context_limits(mid)
             context_error = None
@@ -836,7 +856,11 @@ def status() -> dict:
             "gpus": prof.get("gpus") or [],
             "port": prof.get("port"),
             "model_path": path,
+            "cwd": _expand(prof.get("cwd")),
             "mmproj": _expand(prof.get("mmproj")),
+            "kv_quant": prof.get("kv_quant"),
+            "vision_quant": prof.get("vision_quant"),
+            "drafter": prof.get("drafter"),
             "model_exists": path_ok,
             "n_ctx": prof.get("n_ctx"),
             "n_gpu_layers": prof.get("n_gpu_layers"),
@@ -888,6 +912,10 @@ def switch_check() -> dict:
             seen_gpu[int(g)] = mid
         path = _expand(prof.get("model_path"))
         p = Path(path) if path else None
+        if prof["backend"] == "seppia":
+            mm = _expand(prof.get("mmproj"))
+            if mm and not Path(mm).is_file():
+                notes.append(f"{mid}: mmproj missing at {mm} (native vision disabled until downloaded)")
         if prof["backend"] == "seppia" and not path:
             # seppia reads its weights from the directory it starts in.
             cwd = _expand(prof.get("cwd"))
@@ -895,7 +923,7 @@ def switch_check() -> dict:
             if not exists:
                 problems.append(f"{mid}: weights directory missing: {cwd or "unset"}.")
         else:
-            exists = p is not None and (p.is_file() or (prof["backend"] == "vllm" and p.is_dir()))
+            exists = p is not None and (p.is_file() or (prof["backend"] in ("vllm", "seppia") and p.is_dir()))
             if not exists:
                 problems.append(f"{mid}: model missing at {path}")
         try:

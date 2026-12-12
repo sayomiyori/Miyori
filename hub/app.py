@@ -454,7 +454,7 @@ const esc = (v) => String(v == null ? '' : v).replace(/[&<>"]/g,
 let M = null;
 
 async function call(path, body, method){
-  const opt = {method: method || 'POST', headers: {'Content-Type': 'application/json'}};
+  const opt = {method: method || 'POST', headers: {'Content-Type': 'application/json', 'X-Miyori-Request': '1'}};
   if (body !== undefined) opt.body = JSON.stringify(body);
   const r = await fetch(path, opt);
   let d = {};
@@ -547,17 +547,21 @@ function collectCard(card, m){
     backend: m.backend,
     note: card.querySelector('.f-note').value,
   };
-  if (m.backend === 'llamacpp'){
+  if (m.backend !== 'external'){
     spec.port = int(card.querySelector('.f-port').value, m.port || 0);
     spec.n_ctx = card.querySelector('.f-ctx').value === '' ? null : int(card.querySelector('.f-ctx').value, m.n_ctx);
-    spec.n_gpu_layers = card.querySelector('.f-ngl').value === '' ? null : int(card.querySelector('.f-ngl').value, m.n_gpu_layers);
+    const ngl = card.querySelector('.f-ngl');
+    if (ngl) spec.n_gpu_layers = ngl.value === '' ? null : int(ngl.value, m.n_gpu_layers);
     spec.vram_mib = int(card.querySelector('.f-vram').value, 0);
     const ts = card.querySelector('.f-tsplit');
     if (ts) spec.tensor_split = ts.value.trim() || null;
     const kv = card.querySelector('.f-kvoff');
     if (kv) spec.kv_offload = kv.checked;
     spec.autostart = card.querySelector('.f-auto').checked;
-    spec.model_path = card.querySelector('.f-path').value.trim();
+    const pathEl = card.querySelector('.f-path');
+    if (pathEl && pathEl.value.trim()) spec.model_path = pathEl.value.trim();
+    const cwdEl = card.querySelector('.f-cwd');
+    if (cwdEl && cwdEl.value.trim()) spec.cwd = cwdEl.value.trim();
     const mm = card.querySelector('.f-mmproj');
     if (mm) spec.mmproj = mm.value.trim();
     spec.gpus = [...card.querySelectorAll('input[data-gpu]:checked')].map(x => parseInt(x.dataset.gpu, 10));
@@ -566,8 +570,8 @@ function collectCard(card, m){
   } else {
     spec.base = card.querySelector('.f-base').value.trim();
     spec.token_env = card.querySelector('.f-token').value.trim();
-    spec.gpus = [];
-    spec.vram_mib = 0;
+    spec.gpus = m.gpus || [];
+    spec.vram_mib = m.vram_mib || 0;
   }
   return spec;
 }
@@ -581,26 +585,30 @@ function renderProfiles(){
     const gpuBoxes = (M.gpu||[]).map(g =>
       `<label class="gbox"><input type="checkbox" data-gpu="${g.index}" ${(m.gpus||[]).includes(g.index)?'checked':''}> GPU ${g.index}</label>`).join('')
       || '<span class="dim">no GPUs declared</span>';
-    const existsWarn = m.backend === 'llamacpp' && m.model_exists === false ? '<span class="bad">model file missing</span>' : '';
-    const llama = m.backend === 'llamacpp';
+    const isExternal = m.backend === 'external';
+    const isLlama = m.backend === 'llamacpp';
+    const isSeppia = m.backend === 'seppia';
+    const existsWarn = (isLlama || m.backend === 'vllm') && m.model_exists === false ? '<span class="bad">model file missing</span>' : '';
     return `<article class="mcard ${m.online?'on':(m.running?'load':'off')}" data-id="${esc(m.id)}">
       <div class="mttl"><div class="mtop"><input class="f-label" value="${esc(m.label)}">${status}</div>
         <div class="mid">${esc(m.id)} · ${esc(m.backend)} ${existsWarn}</div></div>
-      ${llama ? `
+      ${!isExternal ? `
         <div class="frow"><span class="flab">GPUs</span>${gpuBoxes}</div>
         <div class="fgrid">
           <label>port<input class="f-port" type="number" value="${m.port||''}"></label>
           <label>context<input class="f-ctx" type="number" value="${m.n_ctx||''}" placeholder="0 - from the model"></label>
-          <label>GPU layers<input class="f-ngl" value="${m.n_gpu_layers==null?'':m.n_gpu_layers}" placeholder="empty = auto (--fit)"></label>
+          ${isLlama ? `<label>GPU layers<input class="f-ngl" value="${m.n_gpu_layers==null?'':m.n_gpu_layers}" placeholder="empty = auto (--fit)"></label>` : ''}
           <label>VRAM, MiB<input class="f-vram" type="number" value="${m.vram_mib||0}"></label>
         </div>
+        ${isLlama ? `
         <div class="fgrid">
           <label>tensor-split<input class="f-tsplit" value="${esc(m.tensor_split||'')}" placeholder="e.g. 3,1 - card shares"></label>
           <label class="chkbox"><input type="checkbox" class="f-kvoff" ${m.kv_offload!==false?'checked':''}> KV cache in VRAM</label>
         </div>
-        <div class="hint">context: 16-32k fits one card · 100k+ needs both cards (leave GPU layers empty for --fit) or uncheck "KV cache in VRAM" to keep the cache in RAM · after editing: save then restart</div>
-        <label class="wide">model file<input class="f-path" value="${esc(m.model_path||'')}" spellcheck="false"></label>
-        <label class="wide">mmproj<input class="f-mmproj" value="${esc(m.mmproj||'')}" spellcheck="false"></label>
+        <div class="hint">context: 16-32k fits one card · 100k+ needs both cards (leave GPU layers empty for --fit) or uncheck "KV cache in VRAM" to keep the cache in RAM · after editing: save then restart</div>` : ''}
+        ${isSeppia ? `<label class="wide">weights dir (cwd)<input class="f-cwd" value="${esc(m.cwd||'')}" spellcheck="false"></label>` : ''}
+        <label class="wide">model file${isSeppia ? ' (optional)' : ''}<input class="f-path" value="${esc(m.model_path||'')}" spellcheck="false"></label>
+        ${(isLlama || isSeppia) ? `<label class="wide">mmproj<input class="f-mmproj" value="${esc(m.mmproj||'')}" spellcheck="false"></label>` : ''}
         <div class="frow"><span class="flab">flags</span><textarea class="f-args" rows="2" spellcheck="false">${esc((m.args||[]).join(' '))}</textarea></div>
         <label class="chk"><input type="checkbox" class="f-auto" ${m.autostart?'checked':''}> start with the server</label>
       ` : `
@@ -615,11 +623,11 @@ function renderProfiles(){
       <div class="mroles">${rolesChips}</div>
       <div class="mbtns">
         <button class="primary" data-save="${esc(m.id)}">save</button>
-        ${llama ? (m.running
+        ${!isExternal ? (m.running
           ? `<button class="ghost" data-restart="${esc(m.id)}">restart</button>
              <button class="ghost" data-stop="${esc(m.id)}">stop</button>`
           : `<button class="primary2" data-start="${esc(m.id)}">start</button>`) : ''}
-        <button class="ghost danger" data-del="${esc(m.id)}"delete</button>
+        <button class="ghost danger" data-del="${esc(m.id)}">delete</button>
       </div>
     </article>`;
   }).join('');
@@ -681,7 +689,7 @@ function cards(){
     el.onclick = async () => {
       const id = el.getAttribute('href').split('/').pop();
       el.textContent='…';
-      const r = await fetch('api/bench/'+id,{method:'POST'});
+      const r = await fetch('api/bench/'+id,{method:'POST', headers:{'X-Miyori-Request':'1'}});
       const d = await r.json();
       el.textContent = d.ok ? fmt(d.gen_tps)+' tok/s' : 'error';
       setTimeout(()=>location.reload(), 800);
@@ -813,7 +821,7 @@ $('addmodel').onclick = async () => {
 $('bench').onclick = async (e) => {
   e.target.disabled = true;
   $('benchmsg').textContent = 'benchmark running…';
-  const r = await fetch('api/bench',{method:'POST'}); const d = await r.json();
+  const r = await fetch('api/bench',{method:'POST', headers:{'X-Miyori-Request':'1'}}); const d = await r.json();
   $('benchmsg').textContent = (d.runs||[]).map(x=>x.target+': '+(x.ok?fmt(x.gen_tps)+' tok/s':'error')).join(' · ');
   setTimeout(()=>location.reload(), 1200);
 };

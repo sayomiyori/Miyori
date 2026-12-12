@@ -14,6 +14,7 @@ the code exists.
 | 5 | T-1.1 end-to-end run from this tree | may be closed by T-1.5 if scenario B passes |
 | 6 | T-1.3 context policy against a real engine | platform and engine must agree on the ceiling |
 | 7 | ~~**T-1.7** Docker readiness analysis~~ **done 2026-12-10** | Docker is already installed; the open question is approval, not installation |
+| 8 | ~~**T-1.9** Core speed, native `GPU 0` Vision, `GPU 1` exclusion, HTTP MCP (`T-3.4`), UI CSRF fixes~~ **done 2026-12-12** | 136 Win / 138 Linux pass; real `seppia` flags verified, live QA (`/hub/`, `/agent/`, MCP, `seppia :8003`) |
 
 Rule for this stretch: no UI decision, no transport decision, no new subsystem until
 the two measurements above exist.
@@ -294,14 +295,20 @@ miyori-model check        -> on the rig: no problems; on this Windows box: names
 | T-2.2 | Cancellation across reconnects | client disconnect should stop the loop, not orphan it |
 | T-3.1 | Per-tool permissions | read-only / write / dangerous, with approval — now the *only* approval surface, since LibreChat has none (ADR-0005) |
 | T-3.2 | MCP registry with health | today: a flat JSON file, no timers, no log |
-| T-3.4 | Streamable-HTTP MCP client | the sidecar fleet in `config/mcp/` is HTTP and the agent is stdio-only; T-1.6 says latency does not decide it, so operations does: the fleet is already built |
-| T-3.5 | Vision behind the agent | **declared 2026-12-11**: profile `qwen-vl-27b` (Qwen3.8-27B + `mmproj`, llama.cpp, port 8083, `autostart: true`) and `ask_model` launches an autostart profile on first use, so vision comes up with the agent instead of as a menu entry. Left open: the weights and projector paths come from the 2026-12-10 snapshot and the first launch has to happen on the box |
+| T-3.4 | Streamable-HTTP MCP client | **covered by T-1.9** (implemented in `agent/mcp.py`, `bin/sync-mcp.sh`, and `127.0.0.1` ports in `config/mcp/docker-compose.yml` per ADR-0009) |
+| T-3.5 | Vision behind the agent | **moved to `GPU 0` (2026-12-12, ADR-0009)**: `qwen-vl-27b` removed so `GPU 1` (website assistant) stays untouched; `qwen4-35b-a3b` on `GPU 0` uses native `seppia --mmproj` (`vision=int8` in Pinned Host RAM, `+0 MiB` permanent VRAM) once `mmproj-BF16.gguf` is downloaded on the rig |
 | T-3.6 | Review lane through `ask_model` | the tool is registered from the catalog; needs a `qwen4-review` profile with a live LiteLLM key to be more than a shape |
 | T-1.8 | Engine configuration of record | **done 2026-12-11** — seppia v0.6.4 cu134, stock UD-IQ4_XS + DFlash2, kv=seal2, 512K, port 8003; lab 640.9 tok/s; live `max_model_len: 524288` |
 | T-4.1 | Prometheus metrics | requests, tokens, TTFT, tool latency, VRAM |
 | T-4.2 | Benchmark CLI | one command, dated report, median + p95 — `run-c.sh` + `report_c.py` are the first half of it |
 | T-5.1 | Device agent | outbound connection, pairing, capability manifest |
-| T-6.1 | LibreChat parity checks | streaming, tool-call rendering, long transcripts, upload round-trip; the UI itself is decided (ADR-0005) |
+| T-6.1 | LibreChat parity checks | superseded by upcoming custom Mobile-First PWA (`Next.js + assistant-ui + shadcn/ui + Vercel AI SDK`); UX patterns audited from `PurpleDoubleD/locally-uncensored` (keep `ComposerTune` bottom sheet, `keepFocus`, inline `ApprovalDialog`, collapsed 4-line `ThinkingBlock`, `ToolCallBand` keeping approval/media outside collapse, 512K `ContextMeter` without auto-compaction/silent truncation, no client VRAM handoff) |
+
+## T-1.9 — Core speed, native `GPU 0` Vision, `GPU 1` exclusion, HTTP MCP, and UI CSRF fixes *(done 2026-12-12)*
+
+**Scope.** Keep `GPU 0` exclusive to `seppia` (`Qwen4-35B-A3B` positional `MODEL`, `--vision <mmproj>`, `--quant kv=seal2,vision=int8`, `--model-id`), leave `GPU 1` completely untouched for the external website assistant, keep `GPU 2` for `ComfyUI`, restore `seppia` speed (`enable_thinking: false`, `budget` clamping, compact skill index), add `streamable-http` MCP support (`Obscura --slim` + FastMCP fleet on `127.0.0.1`), and fix `X-Miyori-Request` / `seppia` handling in `agent/ui.html`, `hub/app.py`, `bin/miyori-model.py`, `agent/status_report.py`, and Windows `gateway/gateway.py`.
+
+**Verified.** `pytest -q` (136 passed / 4 skipped on Windows Python 3.14; 138 passed / 2 skipped on `hardpro-llm` Linux Python 3.12.3), `compileall`, `docker compose -f config/mcp/docker-compose.yml config -q`, live `miyori-model check` on `hardpro-llm` against `/srv/models/seppia134/bin/seppia` and real GGUF weights, and live local gateway QA + Chromium browser inspection of `/hub/` and `/agent/`.
 
 ## Open questions
 

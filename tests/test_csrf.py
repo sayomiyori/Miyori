@@ -102,3 +102,23 @@ def test_agent_session_create_requires_header(monkeypatch, tmp_path):
     allowed = client.post("/api/sessions", auth=("user", "secret"),
                           headers={"X-Miyori-Request": "1"})
     assert allowed.status_code == 200
+
+
+def test_ui_html_and_hub_send_csrf_header_and_support_seppia(monkeypatch, tmp_path):
+    from pathlib import Path
+
+    ui_text = (Path(__file__).resolve().parents[1] / "agent" / "ui.html").read_text(encoding="utf-8")
+    assert ui_text.count("X-Miyori-Request") >= 2
+
+    monkeypatch.setenv("MIYORI_PASS", "secret")
+    monkeypatch.setenv("MIYORI_USER", "user")
+    monkeypatch.setenv("MIYORI_ROOT", str(tmp_path))
+    monkeypatch.setenv("MIYORI_BENCH_DB", str(tmp_path / "bench.sqlite"))
+    monkeypatch.setenv("MIYORI_MODELS_FILE", str(tmp_path / "profiles.json"))
+    (tmp_path / "profiles.json").write_text('{"profiles": {}, "roles": {}}', encoding="utf-8")
+
+    import hub.app as hub
+    importlib.reload(hub)
+    assert hub.PAGE.count("X-Miyori-Request") >= 3
+    assert '"delete</button>' not in hub.PAGE
+    assert "m.backend !== 'external'" in hub.PAGE

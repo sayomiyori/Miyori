@@ -36,6 +36,8 @@ MAX_STEPS = int(os.environ.get("MIYORI_MAX_STEPS", "64"))
 MAX_TOKENS = int(os.environ.get("MIYORI_MAX_TOKENS", "3072"))
 TEMPERATURE = float(os.environ.get("MIYORI_TEMPERATURE", "0.6"))
 MCP_CONFIG = Path(os.environ.get("MIYORI_MCP_CONFIG", ROOT / "agent" / "mcp.json"))
+AGENTS_MD_MAX_CHARS = int(os.environ.get("MIYORI_AGENTS_MD_MAX_CHARS", "4000"))
+IMAGE_TOKENS_ESTIMATE = 2048
 
 Emit = Callable[[dict[str, Any]], Awaitable[None]]
 
@@ -90,7 +92,8 @@ def _system_prompt() -> str:
     ]
     if AGENTS_MD.is_file():
         try:
-            body = AGENTS_MD.read_text(encoding="utf-8", errors="replace")[:6000]
+            limit = int(os.environ.get("MIYORI_AGENTS_MD_MAX_CHARS", str(AGENTS_MD_MAX_CHARS)))
+            body = AGENTS_MD.read_text(encoding="utf-8", errors="replace")[:max(0, limit)]
         except OSError:
             body = ""
         if body:
@@ -118,6 +121,7 @@ async def init_mcp() -> dict[str, Any]:
             errors.append(f"{srv.name}: {exc}")
             continue
         skip = set(srv.name and [t for t in (srv.env.get("MIYORI_SKIP") or "").split(",") if t] or [])
+        existing = {entry.get("function", {}).get("name") for entry in tools.SCHEMA}
         for tool in listed:
             tname = tool.get("name")
             if not tname or tname in skip:
@@ -129,10 +133,12 @@ async def init_mcp() -> dict[str, Any]:
                 return _srv.call(_name, kwargs)
 
             registered[full] = _call
-            tools.SCHEMA.append({"type": "function", "function": {
-                "name": full,
-                "description": (tool.get("description") or "")[:500],
-                "parameters": schema}})
+            if full not in existing:
+                tools.SCHEMA.append({"type": "function", "function": {
+                    "name": full,
+                    "description": (tool.get("description") or "")[:500],
+                    "parameters": schema}})
+                existing.add(full)
         _mcp_servers.append(srv)
     tools.register_mcp(registered)
     return {"servers": [s.name for s in _mcp_servers], "tools": len(registered), "errors": errors}
@@ -143,8 +149,24 @@ def shutdown_mcp() -> None:
         srv.stop()
 
 
+def _chat_template_kwargs() -> dict[str, Any]:
+    """Default Qwen contract disables inline thinking in fast agent turns."""
+    raw = os.environ.get("MIYORI_CHAT_TEMPLATE_KWARGS")
+    if raw is None:
+        return {"enable_thinking": False}
+    raw = raw.strip()
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return {"enable_thinking": False}
+    return parsed if isinstance(parsed, dict) else {"enable_thinking": False}
+
+
 async def _chat_stream(messages: list[dict], schema: list[dict],
-                       base: str, name: str, token: str = "") -> tuple[str, str, list[dict], dict]:
+                       base: str, name: str, token: str = "",
+                       max_tokens: int | None = None) -> tuple[str, str, list[dict], dict]:
     """One model round. Returns (content, reasoning, tool_calls, usage)."""
     body: dict[str, Any] = {
         "model": name,
@@ -152,9 +174,12 @@ async def _chat_stream(messages: list[dict], schema: list[dict],
         "stream": True,
         "temperature": TEMPERATURE,
         "top_p": 0.95,
-        "max_tokens": MAX_TOKENS,
+        "max_tokens": MAX_TOKENS if max_tokens is None else int(max_tokens),
         "cache_prompt": True,
     }
+    ct_kwargs = _chat_template_kwargs()
+    if ct_kwargs:
+        body["chat_template_kwargs"] = ct_kwargs
     if schema:
         body["tools"] = schema
         body["tool_choice"] = "auto"
@@ -214,8 +239,24 @@ CHARS_PER_TOKEN = float(os.environ.get("MIYORI_CHARS_PER_TOKEN", "3.5"))
 
 def estimate_tokens(messages: list[dict]) -> int:
     """Conservative prompt size estimate, used for the context policy only."""
-    size = len(json.dumps(messages, ensure_ascii=False))
-    return int(size / max(CHARS_PER_TOKEN, 1.0)) + 16
+    chars = 0
+    images = 0
+    for msg in messages:
+        if not isinstance(msg, dict):
+            chars += len(json.dumps(msg, ensure_ascii=False))
+            continue
+        content = msg.get("content")
+        if isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and part.get("type") == "image_url":
+                    images += 1
+                else:
+                    chars += len(json.dumps(part, ensure_ascii=False))
+            rest = {k: v for k, v in msg.items() if k != "content"}
+            chars += len(json.dumps(rest, ensure_ascii=False)) + 16
+        else:
+            chars += len(json.dumps(msg, ensure_ascii=False))
+    return int(chars / max(CHARS_PER_TOKEN, 1.0)) + images * IMAGE_TOKENS_ESTIMATE + 16
 
 
 def _context_budget(model: str, messages: list[dict]) -> tuple[int, str | None]:
@@ -256,7 +297,8 @@ async def _ensure_model_ready(name: str) -> str | None:
 
 
 async def run_turn(session_id: str, text: str, emit: Emit, model: str | None = None,
-                   history: list[dict] | None = None) -> None:
+                   history: list[dict] | None = None,
+                   user_content: str | list[dict[str, Any]] | None = None) -> None:
     base, model_name, token = endpoint(model)
     note = await _ensure_model_ready(model_name)
     if note:
@@ -270,16 +312,13 @@ async def run_turn(session_id: str, text: str, emit: Emit, model: str | None = N
     except (OSError, mcp_mod.McpError) as exc:
         await emit({"type": "note", "text": f"MCP unavailable: {exc}"})
 
+    prior_history = history if history is not None else store.history(session_id)
     store.append(session_id, "user", text)
     store.touch(session_id, text.strip().splitlines()[0][:90] if text.strip() else None)
 
     messages: list[dict] = [{"role": "system", "content": _system_prompt()}]
-    if history:
-        messages.extend(history)
-    else:
-        for item in store.history(session_id):
-            messages.append(item)
-    messages.append({"role": "user", "content": text})
+    messages.extend(prior_history)
+    messages.append({"role": "user", "content": user_content if user_content is not None else text})
 
     schema = tools.schemas()
     started = time.perf_counter()
@@ -290,8 +329,9 @@ async def run_turn(session_id: str, text: str, emit: Emit, model: str | None = N
             return
         await emit({"type": "status", "text": f"step {step + 1}: {model_name} thinking"})
         try:
-            content, reasoning, calls, usage = await _chat_stream(messages, schema,
-                                                                  base, model_name, token)
+            content, reasoning, calls, usage = await _chat_stream(
+                messages, schema, base, model_name, token, max_tokens=budget
+            )
         except (httpx.HTTPError, RuntimeError) as exc:
             await emit({"type": "error", "text": f"{model_name} did not answer: {exc}"})
             return
