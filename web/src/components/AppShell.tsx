@@ -4,6 +4,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { useTheme } from "next-themes";
 import { toast } from "sonner";
 import {
+  Activity,
   Brain,
   Check,
   ChevronDown,
@@ -15,6 +16,7 @@ import {
   Folder,
   FolderArchive,
   FolderPlus,
+  Ghost,
   Globe,
   Image as ImageIcon,
   LogOut,
@@ -22,6 +24,7 @@ import {
   MessageSquare,
   Minimize2,
   Moon,
+  MoreHorizontal,
   Pencil,
   Plus,
   Search,
@@ -41,11 +44,14 @@ import type {
   AuthUser,
   EffortLevel,
   GpuInfo,
+  LiveStreamStats,
   MediaItem,
   MemoryItem,
   ModelCard,
   ProjectItem,
   SessionSummary,
+  TelemetrySample,
+  TelemetrySnapshot,
   UiChatMessage,
 } from "@/lib/types";
 import { extractSyncablePrefs, usePrefsStore } from "@/store/prefs";
@@ -56,9 +62,33 @@ import { LoginView } from "./LoginView";
 import { MemoryView } from "./MemoryView";
 import { ModelsView } from "./ModelsView";
 import { ProjectCreateModal } from "./ProjectCreateModal";
-import { SettingsDialog } from "./SettingsDialog";
+import { SettingsDialog, type StudioTab } from "./SettingsDialog";
+import { TelemetryHud } from "./TelemetryHud";
+import { TelemetryView } from "./TelemetryView";
 
-type NavTab = "chat" | "create" | "memory" | "models";
+type NavTab = "chat" | "create" | "memory" | "models" | "telemetry";
+
+function playDoneChime() {
+  try {
+    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = "sine";
+    osc.frequency.setValueAtTime(587.33, ctx.currentTime);
+    osc.frequency.exponentialRampToValueAtTime(880, ctx.currentTime + 0.14);
+    gain.gain.setValueAtTime(0.06, ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.28);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start();
+    osc.stop(ctx.currentTime + 0.29);
+    setTimeout(() => void ctx.close().catch(() => {}), 350);
+  } catch {
+    // ignore audio autoplay restrictions
+  }
+}
 
 const SNOW_PARTICLES = Array.from({ length: 16 }, (_, i) => ({
   left: `${(i * 6.3 + 3) % 97}%`,
@@ -154,9 +184,24 @@ export function AppShell() {
   const [isDarkDom, setIsDarkDom] = useState(false);
 
   const [tab, setTab] = useState<NavTab>("chat");
+  const [standaloneTelemetry, setStandaloneTelemetry] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [mobileHeaderMenuOpen, setMobileHeaderMenuOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsTab, setSettingsTab] = useState<"appearance" | "demeanor" | "providers" | "account" | "presets" | "lang">("appearance");
+  const [settingsTab, setSettingsTab] = useState<StudioTab>("general");
+  const [ephemeralChat, setEphemeralChat] = useState(false);
+
+  // Live Server Telemetry HUD & History
+  const [telemetrySnapshot, setTelemetrySnapshot] = useState<TelemetrySnapshot | null>(null);
+  const [telemetryHistory, setTelemetryHistory] = useState<TelemetrySample[]>([]);
+  const [telemetryPaused, setTelemetryPaused] = useState(false);
+  const [liveStream, setLiveStream] = useState<LiveStreamStats>({
+    active: false,
+    tps: 0,
+    tokens: 0,
+    ttftS: null,
+    elapsedS: 0,
+  });
 
   // Gemini-style sidebar projects state
   const [projectsOpen, setProjectsOpen] = useState(true);
@@ -199,6 +244,17 @@ export function AppShell() {
 
   useEffect(() => {
     setMounted(true);
+    if (typeof window !== "undefined") {
+      const sp = new URLSearchParams(window.location.search);
+      if (sp.get("view") === "telemetry") {
+        setStandaloneTelemetry(true);
+        setTab("telemetry");
+      }
+      if (window.innerWidth < 640 && prefs.telemetryHudMode === "floating" && !prefs.telemetryHudCollapsed) {
+        prefs.setPref("telemetryHudCollapsed", true);
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // Rudex DOM application
@@ -319,6 +375,49 @@ export function AppShell() {
       // ignore
     }
   }, []);
+
+  const refreshTelemetry = useCallback(async () => {
+    try {
+      const snap = await api.getTelemetry();
+      setTelemetrySnapshot(snap);
+      const tStr = new Date(snap.ts * 1000).toLocaleTimeString([], {
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+      });
+      const gpu0 = snap.gpus?.[0];
+      const kvMax = snap.engine?.kv?.max_tokens || 524288;
+      const kvUsed = snap.engine?.kv?.used_tokens || 0;
+      const ramTot = snap.system?.ram_total_bytes || 0;
+      const ramUsed = snap.system?.ram_used_bytes || 0;
+      const sample: TelemetrySample = {
+        time: tStr,
+        ts: snap.ts,
+        tps: Number((liveStream.active ? liveStream.tps : snap.engine?.last_request?.decode_tok_s || 0).toFixed(1)),
+        ttftMs: Math.round((snap.engine?.last_request?.ttft_s || 0) * 1000),
+        gpu0Util: Math.round(gpu0?.util_pct ?? 0),
+        gpu0Temp: Math.round(gpu0?.temp_c ?? 0),
+        cpuPct: Math.round(snap.system?.cpu_pct ?? 0),
+        ramPct: ramTot > 0 ? Math.round((ramUsed / ramTot) * 100) : 0,
+        kvPct: kvMax > 0 ? Number(((kvUsed / kvMax) * 100).toFixed(2)) : 0,
+      };
+      setTelemetryHistory((prev) => [...prev.slice(-59), sample]);
+    } catch {
+      // ignore offline telemetry race
+    }
+  }, [liveStream.active, liveStream.tps]);
+
+  const needTelemetryPoll =
+    Boolean(user) &&
+    !telemetryPaused &&
+    (prefs.telemetryHudEnabled || tab === "telemetry" || tab === "models" || standaloneTelemetry);
+
+  useEffect(() => {
+    if (!needTelemetryPoll) return;
+    void refreshTelemetry();
+    const id = setInterval(() => void refreshTelemetry(), 3000);
+    return () => clearInterval(id);
+  }, [needTelemetryPoll, refreshTelemetry]);
 
   const loadWorkspaceData = useCallback(async () => {
     await Promise.all([
@@ -547,6 +646,14 @@ export function AppShell() {
     if (isRunning) return;
     if (text.trim()) prefs.pushPromptHistory(text.trim());
     const myRun = ++runIdRef.current;
+    const isEphem = ephemeralChat;
+    const ephemHistory = isEphem
+      ? messages
+          .filter((m) => m.role === "user" || m.role === "assistant")
+          .slice(-40)
+          .map((m) => ({ role: m.role, content: m.text }))
+      : undefined;
+
     const uid = `u_${Date.now()}_${Math.random().toString(16).slice(2, 6)}`;
     const aid = `a_${Date.now()}_${Math.random().toString(16).slice(2, 6)}`;
     setMessages((prev) => [
@@ -555,6 +662,28 @@ export function AppShell() {
       { id: aid, role: "assistant", text: "", statusNote: String(t.connectingStatus) },
     ]);
     setIsRunning(true);
+
+    const startedPerf = performance.now();
+    let firstTokPerf: number | null = null;
+    let streamChars = 0;
+    setLiveStream({ active: true, tps: 0, tokens: 0, ttftS: null, elapsedS: 0 });
+
+    const bumpStreamStats = (addedChars: number) => {
+      if (addedChars <= 0) return;
+      const now = performance.now();
+      if (firstTokPerf === null) firstTokPerf = now;
+      streamChars += addedChars;
+      const elapsedS = (now - startedPerf) / 1000;
+      const decodeS = Math.max(0.05, (now - firstTokPerf) / 1000);
+      const estTok = Math.max(1, Math.round(streamChars / 3.8));
+      setLiveStream({
+        active: true,
+        tps: Number((estTok / decodeS).toFixed(1)),
+        tokens: estTok,
+        ttftS: Number(((firstTokPerf - startedPerf) / 1000).toFixed(2)),
+        elapsedS: Number(elapsedS.toFixed(2)),
+      });
+    };
 
     const ac = new AbortController();
     abortRef.current = ac;
@@ -576,18 +705,31 @@ export function AppShell() {
         },
         body: JSON.stringify({
           text,
-          session_id: sid || undefined,
+          session_id: isEphem ? undefined : sid || undefined,
+          ephemeral: isEphem,
+          history: ephemHistory,
           model: selectedModel || undefined,
           project_id: effectiveProjectId,
           tone: prefs.defaultTone,
           custom_tone: prefs.customTone || "",
+          about_user: prefs.aboutUser || "",
           traits: prefs.traits,
+          memory_enabled: prefs.memoryEnabled,
+          auto_extract_memory: prefs.autoExtractMemory,
           thinking: prefs.thinking,
           effort: prefs.effort,
+          temperature: prefs.temperature,
+          top_p: prefs.topP,
+          max_steps: prefs.maxSteps,
+          cache_prompt: prefs.cachePrompt,
+          auto_compact: prefs.autoCompact,
+          auto_compact_threshold: prefs.autoCompactThreshold,
+          ctx_externalize_chars: prefs.ctxExternalizeChars,
+          permission_mode: prefs.permissionMode,
+          disabled_tools: prefs.disabledTools,
           use_orchestrator: prefs.useOrchestrator,
           orchestrator_model: prefs.useOrchestrator ? prefs.orchestratorModel : undefined,
           images,
-          auto_compact: prefs.autoCompact,
         }),
       });
 
@@ -618,7 +760,7 @@ export function AppShell() {
             }
             const kind = String(ev.type || "");
             if (kind === "session" && typeof ev.id === "string") {
-              if (runIdRef.current === myRun) setSid(ev.id);
+              if (runIdRef.current === myRun && !isEphem) setSid(ev.id);
             } else if (kind === "orchestrator") {
               patchAssistant((cur) => ({ ...cur, orchestrator: String(ev.orchestrator || "") }));
             } else if (kind === "memory_report") {
@@ -636,7 +778,7 @@ export function AppShell() {
               };
               if (runIdRef.current === myRun) setPromptTokens(comp.after_tokens);
               patchAssistant((cur) => ({ ...cur, compaction: comp }));
-              if (comp.saved_memories && comp.saved_memories.length > 0) {
+              if (!isEphem && comp.saved_memories && comp.saved_memories.length > 0) {
                 void refreshMemories();
               }
             } else if (kind === "status") {
@@ -644,6 +786,7 @@ export function AppShell() {
             } else if (kind === "reasoning") {
               const next = String(ev.text || "").trim();
               if (next) {
+                bumpStreamStats(next.length);
                 patchAssistant((cur) => ({
                   ...cur,
                   reasoning: cur.reasoning
@@ -655,6 +798,7 @@ export function AppShell() {
               }
             } else if (kind === "assistant") {
               const chunkText = String(ev.text || "");
+              bumpStreamStats(chunkText.length);
               patchAssistant((cur) => ({
                 ...cur,
                 text: cur.text ? `${cur.text}\n\n${chunkText}` : chunkText,
@@ -710,6 +854,13 @@ export function AppShell() {
             } else if (kind === "done") {
               const u = ev.usage as UiChatMessage["usage"] | undefined;
               if (u?.prompt_tokens && runIdRef.current === myRun) setPromptTokens(Number(u.prompt_tokens));
+              setLiveStream((prev) => ({
+                active: false,
+                tps: typeof ev.tok_s === "number" && ev.tok_s > 0 ? ev.tok_s : prev.tps,
+                tokens: Number(u?.completion_tokens || prev.tokens),
+                ttftS: prev.ttftS,
+                elapsedS: typeof ev.wall_s === "number" ? ev.wall_s : prev.elapsedS,
+              }));
               patchAssistant((cur) => ({
                 ...cur,
                 usage: u || cur.usage,
@@ -717,12 +868,13 @@ export function AppShell() {
                 tok_s: typeof ev.tok_s === "number" ? ev.tok_s : cur.tok_s,
                 statusNote: undefined,
               }));
+              if (prefs.soundOnDone) playDoneChime();
             }
           }
         }
       }
       if (runIdRef.current === myRun) {
-        await refreshSessions();
+        if (!isEphem) await refreshSessions();
         if (touchedFiles) {
           setFilesRefreshTick((n) => n + 1);
         }
@@ -736,6 +888,7 @@ export function AppShell() {
       if (runIdRef.current === myRun) {
         setIsRunning(false);
         abortRef.current = null;
+        setLiveStream((prev) => ({ ...prev, active: false }));
       }
     }
   };
@@ -804,6 +957,55 @@ export function AppShell() {
 
   const enabledMemoriesCount = memories.filter((m) => m.enabled).length;
   const onlineModelsCount = models.filter((m) => m.online).length;
+  const hudLiveTps = liveStream.active
+    ? liveStream.tps
+    : telemetrySnapshot?.engine?.last_request?.decode_tok_s || 0;
+
+  if (standaloneTelemetry) {
+    return (
+      <div className="h-[100dvh] w-full overflow-hidden bg-[var(--bg)] text-[var(--text)]">
+        <TelemetryView
+          lang={prefs.lang}
+          snapshot={telemetrySnapshot}
+          history={telemetryHistory}
+          liveStream={liveStream}
+          paused={telemetryPaused}
+          onTogglePaused={() => setTelemetryPaused((v) => !v)}
+          onRefreshNow={refreshTelemetry}
+          standalone
+          onBackToChat={() => {
+            setStandaloneTelemetry(false);
+            setTab("chat");
+            if (typeof window !== "undefined") window.history.replaceState({}, "", "/");
+          }}
+          onOpenSettings={() => {
+            setSettingsTab("general");
+            setSettingsOpen(true);
+          }}
+        />
+        <SettingsDialog
+          open={settingsOpen}
+          initialTab={settingsTab}
+          user={user}
+          models={models}
+          ephemeralChat={ephemeralChat}
+          onToggleEphemeral={(val) => {
+            setEphemeralChat(val);
+            if (val) handleNewThread();
+          }}
+          telemetrySnapshot={telemetrySnapshot}
+          onOpenTelemetryPage={() => setTab("telemetry")}
+          onDataChanged={async () => {
+            setSid("");
+            setMessages([]);
+            await refreshSessions();
+          }}
+          onRefreshModels={refreshModels}
+          onClose={() => setSettingsOpen(false)}
+        />
+      </div>
+    );
+  }
 
   const renderSessionRow = (s: SessionSummary) => (
     <div
@@ -911,6 +1113,12 @@ export function AppShell() {
             { id: "create", label: t.navCreate, icon: ImageIcon, pill: "GPU 2" },
             { id: "memory", label: t.navMemory, icon: Brain, count: enabledMemoriesCount },
             { id: "models", label: t.navModels, icon: Cpu, count: onlineModelsCount },
+            {
+              id: "telemetry",
+              label: ru ? "Мониторинг" : "Telemetry",
+              icon: Activity,
+              pill: hudLiveTps > 0 ? `${hudLiveTps.toFixed(0)} t/s` : undefined,
+            },
           ] as const
         ).map((item) => {
           const Icon = item.icon;
@@ -1123,6 +1331,27 @@ export function AppShell() {
         </div>
       </div>
 
+      {/* Docked Seppia-style Telemetry HUD */}
+      {prefs.telemetryHudEnabled && prefs.telemetryHudMode === "docked" && (
+        <TelemetryHud
+          lang={prefs.lang}
+          mode="docked"
+          collapsed={false}
+          pos={prefs.telemetryHudPos}
+          snapshot={telemetrySnapshot}
+          history={telemetryHistory}
+          liveStream={liveStream}
+          onToggleMode={() => prefs.patchPrefs({ telemetryHudMode: "floating", telemetryHudCollapsed: false })}
+          onToggleCollapsed={() => {}}
+          onChangePos={(p) => prefs.setPref("telemetryHudPos", p)}
+          onOpenFullPage={() => {
+            setTab("telemetry");
+            setDrawerOpen(false);
+          }}
+          onClose={() => prefs.setPref("telemetryHudEnabled", false)}
+        />
+      )}
+
       {/* Account + Theme + Rudex Studio footer */}
       <div className="space-y-2 border-t border-[var(--border)] p-2.5">
         <div className="flex items-center justify-between rounded-lg bg-[var(--surface-2)] px-2.5 py-1.5 text-xs">
@@ -1225,19 +1454,23 @@ export function AppShell() {
       {/* Main workspace */}
       <div className="flex min-w-0 flex-1 flex-col">
         {!prefs.zenMode && (
-          <header className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--surface)] px-3 sm:px-5">
+          <header className="relative flex h-14 shrink-0 items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--surface)] px-3 sm:px-5">
             <div className="flex min-w-0 items-center gap-2">
               <button
                 type="button"
                 onClick={() => setDrawerOpen(true)}
                 aria-label={String(t.openMenu)}
-                className="inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg border border-[var(--border)] text-[var(--text-2)] lg:hidden"
+                className="inline-flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-[var(--border)] text-[var(--text-2)] lg:hidden"
               >
                 <Menu className="h-4 w-4" />
               </button>
               <span className="truncate text-sm font-medium text-[var(--text)]">
                 {tab === "chat"
-                  ? activeSession?.title || t.newThreadTitle
+                  ? ephemeralChat
+                    ? ru
+                      ? "Временный чат 👻"
+                      : "Temporary Chat 👻"
+                    : activeSession?.title || t.newThreadTitle
                   : tab === "create"
                     ? ru
                       ? "Медиа-студия (GPU 2)"
@@ -1246,9 +1479,13 @@ export function AppShell() {
                       ? ru
                         ? "Память аккаунта"
                         : "Explicit Memory"
-                      : ru
-                        ? "Модели, API и GPU"
-                        : "Models & GPU Telemetry"}
+                      : tab === "telemetry"
+                        ? ru
+                          ? "Мониторинг сервера"
+                          : "Live Telemetry"
+                        : ru
+                          ? "Модели, API и GPU"
+                          : "Models & GPU Telemetry"}
               </span>
               {activeProject && (
                 <button
@@ -1265,13 +1502,14 @@ export function AppShell() {
               )}
             </div>
 
-            <div className="flex shrink-0 items-center gap-1.5">
-              {/* 512K strict meter */}
+            <div className="flex shrink-0 items-center gap-1 sm:gap-1.5">
+              {/* 512K strict meter (compact on phones) */}
               <div
                 title={`${promptTokens.toLocaleString()} / ${effectiveMaxCtx.toLocaleString()} tok`}
-                className="flex items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 py-1 font-mono text-xs tabular-nums text-[var(--text-2)]"
+                className="flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 py-1 font-mono text-[11px] tabular-nums text-[var(--text-2)] sm:text-xs"
               >
-                <span>
+                <span className="sm:hidden">{ctxPct}%</span>
+                <span className="hidden sm:inline">
                   {fmtK(promptTokens)} / {fmtK(effectiveMaxCtx)} ({ctxPct}%)
                 </span>
                 <span className="hidden h-1.5 w-10 overflow-hidden rounded-full bg-[var(--border)] sm:block">
@@ -1288,12 +1526,70 @@ export function AppShell() {
                 </span>
               </div>
 
-              {/* Quick RU/EN toggle */}
+              {/* Temporary / Incognito Chat Toggle */}
+              {tab === "chat" && (
+                <button
+                  type="button"
+                  aria-pressed={ephemeralChat}
+                  onClick={() => {
+                    const next = !ephemeralChat;
+                    setEphemeralChat(next);
+                    if (next) {
+                      setSid("");
+                      setMessages([]);
+                      setPromptTokens(0);
+                      toast.info(ru ? "Включён временный чат (без записи в историю)" : "Temporary chat ON");
+                    } else {
+                      toast.info(ru ? "Обычный режим (история сохраняется)" : "Normal history mode");
+                    }
+                  }}
+                  title={ru ? "Временный чат (не сохраняется в историю и память)" : "Temporary chat (incognito)"}
+                  className={`inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg border px-2 text-xs ${
+                    ephemeralChat
+                      ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                      : "border-[var(--border)] bg-[var(--surface-2)] text-[var(--text-2)] hover:border-[var(--accent)]"
+                  }`}
+                >
+                  <Ghost className="h-3.5 w-3.5" />
+                  <span className="hidden xl:inline">{ru ? "Временный" : "Incognito"}</span>
+                </button>
+              )}
+
+              {/* HUD quick toggle */}
+              <button
+                type="button"
+                aria-pressed={prefs.telemetryHudEnabled}
+                onClick={() => prefs.setPref("telemetryHudEnabled", !prefs.telemetryHudEnabled)}
+                title={ru ? "Показать / скрыть виджет телеметрии сервера" : "Toggle server telemetry HUD"}
+                className={`inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg border px-2 text-xs ${
+                  prefs.telemetryHudEnabled
+                    ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                    : "border-[var(--border)] bg-[var(--surface-2)] text-[var(--text-2)] hover:border-[var(--accent)]"
+                }`}
+              >
+                <Activity className="h-3.5 w-3.5" />
+              </button>
+
+              {/* Settings gear button */}
+              <button
+                type="button"
+                aria-label={ru ? "Настройки" : "Settings"}
+                onClick={() => {
+                  setSettingsTab("general");
+                  setSettingsOpen(true);
+                }}
+                title={ru ? "Настройки Miyori и Студия Rudex" : "Settings & Rudex Studio"}
+                className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 text-xs text-[var(--text-2)] hover:border-[var(--accent)] hover:text-[var(--text)]"
+              >
+                <Settings2 className="h-3.5 w-3.5" />
+              </button>
+
+              {/* Desktop quick controls */}
               <button
                 type="button"
                 onClick={() => prefs.setPref("lang", prefs.lang === "ru" ? "en" : "ru")}
                 title="RU / EN (Ctrl+Alt+L)"
-                className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 font-mono text-xs text-[var(--text-2)] hover:border-[var(--accent)]"
+                className="hidden h-8 cursor-pointer items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 font-mono text-xs text-[var(--text-2)] hover:border-[var(--accent)] sm:inline-flex"
               >
                 <Globe className="h-3.5 w-3.5" />
                 <span>{prefs.lang.toUpperCase()}</span>
@@ -1308,7 +1604,7 @@ export function AppShell() {
                       setArtifactDrawerOpen((v) => !v);
                     }}
                     title={String(t.filesDrawerBtn)}
-                    className={`inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg border px-2 text-xs ${
+                    className={`hidden h-8 cursor-pointer items-center gap-1 rounded-lg border px-2 text-xs sm:inline-flex ${
                       artifactDrawerOpen
                         ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
                         : "border-[var(--border)] bg-[var(--surface-2)] text-[var(--text-2)] hover:border-[var(--accent)]"
@@ -1331,11 +1627,11 @@ export function AppShell() {
                   <button
                     type="button"
                     onClick={() => void handleCompact()}
-                    disabled={isCompacting || isRunning || !sid}
-                    className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 text-xs text-[var(--text-2)] hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:opacity-45"
+                    disabled={isCompacting || isRunning || !sid || ephemeralChat}
+                    className="hidden h-8 cursor-pointer items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 text-xs text-[var(--text-2)] hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:opacity-45 sm:inline-flex"
                   >
                     <Minimize2 className="h-3.5 w-3.5" />
-                    <span className="hidden sm:inline">{isCompacting ? t.compactingBtn : t.compactBtn}</span>
+                    <span className="hidden md:inline">{isCompacting ? t.compactingBtn : t.compactBtn}</span>
                   </button>
 
                   <button
@@ -1348,7 +1644,95 @@ export function AppShell() {
                   </button>
                 </>
               )}
+
+              {/* Mobile overflow menu */}
+              <button
+                type="button"
+                aria-label={ru ? "Меню действий" : "Actions"}
+                onClick={() => setMobileHeaderMenuOpen((v) => !v)}
+                className="inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg border border-[var(--border)] bg-[var(--surface-2)] text-[var(--text-2)] sm:hidden"
+              >
+                <MoreHorizontal className="h-4 w-4" />
+              </button>
             </div>
+
+            {mobileHeaderMenuOpen && (
+              <div className="absolute right-3 top-14 z-40 w-52 rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] p-1.5 text-xs shadow-xl sm:hidden">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileHeaderMenuOpen(false);
+                    handleNewThread("");
+                  }}
+                  className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[var(--text)] hover:bg-[var(--surface-2)]"
+                >
+                  <Plus className="h-3.5 w-3.5 text-[var(--accent)]" />
+                  <span>{t.newChat}</span>
+                </button>
+                {tab === "chat" && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMobileHeaderMenuOpen(false);
+                        setArtifactMode("files");
+                        setArtifactDrawerOpen((v) => !v);
+                      }}
+                      className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[var(--text)] hover:bg-[var(--surface-2)]"
+                    >
+                      <FolderArchive className="h-3.5 w-3.5 text-[var(--accent)]" />
+                      <span>{t.filesDrawerBtn}</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isCompacting || isRunning || !sid || ephemeralChat}
+                      onClick={() => {
+                        setMobileHeaderMenuOpen(false);
+                        void handleCompact();
+                      }}
+                      className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[var(--text)] hover:bg-[var(--surface-2)] disabled:opacity-45"
+                    >
+                      <Minimize2 className="h-3.5 w-3.5" />
+                      <span>{t.compactBtn}</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={messages.length === 0}
+                      onClick={() => {
+                        setMobileHeaderMenuOpen(false);
+                        handleExportMarkdown();
+                      }}
+                      className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[var(--text)] hover:bg-[var(--surface-2)] disabled:opacity-45"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      <span>{t.exportMdBtn}</span>
+                    </button>
+                  </>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileHeaderMenuOpen(false);
+                    setTab("telemetry");
+                  }}
+                  className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[var(--text)] hover:bg-[var(--surface-2)]"
+                >
+                  <Activity className="h-3.5 w-3.5 text-[var(--accent)]" />
+                  <span>{ru ? "Мониторинг сервера" : "Server Telemetry"}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileHeaderMenuOpen(false);
+                    prefs.setPref("lang", prefs.lang === "ru" ? "en" : "ru");
+                  }}
+                  className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[var(--text)] hover:bg-[var(--surface-2)]"
+                >
+                  <Globe className="h-3.5 w-3.5" />
+                  <span>{ru ? "Язык: Русский / EN" : "Language: EN / RU"}</span>
+                </button>
+              </div>
+            )}
           </header>
         )}
 
@@ -1372,6 +1756,20 @@ export function AppShell() {
                 activeProject={activeProject}
                 chatWidth={prefs.chatWidth}
                 showTelemetry={prefs.showTelemetry}
+                sendKey={prefs.sendKey}
+                autoScroll={prefs.autoScroll}
+                autoExpandThinking={prefs.autoExpandThinking}
+                autoExpandTools={prefs.autoExpandTools}
+                permissionMode={prefs.permissionMode}
+                ephemeralChat={ephemeralChat}
+                sttAutoSend={prefs.sttAutoSend}
+                ttsEnabled={prefs.ttsEnabled}
+                ttsRate={prefs.ttsRate}
+                ttsVoice={prefs.ttsVoice}
+                onOpenPermissionSettings={() => {
+                  setSettingsTab("tools");
+                  setSettingsOpen(true);
+                }}
                 promptHistory={prefs.promptHistory}
                 queuedFollowUp={queuedFollowUp}
                 onQueueFollowUp={setQueuedFollowUp}
@@ -1422,6 +1820,23 @@ export function AppShell() {
                   setSettingsTab("providers");
                   setSettingsOpen(true);
                 }}
+                onOpenTelemetry={() => setTab("telemetry")}
+              />
+            )}
+
+            {tab === "telemetry" && (
+              <TelemetryView
+                lang={prefs.lang}
+                snapshot={telemetrySnapshot}
+                history={telemetryHistory}
+                liveStream={liveStream}
+                paused={telemetryPaused}
+                onTogglePaused={() => setTelemetryPaused((v) => !v)}
+                onRefreshNow={refreshTelemetry}
+                onOpenSettings={() => {
+                  setSettingsTab("general");
+                  setSettingsOpen(true);
+                }}
               />
             )}
           </div>
@@ -1441,11 +1856,41 @@ export function AppShell() {
         </main>
       </div>
 
+      {/* Floating Draggable Seppia Telemetry HUD */}
+      {prefs.telemetryHudEnabled && prefs.telemetryHudMode === "floating" && !prefs.zenMode && (
+        <TelemetryHud
+          lang={prefs.lang}
+          mode="floating"
+          collapsed={prefs.telemetryHudCollapsed}
+          pos={prefs.telemetryHudPos}
+          snapshot={telemetrySnapshot}
+          history={telemetryHistory}
+          liveStream={liveStream}
+          onToggleMode={() => prefs.setPref("telemetryHudMode", "docked")}
+          onToggleCollapsed={() => prefs.setPref("telemetryHudCollapsed", !prefs.telemetryHudCollapsed)}
+          onChangePos={(p) => prefs.setPref("telemetryHudPos", p)}
+          onOpenFullPage={() => setTab("telemetry")}
+          onClose={() => prefs.setPref("telemetryHudEnabled", false)}
+        />
+      )}
+
       <SettingsDialog
         open={settingsOpen}
         initialTab={settingsTab}
         user={user}
         models={models}
+        ephemeralChat={ephemeralChat}
+        onToggleEphemeral={(val) => {
+          setEphemeralChat(val);
+          if (val) handleNewThread();
+        }}
+        telemetrySnapshot={telemetrySnapshot}
+        onOpenTelemetryPage={() => setTab("telemetry")}
+        onDataChanged={async () => {
+          setSid("");
+          setMessages([]);
+          await refreshSessions();
+        }}
         onRefreshModels={refreshModels}
         onClose={() => setSettingsOpen(false)}
       />

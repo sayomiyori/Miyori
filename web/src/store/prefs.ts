@@ -7,7 +7,10 @@ import type {
   BgGradientId,
   EffortLevel,
   FontChoice,
+  PermissionMode,
   SavedRudexPreset,
+  SendKeyMode,
+  TelemetryHudMode,
   TonePreset,
   UiLang,
   UiStyleId,
@@ -34,13 +37,44 @@ export interface PrefsData {
   fontSize: number;
   chatWidth: 680 | 780 | 960;
   showTelemetry: boolean;
-  thinking: boolean;
-  effort: EffortLevel;
+  // Chat behavior & telemetry HUD
+  sendKey: SendKeyMode;
+  autoScroll: boolean;
+  autoExpandThinking: boolean;
+  autoExpandTools: boolean;
+  soundOnDone: boolean;
+  telemetryHudEnabled: boolean;
+  telemetryHudMode: TelemetryHudMode;
+  telemetryHudCollapsed: boolean;
+  telemetryHudPos: { x: number; y: number };
+  grafanaEmbedUrl: string;
+  // Personalization & Memory
+  aboutUser: string;
   defaultTone: TonePreset;
   traits: AgentTraits;
   customTone: string;
-  activeProjectId: string;
+  memoryEnabled: boolean;
+  autoExtractMemory: boolean;
+  // Model & Context 512K
+  thinking: boolean;
+  effort: EffortLevel;
+  temperature: number;
+  topP: number;
+  maxSteps: number;
+  cachePrompt: boolean;
   autoCompact: boolean;
+  autoCompactThreshold: number;
+  ctxExternalizeChars: number;
+  // Tools & Security Permissions
+  permissionMode: PermissionMode;
+  disabledTools: string[];
+  // Voice & Audio
+  sttAutoSend: boolean;
+  ttsEnabled: boolean;
+  ttsRate: number;
+  ttsVoice: string;
+  // Workspace / API
+  activeProjectId: string;
   useOrchestrator: boolean;
   orchestratorModel: string;
   savedPresets: SavedRudexPreset[];
@@ -68,8 +102,17 @@ export const DEFAULT_PREFS: PrefsData = {
   fontSize: 15,
   chatWidth: 780,
   showTelemetry: true,
-  thinking: false,
-  effort: "medium",
+  sendKey: "enter",
+  autoScroll: true,
+  autoExpandThinking: false,
+  autoExpandTools: false,
+  soundOnDone: false,
+  telemetryHudEnabled: true,
+  telemetryHudMode: "docked",
+  telemetryHudCollapsed: false,
+  telemetryHudPos: { x: 24, y: 84 },
+  grafanaEmbedUrl: "",
+  aboutUser: "",
   defaultTone: "balanced",
   traits: {
     warmth: "default",
@@ -78,8 +121,24 @@ export const DEFAULT_PREFS: PrefsData = {
     emoji: "none",
   },
   customTone: "",
-  activeProjectId: "",
+  memoryEnabled: true,
+  autoExtractMemory: true,
+  thinking: false,
+  effort: "medium",
+  temperature: 0.6,
+  topP: 0.95,
+  maxSteps: 32,
+  cachePrompt: true,
   autoCompact: true,
+  autoCompactThreshold: 85,
+  ctxExternalizeChars: 16000,
+  permissionMode: "auto",
+  disabledTools: [],
+  sttAutoSend: false,
+  ttsEnabled: true,
+  ttsRate: 1.0,
+  ttsVoice: "",
+  activeProjectId: "",
   useOrchestrator: false,
   orchestratorModel: "",
   savedPresets: [],
@@ -115,12 +174,37 @@ export function extractSyncablePrefs(state: PrefsData): Partial<PrefsData> {
     fontSize: state.fontSize,
     chatWidth: state.chatWidth,
     showTelemetry: state.showTelemetry,
-    thinking: state.thinking,
-    effort: state.effort,
+    sendKey: state.sendKey,
+    autoScroll: state.autoScroll,
+    autoExpandThinking: state.autoExpandThinking,
+    autoExpandTools: state.autoExpandTools,
+    soundOnDone: state.soundOnDone,
+    telemetryHudEnabled: state.telemetryHudEnabled,
+    telemetryHudMode: state.telemetryHudMode,
+    telemetryHudCollapsed: state.telemetryHudCollapsed,
+    telemetryHudPos: state.telemetryHudPos,
+    grafanaEmbedUrl: state.grafanaEmbedUrl,
+    aboutUser: state.aboutUser,
     defaultTone: state.defaultTone,
     traits: state.traits,
     customTone: state.customTone,
+    memoryEnabled: state.memoryEnabled,
+    autoExtractMemory: state.autoExtractMemory,
+    thinking: state.thinking,
+    effort: state.effort,
+    temperature: state.temperature,
+    topP: state.topP,
+    maxSteps: state.maxSteps,
+    cachePrompt: state.cachePrompt,
     autoCompact: state.autoCompact,
+    autoCompactThreshold: state.autoCompactThreshold,
+    ctxExternalizeChars: state.ctxExternalizeChars,
+    permissionMode: state.permissionMode,
+    disabledTools: state.disabledTools,
+    sttAutoSend: state.sttAutoSend,
+    ttsEnabled: state.ttsEnabled,
+    ttsRate: state.ttsRate,
+    ttsVoice: state.ttsVoice,
     useOrchestrator: state.useOrchestrator,
     orchestratorModel: state.orchestratorModel,
     savedPresets: state.savedPresets,

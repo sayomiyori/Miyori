@@ -21,16 +21,22 @@ import {
   Code2,
   Copy,
   FolderArchive,
+  Ghost,
   History,
   ImagePlus,
+  Lock,
   Mic,
   MicOff,
   Minimize2,
+  MoreHorizontal,
   Pencil,
   RefreshCw,
+  Shield,
   Shuffle,
   SlidersHorizontal,
   Square,
+  Volume2,
+  VolumeX,
   Wrench,
   X,
   Zap,
@@ -41,7 +47,9 @@ import type {
   ArtifactItem,
   EffortLevel,
   ModelCard,
+  PermissionMode,
   ProjectItem,
+  SendKeyMode,
   UiChatMessage,
   UiLang,
 } from "@/lib/types";
@@ -65,6 +73,17 @@ interface ChatViewProps {
   activeProject?: ProjectItem | null;
   chatWidth: number;
   showTelemetry: boolean;
+  sendKey: SendKeyMode;
+  autoScroll: boolean;
+  autoExpandThinking: boolean;
+  autoExpandTools: boolean;
+  permissionMode: PermissionMode;
+  ephemeralChat: boolean;
+  sttAutoSend: boolean;
+  ttsEnabled: boolean;
+  ttsRate: number;
+  ttsVoice: string;
+  onOpenPermissionSettings: () => void;
   promptHistory: string[];
   queuedFollowUp: string;
   onQueueFollowUp: (txt: string) => void;
@@ -97,6 +116,11 @@ function MiyoriAssistantMessage({
   lang,
   isStreaming,
   showTelemetry,
+  autoExpandThinking,
+  autoExpandTools,
+  ttsEnabled,
+  ttsRate,
+  ttsVoice,
   onRegenerate,
   onPinMemory,
   onOpenArtifact,
@@ -106,6 +130,11 @@ function MiyoriAssistantMessage({
   lang: UiLang;
   isStreaming: boolean;
   showTelemetry: boolean;
+  autoExpandThinking: boolean;
+  autoExpandTools: boolean;
+  ttsEnabled: boolean;
+  ttsRate: number;
+  ttsVoice: string;
   onRegenerate: () => void;
   onPinMemory: (text: string) => void;
   onOpenArtifact: (art: ArtifactItem) => void;
@@ -113,9 +142,34 @@ function MiyoriAssistantMessage({
 }) {
   const t = dict(lang);
   const ru = lang !== "en";
-  const [thinkOpen, setThinkOpen] = useState(false);
-  const [toolsOpen, setToolsOpen] = useState(false);
+  const [thinkOpen, setThinkOpen] = useState(autoExpandThinking);
+  const [toolsOpen, setToolsOpen] = useState(autoExpandTools);
   const [memOpen, setMemOpen] = useState(false);
+  const [speaking, setSpeaking] = useState(false);
+
+  const toggleSpeak = () => {
+    if (typeof window === "undefined" || !("speechSynthesis" in window)) {
+      toast.error(ru ? "Озвучивание не поддерживается браузером" : "TTS unsupported");
+      return;
+    }
+    if (speaking) {
+      window.speechSynthesis.cancel();
+      setSpeaking(false);
+      return;
+    }
+    window.speechSynthesis.cancel();
+    const clean = msg.text.replace(/```[\s\S]*?```/g, " ").replace(/[#*_`>|]/g, " ").trim().slice(0, 3500);
+    if (!clean) return;
+    const u = new SpeechSynthesisUtterance(clean);
+    u.rate = ttsRate || 1.0;
+    u.lang = ru ? "ru-RU" : "en-US";
+    const found = window.speechSynthesis.getVoices().find((v) => v.name === ttsVoice);
+    if (found) u.voice = found;
+    u.onend = () => setSpeaking(false);
+    u.onerror = () => setSpeaking(false);
+    setSpeaking(true);
+    window.speechSynthesis.speak(u);
+  };
 
   const regularTools = (msg.tools || []).filter((tool) => !tool.pinned);
   const pinnedTools = (msg.tools || []).filter((tool) => tool.pinned);
@@ -282,7 +336,19 @@ function MiyoriAssistantMessage({
         </div>
 
         {!isStreaming && msg.text.trim() && (
-          <div className="flex items-center gap-1">
+          <div className="flex flex-wrap items-center gap-1">
+            {ttsEnabled && (
+              <button
+                type="button"
+                onClick={toggleSpeak}
+                className={`inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-1 text-[11px] hover:bg-[var(--surface-2)] ${
+                  speaking ? "text-[var(--accent)]" : "hover:text-[var(--text)]"
+                }`}
+              >
+                {speaking ? <VolumeX className="h-3 w-3" /> : <Volume2 className="h-3 w-3" />}
+                <span>{speaking ? (ru ? "Стоп" : "Stop") : ru ? "Озвучить" : "Read"}</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() => {
@@ -359,6 +425,17 @@ export function ChatView(props: ChatViewProps) {
     activeProject,
     chatWidth,
     showTelemetry,
+    sendKey,
+    autoScroll,
+    autoExpandThinking,
+    autoExpandTools,
+    permissionMode,
+    ephemeralChat,
+    sttAutoSend,
+    ttsEnabled,
+    ttsRate,
+    ttsVoice,
+    onOpenPermissionSettings,
     promptHistory,
     queuedFollowUp,
     onQueueFollowUp,
@@ -378,9 +455,11 @@ export function ChatView(props: ChatViewProps) {
   const [pendingImages, setPendingImages] = useState<string[]>([]);
   const [annotateIndex, setAnnotateIndex] = useState<number | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [mobileToolsOpen, setMobileToolsOpen] = useState(false);
   const [listening, setListening] = useState(false);
   const recognitionRef = useRef<{ stop: () => void } | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
+  const viewportRef = useRef<HTMLDivElement>(null);
 
   const draftStorageKey = `miyori-draft:${sessionKey || "new"}`;
 
@@ -540,7 +619,13 @@ export function ChatView(props: ChatViewProps) {
         .map((r) => r[0]?.transcript || "")
         .join(" ")
         .trim();
-      if (said) updateDraft((draft ? `${draft} ` : "") + said);
+      if (said) {
+        if (sttAutoSend && !isRunning) {
+          void triggerSend(said);
+        } else {
+          updateDraft((draft ? `${draft} ` : "") + said);
+        }
+      }
     };
     rec.onend = () => setListening(false);
     rec.onerror = () => setListening(false);
@@ -548,6 +633,12 @@ export function ChatView(props: ChatViewProps) {
     setListening(true);
     rec.start();
   };
+
+  useEffect(() => {
+    if (!autoScroll || !viewportRef.current) return;
+    const el = viewportRef.current;
+    el.scrollTo({ top: el.scrollHeight, behavior: isRunning ? "auto" : "smooth" });
+  }, [messages, autoScroll, isRunning]);
 
   const selectedOnline = Boolean(models.find((m) => m.id === selectedModel)?.online);
 
@@ -561,27 +652,27 @@ export function ChatView(props: ChatViewProps) {
           handleFiles(e.dataTransfer?.files ?? null);
         }}
       >
-        <ThreadPrimitive.Viewport className="flex-1 overflow-y-auto px-3 pt-5 pb-10 sm:px-6">
+        <ThreadPrimitive.Viewport ref={viewportRef} className="flex-1 overflow-y-auto px-3 pt-4 pb-8 sm:px-6 sm:pt-5 sm:pb-10">
           <div className="mx-auto w-full" style={{ maxWidth: `${chatWidth}px` }}>
             <ThreadPrimitive.Empty>
-              <div className="flex min-h-[46vh] flex-col items-center justify-center text-center">
-                <div className="mb-3 inline-flex items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-1 font-mono text-xs text-[var(--text-2)]">
+              <div className="flex min-h-[34vh] flex-col items-center justify-center py-4 text-center sm:min-h-[46vh] sm:py-8">
+                <div className="mb-2.5 inline-flex max-w-full items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-1 font-mono text-[11px] text-[var(--text-2)] sm:text-xs">
                   <span
-                    className={`h-2 w-2 rounded-full ${
+                    className={`h-2 w-2 shrink-0 rounded-full ${
                       selectedOnline ? "bg-[var(--ok)]" : "bg-[var(--muted)]"
                     }`}
                   />
-                  <span>
+                  <span className="truncate">
                     {activeProject
                       ? `${ru ? "Проект" : "Project"} · ${activeProject.name}${activeProject.kind === "remote" ? " (SSH)" : ""}`
                       : t.heroBadgeDefault}
                   </span>
                 </div>
-                <h1 className="text-2xl font-medium tracking-tight text-[var(--text)] sm:text-3xl">
+                <h1 className="text-xl font-semibold tracking-tight text-[var(--text)] sm:text-3xl">
                   {activeProject ? activeProject.name : t.appName}
                 </h1>
-                <p className="mt-2 max-w-md text-sm text-[var(--muted)]">{t.heroSubtitle}</p>
-                <div className="mt-6 grid w-full max-w-xl grid-cols-1 gap-2 sm:grid-cols-2">
+                <p className="mt-1.5 max-w-md px-2 text-xs text-[var(--muted)] sm:mt-2 sm:text-sm">{t.heroSubtitle}</p>
+                <div className="mt-4 grid w-full max-w-xl grid-cols-1 gap-2 sm:mt-6 sm:grid-cols-2">
                   {(t.suggestions as readonly string[]).map((s) => (
                     <button
                       key={s}
@@ -679,6 +770,11 @@ export function ChatView(props: ChatViewProps) {
                         lang={lang}
                         isStreaming={isRunning && isLast}
                         showTelemetry={showTelemetry}
+                        autoExpandThinking={autoExpandThinking}
+                        autoExpandTools={autoExpandTools}
+                        ttsEnabled={ttsEnabled}
+                        ttsRate={ttsRate}
+                        ttsVoice={ttsVoice}
                         onRegenerate={() => onRegenerate(raw.id)}
                         onPinMemory={onPinMemory}
                         onOpenArtifact={onOpenArtifact}
@@ -809,23 +905,102 @@ export function ChatView(props: ChatViewProps) {
             )}
 
             <ComposerPrimitive.Root className="miyori-card miyori-composer-box border border-[var(--border-strong)] bg-[var(--surface)] p-2.5 shadow-sm transition-colors focus-within:border-[var(--accent)]">
+              {/* Top status & full-width model strip (prevents crowded/clipped dropdown on phones) */}
+              <div className="mb-1.5 flex flex-wrap items-center justify-between gap-1.5 border-b border-[var(--border)]/70 pb-1.5">
+                <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                  <span
+                    className={`h-2 w-2 shrink-0 rounded-full ${
+                      selectedOnline ? "bg-[var(--ok)]" : "bg-[var(--muted)]"
+                    }`}
+                  />
+                  <select
+                    aria-label={ru ? "Модель" : "Model profile"}
+                    value={selectedModel}
+                    onChange={(e) => onSelectModel(e.target.value)}
+                    className="h-7 min-w-0 max-w-full flex-1 cursor-pointer truncate rounded-lg bg-[var(--surface-2)] px-2 text-xs font-medium text-[var(--text)] focus:outline-none sm:max-w-[260px]"
+                  >
+                    {models.length === 0 ? (
+                      <option value="">qwen4-35b-a3b</option>
+                    ) : (
+                      models.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.label} {m.online ? "●" : ""}
+                        </option>
+                      ))
+                    )}
+                  </select>
+                </div>
+
+                <div className="flex shrink-0 flex-wrap items-center gap-1">
+                  {ephemeralChat && (
+                    <span className="inline-flex items-center gap-1 rounded-md border border-[var(--accent-border)] bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent)]">
+                      <Ghost className="h-3 w-3" />
+                      <span>{ru ? "Временный" : "Incognito"}</span>
+                    </span>
+                  )}
+                  {permissionMode === "safe_read" && (
+                    <button
+                      type="button"
+                      onClick={onOpenPermissionSettings}
+                      className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-[var(--warn)]/50 bg-[var(--surface-2)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--warn)]"
+                    >
+                      <Lock className="h-3 w-3" />
+                      <span>{ru ? "Только чтение" : "Read-Only"}</span>
+                    </button>
+                  )}
+                  {permissionMode === "no_shell" && (
+                    <button
+                      type="button"
+                      onClick={onOpenPermissionSettings}
+                      className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-[var(--warn)]/50 bg-[var(--surface-2)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--warn)]"
+                    >
+                      <Shield className="h-3 w-3" />
+                      <span>{ru ? "Без shell" : "No-Shell"}</span>
+                    </button>
+                  )}
+                  {useOrchestrator && orchestratorModel && (
+                    <span
+                      title={orchestratorModel}
+                      className="inline-flex items-center gap-1 rounded-md border border-[var(--accent-border)] bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--accent)]"
+                    >
+                      <SlidersHorizontal className="h-3 w-3" />
+                      <span className="hidden sm:inline">{t.orchestratorActive}</span>
+                    </span>
+                  )}
+                </div>
+              </div>
+
               <textarea
                 value={draft}
                 onChange={(e) => updateDraft(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter" && !e.shiftKey) {
-                    e.preventDefault();
-                    void triggerSend();
+                  if (e.key === "Enter") {
+                    if (sendKey === "ctrl_enter") {
+                      if (e.ctrlKey || e.metaKey) {
+                        e.preventDefault();
+                        void triggerSend();
+                      }
+                    } else if (!e.shiftKey) {
+                      e.preventDefault();
+                      void triggerSend();
+                    }
                   }
                 }}
                 onPaste={(e) => handleFiles(e.clipboardData?.files ?? null)}
                 rows={2}
-                placeholder={String(t.composerPlaceholder)}
-                className="max-h-40 min-h-[44px] w-full resize-none bg-transparent px-2 py-1.5 text-[var(--text)] placeholder:text-[var(--muted)] focus:outline-none"
+                placeholder={
+                  sendKey === "ctrl_enter"
+                    ? ru
+                      ? "Напишите Miyori… (Ctrl+Enter — отправить, / — команды)"
+                      : "Message Miyori… (Ctrl+Enter to send, / for commands)"
+                    : String(t.composerPlaceholder)
+                }
+                className="max-h-40 min-h-[44px] w-full resize-none bg-transparent px-1.5 py-1 text-[16px] leading-snug text-[var(--text)] placeholder:text-[var(--muted)] focus:outline-none sm:text-[15px]"
               />
 
-              <div className="mt-2 flex flex-wrap items-center justify-between gap-1.5 border-t border-[var(--border)] pt-2">
-                <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+              {/* Single-row responsive bottom action bar */}
+              <div className="relative mt-1.5 flex flex-nowrap items-center justify-between gap-1.5 border-t border-[var(--border)] pt-2">
+                <div className="flex min-w-0 flex-1 flex-nowrap items-center gap-1 sm:gap-1.5">
                   <input
                     ref={fileRef}
                     type="file"
@@ -856,43 +1031,25 @@ export function ChatView(props: ChatViewProps) {
                     {listening ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
                   </button>
 
-                  {/* Model selector */}
-                  <select
-                    aria-label={ru ? "Модель" : "Model profile"}
-                    value={selectedModel}
-                    onChange={(e) => onSelectModel(e.target.value)}
-                    className="h-8 min-w-0 max-w-[140px] cursor-pointer truncate rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 text-xs text-[var(--text)] focus:border-[var(--accent)] focus:outline-none sm:max-w-[185px]"
-                  >
-                    {models.length === 0 ? (
-                      <option value="">qwen4-35b-a3b</option>
-                    ) : (
-                      models.map((m) => (
-                        <option key={m.id} value={m.id}>
-                          {m.label} {m.online ? "●" : ""}
-                        </option>
-                      ))
-                    )}
-                  </select>
-
                   {/* Thinking ON/OFF toggle */}
                   <button
                     type="button"
                     aria-pressed={thinking}
                     onClick={onToggleThinking}
                     title={thinking ? String(t.thinkingOnTitle) : String(t.thinkingOffTitle)}
-                    className={`inline-flex h-8 shrink-0 cursor-pointer items-center gap-1 rounded-lg border px-2.5 text-xs font-medium transition-colors ${
+                    className={`inline-flex h-8 shrink-0 cursor-pointer items-center gap-1 rounded-lg border px-2 text-xs font-medium transition-colors sm:px-2.5 ${
                       thinking
                         ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
                         : "border-[var(--border)] bg-[var(--surface-2)] text-[var(--text-2)] hover:border-[var(--accent)]"
                     }`}
                   >
-                    <Brain className="h-3.5 w-3.5" />
-                    <span>{t.thinkingLabel}</span>
+                    <Brain className="h-3.5 w-3.5 shrink-0" />
+                    <span className="hidden min-[400px]:inline">{t.thinkingLabel}</span>
                   </button>
 
                   {/* Effort selector */}
-                  <div className="inline-flex h-8 items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 text-xs text-[var(--text-2)]">
-                    <Zap className="h-3 w-3 text-[var(--accent)]" />
+                  <div className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-1.5 text-xs text-[var(--text-2)] sm:px-2">
+                    <Zap className="h-3 w-3 shrink-0 text-[var(--accent)]" />
                     <select
                       aria-label={String(t.effortLabel)}
                       value={effort}
@@ -901,43 +1058,69 @@ export function ChatView(props: ChatViewProps) {
                     >
                       {(["low", "medium", "high", "max"] as EffortLevel[]).map((lv) => (
                         <option key={lv} value={lv} className="bg-[var(--surface)] text-[var(--text)]">
-                          {t.effortLabel}: {effortLabel(lv, lang)}
+                          {effortLabel(lv, lang)}
                         </option>
                       ))}
                     </select>
                   </div>
 
-                  {/* Prompt history */}
+                  {/* Desktop History & Files */}
                   <button
                     type="button"
                     onClick={() => setHistoryOpen((v) => !v)}
                     title={String(t.historyBtn)}
-                    className="inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-[var(--border)] text-[var(--text-2)] hover:border-[var(--accent)]"
+                    className="hidden h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-[var(--border)] text-[var(--text-2)] hover:border-[var(--accent)] sm:inline-flex"
                   >
                     <History className="h-3.5 w-3.5" />
                   </button>
 
-                  {/* Server Project Files quick toggle */}
                   <button
                     type="button"
                     onClick={onOpenProjectFiles}
                     title={String(t.filesDrawerBtn)}
-                    className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-[var(--border)] px-2 text-xs text-[var(--text-2)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                    className="hidden h-8 shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-[var(--border)] px-2 text-xs text-[var(--text-2)] hover:border-[var(--accent)] hover:text-[var(--accent)] sm:inline-flex"
                   >
                     <FolderArchive className="h-3.5 w-3.5" />
                     <span className="hidden md:inline">{ru ? "Файлы" : "Files"}</span>
                   </button>
 
-                  {useOrchestrator && orchestratorModel && (
-                    <span
-                      title={orchestratorModel}
-                      className="inline-flex items-center gap-1 rounded-md border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2 py-1 font-mono text-[11px] text-[var(--accent)]"
-                    >
-                      <SlidersHorizontal className="h-3 w-3" />
-                      <span className="hidden sm:inline">{t.orchestratorActive}</span>
-                    </span>
-                  )}
+                  {/* Compact mobile overflow menu for History & Files */}
+                  <button
+                    type="button"
+                    onClick={() => setMobileToolsOpen((v) => !v)}
+                    aria-label={ru ? "Дополнительно" : "More tools"}
+                    className="inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-[var(--border)] text-[var(--text-2)] hover:border-[var(--accent)] sm:hidden"
+                  >
+                    <MoreHorizontal className="h-4 w-4" />
+                  </button>
                 </div>
+
+                {mobileToolsOpen && (
+                  <div className="absolute bottom-full left-0 z-30 mb-2 w-48 rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] p-1 shadow-xl sm:hidden">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMobileToolsOpen(false);
+                        setHistoryOpen((v) => !v);
+                      }}
+                      className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-[var(--text)] hover:bg-[var(--surface-2)]"
+                    >
+                      <History className="h-3.5 w-3.5 text-[var(--accent)]" />
+                      <span>{t.historyBtn}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMobileToolsOpen(false);
+                        onOpenProjectFiles();
+                      }}
+                      className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-[var(--text)] hover:bg-[var(--surface-2)]"
+                    >
+                      <FolderArchive className="h-3.5 w-3.5 text-[var(--accent)]" />
+                      <span>{t.filesDrawerBtn}</span>
+                    </button>
+                  </div>
+                )}
 
                 <div className="flex shrink-0 items-center gap-1.5">
                   {isRunning ? (
@@ -946,16 +1129,16 @@ export function ChatView(props: ChatViewProps) {
                         <button
                           type="button"
                           onClick={() => void triggerSend()}
-                          className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg border border-[var(--accent)] bg-[var(--accent-soft)] px-2.5 text-xs font-medium text-[var(--accent)]"
+                          className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg border border-[var(--accent)] bg-[var(--accent-soft)] px-2 text-xs font-medium text-[var(--accent)] sm:px-2.5"
                         >
                           <ArrowUp className="h-3.5 w-3.5" />
-                          <span>{t.queueBtn}</span>
+                          <span className="hidden min-[420px]:inline">{t.queueBtn}</span>
                         </button>
                       )}
                       <button
                         type="button"
                         onClick={onCancelRun}
-                        className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 text-xs font-medium text-white hover:bg-[var(--accent-hover)]"
+                        className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg bg-[var(--accent)] px-2.5 text-xs font-medium text-white hover:bg-[var(--accent-hover)] sm:px-3"
                       >
                         <Square className="h-3.5 w-3.5 fill-current" />
                         <span>{t.stopBtn}</span>
@@ -964,12 +1147,13 @@ export function ChatView(props: ChatViewProps) {
                   ) : (
                     <button
                       type="button"
+                      aria-label={String(t.sendBtn)}
                       disabled={!draft.trim() && pendingImages.length === 0}
                       onClick={() => void triggerSend()}
-                      className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg bg-[var(--accent)] px-3 text-xs font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-45"
+                      className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg bg-[var(--accent)] px-2.5 text-xs font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-45 sm:px-3.5"
                     >
                       <ArrowUp className="h-3.5 w-3.5" />
-                      <span>{t.sendBtn}</span>
+                      <span className="hidden min-[390px]:inline">{t.sendBtn}</span>
                     </button>
                   )}
                 </div>

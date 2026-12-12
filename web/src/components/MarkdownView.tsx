@@ -6,22 +6,33 @@ import remarkGfm from "remark-gfm";
 import { Check, Code2, Copy, ExternalLink, ImageOff } from "lucide-react";
 import { closeOpenMarkdown, isAllowedImageSrc } from "@/lib/streaming-markdown";
 import type { ArtifactItem, UiLang } from "@/lib/types";
+import { ChartBlock } from "./ChartBlock";
+import { MermaidBlock } from "./MermaidBlock";
 
 function CodeBlock({
   className,
   children,
+  streaming = false,
   lang = "ru",
   onOpenArtifact,
 }: {
   className?: string;
   children?: React.ReactNode;
+  streaming?: boolean;
   lang?: UiLang;
   onOpenArtifact?: (art: ArtifactItem) => void;
 }) {
   const [copied, setCopied] = useState(false);
   const text = String(children ?? "").replace(/\n$/, "");
   const isBlock = Boolean(className) || text.includes("\n");
-  const codeLang = className?.replace("language-", "") || "code";
+  const codeLang = (className?.replace("language-", "") || "code").trim().toLowerCase();
+
+  if (codeLang === "chart" || codeLang === "json:chart") {
+    return <ChartBlock raw={text} streaming={streaming} lang={lang} onOpenArtifact={onOpenArtifact} />;
+  }
+  if (codeLang === "mermaid") {
+    return <MermaidBlock code={text} streaming={streaming} lang={lang} onOpenArtifact={onOpenArtifact} />;
+  }
 
   if (!isBlock) {
     return (
@@ -91,7 +102,7 @@ export function MarkdownView({
         remarkPlugins={[remarkGfm]}
         components={{
           code: ({ className, children }) => (
-            <CodeBlock className={className} lang={lang} onOpenArtifact={onOpenArtifact}>
+            <CodeBlock className={className} streaming={streaming} lang={lang} onOpenArtifact={onOpenArtifact}>
               {children}
             </CodeBlock>
           ),

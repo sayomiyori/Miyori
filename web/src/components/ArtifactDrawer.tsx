@@ -17,7 +17,9 @@ import {
 import { toast } from "sonner";
 import { api } from "@/lib/api";
 import type { ArtifactItem, ProjectItem, UiLang, WorkspaceFileEntry } from "@/lib/types";
+import { ChartBlock } from "./ChartBlock";
 import { MarkdownView } from "./MarkdownView";
+import { MermaidBlock } from "./MermaidBlock";
 
 interface ArtifactDrawerProps {
   open: boolean;
@@ -106,6 +108,12 @@ export function ArtifactDrawer({
 
   const isHtmlOrSvgSnippet = Boolean(
     artifact && /^(html|htm|svg|xml)$/i.test(artifact.language.trim()),
+  );
+  const isChartSnippet = Boolean(
+    artifact && /^(chart|json:chart)$/i.test(artifact.language.trim()),
+  );
+  const isMermaidSnippet = Boolean(
+    artifact && /^mermaid$/i.test(artifact.language.trim()),
   );
 
   const selectedIsHtml = Boolean(
@@ -393,6 +401,10 @@ export function ArtifactDrawer({
                     srcDoc={artifact.content}
                     className="h-full min-h-[380px] w-full rounded-xl border border-[var(--border)] bg-white"
                   />
+                ) : isChartSnippet ? (
+                  <ChartBlock raw={artifact.content} lang={lang} />
+                ) : isMermaidSnippet ? (
+                  <MermaidBlock code={artifact.content} lang={lang} />
                 ) : artifact.language === "markdown" || artifact.language === "md" ? (
                   <MarkdownView text={artifact.content} />
                 ) : (

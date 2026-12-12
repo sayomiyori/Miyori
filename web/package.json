@@ -11,11 +11,13 @@
   "dependencies": {
     "@assistant-ui/react": "latest",
     "lucide-react": "latest",
+    "mermaid": "^12.4.1",
     "next": "^15.3.0",
     "next-themes": "latest",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "react-markdown": "latest",
+    "recharts": "^3.11.3",
     "remark-gfm": "latest",
     "sonner": "latest",
     "zustand": "latest"

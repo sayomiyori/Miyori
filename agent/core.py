@@ -155,7 +155,8 @@ def _system_prompt(project: dict[str, Any] | None = None,
                    tone: str = "balanced",
                    custom_tone: str = "",
                    traits: dict[str, str] | None = None,
-                   active_workspace: Path | str | None = None) -> str:
+                   active_workspace: Path | str | None = None,
+                   about_user: str = "") -> str:
     ws_label = str(active_workspace or WORKSPACE)
     if project and project.get("workspace_path"):
         if project.get("kind") == "remote" and project.get("ssh_host"):
@@ -171,10 +172,17 @@ def _system_prompt(project: dict[str, Any] | None = None,
         "in the active workspace via write_file/edit_file (use index.html as entrypoint for web apps), verify "
         "syntax or execution via shell/list_dir, and clearly list the created file paths so the user can open "
         "the live preview or download .html / .zip.",
+        "Interactive Visuals: when presenting quantitative metrics, comparisons, 1C analytics, or benchmarks, "
+        "render live interactive charts by emitting a fenced ```chart JSON block: "
+        "{\"type\":\"bar\"|\"line\"|\"area\"|\"pie\",\"title\":\"...\",\"xKey\":\"name\","
+        "\"series\":[{\"key\":\"value\",\"label\":\"...\"}],\"data\":[{\"name\":\"...\",\"value\":123}]}. "
+        "For architecture, flow, ER, or sequence diagrams, emit a fenced ```mermaid block.",
         "Work iteratively: look around first (list_dir, read_file, shell), then edit files, "
         "then verify the result with a command. Never invent file contents - read them.",
         f"Today is {datetime.now().strftime('%Y-%m-%d')}.",
     ]
+    if about_user and about_user.strip():
+        parts.append("User & role profile:\n" + about_user.strip()[:1200])
     eff_tone = (tone or (project.get("tone") if project else "") or "balanced").strip().lower()
     tone_note = TONE_PRESETS.get(eff_tone, "")
     trait_note = _compile_traits(traits)
@@ -290,17 +298,23 @@ async def _chat_stream(messages: list[dict], schema: list[dict],
             thinking=bool(eff_thinking), effort=str(eff_effort or "medium"),
         )
 
+    opt_temp = opts.get("temperature")
+    opt_top_p = opts.get("top_p")
+    opt_cache = opts.get("cache_prompt")
+    eff_temp = TEMPERATURE if opt_temp is None else max(0.0, min(2.0, float(opt_temp)))
+    eff_top_p = 0.95 if opt_top_p is None else max(0.05, min(1.0, float(opt_top_p)))
+
     body: dict[str, Any] = {
         "model": name,
         "messages": messages,
         "stream": True,
-        "temperature": TEMPERATURE,
-        "top_p": 0.95,
+        "temperature": eff_temp,
+        "top_p": eff_top_p,
         "max_tokens": eff_max_tokens,
         "stream_options": {"include_usage": True},
     }
     if eff_protocol == "local":
-        body["cache_prompt"] = True
+        body["cache_prompt"] = True if opt_cache is None else bool(opt_cache)
         ct_kwargs = _chat_template_kwargs(eff_thinking)
         if ct_kwargs:
             body["chat_template_kwargs"] = ct_kwargs
@@ -582,7 +596,10 @@ async def _auto_compress_if_needed(session_id: str, messages: list[dict], emit: 
     except model_registry.RegistryError:
         return messages
     before_tokens = estimate_tokens(messages)
-    trigger = int(max_ctx * AUTO_COMPACT_THRESHOLD)
+    opts = _TURN_OPTS.get()
+    opt_thresh = opts.get("auto_compact_threshold")
+    eff_thresh = AUTO_COMPACT_THRESHOLD if opt_thresh is None else min(0.95, max(0.5, float(opt_thresh)))
+    trigger = int(max_ctx * eff_thresh)
     if before_tokens < trigger and (max_ctx - before_tokens) >= 256:
         return messages
 
@@ -614,7 +631,7 @@ async def _auto_compress_if_needed(session_id: str, messages: list[dict], emit: 
 
     scope = (project_id or "").strip() or "global"
     saved_mems: list[dict[str, Any]] = []
-    if stateful:
+    if stateful and opts.get("auto_extract_memory", True):
         for fact in candidates:
             m = store.add_memory_if_new(fact, scope=scope)
             if m is not None:
@@ -663,6 +680,22 @@ _DELEGATE_TOOL_SCHEMA: dict[str, Any] = {
 }
 
 
+_WRITE_TOOLS = frozenset({"write_file", "edit_file"})
+_EXEC_TOOLS = frozenset({"shell"})
+
+
+def _is_tool_blocked(tool_name: str, permission_mode: str, disabled: set[str]) -> str | None:
+    if tool_name in disabled:
+        return f"tool '{tool_name}' is disabled in user tool settings"
+    mode = (permission_mode or "auto").strip().lower()
+    is_exec = tool_name in _EXEC_TOOLS or tool_name.startswith("mcp__shell__")
+    if mode == "safe_read" and (is_exec or tool_name in _WRITE_TOOLS):
+        return f"tool '{tool_name}' is blocked by Read-Only (safe_read) permission mode"
+    if mode == "no_shell" and is_exec:
+        return f"tool '{tool_name}' is blocked by No-Shell (no_shell) permission mode"
+    return None
+
+
 async def run_turn(session_id: str, text: str, emit: Emit, model: str | None = None,
                    history: list[dict] | None = None,
                    user_content: str | list[dict[str, Any]] | None = None,
@@ -677,7 +710,19 @@ async def run_turn(session_id: str, text: str, emit: Emit, model: str | None = N
                    use_orchestrator: bool = False,
                    orchestrator_model: str | None = None,
                    owner: str = "",
-                   admin_user: str = "") -> None:
+                   admin_user: str = "",
+                   about_user: str = "",
+                   memory_enabled: bool = True,
+                   auto_extract_memory: bool = True,
+                   temperature: float | None = None,
+                   top_p: float | None = None,
+                   max_steps_override: int | None = None,
+                   cache_prompt: bool = True,
+                   auto_compact_threshold: float | None = None,
+                   ctx_externalize_chars: int | None = None,
+                   permission_mode: str = "auto",
+                   disabled_tools: list[str] | None = None,
+                   ephemeral: bool = False) -> None:
     worker_id = (model or "").strip() or default_model()
     orch_cfg = providers_mod.get_orchestrator()
     eff_orch_id = (orchestrator_model or "").strip() or (
@@ -707,11 +752,19 @@ async def run_turn(session_id: str, text: str, emit: Emit, model: str | None = N
 
     eff_owner: str | None = owner.strip() if owner else None
     allow_legacy = bool(eff_owner and admin_user and eff_owner == admin_user)
-    sess_meta = store.get_session(session_id, owner=eff_owner, allow_legacy=allow_legacy) or {}
+    sess_meta = (
+        {}
+        if ephemeral
+        else (store.get_session(session_id, owner=eff_owner, allow_legacy=allow_legacy) or {})
+    )
     eff_project_id = (project_id or sess_meta.get("project_id") or "").strip()
     eff_tone = (tone or sess_meta.get("tone") or "balanced").strip()
     project = store.get_project(eff_project_id, owner=eff_owner, allow_legacy=allow_legacy) if eff_project_id else None
-    memories = store.active_memories(eff_project_id, owner=eff_owner, allow_legacy=allow_legacy)
+    memories = (
+        store.active_memories(eff_project_id, owner=eff_owner, allow_legacy=allow_legacy)
+        if memory_enabled
+        else []
+    )
     if memories:
         await emit({
             "type": "memory_report",
@@ -727,9 +780,10 @@ async def run_turn(session_id: str, text: str, emit: Emit, model: str | None = N
             "status": "active",
         })
 
-    prior_history = history if history is not None else store.history(session_id)
-    store.append(session_id, "user", text, user_extra)
-    store.touch(session_id, text.strip().splitlines()[0][:90] if text.strip() else None)
+    prior_history = list(history) if history is not None else ([] if ephemeral else store.history(session_id))
+    if not ephemeral:
+        store.append(session_id, "user", text, user_extra)
+        store.touch(session_id, text.strip().splitlines()[0][:90] if text.strip() else None)
 
     eff_proj_ctx: dict[str, Any] | None = dict(project) if project else None
     active_ws: Path | str = WORKSPACE
@@ -745,13 +799,27 @@ async def run_turn(session_id: str, text: str, emit: Emit, model: str | None = N
 
     eff_key = (effort or "").strip().lower()
     effort_prof = EFFORT_PROFILES.get(eff_key)
-    max_steps = effort_prof["max_steps"] if effort_prof else MAX_STEPS
+    max_steps = (
+        max(1, min(128, int(max_steps_override)))
+        if max_steps_override is not None
+        else (effort_prof["max_steps"] if effort_prof else MAX_STEPS)
+    )
     desired_tok = effort_prof["max_tokens"] if effort_prof else MAX_TOKENS
+    eff_perm = (permission_mode or "auto").strip().lower()
+    disabled_set = {str(n).strip() for n in (disabled_tools or []) if str(n).strip()}
+    eff_ext_chars = max(2048, int(ctx_externalize_chars)) if ctx_externalize_chars is not None else CTX_EXTERNALIZE_CHARS
 
     messages: list[dict] = [{
         "role": "system",
-        "content": _system_prompt(project, memories, eff_tone, custom_tone, traits=traits, active_workspace=active_ws),
+        "content": _system_prompt(
+            project, memories, eff_tone, custom_tone,
+            traits=traits, active_workspace=active_ws, about_user=about_user,
+        ),
     }]
+    if eff_perm == "safe_read":
+        messages[0]["content"] += "\n\nSecurity policy: READ-ONLY mode is active. Do not attempt to write files or execute shell commands."
+    elif eff_perm == "no_shell":
+        messages[0]["content"] += "\n\nSecurity policy: NO-SHELL mode is active. File creation/edits are allowed, shell command execution is disabled."
     if orchestrating:
         messages[0]["content"] += (
             f"\n\nOrchestrator mode active ({active_id}). You can coordinate high-level planning and call "
@@ -760,18 +828,27 @@ async def run_turn(session_id: str, text: str, emit: Emit, model: str | None = N
     messages.extend(prior_history)
     messages.append({"role": "user", "content": user_content if user_content is not None else text})
 
-    schema = list(tools.schemas())
+    schema = [
+        item
+        for item in tools.schemas()
+        if not _is_tool_blocked(str((item.get("function") or {}).get("name") or ""), eff_perm, disabled_set)
+    ]
     if orchestrating:
         schema.append(_DELEGATE_TOOL_SCHEMA)
 
     started = time.perf_counter()
-    stateful = history is None
+    stateful = (history is None) and (not ephemeral)
     turn_tok = _TURN_OPTS.set({
         "thinking": thinking,
         "effort": eff_key or None,
         "protocol": protocol,
         "desired_max_tokens": desired_tok,
         "api_ctx_max": api_ctx_max,
+        "temperature": temperature,
+        "top_p": top_p,
+        "cache_prompt": cache_prompt,
+        "auto_compact_threshold": auto_compact_threshold,
+        "auto_extract_memory": auto_extract_memory,
     })
     proj_tok = tools.set_project_context(eff_proj_ctx)
     ctx_tok = ctx_index_mod.set_ctx_scope(session_id=session_id, owner=eff_owner or "", allow_legacy=allow_legacy)
@@ -810,7 +887,8 @@ async def run_turn(session_id: str, text: str, emit: Emit, model: str | None = N
                 extra_done: dict[str, Any] = {"usage": usage}
                 if orchestrating:
                     extra_done["orchestrator"] = active_id
-                store.append(session_id, "assistant", content, extra_done)
+                if not ephemeral:
+                    store.append(session_id, "assistant", content, extra_done)
                 await emit({
                     "type": "done", "text": content, "wall_s": wall_s,
                     "usage": usage, "tok_s": tok_s,
@@ -820,7 +898,8 @@ async def run_turn(session_id: str, text: str, emit: Emit, model: str | None = N
 
             assistant_msg = {"role": "assistant", "content": content, "tool_calls": calls}
             messages.append(assistant_msg)
-            store.append(session_id, "assistant", content, {"tool_calls": calls, "usage": usage})
+            if not ephemeral:
+                store.append(session_id, "assistant", content, {"tool_calls": calls, "usage": usage})
 
             for call in calls:
                 name = (call.get("function") or {}).get("name", "")
@@ -834,7 +913,10 @@ async def run_turn(session_id: str, text: str, emit: Emit, model: str | None = N
                     result = {"ok": False, "error": f"bad tool JSON: {exc}: {raw_args[:200]}"}
                 else:
                     await emit({"type": "tool", "name": name, "args": args})
-                    if name == "delegate_to_local_agent" and orchestrating:
+                    blocked_reason = _is_tool_blocked(name, eff_perm, disabled_set)
+                    if blocked_reason:
+                        result = {"ok": False, "error": blocked_reason}
+                    elif name == "delegate_to_local_agent" and orchestrating:
                         w_base, w_name, w_tok, w_proto, _ = endpoint_info(worker_id)
                         sub_task = str(args.get("task") or "")
                         sub_ctx = str(args.get("context") or "")
@@ -857,8 +939,8 @@ async def run_turn(session_id: str, text: str, emit: Emit, model: str | None = N
                 result = json_safe(result)
                 await emit({"type": "tool_result", "name": name, "result": result})
                 full_payload = json.dumps(result, ensure_ascii=False)
-                if len(full_payload) >= CTX_INDEX_MIN_CHARS and name not in ("ctx_search", "ctx_index", "ctx_stats"):
-                    if len(full_payload) > CTX_EXTERNALIZE_CHARS:
+                if (not ephemeral) and len(full_payload) >= CTX_INDEX_MIN_CHARS and name not in ("ctx_search", "ctx_index", "ctx_stats"):
+                    if len(full_payload) > eff_ext_chars:
                         idx_info = ctx_index_mod.index_text(
                             full_payload,
                             label=f"tool:{name}",
@@ -886,8 +968,9 @@ async def run_turn(session_id: str, text: str, emit: Emit, model: str | None = N
                     payload = full_payload[:24000]
                 messages.append({"role": "tool", "tool_call_id": call.get("id", ""),
                                  "name": name, "content": payload})
-                store.append(session_id, "tool", payload,
-                             {"tool_call_id": call.get("id", ""), "name": name})
+                if not ephemeral:
+                    store.append(session_id, "tool", payload,
+                                 {"tool_call_id": call.get("id", ""), "name": name})
 
         await emit({"type": "error", "text": f"step limit {max_steps} reached - work is unfinished"})
     finally:

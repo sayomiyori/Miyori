@@ -212,6 +212,114 @@ export interface UiChatMessage {
   statusNote?: string;
 }
 
+export type PermissionMode = "auto" | "safe_read" | "no_shell";
+export type SendKeyMode = "enter" | "ctrl_enter";
+export type TelemetryHudMode = "docked" | "floating";
+
+export interface TelemetryGpu {
+  index: number;
+  name: string;
+  util_pct: number | null;
+  used_mib: number;
+  total_mib: number;
+  temp_c: number | null;
+  power_w: number | null;
+  power_limit_w: number | null;
+}
+
+export interface CtxVaultStats {
+  ok: boolean;
+  sources: number;
+  chunks: number;
+  raw_bytes: number;
+  context_bytes: number;
+  saved_bytes: number;
+  saved_pct: number;
+}
+
+export interface TelemetrySnapshot {
+  ts: number;
+  hostname: string;
+  platform: string;
+  engine: {
+    online: boolean;
+    model: string;
+    backend: string;
+    precision: string;
+    has_vision: boolean;
+    drafter: { kind: string; min_confidence: number | null };
+    kv: { format: string; bytes: number; used_tokens: number; max_tokens: number };
+    queue: { running: number; waiting: number; max_queue: number };
+    last_request: {
+      prompt_tokens: number;
+      reused_tokens: number;
+      generated_tokens: number;
+      prefill_s: number;
+      decode_s: number;
+      ttft_s: number;
+      prefill_tok_s: number;
+      decode_tok_s: number;
+      spec_tokens_per_round: number;
+    };
+  };
+  gpus: TelemetryGpu[];
+  system: {
+    cpu_name: string;
+    cpu_pct: number | null;
+    ram_used_bytes: number;
+    ram_total_bytes: number;
+    swap_used_bytes: number;
+    swap_total_bytes: number;
+    disk: { path: string; used_bytes: number; total_bytes: number; free_bytes: number } | null;
+  };
+  ctx_vault: CtxVaultStats;
+}
+
+export interface TelemetrySample {
+  time: string;
+  ts: number;
+  tps: number;
+  ttftMs: number;
+  gpu0Util: number;
+  gpu0Temp: number;
+  cpuPct: number;
+  ramPct: number;
+  kvPct: number;
+}
+
+export interface LiveStreamStats {
+  active: boolean;
+  tps: number;
+  tokens: number;
+  ttftS: number | null;
+  elapsedS: number;
+}
+
+export interface ToolDescriptor {
+  name: string;
+  description: string;
+  category: string;
+  source: string;
+}
+
+export interface ToolsCatalogResponse {
+  tools: ToolDescriptor[];
+  mcp: {
+    servers: string[];
+    tools: number;
+    errors: string[];
+    configured: string[];
+  };
+}
+
+export interface SkillEntry {
+  name: string;
+  slug: string;
+  description: string;
+  body: string;
+  editable: boolean;
+}
+
 export interface SavedRudexPreset {
   id: string;
   name: string;

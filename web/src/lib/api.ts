@@ -1,6 +1,7 @@
 import type {
   AccountEntry,
   AuthUser,
+  CtxVaultStats,
   FsBrowseResult,
   GpuInfo,
   MediaItem,
@@ -10,6 +11,9 @@ import type {
   ProviderItem,
   ProvidersState,
   SessionSummary,
+  SkillEntry,
+  TelemetrySnapshot,
+  ToolsCatalogResponse,
   WorkspaceFilesResult,
 } from "./types";
 
@@ -225,4 +229,16 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body),
     }),
+
+  // Telemetry, Tools, Skills & Data Controls
+  getTelemetry: () => reqJson<TelemetrySnapshot>("/agent/api/telemetry"),
+  getTools: () => reqJson<ToolsCatalogResponse>("/agent/api/tools"),
+  getSkills: () => reqJson<{ skills: SkillEntry[] }>("/agent/api/skills"),
+  saveSkill: (body: { name: string; description: string; body: string }) =>
+    reqJson<{ skill: SkillEntry }>("/agent/api/skills", { method: "POST", body: JSON.stringify(body) }),
+  deleteSkill: (name: string) =>
+    reqJson<{ ok: boolean }>(`/agent/api/skills/${encodeURIComponent(name)}`, { method: "DELETE" }),
+  getCtxStats: () => reqJson<CtxVaultStats>("/agent/api/ctx-stats"),
+  purgeCtxIndex: () => reqJson<{ ok: boolean; purged: number }>("/agent/api/ctx-index", { method: "DELETE" }),
+  dropAllSessions: () => reqJson<{ ok: boolean; deleted: number }>("/agent/api/sessions?confirm=1", { method: "DELETE" }),
 };

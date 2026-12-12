@@ -1,7 +1,17 @@
 "use client";
 
 import React from "react";
-import { CloudCog, Cpu, HardDrive, RefreshCw } from "lucide-react";
+import { Activity, CloudCog, Cpu, HardDrive, RefreshCw } from "lucide-react";
+import {
+  Bar,
+  BarChart,
+  CartesianGrid,
+  Legend,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from "recharts";
 import { toast } from "sonner";
 import { api } from "@/lib/api";
 import type { GpuInfo, ModelCard } from "@/lib/types";
@@ -12,6 +22,7 @@ interface ModelsViewProps {
   gpus: GpuInfo[];
   onRefresh: () => Promise<void>;
   onOpenApiSettings: () => void;
+  onOpenTelemetry?: () => void;
 }
 
 function fitBadge(vramNeed: number | null, gpu: GpuInfo | undefined, ru: boolean) {
@@ -24,7 +35,7 @@ function fitBadge(vramNeed: number | null, gpu: GpuInfo | undefined, ru: boolean
   return { label: ru ? "не хватит VRAM" : "too-large", cls: "text-[var(--danger)] border-[var(--danger)]/40" };
 }
 
-export function ModelsView({ models, gpus, onRefresh, onOpenApiSettings }: ModelsViewProps) {
+export function ModelsView({ models, gpus, onRefresh, onOpenApiSettings, onOpenTelemetry }: ModelsViewProps) {
   const lang = usePrefsStore((s) => s.lang);
   const ru = lang !== "en";
 
@@ -55,7 +66,17 @@ export function ModelsView({ models, gpus, onRefresh, onOpenApiSettings }: Model
               ComfyUI.
             </p>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {onOpenTelemetry && (
+              <button
+                type="button"
+                onClick={onOpenTelemetry}
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-2)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+              >
+                <Activity className="h-3.5 w-3.5" />
+                <span>{ru ? "Мониторинг TPS и GPU" : "Live Telemetry"}</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={onOpenApiSettings}
@@ -76,24 +97,60 @@ export function ModelsView({ models, gpus, onRefresh, onOpenApiSettings }: Model
         </div>
 
         {gpus.length > 0 && (
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-            {gpus.map((g) => {
-              const pct = g.total_mib > 0 ? Math.min(100, Math.round((g.used_mib / g.total_mib) * 100)) : 0;
-              return (
-                <div key={g.index} className="miyori-card border border-[var(--border)] bg-[var(--surface)] p-4">
-                  <div className="flex items-center justify-between font-mono text-xs">
-                    <span className="font-semibold text-[var(--text)]">GPU {g.index}</span>
-                    <span className="text-[var(--muted)]">
-                      {g.used_mib.toLocaleString()} / {g.total_mib.toLocaleString()} MiB ({pct}%)
-                    </span>
+          <div className="space-y-4">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+              {gpus.map((g) => {
+                const pct = g.total_mib > 0 ? Math.min(100, Math.round((g.used_mib / g.total_mib) * 100)) : 0;
+                return (
+                  <div key={g.index} className="miyori-card border border-[var(--border)] bg-[var(--surface)] p-4">
+                    <div className="flex items-center justify-between font-mono text-xs">
+                      <span className="font-semibold text-[var(--text)]">GPU {g.index}</span>
+                      <span className="text-[var(--muted)]">
+                        {g.used_mib.toLocaleString()} / {g.total_mib.toLocaleString()} MiB ({pct}%)
+                      </span>
+                    </div>
+                    <div className="mt-1 truncate text-xs text-[var(--text-2)]">{g.name}</div>
+                    <div className="mt-2.5 h-2 overflow-hidden rounded-full bg-[var(--surface-2)]">
+                      <div className="h-full rounded-full bg-[var(--accent)]" style={{ width: `${pct}%` }} />
+                    </div>
                   </div>
-                  <div className="mt-1 truncate text-xs text-[var(--text-2)]">{g.name}</div>
-                  <div className="mt-2.5 h-2 overflow-hidden rounded-full bg-[var(--surface-2)]">
-                    <div className="h-full rounded-full bg-[var(--accent)]" style={{ width: `${pct}%` }} />
-                  </div>
-                </div>
-              );
-            })}
+                );
+              })}
+            </div>
+
+            <div className="miyori-card border border-[var(--border)] bg-[var(--surface)] p-4">
+              <div className="mb-2 text-xs font-semibold text-[var(--text)]">
+                {ru ? "График занятой и свободной VRAM (GiB)" : "VRAM Allocation Chart (GiB)"}
+              </div>
+              <div className="h-44 w-full">
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart
+                    data={gpus.map((g) => ({
+                      name: `GPU ${g.index}`,
+                      usedGb: Number((g.used_mib / 1024).toFixed(2)),
+                      freeGb: Number((Math.max(0, g.total_mib - g.used_mib) / 1024).toFixed(2)),
+                    }))}
+                    margin={{ top: 4, right: 12, left: 0, bottom: 2 }}
+                  >
+                    <CartesianGrid stroke="var(--border)" strokeDasharray="3 3" />
+                    <XAxis dataKey="name" tick={{ fontSize: 11, fill: "var(--muted)" }} />
+                    <YAxis tick={{ fontSize: 11, fill: "var(--muted)" }} width={38} />
+                    <Tooltip
+                      contentStyle={{
+                        backgroundColor: "var(--surface)",
+                        borderColor: "var(--border-strong)",
+                        borderRadius: "10px",
+                        fontSize: "12px",
+                        color: "var(--text)",
+                      }}
+                    />
+                    <Legend wrapperStyle={{ fontSize: "11px" }} />
+                    <Bar dataKey="usedGb" stackId="v" name={ru ? "Занято GiB" : "Used GiB"} fill="var(--accent)" />
+                    <Bar dataKey="freeGb" stackId="v" name={ru ? "Свободно GiB" : "Free GiB"} fill="var(--border-strong)" radius={[6, 6, 0, 0]} />
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+            </div>
           </div>
         )}
 

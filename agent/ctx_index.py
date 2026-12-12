@@ -261,3 +261,16 @@ def stats(
         "saved_bytes": saved,
         "saved_pct": pct,
     }
+
+
+def purge(
+    owner: str | None = None,
+    session_id: str = "",
+    allow_legacy: bool = False,
+) -> int:
+    filter_sql, args = _scope_sql(session_id=session_id, owner=owner, allow_legacy=allow_legacy)
+    with closing(_con()) as con:
+        cur = con.execute(f"DELETE FROM ctx_sources WHERE {filter_sql}", args)
+        con.execute(f"DELETE FROM ctx_fts WHERE {filter_sql}", args)
+        con.commit()
+        return max(0, int(cur.rowcount or 0))

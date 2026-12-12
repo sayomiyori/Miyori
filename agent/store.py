@@ -516,9 +516,41 @@ def drop(session_id: str, owner: str | None = None, allow_legacy: bool = False) 
         return False
     with closing(_con()) as con:
         con.execute("delete from messages where session_id=?", (session_id,))
+        con.execute("delete from compaction_snapshots where session_id=?", (session_id,))
         cur = con.execute("delete from sessions where id=?", (session_id,))
         con.commit()
         return cur.rowcount > 0
+
+
+def drop_all_sessions(owner: str, allow_legacy: bool = False) -> int:
+    clause, params = _owner_clause(owner, allow_legacy)
+    where_sql = f"where {clause}" if clause else ""
+    with closing(_con()) as con:
+        rows = con.execute(f"select id from sessions {where_sql}", params).fetchall()
+        sids = [r["id"] for r in rows]
+        if not sids:
+            return 0
+        placeholders = ",".join("?" for _ in sids)
+        con.execute(f"delete from messages where session_id in ({placeholders})", sids)
+        con.execute(f"delete from compaction_snapshots where session_id in ({placeholders})", sids)
+        cur = con.execute(f"delete from sessions where id in ({placeholders})", sids)
+        con.commit()
+        return max(0, int(cur.rowcount or 0))
+
+
+def export_account_data(owner: str, allow_legacy: bool = False) -> dict[str, Any]:
+    sess_list = sessions(limit=500, owner=owner, allow_legacy=allow_legacy)
+    exported_sessions = [
+        {**s, "messages": messages(s["id"], limit=1000)}
+        for s in sess_list
+    ]
+    return {
+        "exported_at": time.time(),
+        "username": owner,
+        "projects": list_projects(owner=owner, allow_legacy=allow_legacy),
+        "memories": list_memories(owner=owner, allow_legacy=allow_legacy),
+        "sessions": exported_sessions,
+    }
 
 
 # ---------------------------------------------------------------- projects

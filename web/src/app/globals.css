@@ -131,6 +131,12 @@ html[data-ui-style="opencode"] .miyori-composer-box {
   outline-offset: 2px;
 }
 
+@media (max-width: 768px) {
+  body {
+    background-attachment: scroll;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

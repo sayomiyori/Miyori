@@ -27,7 +27,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Streamin
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel, Field
 
-from . import core, ctx_index as ctx_index_mod, providers as providers_mod, status_report, store
+from . import core, ctx_index as ctx_index_mod, mcp as mcp_mod, providers as providers_mod, status_report, store, telemetry as telemetry_mod
 from .security import check_csrf
 
 try:
@@ -128,6 +128,25 @@ class ChatIn(BaseModel):
     traits: dict[str, str] | None = None
     use_orchestrator: bool = False
     orchestrator_model: str | None = None
+    ephemeral: bool = False
+    history: list[dict[str, Any]] | None = None
+    about_user: str = ""
+    memory_enabled: bool = True
+    auto_extract_memory: bool = True
+    temperature: float | None = None
+    top_p: float | None = None
+    max_steps: int | None = None
+    cache_prompt: bool = True
+    auto_compact_threshold: float | None = None
+    ctx_externalize_chars: int | None = None
+    permission_mode: str = "auto"
+    disabled_tools: list[str] = Field(default_factory=list)
+
+
+class SkillIn(BaseModel):
+    name: str
+    description: str = ""
+    body: str
 
 
 class ProjectIn(BaseModel):
@@ -529,6 +548,136 @@ async def api_mcp(_: str = Depends(auth)) -> JSONResponse:
     return JSONResponse({**info, "tools": names})
 
 
+def _tool_category(name: str) -> str:
+    if name.startswith("mcp__"):
+        return "mcp"
+    if name == "shell":
+        return "exec"
+    if name in ("write_file", "edit_file"):
+        return "write"
+    if name in ("read_file", "list_dir", "grep"):
+        return "read"
+    if name in ("http_fetch", "web_search"):
+        return "web"
+    if name.startswith("ctx_"):
+        return "context"
+    if name.startswith("skill_"):
+        return "skills"
+    return "models"
+
+
+@app.get("/api/tools")
+async def api_tools_catalog(_: str = Depends(auth)) -> JSONResponse:
+    core.skills_mod.ensure()
+    core.tools.register_skills(core.skills_mod)
+    if core.model_registry is not None:
+        core.tools.register_models(core.model_registry)
+    mcp_info = await core.init_mcp()
+    configured = [s.name for s in mcp_mod.load_servers(core.MCP_CONFIG)]
+    items = []
+    for entry in core.tools.schemas():
+        fn = entry.get("function") or {}
+        tname = str(fn.get("name") or "")
+        if not tname:
+            continue
+        source = "builtin"
+        if tname.startswith("mcp__"):
+            parts = tname.split("__", 2)
+            source = parts[1] if len(parts) > 1 else "mcp"
+        items.append({
+            "name": tname,
+            "description": str(fn.get("description") or "")[:300],
+            "category": _tool_category(tname),
+            "source": source,
+        })
+    return JSONResponse({
+        "tools": items,
+        "mcp": {**mcp_info, "configured": configured},
+    })
+
+
+@app.get("/api/skills")
+async def api_skills_list(_: str = Depends(auth)) -> JSONResponse:
+    return JSONResponse({"skills": core.skills_mod.list_detailed()})
+
+
+@app.post("/api/skills")
+async def api_skills_save(body: SkillIn, _: str = Depends(auth)) -> JSONResponse:
+    try:
+        saved = core.skills_mod.save_skill(body.name, body.description, body.body)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    core.tools.register_skills(core.skills_mod)
+    return JSONResponse({"skill": saved})
+
+
+@app.delete("/api/skills/{name}")
+async def api_skills_delete(name: str, _: str = Depends(auth)) -> JSONResponse:
+    if not core.skills_mod.delete_skill(name):
+        raise HTTPException(404, "skill not found")
+    core.tools.register_skills(core.skills_mod)
+    return JSONResponse({"ok": True})
+
+
+@app.get("/api/telemetry")
+async def api_telemetry(user: str = Depends(auth)) -> JSONResponse:
+    snap = await asyncio.to_thread(telemetry_mod.collect_telemetry, user, _allow_legacy(user))
+    return JSONResponse(snap)
+
+
+def _auth_telemetry_prom(request: Request, cred: HTTPBasicCredentials | None = Depends(security)) -> str:
+    if not PASS:
+        raise HTTPException(503, "password is not configured")
+    tok = request.cookies.get(COOKIE_NAME) or ""
+    if tok:
+        uname = store.resolve_auth_token(tok)
+        if uname:
+            return uname
+    header = request.headers.get("authorization", "")
+    if header.lower().startswith("bearer "):
+        raw_tok = header[7:].strip()
+        if hmac.compare_digest(raw_tok.encode(), PASS.encode()):
+            return USER
+        raise HTTPException(401, "bad token")
+    if cred is not None:
+        user_obj = store.verify_user_credentials(cred.username, cred.password, admin_user=USER, admin_pass=PASS)
+        if user_obj is not None:
+            return str(user_obj["username"])
+    raise _unauthorized(request)
+
+
+@app.get("/api/telemetry/prometheus")
+async def api_telemetry_prometheus(user: str = Depends(_auth_telemetry_prom)) -> Response:
+    snap = await asyncio.to_thread(telemetry_mod.collect_telemetry, user, _allow_legacy(user))
+    return Response(
+        content=telemetry_mod.format_prometheus(snap),
+        media_type="text/plain; version=0.0.4; charset=utf-8",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.get("/api/ctx-stats")
+async def api_ctx_stats_account(user: str = Depends(auth)) -> JSONResponse:
+    return JSONResponse(ctx_index_mod.stats(owner=user, allow_legacy=_allow_legacy(user)))
+
+
+@app.delete("/api/ctx-index")
+async def api_ctx_purge(user: str = Depends(auth)) -> JSONResponse:
+    purged = ctx_index_mod.purge(owner=user, allow_legacy=_allow_legacy(user))
+    return JSONResponse({"ok": True, "purged": purged})
+
+
+@app.get("/api/account/export")
+async def api_account_export(user: str = Depends(auth)) -> Response:
+    data = await asyncio.to_thread(store.export_account_data, user, _allow_legacy(user))
+    safe_user = re.sub(r"[^a-zA-Z0-9_-]+", "-", user).strip("-") or "user"
+    return Response(
+        content=json.dumps(data, ensure_ascii=False, indent=2),
+        media_type="application/json; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="miyori-export-{safe_user}.json"', "Cache-Control": "no-store"},
+    )
+
+
 # ---------------------------------------------------------------- sessions
 
 @app.get("/api/sessions")
@@ -536,6 +685,14 @@ async def api_sessions(project_id: str | None = None, user: str = Depends(auth))
     return JSONResponse({
         "sessions": store.sessions(project_id=project_id, owner=user, allow_legacy=_allow_legacy(user))
     })
+
+
+@app.delete("/api/sessions")
+async def api_drop_all_sessions(confirm: int = 0, user: str = Depends(auth)) -> JSONResponse:
+    if confirm != 1:
+        raise HTTPException(400, "confirm=1 required")
+    deleted = store.drop_all_sessions(owner=user, allow_legacy=_allow_legacy(user))
+    return JSONResponse({"ok": True, "deleted": deleted})
 
 
 @app.post("/api/sessions")
@@ -1055,7 +1212,16 @@ async def api_chat(body: ChatIn, user: str = Depends(auth)) -> StreamingResponse
     if pid and not store.get_project(pid, owner=user, allow_legacy=_allow_legacy(user)):
         raise HTTPException(404, "project not found")
     tone = (body.tone or "balanced").strip()
-    if body.session_id:
+    is_ephemeral = bool(body.ephemeral)
+    clean_history: list[dict[str, Any]] | None = None
+    if is_ephemeral:
+        sid = "ephem_" + os.urandom(6).hex()
+        clean_history = [
+            {"role": str(m.get("role")), "content": str(m.get("content") or "")}
+            for m in (body.history or [])[-60:]
+            if isinstance(m, dict) and m.get("role") in ("user", "assistant") and isinstance(m.get("content"), str)
+        ]
+    elif body.session_id:
         if not store.get_session(body.session_id, owner=user, allow_legacy=_allow_legacy(user)):
             raise HTTPException(404, "session not found")
         sid = body.session_id
@@ -1065,7 +1231,7 @@ async def api_chat(body: ChatIn, user: str = Depends(auth)) -> StreamingResponse
     if not body.text.strip() and not body.images:
         raise HTTPException(400, "empty request")
     raw_images = [img.strip() for img in body.images[:6] if isinstance(img, str) and img.strip()]
-    saved_images = _persist_user_images(raw_images, user)
+    saved_images = [] if is_ephemeral else _persist_user_images(raw_images, user)
     user_extra = {"images": saved_images} if saved_images else None
     user_content: str | list[dict] | None = None
     if raw_images:
@@ -1085,6 +1251,7 @@ async def api_chat(body: ChatIn, user: str = Depends(auth)) -> StreamingResponse
                 body.text or "[image]",
                 emit,
                 body.model,
+                history=clean_history,
                 user_content=user_content,
                 user_extra=user_extra,
                 project_id=pid,
@@ -1098,6 +1265,22 @@ async def api_chat(body: ChatIn, user: str = Depends(auth)) -> StreamingResponse
                 orchestrator_model=body.orchestrator_model,
                 owner=user,
                 admin_user=USER,
+                about_user=body.about_user,
+                memory_enabled=body.memory_enabled,
+                auto_extract_memory=body.auto_extract_memory,
+                temperature=body.temperature,
+                top_p=body.top_p,
+                max_steps_override=body.max_steps,
+                cache_prompt=body.cache_prompt,
+                auto_compact_threshold=(
+                    body.auto_compact_threshold / 100.0
+                    if body.auto_compact_threshold is not None and body.auto_compact_threshold > 1.0
+                    else body.auto_compact_threshold
+                ),
+                ctx_externalize_chars=body.ctx_externalize_chars,
+                permission_mode=body.permission_mode,
+                disabled_tools=body.disabled_tools,
+                ephemeral=is_ephemeral,
             )
         except Exception as exc:  # the daemon must stay up
             log.exception("agent turn failed (native)")
