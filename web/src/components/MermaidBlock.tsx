@@ -1,10 +1,17 @@
 "use client";
 
-import React, { useEffect, useId, useState } from "react";
+import React, { useEffect, useState } from "react";
 import { Code2, Download, GitBranch } from "lucide-react";
 import type { ArtifactItem, UiLang } from "@/lib/types";
 
-export function MermaidBlock({
+const MERMAID_SVG_CACHE = new Map<string, string>();
+let mermaidSeq = 1;
+
+function isDomDark(): boolean {
+  return typeof document !== "undefined" && document.documentElement.classList.contains("dark");
+}
+
+export const MermaidBlock = React.memo(function MermaidBlock({
   code,
   streaming = false,
   lang = "ru",
@@ -16,32 +23,51 @@ export function MermaidBlock({
   onOpenArtifact?: (art: ArtifactItem) => void;
 }) {
   const ru = lang !== "en";
-  const uid = useId().replace(/[:]/g, "_");
-  const [svg, setSvg] = useState("");
+  const trimmed = code.trim();
+  const [darkMode, setDarkMode] = useState<boolean>(() => isDomDark());
+  const cacheKey = `${darkMode ? "d" : "l"}:${trimmed}`;
+  const [svg, setSvg] = useState<string>(() => MERMAID_SVG_CACHE.get(cacheKey) || "");
   const [error, setError] = useState("");
   const [showSource, setShowSource] = useState(false);
 
+  // Watch html.dark transitions so Mermaid re-renders cleanly on theme switch
   useEffect(() => {
-    if (streaming || !code.trim()) return;
+    if (typeof document === "undefined") return;
+    const obs = new MutationObserver(() => {
+      setDarkMode(isDomDark());
+    });
+    obs.observe(document.documentElement, { attributes: true, attributeFilter: ["class"] });
+    return () => obs.disconnect();
+  }, []);
+
+  useEffect(() => {
+    if (streaming || !trimmed) return;
+    const cached = MERMAID_SVG_CACHE.get(cacheKey);
+    if (cached) {
+      setSvg(cached);
+      setError("");
+      return;
+    }
     let cancelled = false;
     (async () => {
       try {
         const mermaid = (await import("mermaid")).default;
-        const isDark = typeof document !== "undefined" && document.documentElement.classList.contains("dark");
         mermaid.initialize({
           startOnLoad: false,
           securityLevel: "strict",
-          theme: isDark ? "dark" : "neutral",
-          fontFamily: "var(--miyori-font, sans-serif)",
+          theme: darkMode ? "dark" : "neutral",
+          fontFamily: "IBM Plex Sans, Inter, sans-serif",
         });
-        const out = await mermaid.render(`miyori_mmd_${uid}_${Date.now()}`, code.trim());
-        if (!cancelled) {
+        const id = `miyori_mmd_${mermaidSeq++}`;
+        const out = await mermaid.render(id, trimmed);
+        if (!cancelled && out?.svg) {
+          if (MERMAID_SVG_CACHE.size > 40) MERMAID_SVG_CACHE.clear();
+          MERMAID_SVG_CACHE.set(cacheKey, out.svg);
           setSvg(out.svg);
           setError("");
         }
       } catch (e) {
         if (!cancelled) {
-          setSvg("");
           setError(e instanceof Error ? e.message : "Mermaid syntax error");
         }
       }
@@ -49,7 +75,7 @@ export function MermaidBlock({
     return () => {
       cancelled = true;
     };
-  }, [code, streaming, uid]);
+  }, [trimmed, streaming, darkMode, cacheKey]);
 
   const downloadSvg = () => {
     if (!svg) return;
@@ -125,4 +151,4 @@ export function MermaidBlock({
       )}
     </div>
   );
-}
+});
