@@ -17,9 +17,9 @@ import time
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from . import core, status_report, store
 from .security import check_csrf
@@ -56,6 +56,53 @@ class ChatIn(BaseModel):
     text: str
     session_id: str | None = None
     model: str | None = None
+    project_id: str | None = None
+    tone: str | None = None
+    custom_tone: str | None = None
+    images: list[str] = Field(default_factory=list)
+    auto_compact: bool = True
+
+
+class ProjectIn(BaseModel):
+    name: str
+    description: str = ""
+    instructions: str = ""
+    tone: str = "balanced"
+
+
+class ProjectPatch(BaseModel):
+    name: str | None = None
+    description: str | None = None
+    instructions: str | None = None
+    tone: str | None = None
+
+
+class MemoryIn(BaseModel):
+    content: str
+    scope: str = "global"
+
+
+class MemoryPatch(BaseModel):
+    content: str | None = None
+    enabled: bool | None = None
+    scope: str | None = None
+
+
+class SessionPatch(BaseModel):
+    title: str | None = None
+    project_id: str | None = None
+    tone: str | None = None
+
+
+class MediaGenIn(BaseModel):
+    mode: str = "image"  # image | edit | video
+    prompt: str
+    negative_prompt: str = ""
+    width: int = 1024
+    height: int = 1024
+    steps: int = 20
+    seed: int = -1
+    source_image: str = ""
 
 
 def auth_openai(request: Request) -> str:
@@ -251,19 +298,146 @@ async def api_mcp(_: str = Depends(auth)) -> JSONResponse:
 
 
 @app.get("/api/sessions")
-async def api_sessions(_: str = Depends(auth)) -> JSONResponse:
-    return JSONResponse({"sessions": store.sessions()})
+async def api_sessions(project_id: str | None = None, _: str = Depends(auth)) -> JSONResponse:
+    return JSONResponse({"sessions": store.sessions(project_id=project_id)})
 
 
 @app.post("/api/sessions")
-async def api_new(_: str = Depends(auth), model: str = "") -> JSONResponse:
-    return JSONResponse({"id": store.new_session(model or default_model())})
+async def api_new(_: str = Depends(auth), model: str = "",
+                  project_id: str = "", tone: str = "balanced") -> JSONResponse:
+    return JSONResponse({"id": store.new_session(model or default_model(), project_id=project_id, tone=tone)})
+
+
+@app.patch("/api/sessions/{sid}")
+async def api_patch_session(sid: str, body: SessionPatch, _: str = Depends(auth)) -> JSONResponse:
+    updated = store.update_session(sid, title=body.title, project_id=body.project_id, tone=body.tone)
+    if not updated:
+        raise HTTPException(404, "session not found")
+    return JSONResponse({"session": updated})
+
+
+@app.post("/api/sessions/{sid}/compact")
+async def api_compact_session(sid: str, model: str | None = None, _: str = Depends(auth)) -> JSONResponse:
+    try:
+        res = await core.compact_session(sid, model=model)
+    except Exception as exc:
+        raise HTTPException(502, f"compact failed: {exc}") from exc
+    return JSONResponse(res)
+
+
+@app.get("/api/sessions/{sid}/compactions")
+async def api_compactions(sid: str, _: str = Depends(auth)) -> JSONResponse:
+    return JSONResponse({"compactions": store.list_compactions(sid)})
 
 
 @app.delete("/api/sessions/{sid}")
 async def api_drop(sid: str, _: str = Depends(auth)) -> JSONResponse:
     store.drop(sid)
     return JSONResponse({"ok": True})
+
+
+@app.get("/api/projects")
+async def api_projects(_: str = Depends(auth)) -> JSONResponse:
+    return JSONResponse({"projects": store.list_projects()})
+
+
+@app.post("/api/projects")
+async def api_create_project(body: ProjectIn, _: str = Depends(auth)) -> JSONResponse:
+    return JSONResponse({"project": store.create_project(body.name, body.description, body.instructions, body.tone)})
+
+
+@app.patch("/api/projects/{pid}")
+async def api_update_project(pid: str, body: ProjectPatch, _: str = Depends(auth)) -> JSONResponse:
+    proj = store.update_project(pid, name=body.name, description=body.description,
+                                instructions=body.instructions, tone=body.tone)
+    if not proj:
+        raise HTTPException(404, "project not found")
+    return JSONResponse({"project": proj})
+
+
+@app.delete("/api/projects/{pid}")
+async def api_delete_project(pid: str, _: str = Depends(auth)) -> JSONResponse:
+    if not store.delete_project(pid):
+        raise HTTPException(404, "project not found")
+    return JSONResponse({"ok": True})
+
+
+@app.get("/api/memories")
+async def api_memories(scope: str | None = None, _: str = Depends(auth)) -> JSONResponse:
+    return JSONResponse({"memories": store.list_memories(scope=scope)})
+
+
+@app.post("/api/memories")
+async def api_add_memory(body: MemoryIn, _: str = Depends(auth)) -> JSONResponse:
+    if not body.content.strip():
+        raise HTTPException(400, "empty memory content")
+    return JSONResponse({"memory": store.add_memory(body.content, scope=body.scope)})
+
+
+@app.patch("/api/memories/{mid}")
+async def api_update_memory(mid: str, body: MemoryPatch, _: str = Depends(auth)) -> JSONResponse:
+    mem = store.update_memory(mid, content=body.content, enabled=body.enabled, scope=body.scope)
+    if not mem:
+        raise HTTPException(404, "memory not found")
+    return JSONResponse({"memory": mem})
+
+
+@app.delete("/api/memories/{mid}")
+async def api_delete_memory(mid: str, _: str = Depends(auth)) -> JSONResponse:
+    if not store.delete_memory(mid):
+        raise HTTPException(404, "memory not found")
+    return JSONResponse({"ok": True})
+
+
+@app.get("/api/media")
+async def api_media_list(_: str = Depends(auth)) -> JSONResponse:
+    media_dir = (core.WORKSPACE / "media").resolve()
+    items = []
+    if media_dir.is_dir():
+        for p in sorted(media_dir.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True):
+            if not p.is_file():
+                continue
+            ext = p.suffix.lower()
+            if ext not in (".png", ".jpg", ".jpeg", ".webp", ".gif", ".mp4", ".webm"):
+                continue
+            st = p.stat()
+            items.append({
+                "name": p.name,
+                "kind": "video" if ext in (".mp4", ".webm") else "image",
+                "size": st.st_size,
+                "mtime": st.st_mtime,
+                "url": f"api/media/file/{p.name}",
+            })
+    return JSONResponse({"items": items[:100]})
+
+
+@app.get("/api/media/file/{name}")
+async def api_media_file(name: str, _: str = Depends(auth)) -> FileResponse:
+    media_dir = (core.WORKSPACE / "media").resolve()
+    target = (media_dir / name).resolve()
+    if media_dir not in target.parents or not target.is_file():
+        raise HTTPException(404, "media file not found")
+    return FileResponse(target)
+
+
+@app.post("/api/media/generate")
+async def api_media_generate(body: MediaGenIn, _: str = Depends(auth)) -> JSONResponse:
+    if not body.prompt.strip():
+        raise HTTPException(400, "empty prompt")
+    await core.init_mcp()
+    tool_name = "mcp__comfy__gen_video" if body.mode == "video" else "mcp__comfy__gen_image"
+    if tool_name in core.tools.REGISTRY:
+        args = {"prompt": body.prompt, "negative_prompt": body.negative_prompt,
+                "width": body.width, "height": body.height, "steps": body.steps, "seed": body.seed}
+        if body.source_image:
+            args["image_path"] = body.source_image
+        res = await asyncio.to_thread(core.tools.call, tool_name, args)
+        return JSONResponse(res)
+    raise HTTPException(
+        503,
+        "GPU 2 ComfyUI MCP server (mcp__comfy__gen_image / gen_video) is not connected; "
+        "ensure mcp-comfy (:9102) and ComfyUI (:8188) workflows are configured.",
+    )
 
 
 @app.get("/api/sessions/{sid}/messages")
@@ -273,9 +447,18 @@ async def api_msgs(sid: str, _: str = Depends(auth)) -> JSONResponse:
 
 @app.post("/api/chat")
 async def api_chat(body: ChatIn, _: str = Depends(auth)) -> StreamingResponse:
-    sid = body.session_id or store.new_session(body.model or default_model())
-    if not body.text.strip():
+    pid = (body.project_id or "").strip()
+    tone = (body.tone or "balanced").strip()
+    sid = body.session_id or store.new_session(body.model or default_model(), project_id=pid, tone=tone)
+    if not body.text.strip() and not body.images:
         raise HTTPException(400, "empty request")
+    user_content: str | list[dict] | None = None
+    if body.images:
+        parts: list[dict] = [{"type": "text", "text": body.text or "Describe attached image."}]
+        for img in body.images[:6]:
+            if isinstance(img, str) and img.strip():
+                parts.append({"type": "image_url", "image_url": {"url": img.strip()}})
+        user_content = parts
     queue: asyncio.Queue[dict | None] = asyncio.Queue()
 
     async def emit(event: dict) -> None:
@@ -283,7 +466,17 @@ async def api_chat(body: ChatIn, _: str = Depends(auth)) -> StreamingResponse:
 
     async def worker() -> None:
         try:
-            await core.run_turn(sid, body.text, emit, body.model)
+            await core.run_turn(
+                sid,
+                body.text or "[image]",
+                emit,
+                body.model,
+                user_content=user_content,
+                project_id=pid,
+                tone=tone,
+                custom_tone=(body.custom_tone or ""),
+                auto_compact=body.auto_compact,
+            )
         except Exception as exc:  # the daemon must stay up
             log.exception("agent turn failed (native)")
             await queue.put({"type": "error", "text": f"{type(exc).__name__}: {exc}"})

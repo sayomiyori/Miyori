@@ -1,0 +1,124 @@
+"""Tests for Projects, Explicit Memory, Tone presets, manual /compact, and safe Media routes."""
+from __future__ import annotations
+
+import asyncio
+import importlib
+import json
+
+from fastapi.testclient import TestClient
+
+
+def _client(monkeypatch, tmp_path) -> tuple[TestClient, object, object]:
+    monkeypatch.setenv("MIYORI_USER", "tester")
+    monkeypatch.setenv("MIYORI_PASS", "test-pass")
+    monkeypatch.setenv("MIYORI_ROOT", str(tmp_path))
+    monkeypatch.setenv("MIYORI_WORKSPACE", str(tmp_path / "workspace"))
+    monkeypatch.setenv("MIYORI_SESSIONS_DB", str(tmp_path / "sessions.sqlite"))
+    monkeypatch.setenv("MIYORI_MCP_CONFIG", str(tmp_path / "missing-mcp.json"))
+
+    from agent import app as agent_app, core, store
+    importlib.reload(store)
+    importlib.reload(core)
+    importlib.reload(agent_app)
+    core._mcp_ready = True
+    core._mcp_servers = []
+    return TestClient(agent_app.app), core, store
+
+
+def test_projects_and_memories_crud_and_prompt_injection(monkeypatch, tmp_path):
+    client, core, store = _client(monkeypatch, tmp_path)
+    auth = ("tester", "test-pass")
+    hdr = {"X-Miyori-Request": "1"}
+
+    # Create project
+    rp = client.post("/api/projects", auth=auth, headers=hdr, json={
+        "name": "1C Warehouse", "description": "UT 11.5",
+        "instructions": "Always cite OData entity names.", "tone": "business_1c",
+    })
+    assert rp.status_code == 200
+    proj = rp.json()["project"]
+    pid = proj["id"]
+    assert proj["name"] == "1C Warehouse"
+
+    # Patch project
+    rpatch = client.patch(f"/api/projects/{pid}", auth=auth, headers=hdr, json={"tone": "technical"})
+    assert rpatch.status_code == 200
+    assert rpatch.json()["project"]["tone"] == "technical"
+
+    # Add memories (global + project-scoped + disabled)
+    m1 = client.post("/api/memories", auth=auth, headers=hdr, json={"content": "User prefers Russian UI.", "scope": "global"}).json()["memory"]
+    m2 = client.post("/api/memories", auth=auth, headers=hdr, json={"content": "Never write to 1C production.", "scope": pid}).json()["memory"]
+    m3 = client.post("/api/memories", auth=auth, headers=hdr, json={"content": "Hidden note", "scope": "global"}).json()["memory"]
+    client.patch(f"/api/memories/{m3['id']}", auth=auth, headers=hdr, json={"enabled": False})
+
+    captured: list[dict] = []
+
+    async def fake_chat(messages, schema, base, name, token="", max_tokens=None):
+        captured.append({"messages": messages})
+        return "Done", "", [], {"prompt_tokens": 200, "completion_tokens": 10}
+
+    monkeypatch.setattr(core, "_chat_stream", fake_chat)
+
+    sid = store.new_session("qwen4-35b-a3b", project_id=pid, tone="technical")
+    events: list[dict] = []
+
+    async def emit(ev):
+        events.append(ev)
+
+    asyncio.run(core.run_turn(sid, "hello", emit, "qwen4-35b-a3b", custom_tone="Keep commands copy-pasteable"))
+
+    sys_txt = captured[0]["messages"][0]["content"]
+    assert "Always cite OData entity names." in sys_txt
+    assert "User prefers Russian UI." in sys_txt
+    assert "Never write to 1C production." in sys_txt
+    assert "Hidden note" not in sys_txt
+    assert "engineering precision" in sys_txt
+    assert "Keep commands copy-pasteable" in sys_txt
+
+    mem_evs = [e for e in events if e.get("type") == "memory_report"]
+    assert len(mem_evs) == 1 and mem_evs[0]["count"] == 2
+    assert any(e.get("type") == "done" and "tok_s" in e for e in events)
+
+    # Delete project unlinks sessions instead of deleting them
+    assert client.delete(f"/api/projects/{pid}", auth=auth, headers=hdr).status_code == 200
+    assert store.get_session(sid)["project_id"] == ""
+
+
+def test_manual_compact_and_media_safety(monkeypatch, tmp_path):
+    client, core, store = _client(monkeypatch, tmp_path)
+    auth = ("tester", "test-pass")
+    hdr = {"X-Miyori-Request": "1"}
+
+    sid = store.new_session("qwen4-35b-a3b")
+    for i in range(8):
+        store.append(sid, "user" if i % 2 == 0 else "assistant", f"turn-{i}")
+
+    async def fake_chat(messages, schema, base, name, token="", max_tokens=None):
+        return "Summarized turns 0..3.", "", [], {}
+
+    monkeypatch.setattr(core, "_chat_stream", fake_chat)
+    rc = client.post(f"/api/sessions/{sid}/compact", auth=auth, headers=hdr)
+    assert rc.status_code == 200
+    data = rc.json()
+    assert data["compacted"] is True and data["before"] == 8 and data["after"] == 5
+    msgs = store.messages(sid)
+    assert msgs[0]["content"].startswith("[Manual /compact checkpoint]")
+
+    # Media listing + path traversal guard
+    media_dir = tmp_path / "workspace" / "media"
+    media_dir.mkdir(parents=True, exist_ok=True)
+    (media_dir / "render_01.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+    (tmp_path / "secret.txt").write_text("do-not-leak", encoding="utf-8")
+
+    rl = client.get("/api/media", auth=auth)
+    assert rl.status_code == 200
+    assert [i["name"] for i in rl.json()["items"]] == ["render_01.png"]
+
+    rf = client.get("/api/media/file/render_01.png", auth=auth)
+    assert rf.status_code == 200 and rf.content.startswith(b"\x89PNG")
+
+    r_trav = client.get("/api/media/file/..%2F..%2Fsecret.txt", auth=auth)
+    assert r_trav.status_code == 404
+
+    r_gen = client.post("/api/media/generate", auth=auth, headers=hdr, json={"prompt": "studio chair"})
+    assert r_gen.status_code == 503

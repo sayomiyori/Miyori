@@ -302,7 +302,7 @@ miyori-model check        -> on the rig: no problems; on this Windows box: names
 | T-4.1 | Prometheus metrics | requests, tokens, TTFT, tool latency, VRAM |
 | T-4.2 | Benchmark CLI | one command, dated report, median + p95 — `run-c.sh` + `report_c.py` are the first half of it |
 | T-5.1 | Device agent | outbound connection, pairing, capability manifest |
-| T-6.1 | Mobile-First PWA UI (`assistant-ui` + dual white/muted-red theme) | spec locked in `docs/08-PWA-UI-SPEC.md`: Next.js + `assistant-ui` + `shadcn/ui` + Vercel AI SDK, warm white default + dark theme with muted-red accent, Projects, dedicated `Create` media/video chat on `GPU 2`, inspectable Memory + tone/font settings, `tok/s` + 512K `ContextMeter` with explicit `/compact` (no silent truncation) |
+| T-6.1 | Mobile-First PWA UI (`assistant-ui` + dual white/muted-red theme) + Explicit Auto-Compress | **done 2026-12-12** — Next.js 15 + `@assistant-ui/react@0.15.40` PWA in `web/` (`light` warm `#FAF9F7` + muted-red `#B24C4A` default, `dark` `#121011`, Projects, Explicit Memory, Settings, `Create Media` GPU 2, `512K ContextMeter`, manual `/compact`), backed by two-tier non-silent overflow compression (`MIYORI_AUTO_COMPACT_THRESHOLD=0.85`: tool-output masking + 5-section handoff + `compaction_snapshots` + deduplicated durable `memories`); verified via `pytest` (142 pass / 4 skip Win), `npm run build`, and live Gateway `:18775` browser QA (`1440x900`, `768x1024`, `375x812`) |
 
 ## T-1.9 — Core speed, native `GPU 0` Vision, `GPU 1` exclusion, HTTP MCP, and UI CSRF fixes *(done 2026-12-12)*
 

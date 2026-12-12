@@ -141,7 +141,8 @@ On `3× RTX 3090` (`hardpro-llm`), Miyori enforces strict card isolation via `CU
 
 | Component | Purpose |
 | :--- | :--- |
-| [`agent/`](agent/) | FastAPI loop: streaming tool calls, multimodal `image_url` pass-through, SQLite WAL sessions (`X-Miyori-Session-Id`), compact `SKILL.md` loader, `stdio` + `Streamable-HTTP` MCP client (`2025-06-18`) |
+| [`agent/`](agent/) | FastAPI loop: streaming tool calls, multimodal `image_url` pass-through, SQLite WAL sessions, projects, explicit memory, non-silent two-tier auto-compaction snapshots, compact `SKILL.md` loader, `stdio` + `Streamable-HTTP` MCP client (`2025-06-18`) |
+| [`web/`](web/) | **Miyori Studio** mobile-first PWA (Next.js 15 + `@assistant-ui/react` + Tailwind v4): warm `#FAF9F7` / muted-red `#B24C4A` light & `#121011` dark themes, Projects, Explicit Memory, `Create Media` on `GPU 2`, live `512K ContextMeter`, and explicit `/compact` |
 | [`models/`](models/) | Cross-platform switchboard (`seppia`, `vllm`, `llama.cpp`, `external`): GPU pinning, port conflict checks, `512K` context budget enforcement, process-identity-safe `stop()` |
 | [`hub/`](hub/) | Live model board, GPU telemetry cards, benchmark history in SQLite, automated model test panel |
 | [`gateway/`](gateway/) | Single TCP entry point (`:8775`) routing `/hub`, `/agent`, and `/` with `Connection: close` isolation and WebSocket pass-through |
@@ -162,6 +163,9 @@ The platform baseline is **524,288 tokens** (`512K`):
 ```
 
 - Requests that exceed `max` are rejected explicitly with `context_exceeds_model_limit` — **never silently truncated or summarized without telling the caller**.
+- Long-horizon sessions enable opt-outable **Two-Tier Non-Silent Auto-Compression** above `MIYORI_AUTO_COMPACT_THRESHOLD` (`0.85` of `max`, keeping static index-0 system prompt intact for `seppia` KV prefix cache):
+  - **Tier 1 (Zero-LLM Observation Masking):** masks bulky stale tool outputs older than the recent tail (`>= 1,200` chars) with zero extra model calls.
+  - **Tier 2 (Structured Handoff + Durable Memory):** summarizes older turns in 5 fixed sections, archives full pre-compaction messages in `compaction_snapshots`, extracts deduplicated durable facts into explicit `memories`, and emits a visible `compacted` event to the UI.
 - `1M` (`qwen4-35b-a3b-1m`) is opt-in only and pinned to `kv_quant: "seal2"` (lab tests proved `1M` on `int8` KV crashes during generation, whereas `seal2` passes 2/2 needles at `974K`).
 
 ---
@@ -184,7 +188,8 @@ MIYORI_MODELS_FILE=config/miyori/profiles.json ./bin/miyori-model.py check
 # Start core services (or install examples/systemd/ on Linux):
 python -m uvicorn agent.app:app --host 127.0.0.1 --port 9444
 python -m uvicorn hub.app:app   --host 127.0.0.1 --port 9443
-python gateway/gateway.py                      # 127.0.0.1:8775
+cd web && npm install && npm run build && npm run start -- -H 127.0.0.1 -p 8080
+python gateway/gateway.py                      # 127.0.0.1:8775 -> :8080 / :9444 / :9443
 ```
 
 ---

@@ -1,0 +1,104 @@
+@import "tailwindcss";
+
+:root {
+  --bg: #faf9f7;
+  --surface: #ffffff;
+  --surface-2: #f4f1ef;
+  --border: #e6e0de;
+  --border-strong: #d5ccca;
+  --text: #1b1717;
+  --text-2: #524949;
+  --muted: #847878;
+  --accent: #b24c4a;
+  --accent-hover: #963937;
+  --accent-soft: #f8eded;
+  --accent-border: #e8c6c5;
+  --ok: #1f7a53;
+  --warn: #a66914;
+  --danger: #b91c1c;
+}
+
+html.dark {
+  --bg: #121011;
+  --surface: #1a1718;
+  --surface-2: #221e20;
+  --border: #2f292b;
+  --border-strong: #403639;
+  --text: #f3efee;
+  --text-2: #c9bebe;
+  --muted: #8f8284;
+  --accent: #c96866;
+  --accent-hover: #d87a78;
+  --accent-soft: #261819;
+  --accent-border: #4e2d2e;
+  --ok: #4ade80;
+  --warn: #f59e0b;
+  --danger: #f87171;
+}
+
+html[data-accent="rose"] {
+  --accent: #a85468;
+  --accent-hover: #8f4254;
+  --accent-soft: #f7eef0;
+  --accent-border: #e3c4cb;
+}
+html.dark[data-accent="rose"] {
+  --accent: #c87488;
+  --accent-hover: #d9879b;
+  --accent-soft: #26191d;
+  --accent-border: #4c2d35;
+}
+
+html[data-accent="terracotta"] {
+  --accent: #b45d44;
+  --accent-hover: #974933;
+  --accent-soft: #f7efec;
+  --accent-border: #e4cabf;
+}
+html.dark[data-accent="terracotta"] {
+  --accent: #cc775e;
+  --accent-hover: #dc8970;
+  --accent-soft: #261b17;
+  --accent-border: #4e3229;
+}
+
+html[data-accent="graphite"] {
+  --accent: #4c4646;
+  --accent-hover: #332e2e;
+  --accent-soft: #f1efef;
+  --accent-border: #d8d3d3;
+}
+html.dark[data-accent="graphite"] {
+  --accent: #a69e9e;
+  --accent-hover: #bab2b2;
+  --accent-soft: #232020;
+  --accent-border: #3d3838;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background-color: var(--bg);
+  color: var(--text);
+  font-family: var(--miyori-font, "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
+  font-size: var(--miyori-font-size, 15px);
+  font-variant-numeric: tabular-nums;
+  -webkit-font-smoothing: antialiased;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

@@ -17,9 +17,10 @@ Last verified: 2026-12-12, Windows (Python 3.14, 136 passed / 4 skipped) and Lin
 | Session store | works | SQLite WAL, sessions + messages + tool traces (`X-Miyori-Session-Id` reuse via `ensure_session`) |
 | Model switchboard | works | `seppia` (`serve MODEL --vision --quant kv=...,vision=... --model-id`), `vllm`, `llama.cpp`, `external` (`health_path`); strict `GPU 0` + `GPU 2` (`GPU 1` untouched) |
 | Process liveness and stop, cross-platform | works | POSIX and Windows paths split; verified on Windows (136 pass) and on Linux `hardpro-llm` (138 pass) |
-| Context policy (512K) | implemented | `context_limits` / `assert_fits` + `budget` `max_tokens` clamp + multimodal `image_url` (`2048` tok/image) |
-| Hub & Gateway | works | live profiles (`seppia` + `comfyui`), CSRF `X-Miyori-Request`, Windows `gateway.py`; browser QA verified on `:18775/hub/` and `:18775/agent/` |
-| Test suite | **140 tests** (136 pass Win / 138 pass Linux) | `python -m pytest -q` + `python -m compileall -q` |
+| Context policy (512K) + Two-Tier Auto-Compress | implemented | `context_limits` / `assert_fits` + `budget` clamp + non-silent two-tier overflow guard (`MIYORI_AUTO_COMPACT_THRESHOLD=0.85`: Tier 1 tool-output masking, Tier 2 structured 5-section handoff + `compaction_snapshots` + deduplicated durable `memories`); explicit `context_exceeds_model_limit` intact |
+| Miyori Studio PWA (`web/`) | works | Next.js 15 + `@assistant-ui/react@0.15.40` + Tailwind v4 Mobile-First PWA behind Gateway `:8775 -> :18080`: warm `#FAF9F7` + muted-red `#B24C4A` light default & `#121011` dark theme, Projects, Explicit Memory (`Memory (N)`), Settings customization, GPU 2 Media Studio, live `512K ContextMeter` + explicit `/compact` |
+| Hub & Gateway | works | live profiles (`seppia` + `comfyui`), CSRF `X-Miyori-Request`, Windows `gateway.py`; browser QA verified across Desktop (`1440x900`), Tablet (`768x1024`), and Mobile (`375x812`) |
+| Test suite | **146 tests** (142 pass / 4 skipped on Win) | `python -m pytest -q` + `python -m compileall -q` |
 | License | Apache-2.0 | `LICENSE`, `NOTICE`, `pyproject.toml` |
 | Three-way bench harness (0.2) | ready, **not run** | `raw` / `agent` / `tap` scenarios, VRAM sampling, p50/p95; lives outside the repo until the first commit |
 
@@ -28,7 +29,7 @@ Last verified: 2026-12-12, Windows (Python 3.14, 136 passed / 4 skipped) and Lin
 | Missing | Why it matters |
 |---|---|
 | `workspace/` content | user projects and skills stay private; the directory is created on first run |
-| Web chat frontend (PWA) | the gateway expects `:8080` (`agent/ui.html` fallback bundled); custom Mobile-First PWA planned next |
+| Web chat frontend (PWA) | **implemented (`web/`)** | Next.js 15 (`web/`, port `:8080` behind Gateway `:8775`), verified `npm run build` + live Chromium QA (`1440x900`, `768x1024`, `375x812`); `agent/ui.html` retained as zero-build fallback |
 | Auth beyond Basic / Bearer | no per-user roles, no tokens per device, no audit trail |
 | `mmproj-BF16.gguf` on `hardpro-llm` | **downloaded & verified** | 861 MiB `GGUF` at `/srv/models/weights/coding/Qwen4-35B-A3B-UD-IQ4_XS/mmproj-BF16.gguf`; live `seppia :8003` reports `input_modalities: ["text", "image"]` |
 | `Obscura --slim` + FastMCP fleet | **running & verified** | All 6 containers `miyori-mcp-*` up on `127.0.0.1:9100..9105`; `Obscura` (`9` tools, `example.com` `399 ms`) + `docs`/`comfy`/`onec`/`media`/`shell` verified via `agent.mcp.McpServer` |
@@ -42,10 +43,11 @@ Last verified: 2026-12-12, Windows (Python 3.14, 136 passed / 4 skipped) and Lin
 Windows (Python 3.14, 2026-12-12):
 
 ```
-python -m pytest -q                                                    -> 136 passed, 4 skipped
+python -m pytest -q                                                    -> 142 passed, 4 skipped
 python -m compileall -q agent gateway models hub traceproxy bin        -> exit 0
 docker compose -f config/mcp/docker-compose.yml config -q              -> exit 0
-Live local QA (:18775 gateway -> :19443 hub / :19444 agent / :19100)  -> CSRF 403->200, image_url preserved, Streamable-HTTP image saved, browser UI clean
+cd web && npm run build                                                -> exit 0 (314 kB First Load JS)
+Live local QA (:18775 gateway -> :18080 Next.js PWA / :19474 agent)    -> Light & Dark themes across 1440x900 / 768x1024 / 375x812, live SSE streaming + telemetry, manual /compact -> durable Memory save, Settings dialog, 0 horizontal overflow
 ```
 
 Linux (`hardpro-llm`, Python 3.12.3, isolated `/tmp/miyori-verify-venv`, 2026-12-12):
@@ -148,6 +150,7 @@ catalog, without `nvidia-smi` and without a GPU.
 
 | Date | Change | Evidence |
 |---|---|---|
+| 2026-12-12 | **T-6.1 Miyori Studio Mobile-First PWA (`web/`) & Two-Tier Non-Silent Auto-Compression:** added Projects/Memories/Tone/Snapshots/Media backend endpoints (`agent/store.py`, `agent/core.py`, `agent/app.py`), two-tier explicit overflow compression (`MIYORI_AUTO_COMPACT_THRESHOLD=0.85`: Tier 1 tool-output masking -> Tier 2 5-section handoff + `compaction_snapshots` + deduplicated durable `memories`, keeping 524K rejection & index-0 KV prefix intact), and full Next.js 15 + `@assistant-ui/react` PWA (`web/`) | `pytest` (142 pass / 4 skip Win), `npm run build` exit 0, live browser QA behind Gateway `:18775` (`1440x900`, `768x1024`, `375x812`, light & dark) |
 | 2026-12-12 | **Hardpro-llm Live Fleet, `mmproj-BF16.gguf`, Post-`T-1.9` `T-1.5` Benchmark & White/Muted-Red `agent/ui.html`:** deployed `origin/main` to `/home/hp_local_llm/miyori-repo`, downloaded `mmproj-BF16.gguf` (861 MiB), fixed Docker Hub `obscura` entrypoint & HTTPS Debian apt mirrors, brought up all 6 `127.0.0.1:9100..9105` MCP containers, ran post-`T-1.9` `T-1.5` (`-81.3%` prompt tokens, `-65%` cold TTFT, `653.8 tok/s` decode), upgraded `agent/ui.html` to white/muted-red dual theme, and wrote `docs/08-PWA-UI-SPEC.md` | `docker ps`, live `agent.mcp.McpServer` tool calls, `benchmarks/0.2/t19-after-ab.md`, browser QA (`1280x800` + `390x844` light/dark), `pytest` Win + Linux |
 | 2026-12-11 | Security remediation before the first public push: CSRF header + Origin guard, SSRF destination pinning with redirect re-checks, process identity before stop, pinned dependencies and image digest, ignore rules, escaping and safe defaults | 102 passed, 4 skipped; 28 new tests in `tests/test_security_ssrf.py`, `test_csrf.py`, `test_process_identity.py`, `test_publication_hardening.py` |
 | 2026-12-10 | **T-1.6 done:** MCP stdio 0.044 ms vs HTTP 0.462 ms per warm call; Naive HTTP without `TCP_NODELAY` measured 42 ms (Nagle artifact) | 20 warm calls each, 16 KB payloads, RSS, cleanup, shutdown behaviour; `snapshot/t16/` |

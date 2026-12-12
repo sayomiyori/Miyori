@@ -50,6 +50,11 @@ weights/
 *.safetensors
 *.pack
 
+# Node / Next.js PWA
+web/node_modules/
+web/.next/
+web/out/
+
 # Editor / OS
 .vscode/
 .idea/

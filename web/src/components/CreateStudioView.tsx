@@ -1,0 +1,294 @@
+"use client";
+
+import React, { useState } from "react";
+import { Film, Image as ImageIcon, Loader2, RefreshCw, Sparkles, Upload, Wand2 } from "lucide-react";
+import { toast } from "sonner";
+import { api } from "@/lib/api";
+import type { MediaItem } from "@/lib/types";
+
+interface CreateStudioViewProps {
+  mediaItems: MediaItem[];
+  onRefreshMedia: () => Promise<void>;
+  onSendPromptToChat: (text: string) => void;
+}
+
+export function CreateStudioView({
+  mediaItems,
+  onRefreshMedia,
+  onSendPromptToChat,
+}: CreateStudioViewProps) {
+  const [mode, setMode] = useState<"image" | "edit" | "video">("image");
+  const [prompt, setPrompt] = useState("");
+  const [negative, setNegative] = useState("blurry, low quality, distorted");
+  const [ratio, setRatio] = useState<"1:1" | "16:9" | "9:16" | "4:3">("1:1");
+  const [steps, setSteps] = useState(20);
+  const [seed, setSeed] = useState(-1);
+  const [sourceImage, setSourceImage] = useState("");
+  const [running, setRunning] = useState(false);
+  const [lastOutput, setLastOutput] = useState("");
+
+  const dims = {
+    "1:1": { w: 1024, h: 1024 },
+    "16:9": { w: 1280, h: 720 },
+    "9:16": { w: 720, h: 1280 },
+    "4:3": { w: 1152, h: 864 },
+  }[ratio];
+
+  const handleUpload = (file: File | undefined) => {
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === "string") {
+        setSourceImage(reader.result);
+        setMode("edit");
+      }
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const submit = async () => {
+    if (!prompt.trim()) return;
+    setRunning(true);
+    setLastOutput("");
+    try {
+      const res = await api.generateMedia({
+        mode,
+        prompt: prompt.trim(),
+        negative_prompt: negative.trim(),
+        width: dims.w,
+        height: dims.h,
+        steps,
+        seed,
+        source_image: mode === "edit" ? sourceImage : "",
+      });
+      setLastOutput(res.content || JSON.stringify(res));
+      toast.success("Media job completed on GPU 2");
+      await onRefreshMedia();
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      setLastOutput(msg);
+      toast.error(msg);
+    } finally {
+      setRunning(false);
+    }
+  };
+
+  return (
+    <div className="h-full overflow-y-auto bg-[var(--bg)] p-4 sm:p-6">
+      <div className="mx-auto max-w-5xl space-y-6">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h1 className="text-xl font-semibold text-[var(--text)]">Create &amp; Edit Media Studio</h1>
+            <p className="text-sm text-[var(--muted)]">
+              Dedicated image &amp; video generation routed strictly to <span className="font-mono text-[var(--accent)]">GPU 2 · ComfyUI :8188</span> (never evicts GPU 0 agent).
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => onRefreshMedia()}
+            className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-2)] hover:border-[var(--accent)]"
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+            <span>Refresh gallery</span>
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+          {/* Controls Panel */}
+          <div className="space-y-4 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 lg:col-span-5">
+            <div className="grid grid-cols-3 gap-1.5 rounded-xl bg-[var(--surface-2)] p-1">
+              {(
+                [
+                  { id: "image", label: "Generate", icon: Sparkles },
+                  { id: "edit", label: "Edit Photo", icon: Wand2 },
+                  { id: "video", label: "Video", icon: Film },
+                ] as const
+              ).map((tab) => {
+                const Icon = tab.icon;
+                const active = mode === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setMode(tab.id)}
+                    className={`flex cursor-pointer items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs font-medium transition-colors ${
+                      active
+                        ? "bg-[var(--surface)] text-[var(--accent)] shadow-xs border border-[var(--accent-border)]"
+                        : "text-[var(--muted)] hover:text-[var(--text)]"
+                    }`}
+                  >
+                    <Icon className="h-3.5 w-3.5" />
+                    <span>{tab.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {mode === "edit" && (
+              <div className="rounded-xl border border-dashed border-[var(--border-strong)] bg-[var(--surface-2)] p-3 text-center">
+                {sourceImage ? (
+                  <div className="space-y-2">
+                    <img
+                      src={sourceImage.startsWith("api/media/") ? `/agent/${sourceImage}` : sourceImage}
+                      alt="source to edit"
+                      className="mx-auto max-h-40 rounded-lg border border-[var(--border)] object-contain"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setSourceImage("")}
+                      className="cursor-pointer text-xs text-[var(--accent)] underline"
+                    >
+                      Clear source image
+                    </button>
+                  </div>
+                ) : (
+                  <label className="flex cursor-pointer flex-col items-center gap-1.5 py-2 text-xs text-[var(--muted)]">
+                    <Upload className="h-5 w-5 text-[var(--accent)]" />
+                    <span>Upload image or pick from gallery below</span>
+                    <input
+                      type="file"
+                      accept="image/*"
+                      className="hidden"
+                      onChange={(e) => handleUpload(e.target.files?.[0])}
+                    />
+                  </label>
+                )}
+              </div>
+            )}
+
+            <div>
+              <label className="mb-1 block text-xs font-medium text-[var(--text-2)]">Prompt</label>
+              <textarea
+                rows={4}
+                value={prompt}
+                onChange={(e) => setPrompt(e.target.value)}
+                placeholder="Studio product shot, clean lighting, architectural precision..."
+                className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--surface-2)] p-2.5 text-sm text-[var(--text)] placeholder:text-[var(--muted)] focus:border-[var(--accent)] focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label className="mb-1 block text-xs font-medium text-[var(--text-2)]">Negative Prompt</label>
+              <input
+                value={negative}
+                onChange={(e) => setNegative(e.target.value)}
+                className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-1.5 text-xs text-[var(--text)] focus:border-[var(--accent)] focus:outline-none"
+              />
+            </div>
+
+            <div className="grid grid-cols-3 gap-2">
+              <div>
+                <label className="mb-1 block text-[11px] text-[var(--muted)]">Aspect</label>
+                <select
+                  value={ratio}
+                  onChange={(e) => setRatio(e.target.value as "1:1" | "16:9" | "9:16" | "4:3")}
+                  className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 py-1.5 text-xs text-[var(--text)]"
+                >
+                  <option value="1:1">1:1 (1024)</option>
+                  <option value="16:9">16:9 HD</option>
+                  <option value="9:16">9:16 Vertical</option>
+                  <option value="4:3">4:3 Studio</option>
+                </select>
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] text-[var(--muted)]">Steps</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={60}
+                  value={steps}
+                  onChange={(e) => setSteps(Number(e.target.value) || 20)}
+                  className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 py-1.5 text-xs font-mono text-[var(--text)]"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] text-[var(--muted)]">Seed (-1 rand)</label>
+                <input
+                  type="number"
+                  value={seed}
+                  onChange={(e) => setSeed(Number(e.target.value))}
+                  className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 py-1.5 text-xs font-mono text-[var(--text)]"
+                />
+              </div>
+            </div>
+
+            <div className="flex gap-2">
+              <button
+                type="button"
+                disabled={running || !prompt.trim()}
+                onClick={submit}
+                className="flex flex-1 cursor-pointer items-center justify-center gap-2 rounded-xl bg-[var(--accent)] py-2.5 text-sm font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-45"
+              >
+                {running ? <Loader2 className="h-4 w-4 animate-spin" /> : <ImageIcon className="h-4 w-4" />}
+                <span>{running ? "Generating on GPU 2…" : "Run on GPU 2"}</span>
+              </button>
+              <button
+                type="button"
+                disabled={!prompt.trim()}
+                onClick={() => onSendPromptToChat(`Refine and run this media workflow prompt via ComfyUI: ${prompt}`)}
+                className="cursor-pointer rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 text-xs font-medium text-[var(--text-2)] hover:border-[var(--accent)]"
+              >
+                Ask Agent
+              </button>
+            </div>
+
+            {lastOutput && (
+              <div className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-2.5 font-mono text-xs text-[var(--text-2)]">
+                {lastOutput}
+              </div>
+            )}
+          </div>
+
+          {/* Gallery Panel */}
+          <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 lg:col-span-7">
+            <h2 className="mb-3 text-sm font-semibold text-[var(--text)]">
+              Workspace Media Gallery ({mediaItems.length})
+            </h2>
+            {mediaItems.length === 0 ? (
+              <div className="flex h-64 flex-col items-center justify-center rounded-xl border border-dashed border-[var(--border)] text-center text-sm text-[var(--muted)]">
+                <ImageIcon className="mb-2 h-7 w-7 opacity-50" />
+                <p>
+                  No rendered images or videos yet in{" "}
+                  <code className="rounded bg-[var(--surface-2)] px-1 py-0.5 font-mono text-xs">workspace/media/</code>.
+                </p>
+                <p className="mt-1 text-xs">Generated outputs from ComfyUI or Obscura screenshots appear here.</p>
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                {mediaItems.map((item) => (
+                  <div
+                    key={item.name}
+                    className="overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--surface-2)]"
+                  >
+                    {item.kind === "video" ? (
+                      <video src={`/agent/${item.url}`} controls className="h-44 w-full bg-black object-contain" />
+                    ) : (
+                      <img src={`/agent/${item.url}`} alt={item.name} className="h-44 w-full object-contain" />
+                    )}
+                    <div className="flex items-center justify-between gap-2 border-t border-[var(--border)] px-3 py-2 text-xs">
+                      <span className="truncate font-mono text-[var(--text-2)]">{item.name}</span>
+                      <div className="flex gap-2">
+                        {item.kind === "image" && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSourceImage(item.url);
+                              setMode("edit");
+                            }}
+                            className="cursor-pointer text-[var(--accent)] hover:underline"
+                          >
+                            Edit
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

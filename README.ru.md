@@ -141,7 +141,8 @@ flowchart LR
 
 | Модуль | Назначение |
 | :--- | :--- |
-| [`agent/`](agent/) | FastAPI-цикл агента: стриминг tool-вызовов, сквозной проброс `image_url`, сессии в SQLite WAL (`X-Miyori-Session-Id`), компактный индекс `SKILL.md`, клиент MCP (`stdio` + `Streamable-HTTP 2025-06-18`) |
+| [`agent/`](agent/) | FastAPI-цикл агента: стриминг tool-вызовов, сквозной проброс `image_url`, сессии, проекты, явная память и снимки явного сжатия в SQLite WAL, компактный индекс `SKILL.md`, клиент MCP (`stdio` + `Streamable-HTTP 2025-06-18`) |
+| [`web/`](web/) | Мобильный PWA-интерфейс **Miyori Studio** (Next.js 15 + `@assistant-ui/react` + Tailwind v4): светлая (`#FAF9F7` + приглушённый красный `#B24C4A`) и тёмная (`#121011`) темы, проекты, память, студия медиа на `GPU 2`, счётчик `512K` и кнопка `/compact` |
 | [`models/`](models/) | Кроссплатформенный свитчборд (`seppia`, `vllm`, `llama.cpp`, `external`): пиннинг GPU, проверка портов и путей, строгий бюджет `512K`, безопасный `stop()` по времени старта PID |
 | [`hub/`](hub/) | Панель моделей и GPU, история замеров скорости в SQLite, автотесты моделей |
 | [`gateway/`](gateway/) | Единая точка входа (`:8775`) с префиксами `/hub`, `/agent`, `/`, изоляцией `Connection: close` и пробросом WebSocket |
@@ -161,7 +162,10 @@ flowchart LR
 "context": { "default": 524288, "max": 524288 }
 ```
 
-- Запросы, превышающие `max`, отклоняются с явной ошибкой `context_exceeds_model_limit` — **без молчаливого обрезания или суммаризации**.
+- Запросы, превышающие `max`, отклоняются с явной ошибкой `context_exceeds_model_limit` — **без молчаливого обрезания или скрытой суммаризации**.
+- Для длинных сессий выше `MIYORI_AUTO_COMPACT_THRESHOLD` (`0.85` от `max`, не меняя системный промпт на индексе 0 ради KV-кеша `seppia`) работает **двухуровневое явное сжатие контекста с сохранением памяти**:
+  - **Уровень 1 (Observation Masking без лишнего вызова LLM):** маскирует устаревшие громоздкие выводы инструментов (`>= 1200` символов) до свежего хвоста.
+  - **Уровень 2 (Структурированный 5-секционный handoff + память):** сжимает старые ходы с сохранением цели, файлов, ID и ошибок, архивирует оригинал в `compaction_snapshots`, извлекает дедуплицированные факты в `memories` и отправляет в UI явное событие `compacted`.
 - Режим `1M` (`qwen4-35b-a3b-1m`) подключается вручную и жёстко зафиксирован на `kv_quant: "seal2"` (`int8` KV на 1M падает при генерации, тогда как `seal2` проходит 2/2 иглы на глубине `974K`).
 
 ---
@@ -184,7 +188,8 @@ MIYORI_MODELS_FILE=config/miyori/profiles.json ./bin/miyori-model.py check
 # Запуск сервисов (для продакшена см. examples/systemd/):
 python -m uvicorn agent.app:app --host 127.0.0.1 --port 9444
 python -m uvicorn hub.app:app   --host 127.0.0.1 --port 9443
-python gateway/gateway.py                      # 127.0.0.1:8775
+cd web && npm install && npm run build && npm run start -- -H 127.0.0.1 -p 8080
+python gateway/gateway.py                      # 127.0.0.1:8775 -> :8080 / :9444 / :9443
 ```
 
 ---
