@@ -16,6 +16,7 @@
   --ok: #1f7a53;
   --warn: #a66914;
   --danger: #b91c1c;
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 html.dark {
@@ -92,6 +93,11 @@ body {
   font-size: var(--miyori-font-size, 15px);
   font-variant-numeric: tabular-nums;
   -webkit-font-smoothing: antialiased;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 @media (prefers-reduced-motion: reduce) {

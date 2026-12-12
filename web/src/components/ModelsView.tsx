@@ -71,7 +71,7 @@ export function ModelsView({ models, gpus, onRefresh }: ModelsViewProps) {
                   <div className="mt-1 truncate text-xs text-[var(--text-2)]">{g.name}</div>
                   <div className="mt-2.5 h-2 overflow-hidden rounded-full bg-[var(--surface-2)]">
                     <div
-                      className="h-full rounded-full bg-[var(--accent)] transition-all"
+                      className="h-full rounded-full bg-[var(--accent)]"
                       style={{ width: `${pct}%` }}
                     />
                   </div>
@@ -97,7 +97,7 @@ export function ModelsView({ models, gpus, onRefresh }: ModelsViewProps) {
                       <span>{m.label}</span>
                     </div>
                     <span
-                      className={`rounded-full border px-2 py-0.5 font-mono text-[11px] ${
+                      className={`rounded-full border px-2 py-0.5 font-mono text-xs ${
                         m.online
                           ? "border-[var(--ok)]/40 text-[var(--ok)]"
                           : "border-[var(--border)] text-[var(--muted)]"
@@ -106,7 +106,7 @@ export function ModelsView({ models, gpus, onRefresh }: ModelsViewProps) {
                       {m.online ? "online" : "offline"}
                     </span>
                   </div>
-                  <div className="mt-2 flex flex-wrap gap-1.5 font-mono text-[11px] text-[var(--muted)]">
+                  <div className="mt-2 flex flex-wrap gap-1.5 font-mono text-xs text-[var(--muted)]">
                     <span className="rounded bg-[var(--surface-2)] px-2 py-0.5">{m.backend}</span>
                     <span className="rounded bg-[var(--surface-2)] px-2 py-0.5">
                       GPU {m.gpus.join(",") || "-"}

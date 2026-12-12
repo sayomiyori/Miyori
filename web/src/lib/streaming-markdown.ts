@@ -1,17 +1,18 @@
-/** Close dangling markdown fences / bold / inline code spans during streaming (adapted from LocallyUncensored). */
+/** Close dangling markdown fences / inline spans during streaming without touching fenced code. */
 export function closeOpenMarkdown(raw: string): string {
   if (!raw) return "";
   let out = raw;
-  const fenceMatches = out.match(/```/g);
-  if (fenceMatches && fenceMatches.length % 2 === 1) {
-    out += "\n```";
+  const fenceLines = out.match(/^[ \t]*```/gm);
+  if (fenceLines && fenceLines.length % 2 === 1) {
+    return out + "\n```";
   }
-  const tail = out.slice(out.lastIndexOf("\n") + 1);
-  const inlineCodeCount = (tail.replace(/```/g, "").match(/`/g) || []).length;
-  if (inlineCodeCount % 2 === 1) {
-    out += "`";
+  const lastNl = out.lastIndexOf("\n");
+  const tail = out.slice(lastNl + 1);
+  const withoutInline = tail.replace(/`[^`]*`/g, "");
+  if (withoutInline.includes("`")) {
+    return out + "`";
   }
-  const boldCount = (tail.match(/\*\*/g) || []).length;
+  const boldCount = (withoutInline.match(/\*\*/g) || []).length;
   if (boldCount % 2 === 1) {
     out += "**";
   }

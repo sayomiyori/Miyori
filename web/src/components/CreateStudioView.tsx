@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useState } from "react";
-import { Film, Image as ImageIcon, Loader2, RefreshCw, Sparkles, Upload, Wand2 } from "lucide-react";
+import { Film, Image as ImageIcon, Loader2, RefreshCw, Upload, Wand2 } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "@/lib/api";
 import type { MediaItem } from "@/lib/types";
@@ -99,7 +99,7 @@ export function CreateStudioView({
             <div className="grid grid-cols-3 gap-1.5 rounded-xl bg-[var(--surface-2)] p-1">
               {(
                 [
-                  { id: "image", label: "Generate", icon: Sparkles },
+                  { id: "image", label: "Generate", icon: ImageIcon },
                   { id: "edit", label: "Edit Photo", icon: Wand2 },
                   { id: "video", label: "Video", icon: Film },
                 ] as const
@@ -162,7 +162,7 @@ export function CreateStudioView({
                 rows={4}
                 value={prompt}
                 onChange={(e) => setPrompt(e.target.value)}
-                placeholder="Studio product shot, clean lighting, architectural precision..."
+                placeholder="Studio product shot, clean lighting, concrete framing"
                 className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--surface-2)] p-2.5 text-sm text-[var(--text)] placeholder:text-[var(--muted)] focus:border-[var(--accent)] focus:outline-none"
               />
             </div>

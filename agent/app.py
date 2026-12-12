@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import binascii
 import hmac
 import json
 import logging
 import os
+import re
 import time
 from pathlib import Path
 
@@ -445,6 +447,46 @@ async def api_msgs(sid: str, _: str = Depends(auth)) -> JSONResponse:
     return JSONResponse({"messages": store.messages(sid)})
 
 
+_DATA_IMAGE_RE = re.compile(r"^data:image/(png|jpeg|jpg|webp|gif);base64,(.+)$", re.IGNORECASE | re.DOTALL)
+_MAX_UPLOAD_BYTES = 15 * 1024 * 1024
+
+
+def _persist_user_images(images: list[str]) -> list[str]:
+    """Save uploaded base64 images to workspace/media/ instead of bloating SQLite messages."""
+    saved: list[str] = []
+    media_dir = (core.WORKSPACE / "media").resolve()
+    for raw in images:
+        if not isinstance(raw, str):
+            continue
+        item = raw.strip()
+        if not item:
+            continue
+        if item.startswith("/agent/api/media/file/"):
+            saved.append(item[len("/agent/"):])
+            continue
+        if item.startswith("api/media/file/"):
+            saved.append(item)
+            continue
+        m = _DATA_IMAGE_RE.match(item)
+        if not m:
+            continue
+        ext = "jpg" if m.group(1).lower() == "jpeg" else m.group(1).lower()
+        try:
+            blob = base64.b64decode(m.group(2).strip(), validate=True)
+        except (binascii.Error, ValueError):
+            continue
+        if not blob or len(blob) > _MAX_UPLOAD_BYTES:
+            continue
+        try:
+            media_dir.mkdir(parents=True, exist_ok=True)
+            fname = f"upload_{int(time.time() * 1000)}_{os.urandom(3).hex()}.{ext}"
+            (media_dir / fname).write_bytes(blob)
+            saved.append(f"api/media/file/{fname}")
+        except OSError:
+            continue
+    return saved
+
+
 @app.post("/api/chat")
 async def api_chat(body: ChatIn, _: str = Depends(auth)) -> StreamingResponse:
     pid = (body.project_id or "").strip()
@@ -452,12 +494,14 @@ async def api_chat(body: ChatIn, _: str = Depends(auth)) -> StreamingResponse:
     sid = body.session_id or store.new_session(body.model or default_model(), project_id=pid, tone=tone)
     if not body.text.strip() and not body.images:
         raise HTTPException(400, "empty request")
+    raw_images = [img.strip() for img in body.images[:6] if isinstance(img, str) and img.strip()]
+    saved_images = _persist_user_images(raw_images)
+    user_extra = {"images": saved_images} if saved_images else None
     user_content: str | list[dict] | None = None
-    if body.images:
+    if raw_images:
         parts: list[dict] = [{"type": "text", "text": body.text or "Describe attached image."}]
-        for img in body.images[:6]:
-            if isinstance(img, str) and img.strip():
-                parts.append({"type": "image_url", "image_url": {"url": img.strip()}})
+        for img in raw_images:
+            parts.append({"type": "image_url", "image_url": {"url": img}})
         user_content = parts
     queue: asyncio.Queue[dict | None] = asyncio.Queue()
 
@@ -472,6 +516,7 @@ async def api_chat(body: ChatIn, _: str = Depends(auth)) -> StreamingResponse:
                 emit,
                 body.model,
                 user_content=user_content,
+                user_extra=user_extra,
                 project_id=pid,
                 tone=tone,
                 custom_tone=(body.custom_tone or ""),

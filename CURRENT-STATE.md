@@ -18,9 +18,9 @@ Last verified: 2026-12-12, Windows (Python 3.14, 136 passed / 4 skipped) and Lin
 | Model switchboard | works | `seppia` (`serve MODEL --vision --quant kv=...,vision=... --model-id`), `vllm`, `llama.cpp`, `external` (`health_path`); strict `GPU 0` + `GPU 2` (`GPU 1` untouched) |
 | Process liveness and stop, cross-platform | works | POSIX and Windows paths split; verified on Windows (136 pass) and on Linux `hardpro-llm` (138 pass) |
 | Context policy (512K) + Two-Tier Auto-Compress | implemented | `context_limits` / `assert_fits` + `budget` clamp + non-silent two-tier overflow guard (`MIYORI_AUTO_COMPACT_THRESHOLD=0.85`: Tier 1 tool-output masking, Tier 2 structured 5-section handoff + `compaction_snapshots` + deduplicated durable `memories`); explicit `context_exceeds_model_limit` intact |
-| Miyori Studio PWA (`web/`) | works | Next.js 15 + `@assistant-ui/react@0.15.40` + Tailwind v4 Mobile-First PWA behind Gateway `:8775 -> :18080`: warm `#FAF9F7` + muted-red `#B24C4A` light default & `#121011` dark theme, Projects, Explicit Memory (`Memory (N)`), Settings customization, GPU 2 Media Studio, live `512K ContextMeter` + explicit `/compact` |
-| Hub & Gateway | works | live profiles (`seppia` + `comfyui`), CSRF `X-Miyori-Request`, Windows `gateway.py`; browser QA verified across Desktop (`1440x900`), Tablet (`768x1024`), and Mobile (`375x812`) |
-| Test suite | **146 tests** (142 pass / 4 skipped on Win) | `python -m pytest -q` + `python -m compileall -q` |
+| Miyori Studio PWA (`web/`) | works | Next.js 15 + `@assistant-ui/react@0.15.40` + Tailwind v4 Mobile-First PWA with runtime dynamic `/agent/*` & `/hub/*` streaming proxy (`web/src/lib/proxy.ts`), warm `#FAF9F7` + muted-red `#B24C4A` light & `#121011` dark themes, Projects, Explicit Memory (`Memory (N)`), Settings customization, GPU 2 Media Studio, live `512K ContextMeter` + explicit `/compact` |
+| Hub & Gateway | works | live profiles (`seppia` + `comfyui`), CSRF `X-Miyori-Request`, Windows `gateway.py`; adversarial browser QA verified on both `:8775` (Gateway) and `:18080` (Direct Next.js proxy) across Desktop (`1440x900`) & Mobile (`375x812`) |
+| Test suite | **148 tests** (144 pass / 4 skipped on Win) | `python -m pytest -q` + `python -m compileall -q` |
 | License | Apache-2.0 | `LICENSE`, `NOTICE`, `pyproject.toml` |
 | Three-way bench harness (0.2) | ready, **not run** | `raw` / `agent` / `tap` scenarios, VRAM sampling, p50/p95; lives outside the repo until the first commit |
 
@@ -43,11 +43,11 @@ Last verified: 2026-12-12, Windows (Python 3.14, 136 passed / 4 skipped) and Lin
 Windows (Python 3.14, 2026-12-12):
 
 ```
-python -m pytest -q                                                    -> 142 passed, 4 skipped
+python -m pytest -q                                                    -> 144 passed, 4 skipped
 python -m compileall -q agent gateway models hub traceproxy bin        -> exit 0
 docker compose -f config/mcp/docker-compose.yml config -q              -> exit 0
-cd web && npm run build                                                -> exit 0 (314 kB First Load JS)
-Live local QA (:18775 gateway -> :18080 Next.js PWA / :19474 agent)    -> Light & Dark themes across 1440x900 / 768x1024 / 375x812, live SSE streaming + telemetry, manual /compact -> durable Memory save, Settings dialog, 0 horizontal overflow
+cd web && npm run build                                                -> exit 0 (314 kB First Load JS, dynamic /agent & /hub routes)
+Live adversarial QA (:8775 gateway & :18080 direct Next.js proxy)      -> multi-step tool loop, merged assistant history & uploaded PNG reload without SQLite base64 bloat, XSS link block, Unslop mobile 375x812 dark check, 0 HTTP 4xx/5xx
 ```
 
 Linux (`hardpro-llm`, Python 3.12.3, isolated `/tmp/miyori-verify-venv`, 2026-12-12):

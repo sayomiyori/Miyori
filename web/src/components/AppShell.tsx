@@ -8,6 +8,7 @@ import {
   Check,
   Cpu,
   FolderKanban,
+  Image as ImageIcon,
   Menu,
   MessageSquare,
   Minimize2,
@@ -15,7 +16,6 @@ import {
   Pencil,
   Plus,
   SlidersHorizontal,
-  Sparkles,
   Sun,
   Trash2,
   X,
@@ -59,10 +59,19 @@ function mapStoredMessages(
   const out: UiChatMessage[] = [];
   for (let i = 0; i < rows.length; i++) {
     const r = rows[i];
+    const extra = r.extra || {};
     if (r.role === "user") {
-      out.push({ id: `db_u_${i}_${r.created}`, role: "user", text: r.content });
+      const rawImgs = Array.isArray(extra.images) ? (extra.images as unknown[]) : [];
+      const imgs = rawImgs
+        .filter((x): x is string => typeof x === "string" && x.length > 0)
+        .map((u) => (u.startsWith("api/") ? `/agent/${u}` : u));
+      out.push({
+        id: `db_u_${i}_${r.created}`,
+        role: "user",
+        text: r.content,
+        images: imgs.length > 0 ? imgs : undefined,
+      });
     } else if (r.role === "assistant") {
-      const extra = r.extra || {};
       const usage = extra.usage as UiChatMessage["usage"] | undefined;
       const compaction = extra.compacted
         ? {
@@ -72,24 +81,38 @@ function mapStoredMessages(
             after_tokens: Number(extra.after_tokens || 0),
           }
         : undefined;
-      out.push({
-        id: `db_a_${i}_${r.created}`,
-        role: "assistant",
-        text: r.content,
-        usage,
-        compaction,
-      });
+      const prev = out[out.length - 1];
+      if (!compaction && prev && prev.role === "assistant" && !prev.compaction) {
+        const mergedText =
+          prev.text && r.content ? `${prev.text}\n\n${r.content}` : prev.text || r.content;
+        prev.text = mergedText;
+        prev.usage = usage || prev.usage;
+      } else {
+        out.push({
+          id: `db_a_${i}_${r.created}`,
+          role: "assistant",
+          text: r.content,
+          usage,
+          compaction,
+        });
+      }
     } else if (r.role === "tool") {
-      const last = out[out.length - 1];
-      const extra = r.extra || {};
       const step = {
         id: `db_t_${i}_${r.created}`,
         name: String(extra.name || "tool"),
         resultText: r.content,
         pinned: /comfy__gen_/.test(String(extra.name || "")),
       };
-      if (last && last.role === "assistant") {
-        last.tools = [...(last.tools || []), step];
+      const prev = out[out.length - 1];
+      if (prev && prev.role === "assistant") {
+        prev.tools = [...(prev.tools || []), step];
+      } else {
+        out.push({
+          id: `db_at_${i}_${r.created}`,
+          role: "assistant",
+          text: "",
+          tools: [step],
+        });
       }
     }
   }
@@ -126,6 +149,7 @@ export function AppShell() {
   const [editingTitle, setEditingTitle] = useState<string>("");
 
   const abortRef = useRef<AbortController | null>(null);
+  const runIdRef = useRef(0);
 
   useEffect(() => {
     setMounted(true);
@@ -194,17 +218,19 @@ export function AppShell() {
     void refreshMedia();
   }, [refreshModels, refreshProjects, refreshMemories, refreshSessions, refreshMedia]);
 
+  const activeSession = useMemo(() => sessions.find((s) => s.id === sid) || null, [sessions, sid]);
+
+  const effectiveProjectId = sid && activeSession ? activeSession.project_id : prefs.activeProjectId || "";
+
   const activeProject = useMemo(
-    () => projects.find((p) => p.id === prefs.activeProjectId) || null,
-    [projects, prefs.activeProjectId],
+    () => projects.find((p) => p.id === effectiveProjectId) || null,
+    [projects, effectiveProjectId],
   );
 
   const visibleSessions = useMemo(() => {
     if (!prefs.activeProjectId) return sessions;
     return sessions.filter((s) => s.project_id === prefs.activeProjectId);
   }, [sessions, prefs.activeProjectId]);
-
-  const activeSession = useMemo(() => sessions.find((s) => s.id === sid) || null, [sessions, sid]);
 
   const effectiveMaxCtx = useMemo(() => {
     const m = models.find((x) => x.id === selectedModel);
@@ -217,17 +243,22 @@ export function AppShell() {
   );
 
   const handleNewThread = () => {
+    runIdRef.current += 1;
     abortRef.current?.abort();
+    setIsRunning(false);
     setSid("");
     setMessages([]);
     setPromptTokens(0);
-    setTone(activeProject?.tone || prefs.defaultTone);
+    const scopeProj = projects.find((p) => p.id === prefs.activeProjectId);
+    setTone(scopeProj?.tone || prefs.defaultTone);
     setTab("chat");
     setDrawerOpen(false);
   };
 
   const handleOpenSession = async (session: SessionSummary) => {
+    const openRun = ++runIdRef.current;
     abortRef.current?.abort();
+    setIsRunning(false);
     setTab("chat");
     setDrawerOpen(false);
     setSid(session.id);
@@ -235,12 +266,15 @@ export function AppShell() {
     if (session.tone) setTone(session.tone as TonePreset);
     try {
       const res = await api.getMessages(session.id);
+      if (runIdRef.current !== openRun) return;
       const mapped = mapStoredMessages(res.messages || []);
       setMessages(mapped);
       const lastWithUsage = [...mapped].reverse().find((m) => m.usage?.prompt_tokens);
       setPromptTokens(lastWithUsage?.usage?.prompt_tokens || 0);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Failed to load session");
+      if (runIdRef.current === openRun) {
+        toast.error(err instanceof Error ? err.message : "Failed to load session");
+      }
     }
   };
 
@@ -295,6 +329,8 @@ export function AppShell() {
   };
 
   const handleSendMessage = async (text: string, images: string[]) => {
+    if (isRunning) return;
+    const myRun = ++runIdRef.current;
     const uid = `u_${Date.now()}_${Math.random().toString(16).slice(2, 6)}`;
     const aid = `a_${Date.now()}_${Math.random().toString(16).slice(2, 6)}`;
     setMessages((prev) => [
@@ -308,6 +344,7 @@ export function AppShell() {
     abortRef.current = ac;
 
     const patchAssistant = (fn: (cur: UiChatMessage) => UiChatMessage) => {
+      if (runIdRef.current !== myRun) return;
       setMessages((prev) => prev.map((m) => (m.id === aid ? fn(m) : m)));
     };
 
@@ -324,7 +361,7 @@ export function AppShell() {
           text,
           session_id: sid || undefined,
           model: selectedModel || undefined,
-          project_id: prefs.activeProjectId || "",
+          project_id: effectiveProjectId,
           tone,
           custom_tone: prefs.customTone || "",
           images,
@@ -342,7 +379,7 @@ export function AppShell() {
 
       while (true) {
         const { done, value } = await reader.read();
-        if (done) break;
+        if (done || runIdRef.current !== myRun) break;
         buf += dec.decode(value, { stream: true });
         const frames = buf.split(/\r?\n\r?\n/);
         buf = frames.pop() ?? "";
@@ -359,7 +396,7 @@ export function AppShell() {
             }
             const kind = String(ev.type || "");
             if (kind === "session" && typeof ev.id === "string") {
-              setSid(ev.id);
+              if (runIdRef.current === myRun) setSid(ev.id);
             } else if (kind === "memory_report") {
               const items = (ev.items as UiChatMessage["memories"]) || [];
               patchAssistant((cur) => ({ ...cur, memories: items }));
@@ -373,7 +410,7 @@ export function AppShell() {
                 saved_memories: (ev.saved_memories as { id: string; scope: string; content: string }[]) || [],
                 summary_preview: typeof ev.summary_preview === "string" ? ev.summary_preview : undefined,
               };
-              setPromptTokens(comp.after_tokens);
+              if (runIdRef.current === myRun) setPromptTokens(comp.after_tokens);
               patchAssistant((cur) => ({ ...cur, compaction: comp }));
               toast.info(
                 `Context ${comp.mode === "auto" ? "auto-compressed" : "compacted"} (${comp.tier}): ${comp.before_tokens.toLocaleString()} -> ${comp.after_tokens.toLocaleString()} tok`,
@@ -384,7 +421,17 @@ export function AppShell() {
             } else if (kind === "status") {
               patchAssistant((cur) => ({ ...cur, statusNote: String(ev.text || "") }));
             } else if (kind === "reasoning") {
-              patchAssistant((cur) => ({ ...cur, reasoning: String(ev.text || "") }));
+              const next = String(ev.text || "").trim();
+              if (next) {
+                patchAssistant((cur) => ({
+                  ...cur,
+                  reasoning: cur.reasoning
+                    ? cur.reasoning.endsWith(next)
+                      ? cur.reasoning
+                      : `${cur.reasoning}\n\n${next}`
+                    : next,
+                }));
+              }
             } else if (kind === "assistant") {
               const chunkText = String(ev.text || "");
               patchAssistant((cur) => ({
@@ -429,7 +476,7 @@ export function AppShell() {
             } else if (kind === "usage") {
               try {
                 const u = JSON.parse(String(ev.text || "{}"));
-                if (u.prompt_tokens) setPromptTokens(Number(u.prompt_tokens));
+                if (u.prompt_tokens && runIdRef.current === myRun) setPromptTokens(Number(u.prompt_tokens));
                 patchAssistant((cur) => ({ ...cur, usage: u }));
               } catch {
                 // ignore malformed usage json
@@ -440,7 +487,7 @@ export function AppShell() {
               patchAssistant((cur) => ({ ...cur, error: String(ev.text || "Error"), statusNote: undefined }));
             } else if (kind === "done") {
               const u = ev.usage as UiChatMessage["usage"] | undefined;
-              if (u?.prompt_tokens) setPromptTokens(Number(u.prompt_tokens));
+              if (u?.prompt_tokens && runIdRef.current === myRun) setPromptTokens(Number(u.prompt_tokens));
               patchAssistant((cur) => ({
                 ...cur,
                 usage: u || cur.usage,
@@ -452,15 +499,19 @@ export function AppShell() {
           }
         }
       }
-      await refreshSessions();
+      if (runIdRef.current === myRun) {
+        await refreshSessions();
+      }
     } catch (err) {
-      if ((err as Error)?.name !== "AbortError") {
+      if ((err as Error)?.name !== "AbortError" && runIdRef.current === myRun) {
         const msg = err instanceof Error ? err.message : "Request failed";
         patchAssistant((cur) => ({ ...cur, error: cur.error || msg, statusNote: undefined }));
       }
     } finally {
-      setIsRunning(false);
-      abortRef.current = null;
+      if (runIdRef.current === myRun) {
+        setIsRunning(false);
+        abortRef.current = null;
+      }
     }
   };
 
@@ -499,7 +550,7 @@ export function AppShell() {
         {(
           [
             { id: "chat", label: "Chat", icon: MessageSquare },
-            { id: "create", label: "Create Media", icon: Sparkles, pill: "GPU 2" },
+            { id: "create", label: "Create Media", icon: ImageIcon, pill: "GPU 2" },
             { id: "projects", label: "Projects", icon: FolderKanban, count: projects.length },
             { id: "memory", label: "Memory", icon: Brain, count: enabledMemoriesCount },
             { id: "models", label: "Models & VRAM", icon: Cpu, count: onlineModelsCount },
@@ -515,24 +566,20 @@ export function AppShell() {
                 setTab(item.id);
                 setDrawerOpen(false);
               }}
-              className={`flex w-full cursor-pointer items-center justify-between rounded-xl px-2.5 py-2 text-xs font-medium transition-colors ${
+              className={`flex h-9 w-full cursor-pointer items-center justify-between rounded-xl px-2.5 text-xs font-medium transition-colors ${
                 active
                   ? "bg-[var(--accent-soft)] text-[var(--accent)]"
                   : "text-[var(--text-2)] hover:bg-[var(--surface-2)] hover:text-[var(--text)]"
               }`}
             >
-              <span className="flex items-center gap-2">
-                <Icon className="h-3.5 w-3.5" />
+              <span className="flex items-center gap-2.5">
+                <Icon className="h-4 w-4 shrink-0" />
                 <span>{item.label}</span>
               </span>
               {"pill" in item && item.pill ? (
-                <span className="rounded bg-[var(--surface-2)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--muted)]">
-                  {item.pill}
-                </span>
+                <span className="font-mono text-xs tabular-nums text-[var(--muted)]">{item.pill}</span>
               ) : "count" in item && item.count > 0 ? (
-                <span className="rounded-full bg-[var(--surface-2)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--muted)]">
-                  {item.count}
-                </span>
+                <span className="font-mono text-xs tabular-nums text-[var(--muted)]">{item.count}</span>
               ) : null}
             </button>
           );
@@ -540,15 +587,13 @@ export function AppShell() {
       </nav>
 
       {projects.length > 0 && (
-        <div className="mt-3 border-t border-[var(--border)] px-3 pt-2.5">
-          <div className="mb-1.5 text-[10.5px] font-mono uppercase tracking-wider text-[var(--muted)]">
-            Project Scope
-          </div>
+        <div className="mt-4 border-t border-[var(--border)] px-3 pt-3">
+          <div className="mb-2 text-xs font-medium text-[var(--muted)]">Project scope</div>
           <div className="flex flex-wrap gap-1">
             <button
               type="button"
               onClick={() => prefs.setPref("activeProjectId", "")}
-              className={`cursor-pointer rounded-md px-2 py-0.5 text-[11px] ${
+              className={`cursor-pointer rounded-md px-2 py-1 text-xs ${
                 !prefs.activeProjectId
                   ? "bg-[var(--accent-soft)] font-medium text-[var(--accent)]"
                   : "bg-[var(--surface-2)] text-[var(--text-2)]"
@@ -564,7 +609,7 @@ export function AppShell() {
                   prefs.setPref("activeProjectId", p.id);
                   setTone(p.tone);
                 }}
-                className={`max-w-[120px] cursor-pointer truncate rounded-md px-2 py-0.5 text-[11px] ${
+                className={`max-w-[120px] cursor-pointer truncate rounded-md px-2 py-1 text-xs ${
                   prefs.activeProjectId === p.id
                     ? "bg-[var(--accent-soft)] font-medium text-[var(--accent)]"
                     : "bg-[var(--surface-2)] text-[var(--text-2)]"
@@ -578,15 +623,16 @@ export function AppShell() {
         </div>
       )}
 
-      <div className="mt-3 flex-1 overflow-y-auto border-t border-[var(--border)] px-2.5 py-2.5">
-        <div className="mb-1.5 px-1 text-[10.5px] font-mono uppercase tracking-wider text-[var(--muted)]">
-          Recent Threads ({visibleSessions.length})
+      <div className="mt-3 flex-1 overflow-y-auto border-t border-[var(--border)] px-2.5 py-3">
+        <div className="mb-2 flex items-center justify-between px-1 text-xs font-medium text-[var(--muted)]">
+          <span>Recent threads</span>
+          <span className="font-mono tabular-nums">{visibleSessions.length}</span>
         </div>
         <div className="space-y-1">
           {visibleSessions.map((s) => (
             <div
               key={s.id}
-              className={`group flex items-center justify-between rounded-lg px-2 py-1.5 text-xs ${
+              className={`group flex h-9 items-center justify-between rounded-lg px-2 text-xs ${
                 sid === s.id
                   ? "bg-[var(--accent-soft)] font-medium text-[var(--text)]"
                   : "text-[var(--text-2)] hover:bg-[var(--surface-2)]"
@@ -606,6 +652,7 @@ export function AppShell() {
                   />
                   <button
                     type="button"
+                    aria-label="Save thread title"
                     onClick={() => void handleSaveRename(s.id)}
                     className="cursor-pointer text-[var(--ok)]"
                   >
@@ -622,7 +669,11 @@ export function AppShell() {
                   >
                     {s.title}
                   </button>
-                  <div className="ml-1 hidden items-center gap-1 group-hover:flex">
+                  <div
+                    className={`ml-1 items-center gap-1 ${
+                      sid === s.id ? "flex" : "flex lg:hidden lg:group-hover:flex"
+                    }`}
+                  >
                     <button
                       type="button"
                       aria-label="Rename thread"
@@ -630,17 +681,17 @@ export function AppShell() {
                         setEditingSid(s.id);
                         setEditingTitle(s.title);
                       }}
-                      className="cursor-pointer p-0.5 text-[var(--muted)] hover:text-[var(--text)]"
+                      className="cursor-pointer p-1 text-[var(--muted)] hover:text-[var(--text)]"
                     >
-                      <Pencil className="h-3 w-3" />
+                      <Pencil className="h-3.5 w-3.5" />
                     </button>
                     <button
                       type="button"
                       aria-label="Delete thread"
                       onClick={() => void handleDeleteSession(s.id)}
-                      className="cursor-pointer p-0.5 text-[var(--muted)] hover:text-[var(--danger)]"
+                      className="cursor-pointer p-1 text-[var(--muted)] hover:text-[var(--danger)]"
                     >
-                      <Trash2 className="h-3 w-3" />
+                      <Trash2 className="h-3.5 w-3.5" />
                     </button>
                   </div>
                 </>
@@ -648,7 +699,7 @@ export function AppShell() {
             </div>
           ))}
           {visibleSessions.length === 0 && (
-            <div className="px-2 py-3 text-xs text-[var(--muted)]">No threads yet.</div>
+            <div className="px-2 py-3 text-xs text-[var(--muted)]">No threads yet</div>
           )}
         </div>
       </div>
@@ -703,7 +754,7 @@ export function AppShell() {
 
       {/* Main workspace */}
       <div className="flex min-w-0 flex-1 flex-col">
-        <header className="flex h-13 shrink-0 items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--surface)] px-3 sm:px-5">
+        <header className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--surface)] px-3 sm:px-5">
           <div className="flex min-w-0 items-center gap-2">
             <button
               type="button"
@@ -725,7 +776,7 @@ export function AppShell() {
                       : "Models & GPU Telemetry"}
             </span>
             {activeProject && (
-              <span className="hidden rounded-full border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent)] sm:inline-block">
+              <span className="hidden rounded-md border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2 py-0.5 text-xs font-medium text-[var(--accent)] sm:inline-block">
                 {activeProject.name}
               </span>
             )}
@@ -734,12 +785,12 @@ export function AppShell() {
           <div className="flex shrink-0 items-center gap-2">
             <div
               title={`Strict context budget: ${promptTokens.toLocaleString()} / ${effectiveMaxCtx.toLocaleString()} tokens (${prefs.autoCompact ? "auto-compress @ 85% ON" : "auto-compress OFF"})`}
-              className="hidden items-center gap-2 rounded-full border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-1 font-mono text-[11px] text-[var(--text-2)] sm:flex"
+              className="flex items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 py-1 font-mono text-xs tabular-nums text-[var(--text-2)] sm:px-2.5"
             >
               <span>
                 {fmtK(promptTokens)} / {fmtK(effectiveMaxCtx)} ({ctxPct}%)
               </span>
-              <span className="h-1.5 w-12 overflow-hidden rounded-full bg-[var(--border)]">
+              <span className="hidden h-1.5 w-12 overflow-hidden rounded-full bg-[var(--border)] sm:block">
                 <span
                   className={`block h-full ${
                     ctxPct >= 85

@@ -524,6 +524,7 @@ async def _auto_compress_if_needed(session_id: str, messages: list[dict], emit: 
 async def run_turn(session_id: str, text: str, emit: Emit, model: str | None = None,
                    history: list[dict] | None = None,
                    user_content: str | list[dict[str, Any]] | None = None,
+                   user_extra: dict[str, Any] | None = None,
                    project_id: str = "",
                    tone: str = "",
                    custom_tone: str = "",
@@ -554,7 +555,7 @@ async def run_turn(session_id: str, text: str, emit: Emit, model: str | None = N
         })
 
     prior_history = history if history is not None else store.history(session_id)
-    store.append(session_id, "user", text)
+    store.append(session_id, "user", text, user_extra)
     store.touch(session_id, text.strip().splitlines()[0][:90] if text.strip() else None)
 
     messages: list[dict] = [{"role": "system", "content": _system_prompt(project, memories, eff_tone, custom_tone)}]

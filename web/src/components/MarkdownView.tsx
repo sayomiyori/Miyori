@@ -52,16 +52,23 @@ export function MarkdownView({ text, streaming = false }: { text: string; stream
         components={{
           code: ({ className, children }) => <CodeBlock className={className}>{children}</CodeBlock>,
           pre: ({ children }) => <>{children}</>,
-          a: ({ href, children }) => (
-            <a
-              href={href}
-              target="_blank"
-              rel="noreferrer noopener"
-              className="text-[var(--accent)] underline decoration-[var(--accent-border)] underline-offset-2 hover:text-[var(--accent-hover)]"
-            >
-              {children}
-            </a>
-          ),
+          a: ({ href, children }) => {
+            const clean = typeof href === "string" ? href.trim() : "";
+            const safe = /^(https?:\/\/|mailto:|\/|#)/i.test(clean);
+            if (!safe) {
+              return <span className="underline decoration-dotted underline-offset-2">{children}</span>;
+            }
+            return (
+              <a
+                href={clean}
+                target="_blank"
+                rel="noreferrer noopener"
+                className="text-[var(--accent)] underline decoration-[var(--accent-border)] underline-offset-2 hover:text-[var(--accent-hover)]"
+              >
+                {children}
+              </a>
+            );
+          },
           img: ({ src, alt }) => {
             const s = typeof src === "string" ? src : "";
             if (!isAllowedImageSrc(s)) {

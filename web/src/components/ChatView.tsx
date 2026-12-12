@@ -19,7 +19,6 @@ import {
   ChevronRight,
   ImagePlus,
   Minimize2,
-  Sparkles,
   Square,
   Wrench,
   X,
@@ -120,7 +119,7 @@ function MiyoriAssistantMessage({
               {regularTools.map((t) => (
                 <div
                   key={t.id}
-                  className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-2 font-mono text-[11.5px]"
+                  className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-2 font-mono text-xs"
                 >
                   <div className="font-semibold text-[var(--text)]" title={t.name}>
                     {humanToolName(t.name)}
@@ -154,7 +153,7 @@ function MiyoriAssistantMessage({
 
       {msg.compaction && (
         <div className="rounded-xl border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3 py-2 text-xs text-[var(--text-2)]">
-          <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11.5px] font-semibold text-[var(--accent)]">
+          <div className="flex flex-wrap items-center gap-1.5 font-mono text-xs font-medium text-[var(--accent)]">
             <Minimize2 className="h-3.5 w-3.5" />
             <span>
               Context {msg.compaction.mode === "auto" ? "auto-compressed" : "compacted"} ({msg.compaction.tier}):{" "}
@@ -163,26 +162,32 @@ function MiyoriAssistantMessage({
             {msg.compaction.masked_tools ? <span>· {msg.compaction.masked_tools} tool outputs masked</span> : null}
           </div>
           {msg.compaction.saved_memories && msg.compaction.saved_memories.length > 0 && (
-            <div className="mt-1 text-[11.5px] text-[var(--text-2)]">
+            <div className="mt-1 text-xs text-[var(--text-2)]">
               Saved {msg.compaction.saved_memories.length} durable{" "}
-              {msg.compaction.saved_memories.length === 1 ? "memory" : "memories"} to Memory tab.
+              {msg.compaction.saved_memories.length === 1 ? "memory" : "memories"} to Memory tab
             </div>
           )}
         </div>
       )}
 
-      {(msg.text || (!isStreaming && !msg.error)) && (
+      {msg.text.trim() ? (
         <div className="rounded-2xl border border-[var(--border)] border-l-2 border-l-[var(--accent)] bg-[var(--surface)] px-4 py-3">
-          {msg.text ? (
-            <MessagePrimitive.Parts
-              components={{
-                Text: ({ text }) => <MarkdownView text={text} streaming={isStreaming} />,
-              }}
-            />
-          ) : (
-            <span className="text-xs italic text-[var(--muted)]">(no text body)</span>
-          )}
+          <MessagePrimitive.Parts
+            components={{
+              Text: ({ text }) => <MarkdownView text={text} streaming={isStreaming} />,
+            }}
+          />
         </div>
+      ) : (
+        !isStreaming &&
+        !msg.error &&
+        !(msg.tools && msg.tools.length) &&
+        !msg.compaction &&
+        !msg.reasoning && (
+          <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] px-4 py-3 text-xs text-[var(--muted)]">
+            (empty response)
+          </div>
+        )
       )}
 
       {isStreaming && !msg.text && !msg.error && (
@@ -199,7 +204,7 @@ function MiyoriAssistantMessage({
       )}
 
       {(usageText || (msg.memories && msg.memories.length > 0)) && (
-        <div className="flex flex-wrap items-center gap-2 px-1 text-[11.5px] font-mono text-[var(--muted)]">
+        <div className="flex flex-wrap items-center gap-2 px-1 text-xs font-mono tabular-nums text-[var(--muted)]">
           {usageText && <span>{usageText}</span>}
           {msg.memories && msg.memories.length > 0 && (
             <button
@@ -293,6 +298,8 @@ export function ChatView(props: ChatViewProps) {
       });
   };
 
+  const selectedOnline = Boolean(models.find((m) => m.id === selectedModel)?.online);
+
   return (
     <AssistantRuntimeProvider runtime={runtime}>
       <ThreadPrimitive.Root
@@ -307,23 +314,25 @@ export function ChatView(props: ChatViewProps) {
           <div className="mx-auto w-full" style={{ maxWidth: `${chatWidth}px` }}>
             <ThreadPrimitive.Empty>
               <div className="flex min-h-[46vh] flex-col items-center justify-center text-center">
-                <div className="mb-3 inline-flex items-center gap-2 rounded-full border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3 py-1 text-xs font-medium text-[var(--accent)]">
-                  <Sparkles className="h-3.5 w-3.5" />
+                <div className="mb-3 inline-flex items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-1 font-mono text-xs text-[var(--text-2)]">
+                  <span
+                    className={`h-2 w-2 rounded-full ${
+                      selectedOnline ? "bg-[var(--ok)]" : "bg-[var(--muted)]"
+                    }`}
+                  />
                   <span>
-                    {activeProject ? `Project: ${activeProject.name}` : "512K strict · seppia + Vision"}
+                    {activeProject ? `Project · ${activeProject.name}` : "512K context · GPU 0 seppia · Vision"}
                   </span>
                 </div>
-                <h1 className="text-2xl font-semibold tracking-tight text-[var(--text)] sm:text-3xl">
-                  How can Miyori help today?
+                <h1 className="text-2xl font-medium tracking-tight text-[var(--text)] sm:text-3xl">
+                  {activeProject ? activeProject.name : "Miyori Studio"}
                 </h1>
                 <p className="mt-2 max-w-md text-sm text-[var(--muted)]">
-                  Single-GPU fast loop, Streamable-HTTP MCP (
-                  <code className="rounded bg-[var(--surface-2)] px-1 py-0.5 font-mono text-xs">Obscura</code>,{" "}
+                  Local Qwen4-35B-A3B workspace with{" "}
                   <code className="rounded bg-[var(--surface-2)] px-1 py-0.5 font-mono text-xs">1C</code>,{" "}
-                  <code className="rounded bg-[var(--surface-2)] px-1 py-0.5 font-mono text-xs">Docs</code>), and
-                  isolated{" "}
+                  <code className="rounded bg-[var(--surface-2)] px-1 py-0.5 font-mono text-xs">Obscura</code>, and{" "}
                   <code className="rounded bg-[var(--surface-2)] px-1 py-0.5 font-mono text-xs">GPU 2</code> media
-                  studio.
+                  tools
                 </p>
                 <div className="mt-6 grid w-full max-w-xl grid-cols-1 gap-2 sm:grid-cols-2">
                   {SUGGESTIONS.map((s) => (
@@ -360,7 +369,7 @@ export function ChatView(props: ChatViewProps) {
                             ))}
                           </div>
                         )}
-                        <div className="whitespace-pre-wrap break-words text-[14.5px]">
+                        <div className="whitespace-pre-wrap break-words text-[15px]">
                           <MessagePrimitive.Parts />
                         </div>
                       </div>

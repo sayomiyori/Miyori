@@ -62,7 +62,7 @@ export function MemoryView({ memories, projects, onRefresh }: MemoryViewProps) {
           <input
             value={content}
             onChange={(e) => setContent(e.target.value)}
-            placeholder="Fact or rule to remember (e.g. Never execute writes on 1C production DB)..."
+            placeholder="Fact or rule to remember (e.g. Never execute writes on 1C production DB)"
             className="flex-1 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2 text-sm text-[var(--text)] focus:border-[var(--accent)] focus:outline-none"
           />
           <select
@@ -92,7 +92,7 @@ export function MemoryView({ memories, projects, onRefresh }: MemoryViewProps) {
           {memories.length === 0 ? (
             <div className="rounded-2xl border border-dashed border-[var(--border)] p-8 text-center text-sm text-[var(--muted)]">
               <Brain className="mx-auto mb-2 h-6 w-6 opacity-50" />
-              No explicit memories yet.
+              No saved memories
             </div>
           ) : (
             memories.map((m) => (
