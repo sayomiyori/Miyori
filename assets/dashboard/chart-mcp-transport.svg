@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1060" height="400" viewBox="0 0 1060 400" role="img" aria-label="Benchmark T-1.6: MCP Transport Latency Comparison">
+  <title>Benchmark T-1.6: MCP Transport Comparison (stdio vs Streamable-HTTP TCP_NODELAY)</title>
+  <desc>Both stdio (0.044 ms) and persistent Streamable-HTTP with TCP_NODELAY (0.462 ms) are sub-millisecond vs 42 ms naive HTTP Nagle artifact</desc>
+  <style>
+    .s { font-family: 'IBM Plex Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; }
+    .m { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; }
+  </style>
+  <rect width="1060" height="400" rx="10" fill="#060D1A"/>
+  <rect x="0.5" y="0.5" width="1059" height="399" rx="9.5" fill="none" stroke="#182C52" stroke-width="1"/>
+  <rect x="36" y="0" width="144" height="3" fill="#2563EB"/>
+  <rect x="184" y="0" width="44" height="3" fill="#38BDF8"/>
+  <text x="36" y="42" class="s" font-size="20" font-weight="600" fill="#F0F6FF">MCP Transport Latency: stdio vs Streamable-HTTP (T-1.6)</text>
+  <text x="36" y="64" class="m" font-size="11.5" fill="#89A7CF">Loopback call median (log-proportional bar · benchmarks/0.2/mcp-transport.md) · 2025-06-18 JSON-RPC</text>
+
+  <text x="36" y="122" class="s" font-size="13.5" font-weight="600" fill="#F0F6FF">stdio (JSON-RPC)</text><text x="36" y="140" class="m" font-size="10.2" fill="#89A7CF">20 warm calls median · 19.6 MiB RSS · cold init 41.7 ms</text><rect x="380" y="112" width="580" height="22" rx="2" fill="#0B1832"/><rect x="380" y="112" width="58.0" height="22" rx="2" fill="#38BDF8"/><text x="448.0" y="128" class="m" font-size="12.5" font-weight="700" fill="#F0F6FF">0.044 ms</text><text x="36" y="178" class="s" font-size="13.5" font-weight="600" fill="#F0F6FF">Streamable-HTTP + TCP_NODELAY</text><text x="36" y="196" class="m" font-size="10.2" fill="#89A7CF">20 warm calls median · 20.2 MiB RSS · warm server 4.2 ms</text><rect x="380" y="168" width="580" height="22" rx="2" fill="#0B1832"/><rect x="380" y="168" width="195.0" height="22" rx="2" fill="#3B82F6"/><text x="585.0" y="184" class="m" font-size="12.5" font-weight="700" fill="#F0F6FF">0.462 ms</text><text x="36" y="234" class="s" font-size="13.5" font-weight="600" fill="#F0F6FF">Naive HTTP (Nagle trap)</text><text x="36" y="252" class="m" font-size="10.2" fill="#89A7CF">without TCP_NODELAY on loopback · blocked by kernel ACK delay</text><rect x="380" y="224" width="580" height="22" rx="2" fill="#0B1832"/><rect x="380" y="224" width="495.0" height="22" rx="2" fill="#334E7B"/><text x="885.0" y="240" class="m" font-size="12.5" font-weight="700" fill="#F0F6FF">42 ms</text>
+
+  <g transform="translate(36, 290)">
+    <rect width="318" height="86" rx="8" fill="#081226" stroke="#1B3563" stroke-width="1"/>
+    <text x="16" y="25" class="m" font-size="10.5" font-weight="600" fill="#38BDF8">16 KB PAYLOAD TRANSFER</text>
+    <text x="16" y="52" class="m" font-size="18" font-weight="700" fill="#F0F6FF">0.221 ms <tspan font-size="12" fill="#7C9AC2">stdio</tspan> · 0.591 ms <tspan font-size="12" fill="#7C9AC2">HTTP</tspan></text>
+    <text x="16" y="72" class="m" font-size="10" fill="#89A7CF">Negligible vs 300–2,000 ms LLM inference</text>
+  </g>
+  <g transform="translate(370, 290)">
+    <rect width="318" height="86" rx="8" fill="#081226" stroke="#1B3563" stroke-width="1"/>
+    <text x="16" y="25" class="m" font-size="10.5" font-weight="600" fill="#60A5FA">BOOT &amp; WARM INIT</text>
+    <text x="16" y="52" class="m" font-size="18" font-weight="700" fill="#F0F6FF">41.7 ms <tspan font-size="12" fill="#7C9AC2">stdio</tspan> · 4.2 ms <tspan font-size="12" fill="#7C9AC2">HTTP</tspan></text>
+    <text x="16" y="72" class="m" font-size="10" fill="#89A7CF">Persistent HTTP sidecars boot once (72.8 ms)</text>
+  </g>
+  <g transform="translate(704, 290)">
+    <rect width="320" height="86" rx="8" fill="#081226" stroke="#1B3563" stroke-width="1"/>
+    <text x="16" y="25" class="m" font-size="10.5" font-weight="600" fill="#38BDF8">AGENT IMPLEMENTATION</text>
+    <text x="16" y="52" class="m" font-size="16" font-weight="700" fill="#F0F6FF">TCP_NODELAY + Pool</text>
+    <text x="16" y="72" class="m" font-size="10" fill="#89A7CF">agent/mcp.py pins TCP_NODELAY=1 &amp; Session-Id</text>
+  </g>
+</svg>

@@ -1,137 +1,218 @@
-# Miyori
+<div align="center">
 
-**A self-hosted agent workspace for your own machines.** One small daemon that gives a
-local language model a shell, files, the web, MCP servers and a GPU-aware model
-switchboard — behind one password, with no cloud in the loop.
+<img src="assets/hero-banner.svg" alt="Miyori — Self-Hosted Local AI Agent Workspace on 1x RTX 3090" width="100%" />
 
-Miyori is built for people who run models on their own hardware: one or more GPUs,
-one box, several engines. It does not try to be a chat product. It tries to be the
-part you actually use every day — the loop that turns "the model said something" into
-"the machine did something, and here is the proof".
+<p>
+  <strong>English</strong> ·
+  <a href="README.ru.md">Русский</a>
+  &nbsp;&nbsp;|&nbsp;&nbsp;
+  <a href="ARCHITECTURE.md">Architecture</a> ·
+  <a href="CURRENT-STATE.md">Current State</a> ·
+  <a href="docs/decisions/ADR-0009-streamable-http-mcp-and-single-gpu-vision.md">ADR-0009</a> ·
+  <a href="https://github.com/sayomiyori/qwen4-35b-a3b-lab">qwen4-35b-a3b-lab</a> ·
+  <a href="https://github.com/sayomiyori/3x3090-ai-lab">3x3090-ai-lab</a>
+</p>
 
+<p>
+  <img src="https://img.shields.io/badge/Engine-seppia%20v0.6.4%20(644.6%20t%2Fs)-1D4ED8?style=flat-square&labelColor=0B152B" alt="Engine seppia v0.6.4" />
+  <img src="https://img.shields.io/badge/Context-512K%20Default%20%7C%201M%20seal2-2563EB?style=flat-square&labelColor=0B152B" alt="Context 512K default / 1M opt-in" />
+  <img src="https://img.shields.io/badge/MCP-stdio%20%2B%20Streamable--HTTP-0284C7?style=flat-square&labelColor=0B152B" alt="MCP stdio and Streamable-HTTP" />
+  <img src="https://img.shields.io/badge/Tests-136%20Win%20%7C%20138%20Linux-0EA5E9?style=flat-square&labelColor=0B152B" alt="136 Win / 138 Linux tests pass" />
+  <img src="https://img.shields.io/badge/License-Apache--2.0-1E40AF?style=flat-square&labelColor=0B152B" alt="Apache-2.0 License" />
+</p>
+
+<p>
+  <a href="assets/dashboard/badge-decode.svg"><img src="assets/dashboard/badge-decode.svg" alt="644.6 tok/s single-GPU 512K decode on seppia v0.6.4" width="260" /></a>
+  <a href="assets/dashboard/badge-context.svg"><img src="assets/dashboard/badge-context.svg" alt="512K / 1M zero silent truncation policy" width="260" /></a>
+  <a href="assets/dashboard/badge-vision.svg"><img src="assets/dashboard/badge-vision.svg" alt="+0 MiB VRAM single-GPU native Vision via seppia --vision" width="260" /></a>
+</p>
+
+<p>
+  <a href="assets/dashboard/badge-mcp.svg"><img src="assets/dashboard/badge-mcp.svg" alt="0.46 ms Streamable-HTTP MCP with TCP_NODELAY vs 0.044 ms stdio" width="260" /></a>
+  <a href="assets/dashboard/badge-browser.svg"><img src="assets/dashboard/badge-browser.svg" alt="~940 tokens schema for Obscura --slim browser" width="260" /></a>
+  <a href="assets/dashboard/badge-tests.svg"><img src="assets/dashboard/badge-tests.svg" alt="136 Win / 138 Linux cross-platform tests verified" width="260" /></a>
+</p>
+
+<p>
+  <a href="#architecture">Architecture</a> ·
+  <a href="#benchmarks">Benchmarks</a> ·
+  <a href="#gpu-topology">GPU Topology</a> ·
+  <a href="#what-is-in-the-box">Components</a> ·
+  <a href="#context-policy">Context Policy</a> ·
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="#security-model">Security</a> ·
+  <a href="#documentation">Docs</a>
+</p>
+
+</div>
+
+---
+
+**A self-hosted agent workspace for your own hardware.** One lean FastAPI agent loop, a GPU-aware model switchboard, a single HTTP gateway, and a dual-transport MCP layer (`stdio` + persistent `Streamable-HTTP`) — running locally behind HTTP Basic / Bearer auth without cloud lock-in or inference overhead.
+
+Miyori is built around a strict engineering rule: **keep the fast path clean**. `Qwen4-35B-A3B` (`seppia v0.6.4`) runs on a single RTX 3090 with a **512K** working context (`seal2`), zero silent truncation, native Host-RAM Vision (`--vision`), and minimal prompt bloat so agent turns keep interactive speed.
+
+---
+
+## <a id="architecture"></a><img src="assets/icons/architecture.svg" width="22" align="absmiddle" /> Architecture
+
+```mermaid
+flowchart LR
+    classDef edge fill:#0B152B,stroke:#38BDF8,stroke-width:1.5px,color:#F0F6FF;
+    classDef core fill:#0F2042,stroke:#3B82F6,stroke-width:1.5px,color:#F0F6FF;
+    classDef gpu0 fill:#102956,stroke:#38BDF8,stroke-width:2px,color:#F0F6FF;
+    classDef isolated fill:#081124,stroke:#335382,stroke-dasharray:5 3,stroke-width:1.2px,color:#89A7CF;
+    classDef media fill:#0D1B38,stroke:#2563EB,stroke-width:1.5px,color:#DCE9FA;
+    classDef mcp fill:#0B1833,stroke:#1D4ED8,stroke-width:1.5px,color:#DCE9FA;
+
+    Client["Browser / Mobile PWA<br/>OpenAI API Client"] -->|"Basic / Bearer<br/>X-Miyori-Request"| GW["Gateway :8775<br/>Path Routing + Connection: close"]
+
+    GW -->|"/agent/*"| Agent["Agent Daemon :9444<br/>Loop · Tools · Sessions · Vision Pass-Through"]
+    GW -->|"/hub/*"| Hub["Model Hub :9443<br/>Board · Benchmarks · Tests"]
+    GW -->|"/"| UI["Chat Frontend :8080<br/>or agent/ui.html fallback"]
+
+    Agent -->|"SSE / Chat Completions<br/>enable_thinking=false"| GPU0["GPU 0: seppia v0.6.4<br/>Qwen4-35B-A3B 512K seal2<br/>+ Host-RAM --vision (Port 8003)"]
+    Hub -.->|"switchboard<br/>start / stop / check"| GPU0
+
+    Agent -->|"Streamable-HTTP<br/>TCP_NODELAY · 2025-06-18"| Obscura["Obscura --slim :9100<br/>9 tools (~940 tok)"]
+    Agent -->|"Streamable-HTTP<br/>127.0.0.1:9101..9105"| Fleet["FastMCP Sidecars<br/>Docs · Office · Sheets"]
+    Agent -->|"stdio / future 1C"| StdioMCP["stdio MCP Servers<br/>1C · Local Tools"]
+
+    Agent -.->|"ComfyUI API"| GPU2["GPU 2: ComfyUI :8188<br/>External Media Gen"]
+    SiteAI["GPU 1: Website AI Assistant<br/>UNTOUCHED & UNDECLARED"]:::isolated
+
+    class Client,GW edge;
+    class Agent,Hub,UI core;
+    class GPU0 gpu0;
+    class GPU2 media;
+    class Obscura,Fleet,StdioMCP mcp;
 ```
-+------------------+          +----------------------------------------------+
-| browser / phone  |  Basic   |  gateway :8775                               |
-| OpenAI client    +--------->|   /hub   -> model board      :9443           |
-+------------------+          |   /agent -> agent daemon     :9444           |
-                              |   /      -> chat frontend    :8080           |
-                              +----------------------+-----------------------+
-                                                     |
-                        +----------------------------+----------------------------+
-                        |                 |                    |                  |
-                  agent loop        model switchboard     trace proxy      hub panels
-                  (tools, MCP)      (profiles, GPUs)      (speed footer)   (bench, tests)
-                        |                 |
-                  llama.cpp / vLLM / any OpenAI-compatible backend
-```
 
-## What is in the box
+---
 
-| Piece | What it does |
-|---|---|
-| `agent/` | the loop: streaming model calls, tool execution, session store, MCP client, skills |
-| `models/` | model switchboard: profiles, GPU pinning, roles, on-demand start/stop, context policy |
-| `hub/` | model board: live profiles, VRAM, speed benchmark, model test panel with history |
-| `gateway/` | one TCP entry that routes `/hub`, `/agent` and everything else by path prefix |
-| `traceproxy/` | optional proxy that appends real numbers (tok/s, TTFT, tokens) to answers |
-| `bin/` | `miyori-model` CLI and an MCP config generator |
-| `examples/` | env file, MCP config, systemd units |
+## <a id="benchmarks"></a><img src="assets/icons/chart.svg" width="22" align="absmiddle" /> Measured Benchmarks
 
-Tools the agent gets out of the box: `shell`, `read_file`, `write_file`, `edit_file`,
-`list_dir`, `grep`, `http_fetch`, `web_search`, `model_list`, `gpu_status`,
-`skill_list`, `skill_read`, plus every tool from your MCP servers as
-`mcp__<server>__<tool>`.
+Every chart below reflects real measured numbers from `hardpro-llm` (`benchmarks/0.2/` and `sayomiyori/qwen4-35b-a3b-lab`). Unverified configurations are never claimed as active capabilities.
 
-## Context policy
+### 1. Why `seppia` is the Engine of Record on `GPU 0`
 
-The platform default is **512K tokens**. A model profile may declare a larger ceiling:
+<p align="center">
+  <a href="assets/dashboard/chart-single-gpu-engines.svg"><img src="assets/dashboard/chart-single-gpu-engines.svg" alt="Bar chart: 1x RTX 3090 decode throughput across seppia, QEngine, Strata, llama.cpp, and Maya" width="100%" /></a>
+</p>
+
+### 2. Agent Overhead & Prompt Tuning (`T-1.5` & `T-1.9`)
+
+<p align="center">
+  <a href="assets/dashboard/chart-ab-overhead.svg"><img src="assets/dashboard/chart-ab-overhead.svg" alt="Benchmark T-1.5: Raw seppia vs Miyori Agent cold/warm TTFT and decode throughput" width="100%" /></a>
+</p>
+
+| Scenario | Mode | TTFT med | TTFT p95 | Engine Prefill | Decode | Prompt tok | VRAM (`GPU 0`) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **A: Raw `seppia` (`512K seal2`)** | cold | **66.4 ms** | 78.8 ms | 0.038 s | **752.0 tok/s** | 81 | 20,218 MiB |
+| **A: Raw `seppia` (`512K seal2`)** | warm | **25.4 ms** | 35.7 ms | 0.000 s | **762.6 tok/s** | 69 | 20,218 MiB |
+| **B: Miyori Agent (pre-T-1.9 13.8K)** | cold | 2,091.4 ms | 2,144.6 ms | 1.710 s | 473.1 tok/s | 13,854 | 20,218 MiB |
+| **B: Miyori Agent (pre-T-1.9 13.8K)** | warm | 343.9 ms | 359.4 ms | 0.001 s | 534.6 tok/s | 13,834 | 20,218 MiB |
+
+> **Why `T-1.9` trims turn-1 tax:** `T-1.5` proved that warm prefix-cache prefill already drops to **1 ms**, while cold overhead came from a 13.8K-token system prompt (60 verbose skills). `T-1.9` adds `MIYORI_SKILL_PROMPT_LIMIT=30`, `MIYORI_SKILL_DESC_MAX=100`, `chat_template_kwargs: {"enable_thinking": false}`, and explicit `max_tokens` budget enforcement.
+
+### 3. MCP Transport Latency (`T-1.6`)
+
+<p align="center">
+  <a href="assets/dashboard/chart-mcp-transport.svg"><img src="assets/dashboard/chart-mcp-transport.svg" alt="Benchmark T-1.6: stdio 0.044 ms vs Streamable-HTTP TCP_NODELAY 0.462 ms vs Nagle 42 ms" width="100%" /></a>
+</p>
+
+Both `stdio` (**0.044 ms** median) and persistent `Streamable-HTTP` with `TCP_NODELAY=1` (**0.462 ms** median) are sub-millisecond next to a 300–2,000 ms model turn — whereas a naive HTTP client without `TCP_NODELAY` hits a **42 ms** Nagle/delayed-ACK penalty.
+
+---
+
+## <a id="gpu-topology"></a><img src="assets/icons/gpu.svg" width="22" align="absmiddle" /> Strict 3-GPU Topology (`ADR-0009`)
+
+On `3× RTX 3090` (`hardpro-llm`), Miyori enforces strict card isolation via `CUDA_VISIBLE_DEVICES` and catalog policy (`config/miyori/profiles.json`):
+
+| Card | Owner | Engine / Role | Memory Strategy | Isolation Rule |
+| :--- | :--- | :--- | :--- | :--- |
+| **GPU 0** | **Miyori Agent Brain** | `seppia v0.6.4 cu134` (`qwen4-35b-a3b`, 512K default / 1M opt-in) | Weights + `DFlash2` + `kv=seal2` in VRAM; `--embed-host` & `--vision` (`int8`) in **Pinned Host RAM (`+0 MiB` permanent VRAM)** | Exclusive agent card; `512K` & `1M` profiles share GPU 0 cleanly |
+| **GPU 1** | **Website AI Assistant** | External production service | Managed outside Miyori | **NEVER declared, touched, queried, or evicted by Miyori** |
+| **GPU 2** | **Content Generator** | `ComfyUI` (`:8188`, `health_path: /system_stats`) | Declared `external` with `{default: 0, max: 0}` non-LLM context | Exposed on `/hub/` for visibility; never evicted as an LLM |
+
+---
+
+## <a id="what-is-in-the-box"></a><img src="assets/icons/layers.svg" width="22" align="absmiddle" /> What Is in the Box
+
+| Component | Purpose |
+| :--- | :--- |
+| [`agent/`](agent/) | FastAPI loop: streaming tool calls, multimodal `image_url` pass-through, SQLite WAL sessions (`X-Miyori-Session-Id`), compact `SKILL.md` loader, `stdio` + `Streamable-HTTP` MCP client (`2025-06-18`) |
+| [`models/`](models/) | Cross-platform switchboard (`seppia`, `vllm`, `llama.cpp`, `external`): GPU pinning, port conflict checks, `512K` context budget enforcement, process-identity-safe `stop()` |
+| [`hub/`](hub/) | Live model board, GPU telemetry cards, benchmark history in SQLite, automated model test panel |
+| [`gateway/`](gateway/) | Single TCP entry point (`:8775`) routing `/hub`, `/agent`, and `/` with `Connection: close` isolation and WebSocket pass-through |
+| [`traceproxy/`](traceproxy/) | Optional SSE tap reporting real `tok/s`, TTFT, prefill, and token counts |
+| [`bin/`](bin/) | `miyori-model.py` (`check`, `list`, `start`, `stop`, `autostart`, `test`) and `sync-mcp.sh` generator |
+| [`config/mcp/`](config/mcp/) | Loopback-bound (`127.0.0.1`) Docker Compose stack for `Obscura --slim` (`:9100`, ~940 tok schema) and FastMCP fleet |
+
+**Built-in agent tools:** `shell`, `read_file`, `write_file`, `edit_file`, `list_dir`, `grep`, `http_fetch` (with SSRF destination pinning), `web_search`, `model_list`, `gpu_status`, `skill_list`, `skill_read`, plus any MCP tool exposed as `mcp__<server>__<tool>` (with binary `type: "image"` MCP payloads saved automatically to `workspace/media/` instead of bloating prompt history).
+
+---
+
+## <a id="context-policy"></a><img src="assets/icons/speed.svg" width="22" align="absmiddle" /> Context Policy (`512K`)
+
+The platform baseline is **524,288 tokens** (`512K`):
 
 ```jsonc
-"context": { "default": 524288, "max": 1048576 }
+"context": { "default": 524288, "max": 524288 }
 ```
 
-Requests that cannot fit are rejected with `context_exceeds_model_limit` — never
-silently truncated. 1M is an optional profile, not the platform default.
+- Requests that exceed `max` are rejected explicitly with `context_exceeds_model_limit` — **never silently truncated or summarized without telling the caller**.
+- `1M` (`qwen4-35b-a3b-1m`) is opt-in only and pinned to `kv_quant: "seal2"` (lab tests proved `1M` on `int8` KV crashes during generation, whereas `seal2` passes 2/2 needles at `974K`).
 
-## Quick start
+---
+
+## <a id="quick-start"></a><img src="assets/icons/terminal.svg" width="22" align="absmiddle" /> Quick Start
 
 ```bash
-git clone https://github.com/sayomiyori/miyori.git
-cd miyori
+git clone https://github.com/sayomiyori/Miyori.git
+cd Miyori
 python3 -m venv .venv && . .venv/bin/activate
 pip install -e ".[dev]" -c constraints.txt
 
-cp examples/miyori.env.example config/miyori.env
-# set MIYORI_PASS, MIYORI_USER, engine paths
-cp examples/mcp.example.json agent/mcp.json     # or: bin/sync-mcp.sh
+cp examples/miyori.env.example config/miyori/miyori.env
+# set MIYORI_USER, MIYORI_PASS, and binary/model paths
+cp examples/mcp.example.json agent/mcp.json     # or run ./bin/sync-mcp.sh
 
+# Check catalog & card isolation before booting engines:
+MIYORI_MODELS_FILE=config/miyori/profiles.json ./bin/miyori-model.py check
+
+# Start core services (or install examples/systemd/ on Linux):
 python -m uvicorn agent.app:app --host 127.0.0.1 --port 9444
 python -m uvicorn hub.app:app   --host 127.0.0.1 --port 9443
 python gateway/gateway.py                      # 127.0.0.1:8775
 ```
 
-Point `MIYORI_MODEL_BASE` at any OpenAI-compatible endpoint, or install a catalog
-(`models/profiles.json`) and let the switchboard start engines for you:
+---
 
-```bash
-./bin/miyori-model.py check        # ports, files, GPUs, context
-./bin/miyori-model.py list         # online / running / stopped per profile
-./bin/miyori-model.py start qwen4-local
-```
+## <a id="security-model"></a><img src="assets/icons/shield.svg" width="22" align="absmiddle" /> Security Model
 
-For production use the units in `examples/systemd/`.
+- **CSRF & Origin Guard (`agent/security.py`):** every Basic-authenticated state-changing request (`POST` / `DELETE`) requires `X-Miyori-Request: 1` and validates `Origin` against the host / `MIYORI_ALLOWED_ORIGINS`.
+- **SSRF Pinning (`http_fetch`):** DNS resolution refuses loopback, private, link-local, reserved, and multicast targets, re-checks every redirect, and pins the validated socket IP while preserving TLS SNI.
+- **Process Identity Guard (`models/registry.py`):** `stop()` records process start time and refuses to signal a reused PID; Windows uses `taskkill` + `FILETIME` (never `os.kill(pid, 0)`).
+- **Loopback Container Binding (`config/mcp/docker-compose.yml`):** every Docker sidecar port binds strictly to `127.0.0.1` so Docker's `PREROUTING` NAT rules never bypass host `ufw` firewalls.
+- Read [SECURITY.md](SECURITY.md) before exposing the gateway behind TLS.
 
-## Requirements
+---
 
-- Python 3.11+
-- Linux for the full feature set (the agent's `shell` tool runs bash; systemd
-  units assume Linux)
-- optional: `nvidia-smi` for GPU panels, `llama-server` and/or `vllm` for starting
-  models, Node for `npx`-based MCP servers
+## <a id="documentation"></a><img src="assets/icons/docs.svg" width="22" align="absmiddle" /> Documentation & Rig Overlay
 
-Windows and Linux are tested: the gateway, hub and model switchboard run on both,
-and the registry's process handling has a Windows path with its own tests. The agent
-loses its `shell` tool where bash is absent. macOS is POSIX-compatible but untested.
+<details>
+<summary><strong>Full documentation map & rig overlay details</strong></summary>
 
-## Security model
+- **Architecture & Decisions:** [ARCHITECTURE.md](ARCHITECTURE.md) · [DECISIONS.md](DECISIONS.md) · [ADR-0009 (Single-GPU Vision & Streamable-HTTP MCP)](docs/decisions/ADR-0009-streamable-http-mcp-and-single-gpu-vision.md) · [ADR-0002 (512K Context)](docs/decisions/ADR-0002-context-512k.md)
+- **State & Roadmap:** [CURRENT-STATE.md](CURRENT-STATE.md) · [TASK-QUEUE.md](TASK-QUEUE.md) · [ROADMAP.md](ROADMAP.md) · [PROJECT-MAP.md](PROJECT-MAP.md)
+- **Engineering & Operations:** [DEVELOPMENT.md](DEVELOPMENT.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md) · [docs/00-STACK.md](docs/00-STACK.md) · [docs/07-RIG.md](docs/07-RIG.md)
+- **Rig Overlay:** `config/`, `experiments/`, `docs/00-STACK.md`, `docs/05-THINKING.md`, `docs/06-ONEC-RELAY.md`, and `docs/07-RIG.md` wire `seppia` (`GPU 0`), `ComfyUI` (`GPU 2`), `Obscura --slim` + FastMCP sidecars, and upcoming `1C:Enterprise` MCP integration cleanly into the gateway without adding proxies on the inference path.
 
-The agent executes commands on the host by design. That means:
+</details>
 
-- never expose the gateway to the internet without TLS and a real auth layer;
-- keep `MIYORI_PASS` long and random;
-- give the service its own Unix user;
-- read [SECURITY.md](SECURITY.md) before the first `systemctl enable`.
-
-## Status
-
-`0.1.0` - extracted from a working single-box deployment, cleaned up for public use.
-The agent loop, model switchboard, hub and gateway are exercised in daily use; the
-MCP client speaks JSON-RPC 2025-06-18 over stdio. Known gaps are tracked in
-[TASK-QUEUE.md](TASK-QUEUE.md).
-
-## Documentation
-
-[ARCHITECTURE.md](ARCHITECTURE.md) · [ROADMAP.md](ROADMAP.md) · [CURRENT-STATE.md](CURRENT-STATE.md) ·
-[PROJECT-MAP.md](PROJECT-MAP.md) · [DEVELOPMENT.md](DEVELOPMENT.md) · [DECISIONS.md](DECISIONS.md) ·
-[CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md)
+---
 
 ## License
 
-[Apache License 2.0](LICENSE) — free for commercial and non-commercial use, modification,
-redistribution and forks, with an explicit patent grant from contributors. You must keep
-the license and copyright notices. Distributing a modified version does not require
-publishing your source, including when you run it as a service.
-
-Third-party runtime dependencies (FastAPI, uvicorn, httpx, pydantic) are permissively
-licensed (MIT / BSD-3-Clause) and compatible with Apache-2.0; no third-party source is
-vendored into this repository. See `NOTICE` for the required notices.
-
-
-## Rig overlay
-
-`config/`, `experiments/`, `docs/00-STACK.md`, `docs/05-THINKING.md`, `docs/06-ONEC-RELAY.md` and the
-Windows helpers at the repo root are the agent rig: LibreChat front-end, LiteLLM
-review lane and the self-hosted MCP fleet. They plug into the
-five processes above without changing the deployment shape. Read
-[docs/07-RIG.md](docs/07-RIG.md) for what decides what, and which file wins where
-the two trees name the same thing.
+[Apache License 2.0](LICENSE) — free for commercial and non-commercial use, modification, redistribution, and service operation without copyleft source disclosure. See [NOTICE](NOTICE) for third-party dependency attributions.

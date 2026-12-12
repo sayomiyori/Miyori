@@ -1,0 +1,218 @@
+<div align="center">
+
+<img src="assets/hero-banner.svg" alt="Miyori — локальное агентное пространство на 1× RTX 3090" width="100%" />
+
+<p>
+  <a href="README.md">English</a> ·
+  <strong>Русский</strong>
+  &nbsp;&nbsp;|&nbsp;&nbsp;
+  <a href="ARCHITECTURE.md">Архитектура</a> ·
+  <a href="CURRENT-STATE.md">Текущий статус</a> ·
+  <a href="docs/decisions/ADR-0009-streamable-http-mcp-and-single-gpu-vision.md">ADR-0009</a> ·
+  <a href="https://github.com/sayomiyori/qwen4-35b-a3b-lab">qwen4-35b-a3b-lab</a> ·
+  <a href="https://github.com/sayomiyori/3x3090-ai-lab">3x3090-ai-lab</a>
+</p>
+
+<p>
+  <img src="https://img.shields.io/badge/Engine-seppia%20v0.6.4%20(644.6%20t%2Fs)-1D4ED8?style=flat-square&labelColor=0B152B" alt="Движок seppia v0.6.4" />
+  <img src="https://img.shields.io/badge/Context-512K%20Default%20%7C%201M%20seal2-2563EB?style=flat-square&labelColor=0B152B" alt="Контекст 512K по умолчанию / 1M opt-in" />
+  <img src="https://img.shields.io/badge/MCP-stdio%20%2B%20Streamable--HTTP-0284C7?style=flat-square&labelColor=0B152B" alt="MCP stdio и Streamable-HTTP" />
+  <img src="https://img.shields.io/badge/Tests-136%20Win%20%7C%20138%20Linux-0EA5E9?style=flat-square&labelColor=0B152B" alt="136 Win / 138 Linux тестов пройдено" />
+  <img src="https://img.shields.io/badge/License-Apache--2.0-1E40AF?style=flat-square&labelColor=0B152B" alt="Лицензия Apache-2.0" />
+</p>
+
+<p>
+  <a href="assets/dashboard/badge-decode.svg"><img src="assets/dashboard/badge-decode.svg" alt="644.6 tok/s генерация на 1 GPU в 512K на seppia v0.6.4" width="260" /></a>
+  <a href="assets/dashboard/badge-context.svg"><img src="assets/dashboard/badge-context.svg" alt="Политика 512K / 1M без молчаливого обрезания" width="260" /></a>
+  <a href="assets/dashboard/badge-vision.svg"><img src="assets/dashboard/badge-vision.svg" alt="+0 MiB VRAM нативный Vision через seppia --vision в Host RAM" width="260" /></a>
+</p>
+
+<p>
+  <a href="assets/dashboard/badge-mcp.svg"><img src="assets/dashboard/badge-mcp.svg" alt="0.46 мс Streamable-HTTP MCP с TCP_NODELAY и 0.044 мс stdio" width="260" /></a>
+  <a href="assets/dashboard/badge-browser.svg"><img src="assets/dashboard/badge-browser.svg" alt="~940 токенов схемы браузера Obscura --slim" width="260" /></a>
+  <a href="assets/dashboard/badge-tests.svg"><img src="assets/dashboard/badge-tests.svg" alt="136 Win / 138 Linux кроссплатформенных тестов пройдено" width="260" /></a>
+</p>
+
+<p>
+  <a href="#архитектура">Архитектура</a> ·
+  <a href="#бенчмарки">Замеры</a> ·
+  <a href="#топология-gpu">Топология GPU</a> ·
+  <a href="#компоненты">Компоненты</a> ·
+  <a href="#политика-контекста">Контекст 512K</a> ·
+  <a href="#быстрый-старт">Быстрый старт</a> ·
+  <a href="#безопасность">Безопасность</a> ·
+  <a href="#документация">Документация</a>
+</p>
+
+</div>
+
+---
+
+**Self-hosted агентное рабочее пространство для собственного железа.** Лёгкий агентский цикл на FastAPI, GPU-коммутатор моделей, единый шлюз (Gateway) и двухтранспортный клиент MCP (`stdio` + постоянный `Streamable-HTTP`) — за HTTP Basic / Bearer авторизацией, без облака и лишних прокси на прямом пути инференса.
+
+Ключевое правило Miyori: **не замедлять быстрый путь**. `Qwen4-35B-A3B` (`seppia v0.6.4`) работает строго на одной RTX 3090 с окном **512K** (`seal2`), без молчаливого обрезания контекста, с нативным Vision в Pinned Host RAM (`--vision`) и сжатым системным промптом.
+
+---
+
+## <a id="архитектура"></a><img src="assets/icons/architecture.svg" width="22" align="absmiddle" /> Архитектура
+
+```mermaid
+flowchart LR
+    classDef edge fill:#0B152B,stroke:#38BDF8,stroke-width:1.5px,color:#F0F6FF;
+    classDef core fill:#0F2042,stroke:#3B82F6,stroke-width:1.5px,color:#F0F6FF;
+    classDef gpu0 fill:#102956,stroke:#38BDF8,stroke-width:2px,color:#F0F6FF;
+    classDef isolated fill:#081124,stroke:#335382,stroke-dasharray:5 3,stroke-width:1.2px,color:#89A7CF;
+    classDef media fill:#0D1B38,stroke:#2563EB,stroke-width:1.5px,color:#DCE9FA;
+    classDef mcp fill:#0B1833,stroke:#1D4ED8,stroke-width:1.5px,color:#DCE9FA;
+
+    Client["Браузер / Мобильный PWA<br/>OpenAI API клиент"] -->|"Basic / Bearer<br/>X-Miyori-Request"| GW["Gateway :8775<br/>Маршрутизация + Connection: close"]
+
+    GW -->|"/agent/*"| Agent["Agent Daemon :9444<br/>Цикл · Инструменты · Сессии · Vision"]
+    GW -->|"/hub/*"| Hub["Model Hub :9443<br/>Профили · Замеры · Тесты моделей"]
+    GW -->|"/"| UI["Чат-фронтенд :8080<br/>или agent/ui.html"]
+
+    Agent -->|"SSE / Chat Completions<br/>enable_thinking=false"| GPU0["GPU 0: seppia v0.6.4<br/>Qwen4-35B-A3B 512K seal2<br/>+ Host-RAM --vision (порт 8003)"]
+    Hub -.->|"переключение<br/>start / stop / check"| GPU0
+
+    Agent -->|"Streamable-HTTP<br/>TCP_NODELAY · 2025-06-18"| Obscura["Obscura --slim :9100<br/>9 инструментов (~940 tok)"]
+    Agent -->|"Streamable-HTTP<br/>127.0.0.1:9101..9105"| Fleet["FastMCP сайдкары<br/>Документы · Office · Таблицы"]
+    Agent -->|"stdio / будущий 1С"| StdioMCP["stdio MCP серверы<br/>1С · Локальные тулы"]
+
+    Agent -.->|"ComfyUI API"| GPU2["GPU 2: ComfyUI :8188<br/>Генерация медиа"]
+    SiteAI["GPU 1: ИИ-помощник сайта<br/>НЕ ТРОГАЕТСЯ И НЕ ДЕКЛАРИРУЕТСЯ"]:::isolated
+
+    class Client,GW edge;
+    class Agent,Hub,UI core;
+    class GPU0 gpu0;
+    class GPU2 media;
+    class Obscura,Fleet,StdioMCP mcp;
+```
+
+---
+
+## <a id="бенчмарки"></a><img src="assets/icons/chart.svg" width="22" align="absmiddle" /> Измеренные бенчмарки
+
+Все графики ниже построены по реальным замерам на сервере `hardpro-llm` (`benchmarks/0.2/` и `sayomiyori/qwen4-35b-a3b-lab`). Непроверенные режимы и конфиги отмечены отдельно как ограничения в [CURRENT-STATE.md](CURRENT-STATE.md).
+
+### 1. Почему `seppia` — основной движок для `GPU 0`
+
+<p align="center">
+  <a href="assets/dashboard/chart-single-gpu-engines.svg"><img src="assets/dashboard/chart-single-gpu-engines.svg" alt="Сравнение скорости генерации на одной RTX 3090: seppia 644.6 tok/s против QEngine, Strata, llama.cpp и Maya" width="100%" /></a>
+</p>
+
+### 2. Стоимость цикла агента и оптимизация `T-1.9` (`T-1.5`)
+
+<p align="center">
+  <a href="assets/dashboard/chart-ab-overhead.svg"><img src="assets/dashboard/chart-ab-overhead.svg" alt="Бенчмарк T-1.5: голая модель seppia против цикла агента Miyori (TTFT и скорость генерации)" width="100%" /></a>
+</p>
+
+| Сценарий | Прогрев | TTFT мед. | TTFT p95 | Prefill движка | Генерация | Промпт (tok) | VRAM (`GPU 0`) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **A: Чистая `seppia` (`512K seal2`)** | cold | **66.4 мс** | 78.8 мс | 0.038 с | **752.0 tok/s** | 81 | 20 218 MiB |
+| **A: Чистая `seppia` (`512K seal2`)** | warm | **25.4 мс** | 35.7 мс | 0.000 с | **762.6 tok/s** | 69 | 20 218 MiB |
+| **B: Агент Miyori (до T-1.9, 13.8K)** | cold | 2 091.4 мс | 2 144.6 мс | 1.710 с | 473.1 tok/s | 13 854 | 20 218 MiB |
+| **B: Агент Miyori (до T-1.9, 13.8K)** | warm | 343.9 мс | 359.4 мс | 0.001 с | 534.6 tok/s | 13 834 | 20 218 MiB |
+
+> **Зачем сделана правка `T-1.9`:** замеры `T-1.5` показали, что при тёплом prefix-cache префилл падает до **1 мс**, а вся задержка на первом шаге шла от ~13.8K токенов системного промпта (60 длинных скиллов). В `T-1.9` добавлено сжатие списка скиллов (`MIYORI_SKILL_PROMPT_LIMIT=30`, `MIYORI_SKILL_DESC_MAX=100`), явный `chat_template_kwargs: {"enable_thinking": false}` и принудительное соблюдение `max_tokens`.
+
+### 3. Задержка MCP-транспорта (`T-1.6`)
+
+<p align="center">
+  <a href="assets/dashboard/chart-mcp-transport.svg"><img src="assets/dashboard/chart-mcp-transport.svg" alt="Бенчмарк T-1.6: stdio 0.044 мс, Streamable-HTTP TCP_NODELAY 0.462 мс и ловушка Нагла 42 мс" width="100%" /></a>
+</p>
+
+Оба транспорта — `stdio` (**0.044 мс**) и постоянный `Streamable-HTTP` с `TCP_NODELAY=1` (**0.462 мс**) — укладываются меньше чем в миллисекунду на фоне 300–2000 мс шага модели, тогда как наивный HTTP-клиент без `TCP_NODELAY` теряет **42 мс** на каждом вызове из-за алгоритма Нагла.
+
+---
+
+## <a id="топология-gpu"></a><img src="assets/icons/gpu.svg" width="22" align="absmiddle" /> Строгая изоляция 3× RTX 3090 (`ADR-0009`)
+
+На сервере `hardpro-llm` карты жёстко разведены через `CUDA_VISIBLE_DEVICES` и `config/miyori/profiles.json`:
+
+| Карта | Владелец | Движок / роль | Стратегия памяти | Правило изоляции |
+| :--- | :--- | :--- | :--- | :--- |
+| **GPU 0** | **Мозг агента Miyori** | `seppia v0.6.4 cu134` (`qwen4-35b-a3b`, 512K / 1M opt-in) | Веса + `DFlash2` + `kv=seal2` в VRAM; `--embed-host` и `--vision` (`int8`) в **Pinned Host RAM (`+0 MiB` постоянной VRAM)** | Выделенная карта агента; профили 512K и 1M делят GPU 0 взаимным вытеснением |
+| **GPU 1** | **ИИ-помощник сайта** | Внешний продакшн-сервис | Управляется полностью вне Miyori | **НИКОГДА не объявляется, не опрашивается и не вытесняется** |
+| **GPU 2** | **Контент-генератор** | `ComfyUI` (`:8188`, `health_path: /system_stats`) | Объявлен как `external` с `{default: 0, max: 0}` | Виден в `/hub/` для мониторинга; не вытесняется как LLM |
+
+---
+
+## <a id="компоненты"></a><img src="assets/icons/layers.svg" width="22" align="absmiddle" /> Что внутри
+
+| Модуль | Назначение |
+| :--- | :--- |
+| [`agent/`](agent/) | FastAPI-цикл агента: стриминг tool-вызовов, сквозной проброс `image_url`, сессии в SQLite WAL (`X-Miyori-Session-Id`), компактный индекс `SKILL.md`, клиент MCP (`stdio` + `Streamable-HTTP 2025-06-18`) |
+| [`models/`](models/) | Кроссплатформенный свитчборд (`seppia`, `vllm`, `llama.cpp`, `external`): пиннинг GPU, проверка портов и путей, строгий бюджет `512K`, безопасный `stop()` по времени старта PID |
+| [`hub/`](hub/) | Панель моделей и GPU, история замеров скорости в SQLite, автотесты моделей |
+| [`gateway/`](gateway/) | Единая точка входа (`:8775`) с префиксами `/hub`, `/agent`, `/`, изоляцией `Connection: close` и пробросом WebSocket |
+| [`traceproxy/`](traceproxy/) | Опциональный прокси замеров, добавляющий реальные `tok/s`, TTFT, prefill и счётчики токенов |
+| [`bin/`](bin/) | CLI `miyori-model.py` (`check`, `list`, `start`, `stop`, `autostart`, `test`) и генератор `sync-mcp.sh` |
+| [`config/mcp/`](config/mcp/) | Docker Compose стек на `127.0.0.1` для `Obscura --slim` (`:9100`, схема ~940 токенов) и сайдкаров FastMCP |
+
+**Встроенные инструменты агента:** `shell`, `read_file`, `write_file`, `edit_file`, `list_dir`, `grep`, `http_fetch` (с SSRF-проверкой IP и редиректов), `web_search`, `model_list`, `gpu_status`, `skill_list`, `skill_read`, а также любые MCP-инструменты `mcp__<server>__<tool>` (картинки `type: "image"` от MCP автоматически сохраняются в `workspace/media/`, не засоряя историю base64-строками).
+
+---
+
+## <a id="политика-контекста"></a><img src="assets/icons/speed.svg" width="22" align="absmiddle" /> Политика контекста (`512K`)
+
+Платформенный стандарт — **524 288 токенов** (`512K`):
+
+```jsonc
+"context": { "default": 524288, "max": 524288 }
+```
+
+- Запросы, превышающие `max`, отклоняются с явной ошибкой `context_exceeds_model_limit` — **без молчаливого обрезания или суммаризации**.
+- Режим `1M` (`qwen4-35b-a3b-1m`) подключается вручную и жёстко зафиксирован на `kv_quant: "seal2"` (`int8` KV на 1M падает при генерации, тогда как `seal2` проходит 2/2 иглы на глубине `974K`).
+
+---
+
+## <a id="быстрый-старт"></a><img src="assets/icons/terminal.svg" width="22" align="absmiddle" /> Быстрый старт
+
+```bash
+git clone https://github.com/sayomiyori/Miyori.git
+cd Miyori
+python3 -m venv .venv && . .venv/bin/activate
+pip install -e ".[dev]" -c constraints.txt
+
+cp examples/miyori.env.example config/miyori/miyori.env
+# задайте MIYORI_USER, MIYORI_PASS и пути к бинарнику/весам
+cp examples/mcp.example.json agent/mcp.json     # или ./bin/sync-mcp.sh
+
+# Проверка каталога и изоляции карт перед запуском:
+MIYORI_MODELS_FILE=config/miyori/profiles.json ./bin/miyori-model.py check
+
+# Запуск сервисов (для продакшена см. examples/systemd/):
+python -m uvicorn agent.app:app --host 127.0.0.1 --port 9444
+python -m uvicorn hub.app:app   --host 127.0.0.1 --port 9443
+python gateway/gateway.py                      # 127.0.0.1:8775
+```
+
+---
+
+## <a id="безопасность"></a><img src="assets/icons/shield.svg" width="22" align="absmiddle" /> Модель безопасности
+
+- **Защита от CSRF и проверка `Origin` (`agent/security.py`):** все изменяющие запросы (`POST` / `DELETE`) при Basic-аутентификации обязаны передавать `X-Miyori-Request: 1` и совпадающий `Origin`.
+- **SSRF-пиннинг (`http_fetch`):** резолвинг DNS запрещает loopback, приватные, link-local, зарезервированные и multicast адреса, перепроверяет каждый редирект и привязывает сокет к проверенному IP с сохранением SNI.
+- **Проверка идентичности PID (`models/registry.py`):** `stop()` запоминает время старта процесса и не трогает повторно использованный PID; на Windows используется `taskkill` + `FILETIME` (без `os.kill(pid, 0)`).
+- **Изоляция Docker-портов (`config/mcp/docker-compose.yml`):** все порты привязаны строго к `127.0.0.1`, чтобы NAT-цепочки Docker не обходили `ufw`.
+- Подробнее в [SECURITY.md](SECURITY.md).
+
+---
+
+## <a id="документация"></a><img src="assets/icons/docs.svg" width="22" align="absmiddle" /> Документация и слой стенда
+
+<details>
+<summary><strong>Полная карта документов и описание Rig Overlay</strong></summary>
+
+- **Архитектура и решения:** [ARCHITECTURE.md](ARCHITECTURE.md) · [DECISIONS.md](DECISIONS.md) · [ADR-0009](docs/decisions/ADR-0009-streamable-http-mcp-and-single-gpu-vision.md) · [ADR-0002 (512K)](docs/decisions/ADR-0002-context-512k.md)
+- **Состояние и план работ:** [CURRENT-STATE.md](CURRENT-STATE.md) · [TASK-QUEUE.md](TASK-QUEUE.md) · [ROADMAP.md](ROADMAP.md) · [PROJECT-MAP.md](PROJECT-MAP.md)
+- **Разработка и эксплуатация:** [DEVELOPMENT.md](DEVELOPMENT.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md) · [docs/00-STACK.md](docs/00-STACK.md) · [docs/07-RIG.md](docs/07-RIG.md)
+- **Слой стенда (`Rig Overlay`):** `config/`, `experiments/`, `docs/00-STACK.md`, `docs/05-THINKING.md`, `docs/06-ONEC-RELAY.md` и `docs/07-RIG.md` подключают `seppia` (`GPU 0`), `ComfyUI` (`GPU 2`), сайдкары `Obscura --slim` / FastMCP и будущую интеграцию с `1С:Предприятие` без лишних прокси на прямом пути инференса.
+
+</details>
+
+---
+
+## Лицензия
+
+[Apache License 2.0](LICENSE) — разрешено коммерческое и некоммерческое использование, модификация и запуск в виде сервиса без обязанности открывать исходный код производных работ. См. [NOTICE](NOTICE).
