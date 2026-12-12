@@ -2,6 +2,8 @@
 .env
 config/librechat/.env
 config/miyori/miyori.env
+config/miyori/providers.json
+agent/providers.json
 config/mcp/.env
 *.env
 !examples/*.example

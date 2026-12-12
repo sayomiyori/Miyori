@@ -5,10 +5,12 @@ Relative paths resolve inside the workspace; absolute paths are used as given.
 """
 from __future__ import annotations
 
+import contextvars
 import html
 import json
 import os
 import re
+import shlex
 import subprocess
 import urllib.parse
 from pathlib import Path
@@ -20,6 +22,130 @@ SHELL_TIMEOUT = int(os.environ.get("MIYORI_SHELL_TIMEOUT", "180"))
 MAX_OUT = int(os.environ.get("MIYORI_MAX_OUTPUT", "20000"))
 
 SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", ".cache"}
+_VALID_SSH_HOST = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@-]{0,127}$")
+_PROJECT_CTX: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
+    "miyori_project_ctx", default=None
+)
+
+
+def set_project_context(project: dict[str, Any] | None):
+    return _PROJECT_CTX.set(project)
+
+
+def reset_project_context(token: Any) -> None:
+    _PROJECT_CTX.reset(token)
+
+
+def validate_ssh_host(host: str) -> str:
+    clean = (host or "").strip()
+    if not clean or not _VALID_SSH_HOST.fullmatch(clean):
+        raise ValueError("invalid SSH host (must match [A-Za-z0-9][A-Za-z0-9._@-]{0,127})")
+    return clean
+
+
+def default_project_workspace(name: str, owner: str = "", admin_user: str = "") -> Path:
+    slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", (name or "").strip().lower()).strip("-")[:36] or "project"
+    suffix = os.urandom(3).hex()
+    owner_dir = owner.strip() if (owner and owner != admin_user) else "shared"
+    target = (WORKSPACE / "projects" / owner_dir / f"{slug}-{suffix}").resolve()
+    target.mkdir(parents=True, exist_ok=True)
+    return target
+
+
+def _active_local_root() -> Path:
+    ctx = _PROJECT_CTX.get()
+    if ctx:
+        if ctx.get("kind") != "remote" and ctx.get("workspace_path"):
+            return Path(str(ctx["workspace_path"])).expanduser()
+        if ctx.get("_user_root"):
+            return Path(str(ctx["_user_root"])).expanduser()
+    return WORKSPACE
+
+
+def _remote_ctx() -> tuple[str, str] | None:
+    ctx = _PROJECT_CTX.get()
+    if not ctx or ctx.get("kind") != "remote":
+        return None
+    host = (ctx.get("ssh_host") or "").strip()
+    wpath = (ctx.get("workspace_path") or "").strip()
+    if not host or not wpath:
+        return None
+    validate_ssh_host(host)
+    return host, wpath
+
+
+def _ssh_exec(host: str, script: str, input_text: str | None = None, timeout: int = 30) -> subprocess.CompletedProcess[str]:
+    validate_ssh_host(host)
+    return subprocess.run(
+        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host, script],
+        input=input_text,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        errors="replace",
+    )
+
+
+def browse_dirs(path: str = "", kind: str = "local", ssh_host: str = "") -> dict[str, Any]:
+    eff_kind = "remote" if kind == "remote" else "local"
+    if eff_kind == "remote":
+        host = validate_ssh_host(ssh_host or "hardpro-llm")
+        target = (path or "/home/hp_local_llm/miyori-workspaces").strip()
+        py_script = (
+            "import json, os, pathlib, sys; "
+            "p = pathlib.Path(sys.argv[1]).expanduser(); "
+            "p.mkdir(parents=True, exist_ok=True); "
+            "cur = p.resolve(); "
+            "dirs = sorted([{'name': d.name, 'path': str(d)} for d in cur.iterdir() if d.is_dir() and not d.name.startswith('.')], key=lambda x: x['name'].lower())[:120]; "
+            "parent = str(cur.parent) if cur.parent != cur else ''; "
+            "print(json.dumps({'ok': True, 'kind': 'remote', 'ssh_host': sys.argv[2], 'current': str(cur), 'parent': parent, 'dirs': dirs}))"
+        )
+        remote_cmd = f"python3 -c {shlex.quote(py_script)} {shlex.quote(target)} {shlex.quote(host)}"
+        try:
+            proc = _ssh_exec(host, remote_cmd, timeout=15)
+        except (OSError, subprocess.SubprocessError) as exc:
+            return {"ok": False, "error": str(exc)}
+        if proc.returncode != 0:
+            return {"ok": False, "error": (proc.stderr or proc.stdout or f"ssh exit {proc.returncode}").strip()[:300]}
+        try:
+            return json.loads(proc.stdout.strip())
+        except ValueError:
+            return {"ok": False, "error": f"unexpected remote output: {proc.stdout[:200]}"}
+
+    base_default = (WORKSPACE / "projects").resolve()
+    base_default.mkdir(parents=True, exist_ok=True)
+    cur = Path(path).expanduser().resolve() if (path or "").strip() else base_default
+    if not cur.is_dir():
+        return {"ok": False, "error": f"no such directory: {cur}"}
+    dirs = []
+    try:
+        for d in sorted(cur.iterdir(), key=lambda x: x.name.lower()):
+            if d.is_dir() and not d.name.startswith(".") and d.name not in SKIP_DIRS:
+                dirs.append({"name": d.name, "path": str(d)})
+            if len(dirs) >= 120:
+                break
+    except OSError as exc:
+        return {"ok": False, "error": str(exc)}
+    parent = str(cur.parent) if cur.parent != cur else ""
+    return {"ok": True, "kind": "local", "current": str(cur), "parent": parent, "dirs": dirs}
+
+
+def make_project_dir(path: str, kind: str = "local", ssh_host: str = "") -> dict[str, Any]:
+    clean = (path or "").strip()
+    if not clean:
+        raise ValueError("empty directory path")
+    eff_kind = "remote" if kind == "remote" else "local"
+    if eff_kind == "remote":
+        host = validate_ssh_host(ssh_host or "hardpro-llm")
+        remote_cmd = f"mkdir -p -- {shlex.quote(clean)} && test -d {shlex.quote(clean)} && readlink -f {shlex.quote(clean)}"
+        proc = _ssh_exec(host, remote_cmd, timeout=15)
+        if proc.returncode != 0:
+            raise RuntimeError((proc.stderr or proc.stdout or f"ssh mkdir failed ({proc.returncode})").strip()[:300])
+        resolved = proc.stdout.strip().splitlines()[-1] if proc.stdout.strip() else clean
+        return {"ok": True, "kind": "remote", "ssh_host": host, "path": resolved}
+    p = Path(clean).expanduser().resolve()
+    p.mkdir(parents=True, exist_ok=True)
+    return {"ok": True, "kind": "local", "path": str(p)}
 
 
 def _clip(text: str) -> str:
@@ -31,19 +157,51 @@ def _clip(text: str) -> str:
 def _resolve(path: str) -> Path:
     p = Path(path).expanduser()
     if not p.is_absolute():
-        p = WORKSPACE / p
+        p = _active_local_root() / p
     return p
 
 
+def _resolve_remote_path(base_root: str, path: str) -> str:
+    clean = (path or ".").strip() or "."
+    if clean.startswith("/"):
+        return clean
+    if clean == ".":
+        return base_root
+    return f"{base_root.rstrip('/')}/{clean.lstrip('./')}"
+
+
 def shell(cmd: str, cwd: str | None = None, timeout: int | None = None) -> dict:
-    """Run a bash command on the host. Full device access."""
-    workdir = _resolve(cwd) if cwd else WORKSPACE
+    """Run a shell command on the active local or remote workspace."""
+    rc = _remote_ctx()
+    if rc:
+        host, rroot = rc
+        rcwd = _resolve_remote_path(rroot, cwd) if cwd else rroot
+        remote_cmd = f"mkdir -p -- {shlex.quote(rcwd)} && cd {shlex.quote(rcwd)} && {cmd}"
+        try:
+            proc = _ssh_exec(host, f"bash -lc {shlex.quote(remote_cmd)}", timeout=timeout or SHELL_TIMEOUT)
+        except subprocess.TimeoutExpired as exc:
+            return {"ok": False, "error": f"timeout {timeout or SHELL_TIMEOUT}s",
+                    "stdout": _clip(exc.stdout or ""), "stderr": _clip(exc.stderr or "")}
+        except OSError as exc:
+            return {"ok": False, "error": str(exc)}
+        return {"ok": proc.returncode == 0, "exit": proc.returncode,
+                "cwd": f"{host}:{rcwd}", "stdout": _clip(proc.stdout), "stderr": _clip(proc.stderr)}
+
+    workdir = _resolve(cwd) if cwd else _active_local_root()
     workdir.mkdir(parents=True, exist_ok=True)
     try:
         proc = subprocess.run(
             ["bash", "-lc", cmd], cwd=str(workdir), capture_output=True,
             text=True, timeout=timeout or SHELL_TIMEOUT, errors="replace",
         )
+    except FileNotFoundError:
+        if os.name == "nt":
+            proc = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", cmd], cwd=str(workdir),
+                capture_output=True, text=True, timeout=timeout or SHELL_TIMEOUT, errors="replace",
+            )
+        else:
+            return {"ok": False, "error": "bash not found"}
     except subprocess.TimeoutExpired as exc:
         return {"ok": False, "error": f"timeout {timeout or SHELL_TIMEOUT}s",
                 "stdout": _clip(exc.stdout or ""), "stderr": _clip(exc.stderr or "")}
@@ -54,6 +212,26 @@ def shell(cmd: str, cwd: str | None = None, timeout: int | None = None) -> dict:
 
 
 def read_file(path: str, offset: int = 0, limit: int = 400) -> dict:
+    rc = _remote_ctx()
+    if rc:
+        host, rroot = rc
+        rpath = _resolve_remote_path(rroot, path)
+        py = (
+            "import json, pathlib, sys; p = pathlib.Path(sys.argv[1]); "
+            "off, lim = int(sys.argv[2]), int(sys.argv[3]); "
+            "print(json.dumps({'ok': False, 'error': f'no such file: {p}'}) if not p.is_file() else "
+            "{'ok': True, 'path': str(p), 'total_lines': len(ls := p.read_text(errors='replace').splitlines()), "
+            "'content': '\\n'.join(f'{off+i+1}: {ln}' for i, ln in enumerate(ls[off:off+lim]))})"
+        )
+        proc = _ssh_exec(host, f"python3 -c {shlex.quote(py)} {shlex.quote(rpath)} {int(offset)} {int(limit)}")
+        try:
+            res = json.loads(proc.stdout.strip())
+            if res.get("content"):
+                res["content"] = _clip(res["content"])
+            return res
+        except ValueError:
+            return {"ok": False, "error": (proc.stderr or proc.stdout or "remote read failed").strip()[:300]}
+
     p = _resolve(path)
     if not p.is_file():
         return {"ok": False, "error": f"no such file: {p}"}
@@ -67,6 +245,22 @@ def read_file(path: str, offset: int = 0, limit: int = 400) -> dict:
 
 
 def write_file(path: str, content: str) -> dict:
+    rc = _remote_ctx()
+    if rc:
+        host, rroot = rc
+        rpath = _resolve_remote_path(rroot, path)
+        py = (
+            "import json, pathlib, sys; p = pathlib.Path(sys.argv[1]); "
+            "data = sys.stdin.read(); p.parent.mkdir(parents=True, exist_ok=True); "
+            "p.write_text(data, encoding='utf-8'); "
+            "print(json.dumps({'ok': True, 'path': str(p), 'bytes': len(data.encode())}))"
+        )
+        proc = _ssh_exec(host, f"python3 -c {shlex.quote(py)} {shlex.quote(rpath)}", input_text=content)
+        try:
+            return json.loads(proc.stdout.strip())
+        except ValueError:
+            return {"ok": False, "error": (proc.stderr or proc.stdout or "remote write failed").strip()[:300]}
+
     p = _resolve(path)
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -77,6 +271,26 @@ def write_file(path: str, content: str) -> dict:
 
 
 def edit_file(path: str, old: str, new: str, replace_all: bool = False) -> dict:
+    rc = _remote_ctx()
+    if rc:
+        host, rroot = rc
+        rpath = _resolve_remote_path(rroot, path)
+        payload = json.dumps({"old": old, "new": new, "replace_all": bool(replace_all)}, ensure_ascii=False)
+        py = (
+            "import json, pathlib, sys; p = pathlib.Path(sys.argv[1]); req = json.loads(sys.stdin.read()); "
+            "if not p.is_file(): print(json.dumps({'ok': False, 'error': f'no such file: {p}'})); sys.exit(0); "
+            "t = p.read_text(encoding='utf-8', errors='replace'); o, n, ra = req['old'], req['new'], req['replace_all']; "
+            "if o not in t: print(json.dumps({'ok': False, 'error': 'fragment not found'})); sys.exit(0); "
+            "if (not ra) and t.count(o) > 1: print(json.dumps({'ok': False, 'error': f'fragment occurs {t.count(o)} times'})); sys.exit(0); "
+            "p.write_text(t.replace(o, n, -1 if ra else 1), encoding='utf-8'); "
+            "print(json.dumps({'ok': True, 'path': str(p)}))"
+        )
+        proc = _ssh_exec(host, f"python3 -c {shlex.quote(py)} {shlex.quote(rpath)}", input_text=payload)
+        try:
+            return json.loads(proc.stdout.strip())
+        except ValueError:
+            return {"ok": False, "error": (proc.stderr or proc.stdout or "remote edit failed").strip()[:300]}
+
     p = _resolve(path)
     if not p.is_file():
         return {"ok": False, "error": f"no such file: {p}"}
@@ -90,6 +304,34 @@ def edit_file(path: str, old: str, new: str, replace_all: bool = False) -> dict:
 
 
 def list_dir(path: str = ".", depth: int = 1) -> dict:
+    rc = _remote_ctx()
+    if rc:
+        host, rroot = rc
+        rpath = _resolve_remote_path(rroot, path)
+        py = (
+            "import json, os, pathlib, sys; base = pathlib.Path(sys.argv[1]); depth = max(1, min(int(sys.argv[2]), 3)); "
+            "if not base.is_dir(): print(json.dumps({'ok': False, 'error': f'no such directory: {base}'})); sys.exit(0); "
+            "out = []; skip = {'.git','node_modules','__pycache__','.venv','venv','.cache'}; rp = len(base.parts); "
+            "for cur, dirs, files in os.walk(base):\n"
+            "  dirs[:] = sorted(d for d in dirs if d not in skip)\n"
+            "  rel = pathlib.Path(cur).parts[rp:]\n"
+            "  if len(rel) >= depth: dirs[:] = []\n"
+            "  for name in sorted(files)[:60]:\n"
+            "    fp = pathlib.Path(cur)/name\n"
+            "    try: sz = fp.stat().st_size\n"
+            "    except OSError: sz = -1\n"
+            "    out.append(f\"{'/'.join(rel + (name,))}\\t{sz}\")\n"
+            "print(json.dumps({'ok': True, 'root': str(base), 'entries': '\\n'.join(out[:800])}))"
+        )
+        proc = _ssh_exec(host, f"python3 -c {shlex.quote(py)} {shlex.quote(rpath)} {int(depth)}")
+        try:
+            res = json.loads(proc.stdout.strip())
+            if res.get("entries"):
+                res["entries"] = _clip(res["entries"])
+            return res
+        except ValueError:
+            return {"ok": False, "error": (proc.stderr or proc.stdout or "remote list failed").strip()[:300]}
+
     base = _resolve(path)
     if not base.is_dir():
         return {"ok": False, "error": f"no such directory: {base}"}
@@ -117,6 +359,15 @@ def list_dir(path: str = ".", depth: int = 1) -> dict:
 
 
 def grep(pattern: str, path: str = ".", glob: str = "*", limit: int = 120) -> dict:
+    rc = _remote_ctx()
+    if rc:
+        host, rroot = rc
+        rpath = _resolve_remote_path(rroot, path)
+        cmd = f"rg -n --no-heading --color=never -g {shlex.quote(glob)} -m {int(limit)} {shlex.quote(pattern)} {shlex.quote(rpath)} || grep -rn --include {shlex.quote(glob)} {shlex.quote(pattern)} {shlex.quote(rpath)}"
+        proc = _ssh_exec(host, cmd, timeout=60)
+        lines = proc.stdout.splitlines()[:limit]
+        return {"ok": True, "matches": len(lines), "content": _clip("\n".join(lines))}
+
     base = _resolve(path)
     args = ["rg", "-n", "--no-heading", "--color=never", "-g", glob,
             "-m", str(limit), pattern, str(base)]
@@ -300,7 +551,76 @@ SCHEMA: list[dict[str, Any]] = [
                        "description": "the full question, self-contained"},
             "max_tokens": {"type": "integer"}},
             "required": ["model", "prompt"]}}},
+    {"type": "function", "function": {
+        "name": "ctx_search",
+        "description": "BM25 search across local SQLite FTS5 indexed tool outputs, logs, and files.",
+        "parameters": {"type": "object", "properties": {
+            "query": {"type": "string"},
+            "source_id": {"type": "string"},
+            "limit": {"type": "integer"}},
+            "required": ["query"]}}},
+    {"type": "function", "function": {
+        "name": "ctx_index",
+        "description": "Index a workspace file or text into local SQLite FTS5 instead of dumping raw text in chat.",
+        "parameters": {"type": "object", "properties": {
+            "path_or_text": {"type": "string"},
+            "label": {"type": "string"}},
+            "required": ["path_or_text"]}}},
+    {"type": "function", "function": {
+        "name": "ctx_stats",
+        "description": "Report bytes and context savings from local SQLite FTS5 indexing.",
+        "parameters": {"type": "object", "properties": {}}}},
 ]
+
+def ctx_search(query: str, source_id: str = "", limit: int = 5) -> dict:
+    from . import ctx_index as _ctx_idx
+
+    scope = _ctx_idx.current_ctx_scope()
+    return _ctx_idx.search(
+        query,
+        session_id=scope.get("session_id", ""),
+        owner=scope.get("owner") or None,
+        allow_legacy=bool(scope.get("allow_legacy")),
+        source_id=source_id,
+        limit=limit,
+    )
+
+
+def ctx_index_tool(path_or_text: str, label: str = "") -> dict:
+    from . import ctx_index as _ctx_idx
+
+    scope = _ctx_idx.current_ctx_scope()
+    raw = path_or_text or ""
+    eff_label = label.strip()
+    if "\n" not in raw and len(raw) < 400:
+        rf = read_file(raw, offset=0, limit=20000)
+        if rf.get("ok") and isinstance(rf.get("content"), str):
+            raw = rf["content"]
+            eff_label = eff_label or raw[:0] or Path(raw if False else path_or_text).name
+        else:
+            p = _resolve(raw)
+            if p.is_file():
+                raw = p.read_text(encoding="utf-8", errors="replace")
+                eff_label = eff_label or p.name
+    return _ctx_idx.index_text(
+        raw,
+        label=eff_label or "indexed_text",
+        session_id=scope.get("session_id", ""),
+        owner=scope.get("owner", ""),
+        context_bytes=160,
+    )
+
+
+def ctx_stats_tool() -> dict:
+    from . import ctx_index as _ctx_idx
+
+    scope = _ctx_idx.current_ctx_scope()
+    return _ctx_idx.stats(
+        session_id=scope.get("session_id", ""),
+        owner=scope.get("owner") or None,
+        allow_legacy=bool(scope.get("allow_legacy")),
+    )
+
 
 REGISTRY: dict[str, Callable[..., dict]] = {
     "shell": shell,
@@ -313,6 +633,9 @@ REGISTRY: dict[str, Callable[..., dict]] = {
     "web_search": web_search,
     "model_list": model_list,
     "gpu_status": gpu_status,
+    "ctx_search": ctx_search,
+    "ctx_index": ctx_index_tool,
+    "ctx_stats": ctx_stats_tool,
 }
 
 
@@ -394,3 +717,168 @@ def call(name: str, args: dict[str, Any]) -> dict:
         return {"ok": False, "error": f"bad arguments for {name}: {exc}"}
     except Exception as exc:  # tool code must never kill the loop
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+# ---------------------------------------------------------------- workspace file inspection & archive
+
+_MAX_PREVIEW_BYTES = 10 * 1024 * 1024
+_MAX_ZIP_BYTES = 50 * 1024 * 1024
+
+
+def safe_workspace_file(root: Path, relpath: str) -> Path:
+    clean = (relpath or "").replace("\\", "/").lstrip("/")
+    if not clean or clean in (".", ".."):
+        raise ValueError("empty path")
+    resolved_root = root.resolve()
+    target = (resolved_root / clean).resolve()
+    if not target.is_relative_to(resolved_root) or target == resolved_root:
+        raise ValueError("path outside workspace")
+    return target
+
+
+def list_workspace_files(root: Path | str, kind: str = "local", ssh_host: str = "") -> dict[str, Any]:
+    if kind == "remote" and ssh_host:
+        py = (
+            "import json, os, pathlib, sys; base = pathlib.Path(sys.argv[1]); "
+            "skip = {'.git','node_modules','__pycache__','.venv','venv','.cache'}; items = []; "
+            "if base.is_dir():\n"
+            "  for cur, dirs, files in os.walk(base):\n"
+            "    dirs[:] = sorted(d for d in dirs if d not in skip)\n"
+            "    rel_dir = pathlib.Path(cur).relative_to(base)\n"
+            "    for fn in sorted(files):\n"
+            "      fp = pathlib.Path(cur)/fn\n"
+            "      rel = (rel_dir / fn).as_posix() if str(rel_dir) != '.' else fn\n"
+            "      try: st = fp.stat(); items.append({'path': rel, 'size': st.st_size, 'mtime': st.st_mtime})\n"
+            "      except OSError: pass\n"
+            "      if len(items) >= 400: break\n"
+            "    if len(items) >= 400: break\n"
+            "items.sort(key=lambda x: x['path'].lower()); "
+            "htmls = [x['path'] for x in items if x['path'].lower().endswith(('.html', '.htm'))]; "
+            "entry = 'index.html' if 'index.html' in htmls else (htmls[0] if htmls else ''); "
+            "print(json.dumps({'ok': True, 'root': str(base), 'files': items, 'entry_html': entry}))"
+        )
+        proc = _ssh_exec(ssh_host, f"python3 -c {shlex.quote(py)} {shlex.quote(str(root))}", timeout=15)
+        try:
+            return json.loads(proc.stdout.strip())
+        except ValueError:
+            return {"ok": False, "root": str(root), "files": [], "entry_html": "",
+                    "error": (proc.stderr or proc.stdout or "remote list failed").strip()[:300]}
+
+    base = Path(root).expanduser().resolve()
+    files_out: list[dict[str, Any]] = []
+    if base.is_dir():
+        for cur, dirs, files in os.walk(base):
+            dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
+            rel_dir = Path(cur).relative_to(base)
+            for fn in sorted(files):
+                fp = Path(cur) / fn
+                rel = (rel_dir / fn).as_posix() if str(rel_dir) != "." else fn
+                try:
+                    st = fp.stat()
+                    files_out.append({"path": rel, "size": st.st_size, "mtime": st.st_mtime})
+                except OSError:
+                    continue
+                if len(files_out) >= 400:
+                    break
+            if len(files_out) >= 400:
+                break
+    files_out.sort(key=lambda x: x["path"].lower())
+    htmls = [x["path"] for x in files_out if x["path"].lower().endswith((".html", ".htm"))]
+    entry = "index.html" if "index.html" in htmls else (htmls[0] if htmls else "")
+    return {"ok": True, "root": str(base), "files": files_out, "entry_html": entry}
+
+
+def read_workspace_bytes(root: Path | str, relpath: str, kind: str = "local", ssh_host: str = "") -> bytes:
+    clean = (relpath or "").replace("\\", "/").lstrip("/")
+    if not clean or ".." in Path(clean).parts:
+        raise ValueError("invalid relative path")
+    if kind == "remote" and ssh_host:
+        py = (
+            "import base64, pathlib, sys; base = pathlib.Path(sys.argv[1]).resolve(); "
+            "p = (base / sys.argv[2]).resolve(); "
+            "assert p.is_relative_to(base) and p.is_file() and p.stat().st_size <= 10485760; "
+            "sys.stdout.write(base64.b64encode(p.read_bytes()).decode('ascii'))"
+        )
+        proc = _ssh_exec(ssh_host, f"python3 -c {shlex.quote(py)} {shlex.quote(str(root))} {shlex.quote(clean)}", timeout=20)
+        if proc.returncode != 0:
+            raise FileNotFoundError(clean)
+        import base64
+        return base64.b64decode(proc.stdout.strip())
+
+    target = safe_workspace_file(Path(root), clean)
+    if not target.is_file():
+        raise FileNotFoundError(clean)
+    if target.stat().st_size > _MAX_PREVIEW_BYTES:
+        raise ValueError("file too large")
+    return target.read_bytes()
+
+
+def write_workspace_text(root: Path | str, relpath: str, content: str, kind: str = "local", ssh_host: str = "") -> dict[str, Any]:
+    clean = (relpath or "").replace("\\", "/").lstrip("/")
+    if not clean or ".." in Path(clean).parts:
+        raise ValueError("invalid relative path")
+    if kind == "remote" and ssh_host:
+        py = (
+            "import pathlib, sys; base = pathlib.Path(sys.argv[1]).resolve(); "
+            "p = (base / sys.argv[2]).resolve(); assert p.is_relative_to(base) and p != base; "
+            "data = sys.stdin.read(); p.parent.mkdir(parents=True, exist_ok=True); "
+            "p.write_text(data, encoding='utf-8'); print(len(data.encode()))"
+        )
+        proc = _ssh_exec(ssh_host, f"python3 -c {shlex.quote(py)} {shlex.quote(str(root))} {shlex.quote(clean)}", input_text=content, timeout=20)
+        if proc.returncode != 0:
+            raise RuntimeError((proc.stderr or proc.stdout or "remote write failed").strip()[:300])
+        return {"ok": True, "path": clean, "bytes": int(proc.stdout.strip() or "0")}
+
+    target = safe_workspace_file(Path(root), clean)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(content, encoding="utf-8")
+    return {"ok": True, "path": clean, "bytes": len(content.encode("utf-8"))}
+
+
+def zip_workspace_bytes(root: Path | str, kind: str = "local", ssh_host: str = "") -> bytes:
+    if kind == "remote" and ssh_host:
+        import base64
+        py = (
+            "import base64, io, os, pathlib, sys, zipfile; base = pathlib.Path(sys.argv[1]).resolve(); "
+            "buf = io.BytesIO(); skip = {'.git','node_modules','__pycache__','.venv','venv','.cache'}; tot = 0; "
+            "with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as zf:\n"
+            "  for cur, dirs, files in os.walk(base):\n"
+            "    dirs[:] = sorted(d for d in dirs if d not in skip)\n"
+            "    rel_dir = pathlib.Path(cur).relative_to(base)\n"
+            "    for fn in sorted(files):\n"
+            "      fp = pathlib.Path(cur)/fn; sz = fp.stat().st_size\n"
+            "      if tot + sz > 52428800: continue\n"
+            "      tot += sz\n"
+            "      arc = (rel_dir/fn).as_posix() if str(rel_dir) != '.' else fn\n"
+            "      zf.write(fp, arcname=arc)\n"
+            "sys.stdout.write(base64.b64encode(buf.getvalue()).decode('ascii'))"
+        )
+        proc = _ssh_exec(ssh_host, f"python3 -c {shlex.quote(py)} {shlex.quote(str(root))}", timeout=45)
+        if proc.returncode != 0:
+            raise RuntimeError((proc.stderr or proc.stdout or "remote zip failed").strip()[:300])
+        return base64.b64decode(proc.stdout.strip())
+
+    import io
+    import zipfile
+
+    base = Path(root).expanduser().resolve()
+    if not base.is_dir():
+        raise FileNotFoundError(str(base))
+    buf = io.BytesIO()
+    total = 0
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for cur, dirs, files in os.walk(base):
+            dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
+            rel_dir = Path(cur).relative_to(base)
+            for fn in sorted(files):
+                fp = Path(cur) / fn
+                try:
+                    sz = fp.stat().st_size
+                except OSError:
+                    continue
+                if total + sz > _MAX_ZIP_BYTES:
+                    continue
+                total += sz
+                arc = (rel_dir / fn).as_posix() if str(rel_dir) != "." else fn
+                zf.write(fp, arcname=arc)
+    return buf.getvalue()

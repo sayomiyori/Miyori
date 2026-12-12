@@ -16,6 +16,9 @@
   --ok: #1f7a53;
   --warn: #a66914;
   --danger: #b91c1c;
+  --miyori-radius: 16px;
+  --miyori-blur: 0px;
+  --miyori-bg-image: none;
   --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
 }
 
@@ -37,45 +40,6 @@ html.dark {
   --danger: #f87171;
 }
 
-html[data-accent="rose"] {
-  --accent: #a85468;
-  --accent-hover: #8f4254;
-  --accent-soft: #f7eef0;
-  --accent-border: #e3c4cb;
-}
-html.dark[data-accent="rose"] {
-  --accent: #c87488;
-  --accent-hover: #d9879b;
-  --accent-soft: #26191d;
-  --accent-border: #4c2d35;
-}
-
-html[data-accent="terracotta"] {
-  --accent: #b45d44;
-  --accent-hover: #974933;
-  --accent-soft: #f7efec;
-  --accent-border: #e4cabf;
-}
-html.dark[data-accent="terracotta"] {
-  --accent: #cc775e;
-  --accent-hover: #dc8970;
-  --accent-soft: #261b17;
-  --accent-border: #4e3229;
-}
-
-html[data-accent="graphite"] {
-  --accent: #4c4646;
-  --accent-hover: #332e2e;
-  --accent-soft: #f1efef;
-  --accent-border: #d8d3d3;
-}
-html.dark[data-accent="graphite"] {
-  --accent: #a69e9e;
-  --accent-hover: #bab2b2;
-  --accent-soft: #232020;
-  --accent-border: #3d3838;
-}
-
 * {
   box-sizing: border-box;
 }
@@ -88,11 +52,78 @@ body {
 body {
   margin: 0;
   background-color: var(--bg);
+  background-image: var(--miyori-bg-image, none);
+  background-size: cover;
+  background-position: center;
+  background-attachment: fixed;
   color: var(--text);
   font-family: var(--miyori-font, "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
   font-size: var(--miyori-font-size, 15px);
   font-variant-numeric: tabular-nums;
   -webkit-font-smoothing: antialiased;
+}
+
+.miyori-chat-prose {
+  font-family: var(--miyori-chat-font, var(--miyori-font, inherit));
+}
+
+.miyori-chat-prose pre,
+.miyori-chat-prose code {
+  font-family: var(--miyori-code-font, "JetBrains Mono", monospace);
+}
+
+.miyori-card {
+  border-radius: var(--miyori-radius, 16px);
+  backdrop-filter: blur(var(--miyori-blur, 0px));
+}
+
+/* UI Style Personalities inspired by Rudex */
+html[data-ui-style="claude"] .miyori-assistant-card {
+  border-color: transparent !important;
+  border-left-width: 2px !important;
+  border-left-color: var(--accent) !important;
+  background-color: transparent !important;
+  padding-left: 14px !important;
+  padding-right: 4px !important;
+}
+
+html[data-ui-style="codex"] .miyori-assistant-card {
+  border-left-width: 1px !important;
+  border-color: var(--border-strong) !important;
+}
+
+html[data-ui-style="opencode"] .miyori-assistant-card,
+html[data-ui-style="opencode"] .miyori-composer-box {
+  border-style: dashed !important;
+}
+
+@keyframes miyoriSnowDrift {
+  0% {
+    transform: translateY(-12vh) translateX(0px);
+    opacity: 0;
+  }
+  15% {
+    opacity: 0.45;
+  }
+  85% {
+    opacity: 0.45;
+  }
+  100% {
+    transform: translateY(105vh) translateX(28px);
+    opacity: 0;
+  }
+}
+
+.miyori-snowflake {
+  position: fixed;
+  top: 0;
+  pointer-events: none;
+  z-index: 35;
+  border-radius: 9999px;
+  background: var(--accent);
+  animation-name: miyoriSnowDrift;
+  animation-timing-function: linear;
+  animation-iteration-count: infinite;
 }
 
 :focus-visible {
@@ -106,5 +137,8 @@ body {
   *::after {
     animation-duration: 0.01ms !important;
     transition-duration: 0.01ms !important;
+  }
+  .miyori-snowflake {
+    display: none;
   }
 }

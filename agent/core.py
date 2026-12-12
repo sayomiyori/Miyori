@@ -8,6 +8,7 @@ only has to consume the same stream.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import os
 import re
@@ -18,7 +19,9 @@ from typing import Any, Awaitable, Callable
 
 import httpx
 
+from . import ctx_index as ctx_index_mod
 from . import mcp as mcp_mod
+from . import providers as providers_mod
 from . import skills as skills_mod
 from . import store
 from . import tools
@@ -70,43 +73,115 @@ def default_model() -> str:
     return MODEL_NAME
 
 
+_TURN_OPTS: contextvars.ContextVar[dict[str, Any]] = contextvars.ContextVar(
+    "miyori_turn_opts", default={}
+)
+
+EFFORT_PROFILES: dict[str, dict[str, Any]] = {
+    "low": {"max_steps": 12, "max_tokens": 2048, "reasoning_effort": "low"},
+    "medium": {"max_steps": 32, "max_tokens": 4096, "reasoning_effort": "medium"},
+    "high": {"max_steps": 64, "max_tokens": 12288, "reasoning_effort": "high"},
+    "max": {"max_steps": 96, "max_tokens": 16384, "reasoning_effort": "high"},
+}
+
+
+def endpoint_info(model: str | None) -> tuple[str, str, str, str, int | None]:
+    """Return (base_url, api_model_name, token, protocol, context_max) for a local or api: model."""
+    name = (model or "").strip() or default_model()
+    if name.startswith("api:"):
+        info = providers_mod.resolve_model(name)
+        assert info is not None
+        return info["base"], info["remote_model"], info["api_key"], info["protocol"], info["context_max"]
+    if model_registry is None:
+        return MODEL_BASE, name, "", "local", None
+    try:
+        return model_registry.base_for(name), name, model_registry.token_for(name), "local", None
+    except model_registry.RegistryError:
+        return MODEL_BASE, name, "", "local", None
+
+
 def endpoint(model: str | None) -> tuple[str, str, str]:
     """(base_url, model_name, token) for one turn. The catalog wins over env."""
-    name = (model or "").strip() or default_model()
-    if model_registry is None:
-        return MODEL_BASE, name, ""
-    try:
-        return model_registry.base_for(name), name, model_registry.token_for(name)
-    except model_registry.RegistryError:
-        return MODEL_BASE, name, ""
+    base, name, token, _, _ = endpoint_info(model)
+    return base, name, token
 
 
 TONE_PRESETS: dict[str, str] = {
     "balanced": "",
-    "concise": "Response style: be direct, compact, and bullet-first. Skip filler and long preambles.",
+    "warm": "Conversational demeanor: warm, empathetic, approachable, and supportive while staying accurate and clear.",
+    "concise": "Conversational demeanor: direct, compact, and to the point. Skip filler, throat-clearing, and long preambles.",
+    "formal": "Conversational demeanor: composed, executive business tone, precise terminology, objective and structured.",
+    "mentor": "Conversational demeanor: patient senior mentor. Explain reasoning, key trade-offs, and practical examples clearly.",
+    "witty": "Conversational demeanor: lively, sharp, with subtle dry wit when natural, never sacrificing technical accuracy.",
     "technical": "Response style: engineering precision, exact commands, file paths, edge cases, and verification steps.",
     "business_1c": "Response style: formal corporate clarity tailored for 1C:Enterprise, accounting workflows, and auditability.",
     "creative": "Response style: vivid, structured, and visually expressive for copy, prompts, and media briefs.",
 }
 
+_TRAIT_HINTS: dict[str, dict[str, str]] = {
+    "warmth": {
+        "restrained": "Keep tone neutral and matter-of-fact.",
+        "warm": "Keep tone noticeably warm and welcoming.",
+    },
+    "brevity": {
+        "short": "Keep replies compact and concise unless deep detail is requested.",
+        "detailed": "Give thorough, well-explained answers with clear step-by-step context.",
+    },
+    "structure": {
+        "prose": "Prefer flowing paragraphs over heavy bullet lists when explaining ideas.",
+        "lists": "Organize answers with clear headings and scannable bullet points.",
+    },
+    "emoji": {
+        "none": "Do not use emojis.",
+        "rare": "Use emojis very sparingly when helpful.",
+        "moderate": "Use tasteful emojis where natural to improve clarity.",
+    },
+}
+
+
+def _compile_traits(traits: dict[str, str] | None) -> str:
+    if not isinstance(traits, dict):
+        return ""
+    notes = []
+    for key, table in _TRAIT_HINTS.items():
+        val = str(traits.get(key) or "").strip().lower()
+        if val in table:
+            notes.append(table[val])
+    return " ".join(notes)
+
 
 def _system_prompt(project: dict[str, Any] | None = None,
                    memories: list[dict[str, Any]] | None = None,
                    tone: str = "balanced",
-                   custom_tone: str = "") -> str:
+                   custom_tone: str = "",
+                   traits: dict[str, str] | None = None,
+                   active_workspace: Path | str | None = None) -> str:
+    ws_label = str(active_workspace or WORKSPACE)
+    if project and project.get("workspace_path"):
+        if project.get("kind") == "remote" and project.get("ssh_host"):
+            ws_label = f"SSH {project['ssh_host']}:{project['workspace_path']}"
+        else:
+            ws_label = str(project["workspace_path"])
     parts = [
         "You are an engineering agent running on a self-hosted server.",
-        f"Working directory: {WORKSPACE}. You have full access to this machine "
-        "through shell, file tools, the web and MCP servers. Commands run on the server.",
+        f"Active project workspace: {ws_label}. Relative file paths resolve inside this workspace. "
+        "You have full access to shell, file tools, the web, and MCP servers.",
+        "Autonomous Project Building: when the user asks you to build a website, .html page, mini-app, script, "
+        "or multi-file project, do NOT only paste snippets in chat — create complete, ready-to-run files directly "
+        "in the active workspace via write_file/edit_file (use index.html as entrypoint for web apps), verify "
+        "syntax or execution via shell/list_dir, and clearly list the created file paths so the user can open "
+        "the live preview or download .html / .zip.",
         "Work iteratively: look around first (list_dir, read_file, shell), then edit files, "
         "then verify the result with a command. Never invent file contents - read them.",
-        "Never finish without verifying: run the build, the tests or the service.",
         f"Today is {datetime.now().strftime('%Y-%m-%d')}.",
     ]
     eff_tone = (tone or (project.get("tone") if project else "") or "balanced").strip().lower()
     tone_note = TONE_PRESETS.get(eff_tone, "")
+    trait_note = _compile_traits(traits)
+    if trait_note:
+        tone_note = (tone_note + " " if tone_note else "") + trait_note
     if custom_tone and custom_tone.strip():
-        tone_note = (tone_note + "\n" if tone_note else "") + "Custom style: " + custom_tone.strip()[:600]
+        tone_note = (tone_note + "\n" if tone_note else "") + "Custom demeanor: " + custom_tone.strip()[:600]
     if tone_note:
         parts.append(tone_note)
     if project and project.get("instructions"):
@@ -173,38 +248,69 @@ def shutdown_mcp() -> None:
         srv.stop()
 
 
-def _chat_template_kwargs() -> dict[str, Any]:
-    """Default Qwen contract disables inline thinking in fast agent turns."""
+def _chat_template_kwargs(thinking: bool | None = None) -> dict[str, Any]:
+    """Default Qwen contract disables inline thinking unless toggled per-turn."""
     raw = os.environ.get("MIYORI_CHAT_TEMPLATE_KWARGS")
     if raw is None:
-        return {"enable_thinking": False}
-    raw = raw.strip()
-    if not raw:
-        return {}
-    try:
-        parsed = json.loads(raw)
-    except ValueError:
-        return {"enable_thinking": False}
-    return parsed if isinstance(parsed, dict) else {"enable_thinking": False}
+        base_kw: dict[str, Any] = {"enable_thinking": False}
+    else:
+        s = raw.strip()
+        if not s:
+            base_kw = {}
+        else:
+            try:
+                parsed = json.loads(s)
+                base_kw = dict(parsed) if isinstance(parsed, dict) else {"enable_thinking": False}
+            except ValueError:
+                base_kw = {"enable_thinking": False}
+    if thinking is not None:
+        base_kw["enable_thinking"] = bool(thinking)
+    return base_kw
+
+
+_REASONING_MODEL_RE = re.compile(r"(o1|o3|o4|gpt-5|reasoner|qwq|\br1\b|thinking)", re.IGNORECASE)
 
 
 async def _chat_stream(messages: list[dict], schema: list[dict],
                        base: str, name: str, token: str = "",
-                       max_tokens: int | None = None) -> tuple[str, str, list[dict], dict]:
+                       max_tokens: int | None = None,
+                       thinking: bool | None = None,
+                       effort: str | None = None,
+                       protocol: str | None = None) -> tuple[str, str, list[dict], dict]:
     """One model round. Returns (content, reasoning, tool_calls, usage)."""
+    opts = _TURN_OPTS.get()
+    eff_thinking = opts.get("thinking") if thinking is None else thinking
+    eff_effort = opts.get("effort") if effort is None else effort
+    eff_protocol = protocol or opts.get("protocol") or "local"
+    eff_max_tokens = MAX_TOKENS if max_tokens is None else int(max_tokens)
+
+    if eff_protocol == "anthropic":
+        return await providers_mod.stream_anthropic(
+            messages, schema, base, name, token, eff_max_tokens,
+            thinking=bool(eff_thinking), effort=str(eff_effort or "medium"),
+        )
+
     body: dict[str, Any] = {
         "model": name,
         "messages": messages,
         "stream": True,
         "temperature": TEMPERATURE,
         "top_p": 0.95,
-        "max_tokens": MAX_TOKENS if max_tokens is None else int(max_tokens),
-        "cache_prompt": True,
+        "max_tokens": eff_max_tokens,
         "stream_options": {"include_usage": True},
     }
-    ct_kwargs = _chat_template_kwargs()
-    if ct_kwargs:
-        body["chat_template_kwargs"] = ct_kwargs
+    if eff_protocol == "local":
+        body["cache_prompt"] = True
+        ct_kwargs = _chat_template_kwargs(eff_thinking)
+        if ct_kwargs:
+            body["chat_template_kwargs"] = ct_kwargs
+        url = f"{base.rstrip('/')}/v1/chat/completions"
+    else:
+        # External OpenAI-compatible provider
+        url = providers_mod.openai_chat_url(base)
+        if eff_thinking and eff_effort and _REASONING_MODEL_RE.search(name):
+            prof = EFFORT_PROFILES.get(str(eff_effort).lower(), EFFORT_PROFILES["medium"])
+            body["reasoning_effort"] = prof["reasoning_effort"]
     if schema:
         body["tools"] = schema
         body["tool_choice"] = "auto"
@@ -214,10 +320,11 @@ async def _chat_stream(messages: list[dict], schema: list[dict],
     usage: dict[str, Any] = {}
     async with httpx.AsyncClient(timeout=httpx.Timeout(20, read=900)) as cli:
         headers = {"Authorization": f"Bearer {token}"} if token else {}
-        async with cli.stream("POST", f"{base}/v1/chat/completions", json=body,
-                              headers=headers) as resp:
+        async with cli.stream("POST", url, json=body, headers=headers) as resp:
             if resp.status_code != 200:
-                raw = (await resp.aread())[:400].decode("utf-8", "replace")
+                raw = (await resp.aread())[:400].decode("utf-8", "replace").strip()
+                if resp.status_code == 503 and not raw:
+                    raise RuntimeError("model HTTP 503 (модель на сервере сейчас занята или перезапускается)")
                 raise RuntimeError(f"model HTTP {resp.status_code}: {raw}")
             async for line in resp.aiter_lines():
                 if not line or not line.startswith("data:"):
@@ -264,6 +371,8 @@ AUTO_COMPACT_ENABLED = os.environ.get("MIYORI_AUTO_COMPACT", "1") not in ("0", "
 AUTO_COMPACT_THRESHOLD = min(0.95, max(0.5, float(os.environ.get("MIYORI_AUTO_COMPACT_THRESHOLD", "0.85"))))
 AUTO_COMPACT_KEEP_TAIL = max(2, int(os.environ.get("MIYORI_AUTO_COMPACT_KEEP_TAIL", "6")))
 MASK_TOOL_MIN_CHARS = max(200, int(os.environ.get("MIYORI_MASK_TOOL_MIN_CHARS", "1200")))
+CTX_INDEX_MIN_CHARS = max(1024, int(os.environ.get("MIYORI_CTX_INDEX_MIN_CHARS", "4096")))
+CTX_EXTERNALIZE_CHARS = max(2048, int(os.environ.get("MIYORI_CTX_EXTERNALIZE_CHARS", "16000")))
 
 COMPACT_SYSTEM_PROMPT = """Compress older conversation turns into a crisp, high-signal engineering handoff checkpoint.
 Preserve exact file paths, ports, database/1C/order/session IDs, commands, error messages, constraints, and what was ruled out.
@@ -303,25 +412,39 @@ def estimate_tokens(messages: list[dict]) -> int:
     return int(chars / max(CHARS_PER_TOKEN, 1.0)) + images * IMAGE_TOKENS_ESTIMATE + 16
 
 
-def _context_budget(model: str, messages: list[dict]) -> tuple[int, str | None]:
+def _context_max_for(model: str, api_ctx_max: int | None = None) -> int | None:
+    if api_ctx_max is not None:
+        return int(api_ctx_max)
+    if model_registry is None:
+        return None
+    try:
+        return int(model_registry.context_limits(model)["max"])
+    except model_registry.RegistryError:
+        return None
+
+
+def _context_budget(model: str, messages: list[dict],
+                    desired_max_tokens: int | None = None,
+                    api_ctx_max: int | None = None) -> tuple[int, str | None]:
     """Return (max_tokens_we_may_ask_for, error). Enforces the 512K platform policy.
 
     The model profile may declare a larger ceiling; the platform default applies
     when it does not. Requests that cannot fit must fail loudly - silently
     truncating the prompt turns a config error into a wrong answer.
     """
-    if model_registry is None:
-        return MAX_TOKENS, None
-    try:
-        limits = model_registry.context_limits(model)
-    except model_registry.RegistryError:
-        return MAX_TOKENS, None
+    opts = _TURN_OPTS.get()
+    eff_desired = opts.get("desired_max_tokens") if desired_max_tokens is None else desired_max_tokens
+    eff_api_ctx = opts.get("api_ctx_max") if api_ctx_max is None else api_ctx_max
+    eff_max = MAX_TOKENS if eff_desired is None else int(eff_desired)
+    ctx_max = _context_max_for(model, api_ctx_max=eff_api_ctx)
+    if ctx_max is None:
+        return eff_max, None
     prompt = estimate_tokens(messages)
-    available = int(limits["max"]) - prompt
+    available = ctx_max - prompt
     if available < 256:
         return 0, (f"context_exceeds_model_limit: prompt about {prompt} tokens, "
-                   f"model {model} allows {limits['max']}")
-    return max(1, min(MAX_TOKENS, available)), None
+                   f"model {model} allows {ctx_max}")
+    return max(1, min(eff_max, available)), None
 
 
 async def _ensure_model_ready(name: str) -> str | None:
@@ -521,6 +644,25 @@ async def _auto_compress_if_needed(session_id: str, messages: list[dict], emit: 
     return compacted_msgs
 
 
+_DELEGATE_TOOL_SCHEMA: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "delegate_to_local_agent",
+        "description": (
+            "Delegate a focused coding, 1C, document, or server inspection subtask to the fast local GPU 0 worker model."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "task": {"type": "string", "description": "Clear, self-contained instruction for the local GPU 0 model"},
+                "context": {"type": "string", "description": "Optional context snippet or constraints"},
+            },
+            "required": ["task"],
+        },
+    },
+}
+
+
 async def run_turn(session_id: str, text: str, emit: Emit, model: str | None = None,
                    history: list[dict] | None = None,
                    user_content: str | list[dict[str, Any]] | None = None,
@@ -528,11 +670,32 @@ async def run_turn(session_id: str, text: str, emit: Emit, model: str | None = N
                    project_id: str = "",
                    tone: str = "",
                    custom_tone: str = "",
-                   auto_compact: bool = True) -> None:
-    base, model_name, token = endpoint(model)
-    note = await _ensure_model_ready(model_name)
-    if note:
-        await emit({"type": "note", "text": note})
+                   auto_compact: bool = True,
+                   thinking: bool | None = None,
+                   effort: str | None = None,
+                   traits: dict[str, str] | None = None,
+                   use_orchestrator: bool = False,
+                   orchestrator_model: str | None = None,
+                   owner: str = "",
+                   admin_user: str = "") -> None:
+    worker_id = (model or "").strip() or default_model()
+    orch_cfg = providers_mod.get_orchestrator()
+    eff_orch_id = (orchestrator_model or "").strip() or (
+        orch_cfg["model"] if (use_orchestrator and orch_cfg["model"]) or orch_cfg["enabled"] else ""
+    )
+    active_id = eff_orch_id if (eff_orch_id and eff_orch_id != worker_id) else worker_id
+    orchestrating = bool(eff_orch_id and eff_orch_id != worker_id)
+
+    try:
+        base, model_name, token, protocol, api_ctx_max = endpoint_info(active_id)
+    except RuntimeError as exc:
+        await emit({"type": "error", "text": str(exc)})
+        return
+
+    if protocol == "local":
+        note = await _ensure_model_ready(model_name)
+        if note:
+            await emit({"type": "note", "text": note})
     skills_mod.ensure()
     tools.register_skills(skills_mod)
     if model_registry is not None:
@@ -542,11 +705,13 @@ async def run_turn(session_id: str, text: str, emit: Emit, model: str | None = N
     except (OSError, mcp_mod.McpError) as exc:
         await emit({"type": "note", "text": f"MCP unavailable: {exc}"})
 
-    sess_meta = store.get_session(session_id) or {}
+    eff_owner: str | None = owner.strip() if owner else None
+    allow_legacy = bool(eff_owner and admin_user and eff_owner == admin_user)
+    sess_meta = store.get_session(session_id, owner=eff_owner, allow_legacy=allow_legacy) or {}
     eff_project_id = (project_id or sess_meta.get("project_id") or "").strip()
     eff_tone = (tone or sess_meta.get("tone") or "balanced").strip()
-    project = store.get_project(eff_project_id) if eff_project_id else None
-    memories = store.active_memories(eff_project_id)
+    project = store.get_project(eff_project_id, owner=eff_owner, allow_legacy=allow_legacy) if eff_project_id else None
+    memories = store.active_memories(eff_project_id, owner=eff_owner, allow_legacy=allow_legacy)
     if memories:
         await emit({
             "type": "memory_report",
@@ -554,72 +719,178 @@ async def run_turn(session_id: str, text: str, emit: Emit, model: str | None = N
             "items": [{"id": m["id"], "scope": m["scope"], "content": m["content"]} for m in memories],
         })
 
+    if orchestrating:
+        await emit({
+            "type": "orchestrator",
+            "orchestrator": active_id,
+            "worker": worker_id,
+            "status": "active",
+        })
+
     prior_history = history if history is not None else store.history(session_id)
     store.append(session_id, "user", text, user_extra)
     store.touch(session_id, text.strip().splitlines()[0][:90] if text.strip() else None)
 
-    messages: list[dict] = [{"role": "system", "content": _system_prompt(project, memories, eff_tone, custom_tone)}]
+    eff_proj_ctx: dict[str, Any] | None = dict(project) if project else None
+    active_ws: Path | str = WORKSPACE
+    if eff_proj_ctx and eff_proj_ctx.get("workspace_path"):
+        active_ws = eff_proj_ctx["workspace_path"]
+        if eff_proj_ctx.get("kind") != "remote":
+            Path(str(active_ws)).expanduser().mkdir(parents=True, exist_ok=True)
+    elif eff_owner and eff_owner != admin_user:
+        u_ws = (WORKSPACE / "users" / eff_owner / "scratch").resolve()
+        u_ws.mkdir(parents=True, exist_ok=True)
+        eff_proj_ctx = {"kind": "local", "_user_root": str(u_ws)}
+        active_ws = u_ws
+
+    eff_key = (effort or "").strip().lower()
+    effort_prof = EFFORT_PROFILES.get(eff_key)
+    max_steps = effort_prof["max_steps"] if effort_prof else MAX_STEPS
+    desired_tok = effort_prof["max_tokens"] if effort_prof else MAX_TOKENS
+
+    messages: list[dict] = [{
+        "role": "system",
+        "content": _system_prompt(project, memories, eff_tone, custom_tone, traits=traits, active_workspace=active_ws),
+    }]
+    if orchestrating:
+        messages[0]["content"] += (
+            f"\n\nOrchestrator mode active ({active_id}). You can coordinate high-level planning and call "
+            f"`delegate_to_local_agent` to run focused subtasks on local GPU 0 ({worker_id})."
+        )
     messages.extend(prior_history)
     messages.append({"role": "user", "content": user_content if user_content is not None else text})
 
-    schema = tools.schemas()
+    schema = list(tools.schemas())
+    if orchestrating:
+        schema.append(_DELEGATE_TOOL_SCHEMA)
+
     started = time.perf_counter()
     stateful = history is None
-    for step in range(MAX_STEPS):
-        if auto_compact:
-            messages = await _auto_compress_if_needed(
-                session_id, messages, emit, model_name, base, token, eff_project_id, stateful
+    turn_tok = _TURN_OPTS.set({
+        "thinking": thinking,
+        "effort": eff_key or None,
+        "protocol": protocol,
+        "desired_max_tokens": desired_tok,
+        "api_ctx_max": api_ctx_max,
+    })
+    proj_tok = tools.set_project_context(eff_proj_ctx)
+    ctx_tok = ctx_index_mod.set_ctx_scope(session_id=session_id, owner=eff_owner or "", allow_legacy=allow_legacy)
+    try:
+        for step in range(max_steps):
+            if auto_compact and protocol == "local":
+                messages = await _auto_compress_if_needed(
+                    session_id, messages, emit, model_name, base, token, eff_project_id, stateful
+                )
+            budget, budget_error = _context_budget(
+                active_id if api_ctx_max is not None else model_name,
+                messages,
             )
-        budget, budget_error = _context_budget(model_name, messages)
-        if budget_error:
-            await emit({"type": "error", "text": budget_error})
-            return
-        await emit({"type": "status", "text": f"step {step + 1}: {model_name} thinking"})
-        try:
-            content, reasoning, calls, usage = await _chat_stream(
-                messages, schema, base, model_name, token, max_tokens=budget
-            )
-        except (httpx.HTTPError, RuntimeError) as exc:
-            await emit({"type": "error", "text": f"{model_name} did not answer: {exc}"})
-            return
-        if reasoning:
-            await emit({"type": "reasoning", "text": reasoning[-4000:]})
-        if content:
-            await emit({"type": "assistant", "text": content})
-        if usage:
-            await emit({"type": "usage", "text": json.dumps(usage, ensure_ascii=False)})
-
-        if not calls:
-            wall_s = round(time.perf_counter() - started, 2)
-            comp = int((usage or {}).get("completion_tokens") or 0)
-            tok_s = round(comp / max(wall_s, 0.01), 1) if comp > 0 else 0.0
-            store.append(session_id, "assistant", content, {"usage": usage})
-            await emit({"type": "done", "text": content, "wall_s": wall_s, "usage": usage, "tok_s": tok_s})
-            return
-
-        assistant_msg = {"role": "assistant", "content": content, "tool_calls": calls}
-        messages.append(assistant_msg)
-        store.append(session_id, "assistant", content, {"tool_calls": calls, "usage": usage})
-
-        for call in calls:
-            name = (call.get("function") or {}).get("name", "")
-            raw_args = (call.get("function") or {}).get("arguments") or "{}"
+            if budget_error:
+                await emit({"type": "error", "text": budget_error})
+                return
+            await emit({"type": "status", "text": f"step {step + 1}: {model_name} thinking"})
             try:
-                args = json.loads(raw_args) if raw_args.strip() else {}
-                if not isinstance(args, dict):
-                    raise ValueError("arguments are not an object")
-            except ValueError as exc:
-                args = {}
-                result = {"ok": False, "error": f"bad tool JSON: {exc}: {raw_args[:200]}"}
-            else:
-                await emit({"type": "tool", "name": name, "args": args})
-                result = await asyncio.to_thread(tools.call, name, args)
-            result = json_safe(result)
-            await emit({"type": "tool_result", "name": name, "result": result})
-            payload = json.dumps(result, ensure_ascii=False)[:24000]
-            messages.append({"role": "tool", "tool_call_id": call.get("id", ""),
-                             "name": name, "content": payload})
-            store.append(session_id, "tool", payload,
-                         {"tool_call_id": call.get("id", ""), "name": name})
+                content, reasoning, calls, usage = await _chat_stream(
+                    messages, schema, base, model_name, token, max_tokens=budget
+                )
+            except (httpx.HTTPError, RuntimeError) as exc:
+                await emit({"type": "error", "text": f"{model_name} did not answer: {exc}"})
+                return
+            if reasoning:
+                await emit({"type": "reasoning", "text": reasoning[-4000:]})
+            if content:
+                await emit({"type": "assistant", "text": content})
+            if usage:
+                await emit({"type": "usage", "text": json.dumps(usage, ensure_ascii=False)})
 
-    await emit({"type": "error", "text": f"step limit {MAX_STEPS} reached - work is unfinished"})
+            if not calls:
+                wall_s = round(time.perf_counter() - started, 2)
+                comp = int((usage or {}).get("completion_tokens") or 0)
+                tok_s = round(comp / max(wall_s, 0.01), 1) if comp > 0 else 0.0
+                extra_done: dict[str, Any] = {"usage": usage}
+                if orchestrating:
+                    extra_done["orchestrator"] = active_id
+                store.append(session_id, "assistant", content, extra_done)
+                await emit({
+                    "type": "done", "text": content, "wall_s": wall_s,
+                    "usage": usage, "tok_s": tok_s,
+                    **({"orchestrator": active_id} if orchestrating else {}),
+                })
+                return
+
+            assistant_msg = {"role": "assistant", "content": content, "tool_calls": calls}
+            messages.append(assistant_msg)
+            store.append(session_id, "assistant", content, {"tool_calls": calls, "usage": usage})
+
+            for call in calls:
+                name = (call.get("function") or {}).get("name", "")
+                raw_args = (call.get("function") or {}).get("arguments") or "{}"
+                try:
+                    args = json.loads(raw_args) if raw_args.strip() else {}
+                    if not isinstance(args, dict):
+                        raise ValueError("arguments are not an object")
+                except ValueError as exc:
+                    args = {}
+                    result = {"ok": False, "error": f"bad tool JSON: {exc}: {raw_args[:200]}"}
+                else:
+                    await emit({"type": "tool", "name": name, "args": args})
+                    if name == "delegate_to_local_agent" and orchestrating:
+                        w_base, w_name, w_tok, w_proto, _ = endpoint_info(worker_id)
+                        sub_task = str(args.get("task") or "")
+                        sub_ctx = str(args.get("context") or "")
+                        sub_msgs = [
+                            {"role": "system", "content": f"You are local GPU worker {w_name} helping orchestrator {active_id}. Active workspace: {active_ws}."},
+                            {"role": "user", "content": f"{sub_task}\n\n{sub_ctx}".strip()},
+                        ]
+                        w_tok_guard = _TURN_OPTS.set({"thinking": False, "effort": "medium", "protocol": w_proto})
+                        try:
+                            w_content, _, _, w_usage = await _chat_stream(
+                                sub_msgs, [], w_base, w_name, w_tok, max_tokens=2048
+                            )
+                            result = {"ok": True, "worker": worker_id, "content": w_content, "usage": w_usage}
+                        except (httpx.HTTPError, RuntimeError) as exc:
+                            result = {"ok": False, "worker": worker_id, "error": str(exc)}
+                        finally:
+                            _TURN_OPTS.reset(w_tok_guard)
+                    else:
+                        result = await asyncio.to_thread(tools.call, name, args)
+                result = json_safe(result)
+                await emit({"type": "tool_result", "name": name, "result": result})
+                full_payload = json.dumps(result, ensure_ascii=False)
+                if len(full_payload) >= CTX_INDEX_MIN_CHARS and name not in ("ctx_search", "ctx_index", "ctx_stats"):
+                    if len(full_payload) > CTX_EXTERNALIZE_CHARS:
+                        idx_info = ctx_index_mod.index_text(
+                            full_payload,
+                            label=f"tool:{name}",
+                            session_id=session_id,
+                            owner=eff_owner or "",
+                            context_bytes=12200,
+                        )
+                        payload = (
+                            full_payload[:10000]
+                            + f"\n\n[Context Vault FTS5: full output ({len(full_payload)} chars, {idx_info['chunks']} chunks) "
+                            f"indexed losslessly as source_id='{idx_info['source_id']}'. "
+                            f"Call ctx_search(query='...', source_id='{idx_info['source_id']}') to inspect omitted middle.]\n\n"
+                            + full_payload[-2000:]
+                        )
+                    else:
+                        ctx_index_mod.index_text(
+                            full_payload,
+                            label=f"tool:{name}",
+                            session_id=session_id,
+                            owner=eff_owner or "",
+                            context_bytes=len(full_payload.encode("utf-8", errors="replace")),
+                        )
+                        payload = full_payload
+                else:
+                    payload = full_payload[:24000]
+                messages.append({"role": "tool", "tool_call_id": call.get("id", ""),
+                                 "name": name, "content": payload})
+                store.append(session_id, "tool", payload,
+                             {"tool_call_id": call.get("id", ""), "name": name})
+
+        await emit({"type": "error", "text": f"step limit {max_steps} reached - work is unfinished"})
+    finally:
+        ctx_index_mod.reset_ctx_scope(ctx_tok)
+        tools.reset_project_context(proj_tok)
+        _TURN_OPTS.reset(turn_tok)

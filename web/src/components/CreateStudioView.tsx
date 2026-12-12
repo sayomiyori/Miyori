@@ -5,6 +5,7 @@ import { Film, Image as ImageIcon, Loader2, RefreshCw, Upload, Wand2 } from "luc
 import { toast } from "sonner";
 import { api } from "@/lib/api";
 import type { MediaItem } from "@/lib/types";
+import { usePrefsStore } from "@/store/prefs";
 
 interface CreateStudioViewProps {
   mediaItems: MediaItem[];
@@ -17,6 +18,9 @@ export function CreateStudioView({
   onRefreshMedia,
   onSendPromptToChat,
 }: CreateStudioViewProps) {
+  const lang = usePrefsStore((s) => s.lang);
+  const ru = lang !== "en";
+
   const [mode, setMode] = useState<"image" | "edit" | "video">("image");
   const [prompt, setPrompt] = useState("");
   const [negative, setNegative] = useState("blurry, low quality, distorted");
@@ -62,7 +66,7 @@ export function CreateStudioView({
         source_image: mode === "edit" ? sourceImage : "",
       });
       setLastOutput(res.content || JSON.stringify(res));
-      toast.success("Media job completed on GPU 2");
+      toast.success(ru ? "Генерация на GPU 2 завершена" : "Media job completed on GPU 2");
       await onRefreshMedia();
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
@@ -78,9 +82,14 @@ export function CreateStudioView({
       <div className="mx-auto max-w-5xl space-y-6">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h1 className="text-xl font-semibold text-[var(--text)]">Create &amp; Edit Media Studio</h1>
+            <h1 className="text-xl font-semibold text-[var(--text)]">
+              {ru ? "Медиа-студия (генерация и редактура)" : "Create & Edit Media Studio"}
+            </h1>
             <p className="text-sm text-[var(--muted)]">
-              Dedicated image &amp; video generation routed strictly to <span className="font-mono text-[var(--accent)]">GPU 2 · ComfyUI :8188</span> (never evicts GPU 0 agent).
+              {ru
+                ? "Генерация изображений и видео строго на "
+                : "Dedicated image & video generation routed strictly to "}
+              <span className="font-mono text-[var(--accent)]">GPU 2 · ComfyUI :8188</span>
             </p>
           </div>
           <button
@@ -89,19 +98,18 @@ export function CreateStudioView({
             className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-2)] hover:border-[var(--accent)]"
           >
             <RefreshCw className="h-3.5 w-3.5" />
-            <span>Refresh gallery</span>
+            <span>{ru ? "Обновить галерею" : "Refresh gallery"}</span>
           </button>
         </div>
 
         <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
-          {/* Controls Panel */}
-          <div className="space-y-4 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 lg:col-span-5">
+          <div className="miyori-card space-y-4 border border-[var(--border)] bg-[var(--surface)] p-4 lg:col-span-5">
             <div className="grid grid-cols-3 gap-1.5 rounded-xl bg-[var(--surface-2)] p-1">
               {(
                 [
-                  { id: "image", label: "Generate", icon: ImageIcon },
-                  { id: "edit", label: "Edit Photo", icon: Wand2 },
-                  { id: "video", label: "Video", icon: Film },
+                  { id: "image", label: ru ? "Создать" : "Generate", icon: ImageIcon },
+                  { id: "edit", label: ru ? "Изменить" : "Edit Photo", icon: Wand2 },
+                  { id: "video", label: ru ? "Видео" : "Video", icon: Film },
                 ] as const
               ).map((tab) => {
                 const Icon = tab.icon;
@@ -113,7 +121,7 @@ export function CreateStudioView({
                     onClick={() => setMode(tab.id)}
                     className={`flex cursor-pointer items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs font-medium transition-colors ${
                       active
-                        ? "bg-[var(--surface)] text-[var(--accent)] shadow-xs border border-[var(--accent-border)]"
+                        ? "border border-[var(--accent-border)] bg-[var(--surface)] text-[var(--accent)] shadow-xs"
                         : "text-[var(--muted)] hover:text-[var(--text)]"
                     }`}
                   >
@@ -138,13 +146,13 @@ export function CreateStudioView({
                       onClick={() => setSourceImage("")}
                       className="cursor-pointer text-xs text-[var(--accent)] underline"
                     >
-                      Clear source image
+                      {ru ? "Очистить исходник" : "Clear source image"}
                     </button>
                   </div>
                 ) : (
                   <label className="flex cursor-pointer flex-col items-center gap-1.5 py-2 text-xs text-[var(--muted)]">
                     <Upload className="h-5 w-5 text-[var(--accent)]" />
-                    <span>Upload image or pick from gallery below</span>
+                    <span>{ru ? "Загрузите фото или выберите из галереи" : "Upload image or pick from gallery below"}</span>
                     <input
                       type="file"
                       accept="image/*"
@@ -157,18 +165,22 @@ export function CreateStudioView({
             )}
 
             <div>
-              <label className="mb-1 block text-xs font-medium text-[var(--text-2)]">Prompt</label>
+              <label className="mb-1 block text-xs font-medium text-[var(--text-2)]">
+                {ru ? "Промпт" : "Prompt"}
+              </label>
               <textarea
                 rows={4}
                 value={prompt}
                 onChange={(e) => setPrompt(e.target.value)}
-                placeholder="Studio product shot, clean lighting, concrete framing"
+                placeholder={ru ? "Предметная съёмка в студии, мягкий свет..." : "Studio product shot, clean lighting..."}
                 className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--surface-2)] p-2.5 text-sm text-[var(--text)] placeholder:text-[var(--muted)] focus:border-[var(--accent)] focus:outline-none"
               />
             </div>
 
             <div>
-              <label className="mb-1 block text-xs font-medium text-[var(--text-2)]">Negative Prompt</label>
+              <label className="mb-1 block text-xs font-medium text-[var(--text-2)]">
+                {ru ? "Исключить (негативный промпт)" : "Negative Prompt"}
+              </label>
               <input
                 value={negative}
                 onChange={(e) => setNegative(e.target.value)}
@@ -178,7 +190,7 @@ export function CreateStudioView({
 
             <div className="grid grid-cols-3 gap-2">
               <div>
-                <label className="mb-1 block text-[11px] text-[var(--muted)]">Aspect</label>
+                <label className="mb-1 block text-[11px] text-[var(--muted)]">{ru ? "Формат" : "Aspect"}</label>
                 <select
                   value={ratio}
                   onChange={(e) => setRatio(e.target.value as "1:1" | "16:9" | "9:16" | "4:3")}
@@ -186,28 +198,28 @@ export function CreateStudioView({
                 >
                   <option value="1:1">1:1 (1024)</option>
                   <option value="16:9">16:9 HD</option>
-                  <option value="9:16">9:16 Vertical</option>
-                  <option value="4:3">4:3 Studio</option>
+                  <option value="9:16">9:16 Вертик.</option>
+                  <option value="4:3">4:3 Студия</option>
                 </select>
               </div>
               <div>
-                <label className="mb-1 block text-[11px] text-[var(--muted)]">Steps</label>
+                <label className="mb-1 block text-[11px] text-[var(--muted)]">{ru ? "Шаги" : "Steps"}</label>
                 <input
                   type="number"
                   min={1}
                   max={60}
                   value={steps}
                   onChange={(e) => setSteps(Number(e.target.value) || 20)}
-                  className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 py-1.5 text-xs font-mono text-[var(--text)]"
+                  className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 py-1.5 font-mono text-xs text-[var(--text)]"
                 />
               </div>
               <div>
-                <label className="mb-1 block text-[11px] text-[var(--muted)]">Seed (-1 rand)</label>
+                <label className="mb-1 block text-[11px] text-[var(--muted)]">Seed</label>
                 <input
                   type="number"
                   value={seed}
                   onChange={(e) => setSeed(Number(e.target.value))}
-                  className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 py-1.5 text-xs font-mono text-[var(--text)]"
+                  className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 py-1.5 font-mono text-xs text-[var(--text)]"
                 />
               </div>
             </div>
@@ -220,15 +232,21 @@ export function CreateStudioView({
                 className="flex flex-1 cursor-pointer items-center justify-center gap-2 rounded-xl bg-[var(--accent)] py-2.5 text-sm font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-45"
               >
                 {running ? <Loader2 className="h-4 w-4 animate-spin" /> : <ImageIcon className="h-4 w-4" />}
-                <span>{running ? "Generating on GPU 2…" : "Run on GPU 2"}</span>
+                <span>{running ? (ru ? "Генерация GPU 2…" : "Generating on GPU 2…") : ru ? "Запустить GPU 2" : "Run on GPU 2"}</span>
               </button>
               <button
                 type="button"
                 disabled={!prompt.trim()}
-                onClick={() => onSendPromptToChat(`Refine and run this media workflow prompt via ComfyUI: ${prompt}`)}
+                onClick={() =>
+                  onSendPromptToChat(
+                    ru
+                      ? `Доработай и запусти генерацию через ComfyUI по описанию: ${prompt}`
+                      : `Refine and run this media workflow prompt via ComfyUI: ${prompt}`,
+                  )
+                }
                 className="cursor-pointer rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 text-xs font-medium text-[var(--text-2)] hover:border-[var(--accent)]"
               >
-                Ask Agent
+                {ru ? "Через агента" : "Ask Agent"}
               </button>
             </div>
 
@@ -239,19 +257,17 @@ export function CreateStudioView({
             )}
           </div>
 
-          {/* Gallery Panel */}
-          <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 lg:col-span-7">
+          <div className="miyori-card border border-[var(--border)] bg-[var(--surface)] p-4 lg:col-span-7">
             <h2 className="mb-3 text-sm font-semibold text-[var(--text)]">
-              Workspace Media Gallery ({mediaItems.length})
+              {ru ? "Галерея рабочей папки" : "Workspace Media Gallery"} ({mediaItems.length})
             </h2>
             {mediaItems.length === 0 ? (
               <div className="flex h-64 flex-col items-center justify-center rounded-xl border border-dashed border-[var(--border)] text-center text-sm text-[var(--muted)]">
                 <ImageIcon className="mb-2 h-7 w-7 opacity-50" />
                 <p>
-                  No rendered images or videos yet in{" "}
-                  <code className="rounded bg-[var(--surface-2)] px-1 py-0.5 font-mono text-xs">workspace/media/</code>.
+                  {ru ? "Файлов пока нет в " : "No rendered media yet in "}
+                  <code className="rounded bg-[var(--surface-2)] px-1 py-0.5 font-mono text-xs">workspace/media/</code>
                 </p>
-                <p className="mt-1 text-xs">Generated outputs from ComfyUI or Obscura screenshots appear here.</p>
               </div>
             ) : (
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -267,20 +283,18 @@ export function CreateStudioView({
                     )}
                     <div className="flex items-center justify-between gap-2 border-t border-[var(--border)] px-3 py-2 text-xs">
                       <span className="truncate font-mono text-[var(--text-2)]">{item.name}</span>
-                      <div className="flex gap-2">
-                        {item.kind === "image" && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setSourceImage(item.url);
-                              setMode("edit");
-                            }}
-                            className="cursor-pointer text-[var(--accent)] hover:underline"
-                          >
-                            Edit
-                          </button>
-                        )}
-                      </div>
+                      {item.kind === "image" && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSourceImage(item.url);
+                            setMode("edit");
+                          }}
+                          className="cursor-pointer text-[var(--accent)] hover:underline"
+                        >
+                          {ru ? "Изменить" : "Edit"}
+                        </button>
+                      )}
                     </div>
                   </div>
                 ))}

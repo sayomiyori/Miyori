@@ -1,10 +1,16 @@
 import type {
+  AccountEntry,
+  AuthUser,
+  FsBrowseResult,
   GpuInfo,
   MediaItem,
   MemoryItem,
   ModelCard,
   ProjectItem,
+  ProviderItem,
+  ProvidersState,
   SessionSummary,
+  WorkspaceFilesResult,
 } from "./types";
 
 function authHeaders(extra: Record<string, string> = {}): Record<string, string> {
@@ -29,14 +35,41 @@ async function reqJson<T>(url: string, init?: RequestInit): Promise<T> {
       const body = await res.json();
       msg = body.detail || body.error || msg;
     } catch {
-      // ignore non-json error body
+      // ignore non-json body
     }
-    throw new Error(msg);
+    const err = new Error(msg) as Error & { status?: number };
+    err.status = res.status;
+    throw err;
   }
   return (await res.json()) as T;
 }
 
 export const api = {
+  // Auth & accounts
+  getMe: () => reqJson<{ user: AuthUser }>("/agent/api/auth/me"),
+  login: (username: string, password: string) =>
+    reqJson<{ ok: boolean; user: AuthUser }>("/agent/api/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ username, password }),
+    }),
+  logout: () => reqJson<{ ok: boolean }>("/agent/api/auth/logout", { method: "POST" }),
+  saveUserPrefs: (prefs: Record<string, unknown>) =>
+    reqJson<{ ok: boolean; prefs: Record<string, unknown> }>("/agent/api/auth/prefs", {
+      method: "PUT",
+      body: JSON.stringify({ prefs }),
+    }),
+  changePassword: (current_password: string, new_password: string) =>
+    reqJson<{ ok: boolean }>("/agent/api/auth/password", {
+      method: "POST",
+      body: JSON.stringify({ current_password, new_password }),
+    }),
+  getUsers: () => reqJson<{ users: AccountEntry[] }>("/agent/api/users"),
+  createUser: (body: { username: string; password: string; display_name?: string; role?: string }) =>
+    reqJson<{ user: AccountEntry }>("/agent/api/users", { method: "POST", body: JSON.stringify(body) }),
+  deleteUser: (username: string) =>
+    reqJson<{ ok: boolean }>(`/agent/api/users/${encodeURIComponent(username)}`, { method: "DELETE" }),
+
+  // Sessions
   getSessions: (projectId?: string) =>
     reqJson<{ sessions: SessionSummary[] }>(
       projectId !== undefined ? `/agent/api/sessions?project_id=${encodeURIComponent(projectId)}` : "/agent/api/sessions",
@@ -74,9 +107,28 @@ export const api = {
       { method: "POST" },
     ),
 
+  // Projects & Server Filesystems
+  browseDirs: (kind: "local" | "remote", path = "", sshHost = "") =>
+    reqJson<FsBrowseResult>(
+      `/agent/api/fs/dirs?kind=${encodeURIComponent(kind)}&path=${encodeURIComponent(path)}&ssh_host=${encodeURIComponent(sshHost)}`,
+    ),
+  makeDir: (body: { path: string; kind: "local" | "remote"; ssh_host?: string }) =>
+    reqJson<{ ok: boolean; path: string }>("/agent/api/fs/mkdir", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
   getProjects: () => reqJson<{ projects: ProjectItem[] }>("/agent/api/projects"),
-  createProject: (body: { name: string; description: string; instructions: string; tone: string }) =>
-    reqJson<{ project: ProjectItem }>("/agent/api/projects", { method: "POST", body: JSON.stringify(body) }),
+  createProject: (body: {
+    name: string;
+    description: string;
+    instructions: string;
+    tone: string;
+    kind?: "local" | "remote";
+    workspace_path?: string;
+    ssh_host?: string;
+    create_dir?: boolean;
+    skip_workspace?: boolean;
+  }) => reqJson<{ project: ProjectItem }>("/agent/api/projects", { method: "POST", body: JSON.stringify(body) }),
   updateProject: (pid: string, body: Partial<ProjectItem>) =>
     reqJson<{ project: ProjectItem }>(`/agent/api/projects/${encodeURIComponent(pid)}`, {
       method: "PATCH",
@@ -85,6 +137,24 @@ export const api = {
   deleteProject: (pid: string) =>
     reqJson<{ ok: boolean }>(`/agent/api/projects/${encodeURIComponent(pid)}`, { method: "DELETE" }),
 
+  // Autonomous project workspace files & preview
+  listProjectFiles: (pid?: string) =>
+    reqJson<WorkspaceFilesResult>(
+      pid ? `/agent/api/projects/${encodeURIComponent(pid)}/files` : "/agent/api/workspace/files",
+    ),
+  readProjectFile: (path: string, pid?: string) =>
+    reqJson<{ ok: boolean; path: string; content: string; size: number }>(
+      pid
+        ? `/agent/api/projects/${encodeURIComponent(pid)}/file?path=${encodeURIComponent(path)}`
+        : `/agent/api/workspace/file?path=${encodeURIComponent(path)}`,
+    ),
+  saveProjectFile: (path: string, content: string, pid?: string) =>
+    reqJson<{ ok: boolean; path: string; bytes: number }>(
+      pid ? `/agent/api/projects/${encodeURIComponent(pid)}/file` : "/agent/api/workspace/file",
+      { method: "PUT", body: JSON.stringify({ path, content }) },
+    ),
+
+  // Memories
   getMemories: (scope?: string) =>
     reqJson<{ memories: MemoryItem[] }>(
       scope ? `/agent/api/memories?scope=${encodeURIComponent(scope)}` : "/agent/api/memories",
@@ -99,16 +169,47 @@ export const api = {
   deleteMemory: (mid: string) =>
     reqJson<{ ok: boolean }>(`/agent/api/memories/${encodeURIComponent(mid)}`, { method: "DELETE" }),
 
+  // Models, Providers & Orchestrator
   getModels: () =>
-    reqJson<{ models: ModelCard[]; roles: Record<string, string>; gpu: GpuInfo[]; platform_context: number }>(
-      "/agent/api/models",
-    ),
+    reqJson<{
+      models: ModelCard[];
+      roles: Record<string, string>;
+      gpu: GpuInfo[];
+      platform_context: number;
+      orchestrator?: { model: string; enabled: boolean };
+    }>("/agent/api/models"),
   switchModel: (model: string) =>
     reqJson<{ ok: boolean; port?: number; gpus?: number[] }>("/agent/api/models/switch", {
       method: "POST",
       body: JSON.stringify({ role: "agent", model, start: true }),
     }),
+  getProviders: () => reqJson<ProvidersState>("/agent/api/providers"),
+  saveProvider: (body: {
+    id?: string;
+    kind: string;
+    label: string;
+    base: string;
+    protocol?: string;
+    api_key?: string;
+    clear_key?: boolean;
+    models?: string[] | string;
+    enabled?: boolean;
+    context_max?: number;
+  }) => reqJson<{ provider: ProviderItem }>("/agent/api/providers", { method: "POST", body: JSON.stringify(body) }),
+  deleteProvider: (pid: string) =>
+    reqJson<{ ok: boolean }>(`/agent/api/providers/${encodeURIComponent(pid)}`, { method: "DELETE" }),
+  testProvider: (pid: string) =>
+    reqJson<{ ok: boolean; models: string[]; count?: number; error?: string }>(
+      `/agent/api/providers/${encodeURIComponent(pid)}/test`,
+      { method: "POST" },
+    ),
+  setOrchestrator: (model: string, enabled: boolean) =>
+    reqJson<{ model: string; enabled: boolean }>("/agent/api/providers/orchestrator", {
+      method: "POST",
+      body: JSON.stringify({ model, enabled }),
+    }),
 
+  // Media GPU 2
   getMedia: () => reqJson<{ items: MediaItem[] }>("/agent/api/media"),
   generateMedia: (body: {
     mode: "image" | "edit" | "video";
@@ -125,30 +226,3 @@ export const api = {
       body: JSON.stringify(body),
     }),
 };
-
-export function humanToolName(raw: string): string {
-  if (!raw) return "Tool";
-  if (raw.startsWith("mcp__browser-fast__")) return "Obscura: " + raw.slice(19);
-  if (raw.startsWith("mcp__docs__")) return "Docs: " + raw.slice(11);
-  if (raw.startsWith("mcp__comfy__")) return "ComfyUI: " + raw.slice(12);
-  if (raw.startsWith("mcp__onec__")) return "1C: " + raw.slice(11);
-  if (raw.startsWith("mcp__")) {
-    const parts = raw.slice(5).split("__");
-    return parts.length >= 2 ? `${parts[0]}: ${parts.slice(1).join("__")}` : raw;
-  }
-  const map: Record<string, string> = {
-    shell: "Shell",
-    read_file: "Read file",
-    write_file: "Write file",
-    edit_file: "Edit file",
-    list_dir: "List directory",
-    grep: "Search code",
-    http_fetch: "HTTP fetch",
-    web_search: "Web search",
-    model_list: "List models",
-    gpu_status: "GPU status",
-    skill_list: "Skills index",
-    skill_read: "Read skill",
-  };
-  return map[raw] || raw;
-}

@@ -30,3 +30,9 @@ are installed by the user and keep their own licenses:
 MCP servers referenced by configuration (for example the Model Context Protocol
 filesystem and memory servers) are separate programs installed at runtime and are
 not distributed with Miyori.
+
+Architectural acknowledgements:
+  - `agent/ctx_index.py` (SQLite FTS5 BM25 Context Vault) is a clean-room Apache-2.0
+    Python stdlib implementation inspired by the context-externalization pattern
+    in `mksglu/context-mode` (https://github.com/mksglu/context-mode); zero ELv2 code
+    is included or bundled.

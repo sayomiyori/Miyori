@@ -1,7 +1,7 @@
-"""HTTP front for the agent daemon: sessions, SSE chat, tool trace.
+"""HTTP front for the agent daemon: sessions, SSE chat, accounts, project workspaces & orchestrator APIs.
 
 Two entry styles share one loop:
-  * `/api/*`  - the bundled browser UI (Basic auth)
+  * `/api/*`  - the bundled / Next.js PWA UI (HttpOnly cookie or HTTP Basic auth)
   * `/v1/*`   - an OpenAI-compatible endpoint so any chat client can use the
                 agent as a model (Bearer or Basic auth)
 """
@@ -10,20 +10,24 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import hashlib
 import hmac
+import inspect
 import json
 import logging
+import mimetypes
 import os
 import re
 import time
 from pathlib import Path
+from typing import Any
 
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel, Field
 
-from . import core, status_report, store
+from . import core, ctx_index as ctx_index_mod, providers as providers_mod, status_report, store
 from .security import check_csrf
 
 try:
@@ -34,6 +38,8 @@ except ImportError:  # no model catalog installed - run on env only
 HERE = Path(__file__).resolve().parent
 USER = os.environ.get("MIYORI_USER", "miyori")
 PASS = os.environ.get("MIYORI_PASS", "")
+COOKIE_NAME = "miyori_session"
+_EPHEMERAL_PREVIEW_SECRET = os.urandom(24).hex()
 
 
 def default_model() -> str:
@@ -44,14 +50,68 @@ app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 security = HTTPBasic(auto_error=False)
 
 
-def auth(request: Request, cred: HTTPBasicCredentials | None = Depends(security)) -> str:
+def _is_https(request: Request) -> bool:
+    proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    return proto == "https" or request.url.scheme == "https"
+
+
+def _unauthorized(request: Request) -> HTTPException:
+    # Browser SPA XHR requests send X-Miyori-Request so our custom Russian login screen handles 401
+    # cleanly instead of triggering the OS native HTTP Basic popup.
+    if request.headers.get("x-miyori-request"):
+        return HTTPException(401, "auth required")
+    return HTTPException(401, "auth required", headers={"WWW-Authenticate": "Basic"})
+
+
+def auth_info(request: Request, cred: HTTPBasicCredentials | None = Depends(security)) -> dict[str, Any]:
     if not PASS:
         raise HTTPException(503, "password is not configured")
-    if cred is None or not (hmac.compare_digest(cred.username.encode(), USER.encode())
-                            and hmac.compare_digest(cred.password.encode(), PASS.encode())):
-        raise HTTPException(401, "auth required", headers={"WWW-Authenticate": "Basic"})
-    check_csrf(request)
-    return cred.username
+    tok = request.cookies.get(COOKIE_NAME) or ""
+    if tok:
+        uname = store.resolve_auth_token(tok)
+        if uname:
+            check_csrf(request)
+            return store.get_user_public(uname, admin_user=USER)
+    if cred is not None:
+        user_obj = store.verify_user_credentials(cred.username, cred.password, admin_user=USER, admin_pass=PASS)
+        if user_obj is not None:
+            check_csrf(request)
+            return user_obj
+    raise _unauthorized(request)
+
+
+def auth(info: dict[str, Any] = Depends(auth_info)) -> str:
+    return str(info["username"])
+
+
+def _require_admin(info: dict[str, Any]) -> None:
+    if info.get("role") != "admin" and info.get("username") != USER:
+        raise HTTPException(403, "admin permission required")
+
+
+def _allow_legacy(user: str) -> bool:
+    return user == USER
+
+
+class LoginIn(BaseModel):
+    username: str
+    password: str
+
+
+class PasswordChangeIn(BaseModel):
+    current_password: str
+    new_password: str
+
+
+class UserCreateIn(BaseModel):
+    username: str
+    password: str
+    display_name: str = ""
+    role: str = "member"
+
+
+class UserPrefsIn(BaseModel):
+    prefs: dict[str, Any] = Field(default_factory=dict)
 
 
 class ChatIn(BaseModel):
@@ -63,6 +123,11 @@ class ChatIn(BaseModel):
     custom_tone: str | None = None
     images: list[str] = Field(default_factory=list)
     auto_compact: bool = True
+    thinking: bool | None = None
+    effort: str | None = None
+    traits: dict[str, str] | None = None
+    use_orchestrator: bool = False
+    orchestrator_model: str | None = None
 
 
 class ProjectIn(BaseModel):
@@ -70,6 +135,11 @@ class ProjectIn(BaseModel):
     description: str = ""
     instructions: str = ""
     tone: str = "balanced"
+    kind: str = "local"
+    workspace_path: str = ""
+    ssh_host: str = ""
+    create_dir: bool = True
+    skip_workspace: bool = False
 
 
 class ProjectPatch(BaseModel):
@@ -77,6 +147,20 @@ class ProjectPatch(BaseModel):
     description: str | None = None
     instructions: str | None = None
     tone: str | None = None
+    kind: str | None = None
+    workspace_path: str | None = None
+    ssh_host: str | None = None
+
+
+class MkdirIn(BaseModel):
+    path: str
+    kind: str = "local"
+    ssh_host: str = ""
+
+
+class WorkspaceFileSaveIn(BaseModel):
+    path: str
+    content: str
 
 
 class MemoryIn(BaseModel):
@@ -107,13 +191,26 @@ class MediaGenIn(BaseModel):
     source_image: str = ""
 
 
-def auth_openai(request: Request) -> str:
-    """Bearer for API clients, Basic for the browser and curl users.
+class ProviderIn(BaseModel):
+    id: str = ""
+    kind: str = "custom"
+    label: str = ""
+    base: str | None = None
+    protocol: str | None = None
+    api_key: str | None = None
+    clear_key: bool = False
+    models: list[str] | str | None = None
+    enabled: bool | None = None
+    context_max: int | None = None
 
-    Bearer is an explicit credential typed by the client, so it is not subject
-    to CSRF. Basic is ambient: the browser replays it, so a state-changing
-    request must also carry the CSRF header.
-    """
+
+class OrchestratorIn(BaseModel):
+    model: str = ""
+    enabled: bool = False
+
+
+def auth_openai(request: Request) -> str:
+    """Bearer for API clients, Basic for the browser and curl users."""
     header = request.headers.get("authorization", "")
     if header.lower().startswith("bearer "):
         token = header[7:].strip()
@@ -127,25 +224,151 @@ def auth_openai(request: Request) -> str:
             user, _, password = raw.partition(":")
         except (ValueError, TypeError):
             raise HTTPException(401, "bad basic") from None
-        if (hmac.compare_digest(user.encode(), USER.encode())
-                and hmac.compare_digest(password.encode(), PASS.encode())):
+        verified = store.verify_user_credentials(user, password, admin_user=USER, admin_pass=PASS)
+        if verified is not None:
             check_csrf(request)
-            return user
+            return str(verified["username"])
     raise HTTPException(401, "auth required", headers={"WWW-Authenticate": "Basic"})
 
 
 AGENT_MODEL_ID = os.environ.get("MIYORI_AGENT_MODEL_ID", "miyori-agent")
 log = logging.getLogger("agent")
-
-# Show tool calls inline in the OpenAI stream (chat clients cannot render the
-# native event feed). 0 hides them, 1 shows them.
 TOOL_NOTES = os.environ.get("MIYORI_TOOL_NOTES", "0") not in ("0", "false", "no")
+
+
+def _preview_secret() -> bytes:
+    seed = PASS or _EPHEMERAL_PREVIEW_SECRET
+    return hashlib.sha256(f"{seed}:miyori-preview-v1".encode("utf-8")).digest()
+
+
+def _sign_preview_token(scope_key: str, ttl_seconds: int = 3600) -> str:
+    exp = int(time.time()) + ttl_seconds
+    sig = hmac.new(_preview_secret(), f"{scope_key}:{exp}".encode("utf-8"), hashlib.sha256).hexdigest()[:28]
+    return f"{exp}.{sig}"
+
+
+def _verify_preview_token(scope_key: str, token: str) -> bool:
+    exp_s, sep, sig = (token or "").partition(".")
+    if not sep or not exp_s.isdigit() or not sig:
+        return False
+    if int(exp_s) < int(time.time()):
+        return False
+    expected = hmac.new(_preview_secret(), f"{scope_key}:{exp_s}".encode("utf-8"), hashlib.sha256).hexdigest()[:28]
+    return hmac.compare_digest(sig, expected)
+
+
+def _user_media_dir(user: str) -> Path:
+    if user == USER or not user:
+        return (core.WORKSPACE / "media").resolve()
+    return (core.WORKSPACE / "users" / user / "media").resolve()
+
+
+def _user_default_workspace(user: str) -> Path:
+    if user == USER or not user:
+        return core.WORKSPACE.resolve()
+    ws = (core.WORKSPACE / "users" / user / "scratch").resolve()
+    ws.mkdir(parents=True, exist_ok=True)
+    return ws
 
 
 @app.get("/healthz")
 async def healthz() -> dict:
     return {"ok": True, "model": core.default_model()}
 
+
+# ---------------------------------------------------------------- auth & users
+
+@app.post("/api/auth/login")
+async def api_login(body: LoginIn, request: Request, response: Response) -> JSONResponse:
+    if not PASS:
+        raise HTTPException(503, "password is not configured")
+    check_csrf(request)
+    user_obj = store.verify_user_credentials(body.username, body.password, admin_user=USER, admin_pass=PASS)
+    if user_obj is None:
+        raise HTTPException(401, "invalid username or password")
+    tok = store.issue_auth_token(str(user_obj["username"]))
+    resp = JSONResponse({"ok": True, "user": user_obj})
+    resp.set_cookie(
+        key=COOKIE_NAME,
+        value=tok,
+        httponly=True,
+        samesite="lax",
+        secure=_is_https(request),
+        path="/",
+        max_age=30 * 86400,
+    )
+    return resp
+
+
+@app.post("/api/auth/logout")
+async def api_logout(request: Request) -> JSONResponse:
+    check_csrf(request)
+    tok = request.cookies.get(COOKIE_NAME) or ""
+    if tok:
+        store.revoke_auth_token(tok)
+    resp = JSONResponse({"ok": True})
+    resp.delete_cookie(COOKIE_NAME, path="/")
+    return resp
+
+
+@app.get("/api/auth/me")
+async def api_me(info: dict[str, Any] = Depends(auth_info)) -> JSONResponse:
+    return JSONResponse({"user": info})
+
+
+@app.put("/api/auth/prefs")
+async def api_save_prefs(body: UserPrefsIn, info: dict[str, Any] = Depends(auth_info)) -> JSONResponse:
+    saved = store.set_user_prefs(str(info["username"]), body.prefs, role_hint=str(info.get("role") or "member"))
+    return JSONResponse({"ok": True, "prefs": saved})
+
+
+@app.post("/api/auth/password")
+async def api_change_password(body: PasswordChangeIn, info: dict[str, Any] = Depends(auth_info)) -> JSONResponse:
+    uname = str(info["username"])
+    if uname == USER and not any(u["username"] == USER for u in store.list_users()):
+        raise HTTPException(400, "env bootstrap admin password is changed in config/miyori.env")
+    verified = store.verify_user_credentials(uname, body.current_password, admin_user=USER, admin_pass=PASS)
+    if verified is None:
+        raise HTTPException(400, "current password is incorrect")
+    try:
+        ok = store.update_user_password(uname, body.new_password)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return JSONResponse({"ok": ok})
+
+
+@app.get("/api/users")
+async def api_users(info: dict[str, Any] = Depends(auth_info)) -> JSONResponse:
+    _require_admin(info)
+    db_users = store.list_users()
+    if not any(u["username"] == USER for u in db_users):
+        db_users.insert(0, {"username": USER, "role": "admin", "display_name": USER, "created": 0, "updated": 0})
+    return JSONResponse({"users": db_users})
+
+
+@app.post("/api/users")
+async def api_create_user(body: UserCreateIn, info: dict[str, Any] = Depends(auth_info)) -> JSONResponse:
+    _require_admin(info)
+    if body.username.strip() == USER:
+        raise HTTPException(400, "cannot overwrite bootstrap admin")
+    try:
+        created = store.create_user(body.username, body.password, role=body.role, display_name=body.display_name)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return JSONResponse({"user": created})
+
+
+@app.delete("/api/users/{username}")
+async def api_delete_user(username: str, info: dict[str, Any] = Depends(auth_info)) -> JSONResponse:
+    _require_admin(info)
+    if username == USER:
+        raise HTTPException(400, "cannot delete bootstrap admin")
+    if not store.delete_user(username):
+        raise HTTPException(404, "user not found")
+    return JSONResponse({"ok": True})
+
+
+# ---------------------------------------------------------------- OpenAI v1 front
 
 @app.get("/v1/models")
 async def v1_models(request: Request) -> JSONResponse:
@@ -187,7 +410,7 @@ def _normalize_content(content: object) -> tuple[str, str | list[dict] | None]:
 
 @app.post("/v1/chat/completions")
 async def v1_chat(request: Request) -> StreamingResponse:
-    auth_openai(request)
+    caller = auth_openai(request)
     try:
         body = await request.json()
     except ValueError:
@@ -219,8 +442,9 @@ async def v1_chat(request: Request) -> StreamingResponse:
     if not text.strip() and not has_images:
         raise HTTPException(400, "no user message")
 
+    owner = "" if caller == "api" else caller
     req_sid = (request.headers.get("x-miyori-session-id") or str(body.get("session_id") or "")).strip()
-    sid = store.ensure_session(req_sid, default_model()) if req_sid else store.new_session(default_model())
+    sid = store.ensure_session(req_sid, default_model(), owner=owner) if req_sid else store.new_session(default_model(), owner=owner)
     store_text = text if text.strip() else "[image]"
     stream = bool(body.get("stream"))
     queue: asyncio.Queue[dict | None] = asyncio.Queue()
@@ -230,8 +454,14 @@ async def v1_chat(request: Request) -> StreamingResponse:
 
     async def worker() -> None:
         try:
+            extra_kw = (
+                {"owner": owner, "admin_user": USER}
+                if "owner" in inspect.signature(core.run_turn).parameters
+                else {}
+            )
             await core.run_turn(
-                sid, store_text, emit, default_model(), history, user_content=last_user_content
+                sid, store_text, emit, default_model(), history, user_content=last_user_content,
+                **extra_kw,
             )
         except Exception as exc:
             log.exception("agent turn failed (v1)")
@@ -299,27 +529,44 @@ async def api_mcp(_: str = Depends(auth)) -> JSONResponse:
     return JSONResponse({**info, "tools": names})
 
 
+# ---------------------------------------------------------------- sessions
+
 @app.get("/api/sessions")
-async def api_sessions(project_id: str | None = None, _: str = Depends(auth)) -> JSONResponse:
-    return JSONResponse({"sessions": store.sessions(project_id=project_id)})
+async def api_sessions(project_id: str | None = None, user: str = Depends(auth)) -> JSONResponse:
+    return JSONResponse({
+        "sessions": store.sessions(project_id=project_id, owner=user, allow_legacy=_allow_legacy(user))
+    })
 
 
 @app.post("/api/sessions")
-async def api_new(_: str = Depends(auth), model: str = "",
+async def api_new(user: str = Depends(auth), model: str = "",
                   project_id: str = "", tone: str = "balanced") -> JSONResponse:
-    return JSONResponse({"id": store.new_session(model or default_model(), project_id=project_id, tone=tone)})
+    pid = (project_id or "").strip()
+    if pid and not store.get_project(pid, owner=user, allow_legacy=_allow_legacy(user)):
+        raise HTTPException(404, "project not found")
+    return JSONResponse({
+        "id": store.new_session(model or default_model(), project_id=pid, tone=tone, owner=user)
+    })
 
 
 @app.patch("/api/sessions/{sid}")
-async def api_patch_session(sid: str, body: SessionPatch, _: str = Depends(auth)) -> JSONResponse:
-    updated = store.update_session(sid, title=body.title, project_id=body.project_id, tone=body.tone)
+async def api_patch_session(sid: str, body: SessionPatch, user: str = Depends(auth)) -> JSONResponse:
+    if body.project_id:
+        if not store.get_project(body.project_id, owner=user, allow_legacy=_allow_legacy(user)):
+            raise HTTPException(404, "project not found")
+    updated = store.update_session(
+        sid, title=body.title, project_id=body.project_id, tone=body.tone,
+        owner=user, allow_legacy=_allow_legacy(user),
+    )
     if not updated:
         raise HTTPException(404, "session not found")
     return JSONResponse({"session": updated})
 
 
 @app.post("/api/sessions/{sid}/compact")
-async def api_compact_session(sid: str, model: str | None = None, _: str = Depends(auth)) -> JSONResponse:
+async def api_compact_session(sid: str, model: str | None = None, user: str = Depends(auth)) -> JSONResponse:
+    if not store.get_session(sid, owner=user, allow_legacy=_allow_legacy(user)):
+        raise HTTPException(404, "session not found")
     try:
         res = await core.compact_session(sid, model=model)
     except Exception as exc:
@@ -328,72 +575,392 @@ async def api_compact_session(sid: str, model: str | None = None, _: str = Depen
 
 
 @app.get("/api/sessions/{sid}/compactions")
-async def api_compactions(sid: str, _: str = Depends(auth)) -> JSONResponse:
+async def api_compactions(sid: str, user: str = Depends(auth)) -> JSONResponse:
+    if not store.get_session(sid, owner=user, allow_legacy=_allow_legacy(user)):
+        raise HTTPException(404, "session not found")
     return JSONResponse({"compactions": store.list_compactions(sid)})
 
 
+@app.get("/api/sessions/{sid}/ctx-stats")
+async def api_session_ctx_stats(sid: str, user: str = Depends(auth)) -> JSONResponse:
+    if not store.get_session(sid, owner=user, allow_legacy=_allow_legacy(user)):
+        raise HTTPException(404, "session not found")
+    return JSONResponse(ctx_index_mod.stats(session_id=sid, owner=user, allow_legacy=_allow_legacy(user)))
+
+
 @app.delete("/api/sessions/{sid}")
-async def api_drop(sid: str, _: str = Depends(auth)) -> JSONResponse:
-    store.drop(sid)
+async def api_drop(sid: str, user: str = Depends(auth)) -> JSONResponse:
+    if not store.drop(sid, owner=user, allow_legacy=_allow_legacy(user)):
+        raise HTTPException(404, "session not found")
     return JSONResponse({"ok": True})
 
 
+@app.get("/api/sessions/{sid}/messages")
+async def api_msgs(sid: str, user: str = Depends(auth)) -> JSONResponse:
+    if not store.get_session(sid, owner=user, allow_legacy=_allow_legacy(user)):
+        raise HTTPException(404, "session not found")
+    return JSONResponse({"messages": store.messages(sid)})
+
+
+# ---------------------------------------------------------------- projects & filesystem
+
+@app.get("/api/fs/dirs")
+async def api_fs_dirs(path: str = "", kind: str = "local", ssh_host: str = "", _: str = Depends(auth)) -> JSONResponse:
+    try:
+        res = await asyncio.to_thread(core.tools.browse_dirs, path, kind, ssh_host)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if not res.get("ok"):
+        raise HTTPException(400, str(res.get("error") or "browse failed"))
+    return JSONResponse(res)
+
+
+@app.post("/api/fs/mkdir")
+async def api_fs_mkdir(body: MkdirIn, _: str = Depends(auth)) -> JSONResponse:
+    try:
+        res = await asyncio.to_thread(core.tools.make_project_dir, body.path, body.kind, body.ssh_host)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(502, str(exc)) from exc
+    return JSONResponse(res)
+
+
 @app.get("/api/projects")
-async def api_projects(_: str = Depends(auth)) -> JSONResponse:
-    return JSONResponse({"projects": store.list_projects()})
+async def api_projects(user: str = Depends(auth)) -> JSONResponse:
+    return JSONResponse({"projects": store.list_projects(owner=user, allow_legacy=_allow_legacy(user))})
 
 
 @app.post("/api/projects")
-async def api_create_project(body: ProjectIn, _: str = Depends(auth)) -> JSONResponse:
-    return JSONResponse({"project": store.create_project(body.name, body.description, body.instructions, body.tone)})
+async def api_create_project(body: ProjectIn, user: str = Depends(auth)) -> JSONResponse:
+    kind = "remote" if body.kind == "remote" else "local"
+    ssh_host = body.ssh_host.strip()
+    wpath = body.workspace_path.strip()
+
+    if kind == "remote":
+        try:
+            ssh_host = core.tools.validate_ssh_host(ssh_host or "hardpro-llm")
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        if not wpath:
+            slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", body.name.strip().lower()).strip("-")[:36] or "project"
+            wpath = f"/home/hp_local_llm/miyori-workspaces/{slug}"
+        if body.create_dir:
+            try:
+                created = await asyncio.to_thread(core.tools.make_project_dir, wpath, "remote", ssh_host)
+                wpath = created["path"]
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
+            except RuntimeError as exc:
+                raise HTTPException(502, str(exc)) from exc
+    else:
+        ssh_host = ""
+        if wpath and body.create_dir:
+            try:
+                created = await asyncio.to_thread(core.tools.make_project_dir, wpath, "local", "")
+                wpath = created["path"]
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
+        elif not wpath and not body.skip_workspace:
+            wpath = str(core.tools.default_project_workspace(body.name, owner=user, admin_user=USER))
+
+    proj = store.create_project(
+        body.name,
+        body.description,
+        body.instructions,
+        body.tone,
+        kind=kind,
+        workspace_path=wpath,
+        ssh_host=ssh_host,
+        owner=user,
+    )
+    return JSONResponse({"project": proj})
 
 
 @app.patch("/api/projects/{pid}")
-async def api_update_project(pid: str, body: ProjectPatch, _: str = Depends(auth)) -> JSONResponse:
-    proj = store.update_project(pid, name=body.name, description=body.description,
-                                instructions=body.instructions, tone=body.tone)
+async def api_update_project(pid: str, body: ProjectPatch, user: str = Depends(auth)) -> JSONResponse:
+    if body.ssh_host:
+        try:
+            core.tools.validate_ssh_host(body.ssh_host)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+    proj = store.update_project(
+        pid,
+        name=body.name,
+        description=body.description,
+        instructions=body.instructions,
+        tone=body.tone,
+        kind=body.kind,
+        workspace_path=body.workspace_path,
+        ssh_host=body.ssh_host,
+        owner=user,
+        allow_legacy=_allow_legacy(user),
+    )
     if not proj:
         raise HTTPException(404, "project not found")
     return JSONResponse({"project": proj})
 
 
 @app.delete("/api/projects/{pid}")
-async def api_delete_project(pid: str, _: str = Depends(auth)) -> JSONResponse:
-    if not store.delete_project(pid):
+async def api_delete_project(pid: str, user: str = Depends(auth)) -> JSONResponse:
+    if not store.delete_project(pid, owner=user, allow_legacy=_allow_legacy(user)):
         raise HTTPException(404, "project not found")
     return JSONResponse({"ok": True})
 
 
+# ---------------------------------------------------------------- project & workspace files / preview / zip
+
+def _project_root_for_user(pid: str, user: str) -> tuple[dict[str, Any], Path | str, str, str]:
+    proj = store.get_project(pid, owner=user, allow_legacy=_allow_legacy(user))
+    if not proj:
+        raise HTTPException(404, "project not found")
+    wpath = (proj.get("workspace_path") or "").strip()
+    if not wpath:
+        wpath = str(core.tools.default_project_workspace(proj["name"], owner=user, admin_user=USER))
+        store.update_project(pid, workspace_path=wpath, owner=user, allow_legacy=_allow_legacy(user))
+    kind = "remote" if proj.get("kind") == "remote" else "local"
+    host = (proj.get("ssh_host") or "").strip()
+    return proj, (wpath if kind == "remote" else Path(wpath)), kind, host
+
+
+@app.get("/api/projects/{pid}/files")
+async def api_project_files(pid: str, user: str = Depends(auth)) -> JSONResponse:
+    proj, root, kind, host = _project_root_for_user(pid, user)
+    res = await asyncio.to_thread(core.tools.list_workspace_files, root, kind, host)
+    ptok = _sign_preview_token(f"proj:{pid}:{proj.get('owner', '')}")
+    return JSONResponse({**res, "preview_token": ptok, "project_id": pid})
+
+
+@app.get("/api/projects/{pid}/file")
+async def api_project_file_read(pid: str, path: str, download: int = 0, user: str = Depends(auth)) -> Response:
+    _, root, kind, host = _project_root_for_user(pid, user)
+    try:
+        raw = await asyncio.to_thread(core.tools.read_workspace_bytes, root, path, kind, host)
+    except FileNotFoundError:
+        raise HTTPException(404, "file not found") from None
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if download:
+        fname = Path(path).name or "file.txt"
+        mime = mimetypes.guess_type(fname)[0] or "application/octet-stream"
+        return Response(
+            content=raw,
+            media_type=mime,
+            headers={"Content-Disposition": f'attachment; filename="{fname}"', "Cache-Control": "no-store"},
+        )
+    return JSONResponse({"ok": True, "path": path, "content": raw.decode("utf-8", errors="replace"), "size": len(raw)})
+
+
+@app.put("/api/projects/{pid}/file")
+async def api_project_file_save(pid: str, body: WorkspaceFileSaveIn, user: str = Depends(auth)) -> JSONResponse:
+    _, root, kind, host = _project_root_for_user(pid, user)
+    try:
+        res = await asyncio.to_thread(core.tools.write_workspace_text, root, body.path, body.content, kind, host)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(502, str(exc)) from exc
+    return JSONResponse(res)
+
+
+@app.get("/api/projects/{pid}/archive.zip")
+async def api_project_zip(pid: str, user: str = Depends(auth)) -> Response:
+    proj, root, kind, host = _project_root_for_user(pid, user)
+    try:
+        blob = await asyncio.to_thread(core.tools.zip_workspace_bytes, root, kind, host)
+    except FileNotFoundError:
+        raise HTTPException(404, "workspace directory not found") from None
+    except RuntimeError as exc:
+        raise HTTPException(502, str(exc)) from exc
+    slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", proj.get("name") or pid).strip("-") or pid
+    return Response(
+        content=blob,
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="{slug}.zip"', "Cache-Control": "no-store"},
+    )
+
+
+def _preview_response(raw: bytes, relpath: str) -> Response:
+    mime = mimetypes.guess_type(relpath)[0] or "application/octet-stream"
+    if relpath.lower().endswith((".html", ".htm")):
+        mime = "text/html; charset=utf-8"
+    elif mime.startswith("text/") or relpath.lower().endswith((".js", ".mjs", ".css", ".json", ".svg")):
+        mime = f"{mime}; charset=utf-8" if ";" not in mime else mime
+    return Response(
+        content=raw,
+        media_type=mime,
+        headers={
+            "Content-Security-Policy": "sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob: https:;",
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@app.get("/api/projects/{pid}/preview/{ptok}/{relpath:path}")
+async def api_project_preview(pid: str, ptok: str, relpath: str) -> Response:
+    proj = store.get_project(pid)
+    if not proj:
+        raise HTTPException(404, "project not found")
+    if not _verify_preview_token(f"proj:{pid}:{proj.get('owner', '')}", ptok):
+        raise HTTPException(403, "invalid or expired preview token")
+    wpath = (proj.get("workspace_path") or "").strip()
+    if not wpath:
+        raise HTTPException(404, "project has no workspace")
+    kind = "remote" if proj.get("kind") == "remote" else "local"
+    host = (proj.get("ssh_host") or "").strip()
+    target_rel = relpath.strip("/") or "index.html"
+    try:
+        raw = await asyncio.to_thread(core.tools.read_workspace_bytes, wpath if kind == "remote" else Path(wpath), target_rel, kind, host)
+    except ValueError:
+        raise HTTPException(404, "not found") from None
+    except FileNotFoundError:
+        raise HTTPException(404, "not found") from None
+    return _preview_response(raw, target_rel)
+
+
+@app.get("/api/workspace/files")
+async def api_ws_files(user: str = Depends(auth)) -> JSONResponse:
+    root = _user_default_workspace(user)
+    res = await asyncio.to_thread(core.tools.list_workspace_files, root, "local", "")
+    ptok = _sign_preview_token(f"ws:{user}")
+    return JSONResponse({**res, "preview_token": ptok, "preview_user": user})
+
+
+@app.get("/api/workspace/file")
+async def api_ws_file_read(path: str, download: int = 0, user: str = Depends(auth)) -> Response:
+    root = _user_default_workspace(user)
+    try:
+        raw = await asyncio.to_thread(core.tools.read_workspace_bytes, root, path, "local", "")
+    except FileNotFoundError:
+        raise HTTPException(404, "file not found") from None
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if download:
+        fname = Path(path).name or "file.txt"
+        mime = mimetypes.guess_type(fname)[0] or "application/octet-stream"
+        return Response(
+            content=raw,
+            media_type=mime,
+            headers={"Content-Disposition": f'attachment; filename="{fname}"', "Cache-Control": "no-store"},
+        )
+    return JSONResponse({"ok": True, "path": path, "content": raw.decode("utf-8", errors="replace"), "size": len(raw)})
+
+
+@app.put("/api/workspace/file")
+async def api_ws_file_save(body: WorkspaceFileSaveIn, user: str = Depends(auth)) -> JSONResponse:
+    root = _user_default_workspace(user)
+    try:
+        res = await asyncio.to_thread(core.tools.write_workspace_text, root, body.path, body.content, "local", "")
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return JSONResponse(res)
+
+
+@app.get("/api/workspace/archive.zip")
+async def api_ws_zip(user: str = Depends(auth)) -> Response:
+    root = _user_default_workspace(user)
+    blob = await asyncio.to_thread(core.tools.zip_workspace_bytes, root, "local", "")
+    return Response(
+        content=blob,
+        media_type="application/zip",
+        headers={"Content-Disposition": 'attachment; filename="miyori-workspace.zip"', "Cache-Control": "no-store"},
+    )
+
+
+@app.get("/api/workspace/preview/{owner}/{ptok}/{relpath:path}")
+async def api_ws_preview(owner: str, ptok: str, relpath: str) -> Response:
+    if not _verify_preview_token(f"ws:{owner}", ptok):
+        raise HTTPException(403, "invalid or expired preview token")
+    root = _user_default_workspace(owner)
+    target_rel = relpath.strip("/") or "index.html"
+    try:
+        raw = await asyncio.to_thread(core.tools.read_workspace_bytes, root, target_rel, "local", "")
+    except (ValueError, FileNotFoundError):
+        raise HTTPException(404, "not found") from None
+    return _preview_response(raw, target_rel)
+
+
+# ---------------------------------------------------------------- memories
+
 @app.get("/api/memories")
-async def api_memories(scope: str | None = None, _: str = Depends(auth)) -> JSONResponse:
-    return JSONResponse({"memories": store.list_memories(scope=scope)})
+async def api_memories(scope: str | None = None, user: str = Depends(auth)) -> JSONResponse:
+    return JSONResponse({
+        "memories": store.list_memories(scope=scope, owner=user, allow_legacy=_allow_legacy(user))
+    })
 
 
 @app.post("/api/memories")
-async def api_add_memory(body: MemoryIn, _: str = Depends(auth)) -> JSONResponse:
+async def api_add_memory(body: MemoryIn, user: str = Depends(auth)) -> JSONResponse:
     if not body.content.strip():
         raise HTTPException(400, "empty memory content")
-    return JSONResponse({"memory": store.add_memory(body.content, scope=body.scope)})
+    return JSONResponse({"memory": store.add_memory(body.content, scope=body.scope, owner=user)})
 
 
 @app.patch("/api/memories/{mid}")
-async def api_update_memory(mid: str, body: MemoryPatch, _: str = Depends(auth)) -> JSONResponse:
-    mem = store.update_memory(mid, content=body.content, enabled=body.enabled, scope=body.scope)
+async def api_update_memory(mid: str, body: MemoryPatch, user: str = Depends(auth)) -> JSONResponse:
+    mem = store.update_memory(
+        mid, content=body.content, enabled=body.enabled, scope=body.scope,
+        owner=user, allow_legacy=_allow_legacy(user),
+    )
     if not mem:
         raise HTTPException(404, "memory not found")
     return JSONResponse({"memory": mem})
 
 
 @app.delete("/api/memories/{mid}")
-async def api_delete_memory(mid: str, _: str = Depends(auth)) -> JSONResponse:
-    if not store.delete_memory(mid):
+async def api_delete_memory(mid: str, user: str = Depends(auth)) -> JSONResponse:
+    if not store.delete_memory(mid, owner=user, allow_legacy=_allow_legacy(user)):
         raise HTTPException(404, "memory not found")
     return JSONResponse({"ok": True})
 
 
+# ---------------------------------------------------------------- providers & orchestrator
+
+@app.get("/api/providers")
+async def api_providers(_: str = Depends(auth)) -> JSONResponse:
+    return JSONResponse(providers_mod.list_providers_public())
+
+
+@app.post("/api/providers")
+async def api_save_provider(body: ProviderIn, _: str = Depends(auth)) -> JSONResponse:
+    try:
+        saved = providers_mod.upsert_provider(body.model_dump(exclude_none=True))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return JSONResponse({"provider": saved})
+
+
+@app.delete("/api/providers/{pid}")
+async def api_delete_provider(pid: str, _: str = Depends(auth)) -> JSONResponse:
+    if not providers_mod.delete_provider(pid):
+        raise HTTPException(404, "provider not found")
+    return JSONResponse({"ok": True})
+
+
+@app.post("/api/providers/{pid}/test")
+async def api_test_provider(pid: str, _: str = Depends(auth)) -> JSONResponse:
+    try:
+        res = await providers_mod.test_provider_connection(pid)
+    except RuntimeError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    return JSONResponse(res)
+
+
+@app.post("/api/providers/orchestrator")
+async def api_set_orchestrator(body: OrchestratorIn, _: str = Depends(auth)) -> JSONResponse:
+    try:
+        res = providers_mod.set_orchestrator(body.model, body.enabled)
+    except RuntimeError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return JSONResponse(res)
+
+
+# ---------------------------------------------------------------- media & chat
+
 @app.get("/api/media")
-async def api_media_list(_: str = Depends(auth)) -> JSONResponse:
-    media_dir = (core.WORKSPACE / "media").resolve()
+async def api_media_list(user: str = Depends(auth)) -> JSONResponse:
+    media_dir = _user_media_dir(user)
     items = []
     if media_dir.is_dir():
         for p in sorted(media_dir.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True):
@@ -414,8 +981,8 @@ async def api_media_list(_: str = Depends(auth)) -> JSONResponse:
 
 
 @app.get("/api/media/file/{name}")
-async def api_media_file(name: str, _: str = Depends(auth)) -> FileResponse:
-    media_dir = (core.WORKSPACE / "media").resolve()
+async def api_media_file(name: str, user: str = Depends(auth)) -> FileResponse:
+    media_dir = _user_media_dir(user)
     target = (media_dir / name).resolve()
     if media_dir not in target.parents or not target.is_file():
         raise HTTPException(404, "media file not found")
@@ -442,19 +1009,14 @@ async def api_media_generate(body: MediaGenIn, _: str = Depends(auth)) -> JSONRe
     )
 
 
-@app.get("/api/sessions/{sid}/messages")
-async def api_msgs(sid: str, _: str = Depends(auth)) -> JSONResponse:
-    return JSONResponse({"messages": store.messages(sid)})
-
-
 _DATA_IMAGE_RE = re.compile(r"^data:image/(png|jpeg|jpg|webp|gif);base64,(.+)$", re.IGNORECASE | re.DOTALL)
 _MAX_UPLOAD_BYTES = 15 * 1024 * 1024
 
 
-def _persist_user_images(images: list[str]) -> list[str]:
-    """Save uploaded base64 images to workspace/media/ instead of bloating SQLite messages."""
+def _persist_user_images(images: list[str], user: str) -> list[str]:
+    """Save uploaded base64 images to user's workspace/media/ instead of bloating SQLite messages."""
     saved: list[str] = []
-    media_dir = (core.WORKSPACE / "media").resolve()
+    media_dir = _user_media_dir(user)
     for raw in images:
         if not isinstance(raw, str):
             continue
@@ -488,14 +1050,22 @@ def _persist_user_images(images: list[str]) -> list[str]:
 
 
 @app.post("/api/chat")
-async def api_chat(body: ChatIn, _: str = Depends(auth)) -> StreamingResponse:
+async def api_chat(body: ChatIn, user: str = Depends(auth)) -> StreamingResponse:
     pid = (body.project_id or "").strip()
+    if pid and not store.get_project(pid, owner=user, allow_legacy=_allow_legacy(user)):
+        raise HTTPException(404, "project not found")
     tone = (body.tone or "balanced").strip()
-    sid = body.session_id or store.new_session(body.model or default_model(), project_id=pid, tone=tone)
+    if body.session_id:
+        if not store.get_session(body.session_id, owner=user, allow_legacy=_allow_legacy(user)):
+            raise HTTPException(404, "session not found")
+        sid = body.session_id
+    else:
+        sid = store.new_session(body.model or default_model(), project_id=pid, tone=tone, owner=user)
+
     if not body.text.strip() and not body.images:
         raise HTTPException(400, "empty request")
     raw_images = [img.strip() for img in body.images[:6] if isinstance(img, str) and img.strip()]
-    saved_images = _persist_user_images(raw_images)
+    saved_images = _persist_user_images(raw_images, user)
     user_extra = {"images": saved_images} if saved_images else None
     user_content: str | list[dict] | None = None
     if raw_images:
@@ -521,6 +1091,13 @@ async def api_chat(body: ChatIn, _: str = Depends(auth)) -> StreamingResponse:
                 tone=tone,
                 custom_tone=(body.custom_tone or ""),
                 auto_compact=body.auto_compact,
+                thinking=body.thinking,
+                effort=body.effort,
+                traits=body.traits,
+                use_orchestrator=body.use_orchestrator,
+                orchestrator_model=body.orchestrator_model,
+                owner=user,
+                admin_user=USER,
             )
         except Exception as exc:  # the daemon must stay up
             log.exception("agent turn failed (native)")
@@ -549,4 +1126,12 @@ async def api_chat(body: ChatIn, _: str = Depends(auth)) -> StreamingResponse:
 
 
 if models_api is not None:
+    @app.get("/api/models")
+    async def api_models_merged(_: str = Depends(auth)) -> JSONResponse:
+        status = await models_api.api_models()
+        merged = dict(status)
+        merged["models"] = [*list(status.get("models") or []), *providers_mod.as_model_cards()]
+        merged["orchestrator"] = providers_mod.get_orchestrator()
+        return JSONResponse(merged)
+
     app.include_router(models_api.router, dependencies=[Depends(auth)])

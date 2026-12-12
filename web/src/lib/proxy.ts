@@ -73,9 +73,23 @@ export async function proxyToUpstream(
   }
 
   const outHeaders = new Headers();
-  for (const name of ["content-type", "www-authenticate", "cache-control", "content-disposition"]) {
+  for (const name of [
+    "content-type",
+    "www-authenticate",
+    "cache-control",
+    "content-disposition",
+    "content-security-policy",
+    "x-content-type-options",
+  ]) {
     const val = upstream.headers.get(name);
     if (val) outHeaders.set(name, val);
+  }
+  const cookies = upstream.headers.getSetCookie ? upstream.headers.getSetCookie() : [];
+  if (cookies.length > 0) {
+    for (const c of cookies) outHeaders.append("set-cookie", c);
+  } else {
+    const singleCookie = upstream.headers.get("set-cookie");
+    if (singleCookie) outHeaders.append("set-cookie", singleCookie);
   }
   if (!outHeaders.has("cache-control")) {
     outHeaders.set("cache-control", "no-store");

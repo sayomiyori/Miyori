@@ -6,47 +6,66 @@ import { toast } from "sonner";
 import {
   Brain,
   Check,
+  ChevronDown,
+  ChevronRight,
+  Cloud,
   Cpu,
-  FolderKanban,
+  Download,
+  EyeOff,
+  Folder,
+  FolderArchive,
+  FolderPlus,
+  Globe,
   Image as ImageIcon,
+  LogOut,
   Menu,
   MessageSquare,
   Minimize2,
   Moon,
   Pencil,
   Plus,
+  Search,
+  Settings2,
   SlidersHorizontal,
   Sun,
+  Terminal,
   Trash2,
+  User,
   X,
 } from "lucide-react";
 import { api } from "@/lib/api";
+import { dict } from "@/lib/i18n";
+import { applyRudexDomTheme } from "@/lib/rudex-themes";
 import type {
+  ArtifactItem,
+  AuthUser,
+  EffortLevel,
   GpuInfo,
   MediaItem,
   MemoryItem,
   ModelCard,
   ProjectItem,
   SessionSummary,
-  TonePreset,
   UiChatMessage,
 } from "@/lib/types";
-import { usePrefsStore } from "@/store/prefs";
+import { extractSyncablePrefs, usePrefsStore } from "@/store/prefs";
+import { ArtifactDrawer } from "./ArtifactDrawer";
 import { ChatView } from "./ChatView";
 import { CreateStudioView } from "./CreateStudioView";
+import { LoginView } from "./LoginView";
 import { MemoryView } from "./MemoryView";
 import { ModelsView } from "./ModelsView";
-import { ProjectsView } from "./ProjectsView";
+import { ProjectCreateModal } from "./ProjectCreateModal";
 import { SettingsDialog } from "./SettingsDialog";
 
-type NavTab = "chat" | "create" | "projects" | "memory" | "models";
+type NavTab = "chat" | "create" | "memory" | "models";
 
-function fontCssValue(choice: string): string {
-  if (choice === "inter") return 'var(--font-inter), "Inter", sans-serif';
-  if (choice === "mono") return 'var(--font-mono), "JetBrains Mono", monospace';
-  if (choice === "system") return '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
-  return 'var(--font-ibm), "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
-}
+const SNOW_PARTICLES = Array.from({ length: 16 }, (_, i) => ({
+  left: `${(i * 6.3 + 3) % 97}%`,
+  size: `${3 + (i % 4)}px`,
+  duration: `${8 + (i % 6) * 2}s`,
+  delay: `${-(i * 1.1)}s`,
+}));
 
 function fmtK(tokens: number): string {
   if (tokens >= 1000) return `${Math.round(tokens / 1024)}K`;
@@ -87,12 +106,16 @@ function mapStoredMessages(
           prev.text && r.content ? `${prev.text}\n\n${r.content}` : prev.text || r.content;
         prev.text = mergedText;
         prev.usage = usage || prev.usage;
+        if (typeof extra.orchestrator === "string" && extra.orchestrator) {
+          prev.orchestrator = extra.orchestrator;
+        }
       } else {
         out.push({
           id: `db_a_${i}_${r.created}`,
           role: "assistant",
           text: r.content,
           usage,
+          orchestrator: typeof extra.orchestrator === "string" ? extra.orchestrator : undefined,
           compaction,
         });
       }
@@ -120,13 +143,34 @@ function mapStoredMessages(
 }
 
 export function AppShell() {
-  const { theme, setTheme } = useTheme();
+  const { resolvedTheme } = useTheme();
   const prefs = usePrefsStore();
+  const t = dict(prefs.lang);
+  const ru = prefs.lang !== "en";
 
   const [mounted, setMounted] = useState(false);
+  const [authChecked, setAuthChecked] = useState(false);
+  const [user, setUser] = useState<AuthUser | null>(null);
+  const [isDarkDom, setIsDarkDom] = useState(false);
+
   const [tab, setTab] = useState<NavTab>("chat");
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<"appearance" | "demeanor" | "providers" | "account" | "presets" | "lang">("appearance");
+
+  // Gemini-style sidebar projects state
+  const [projectsOpen, setProjectsOpen] = useState(true);
+  const [expandedProjects, setExpandedProjects] = useState<Record<string, boolean>>({});
+  const [projectMenuOpen, setProjectMenuOpen] = useState(false);
+  const [projectModalOpen, setProjectModalOpen] = useState(false);
+  const [projectModalKind, setProjectModalKind] = useState<"local" | "remote">("local");
+  const [editingProject, setEditingProject] = useState<ProjectItem | null>(null);
+
+  // Canvas & Project Files Drawer
+  const [artifactDrawerOpen, setArtifactDrawerOpen] = useState(false);
+  const [artifactMode, setArtifactMode] = useState<"files" | "snippet">("files");
+  const [activeArtifact, setActiveArtifact] = useState<ArtifactItem | null>(null);
+  const [filesRefreshTick, setFilesRefreshTick] = useState(0);
 
   const [models, setModels] = useState<ModelCard[]>([]);
   const [gpus, setGpus] = useState<GpuInfo[]>([]);
@@ -137,30 +181,90 @@ export function AppShell() {
   const [memories, setMemories] = useState<MemoryItem[]>([]);
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [mediaItems, setMediaItems] = useState<MediaItem[]>([]);
+  const [chatSearch, setChatSearch] = useState("");
 
   const [sid, setSid] = useState<string>("");
-  const [tone, setTone] = useState<TonePreset>(prefs.defaultTone);
   const [messages, setMessages] = useState<UiChatMessage[]>([]);
   const [isRunning, setIsRunning] = useState(false);
   const [isCompacting, setIsCompacting] = useState(false);
   const [promptTokens, setPromptTokens] = useState(0);
+  const [queuedFollowUp, setQueuedFollowUp] = useState("");
 
   const [editingSid, setEditingSid] = useState<string>("");
   const [editingTitle, setEditingTitle] = useState<string>("");
 
   const abortRef = useRef<AbortController | null>(null);
   const runIdRef = useRef(0);
+  const hydratedRef = useRef(false);
 
   useEffect(() => {
     setMounted(true);
   }, []);
 
+  // Rudex DOM application
   useEffect(() => {
-    const root = document.documentElement;
-    root.setAttribute("data-accent", prefs.accent);
-    root.style.setProperty("--miyori-font", fontCssValue(prefs.fontChoice));
-    root.style.setProperty("--miyori-font-size", `${prefs.fontSize}px`);
-  }, [prefs.accent, prefs.fontChoice, prefs.fontSize]);
+    const dark = applyRudexDomTheme(
+      {
+        themePreset: prefs.themePreset,
+        customBg: prefs.customBg,
+        customSurface: prefs.customSurface,
+        customText: prefs.customText,
+        customAccent: prefs.customAccent,
+        uiStyle: prefs.uiStyle,
+        cornerRadius: prefs.cornerRadius,
+        bgGradient: prefs.bgGradient,
+        wallpaperUrl: prefs.wallpaperUrl,
+        glassBlur: prefs.glassBlur,
+        surfaceOpacity: prefs.surfaceOpacity,
+        uiFont: prefs.uiFont,
+        chatFont: prefs.chatFont,
+        codeFont: prefs.codeFont,
+        fontSize: prefs.fontSize,
+        zenMode: prefs.zenMode,
+      },
+      resolvedTheme,
+    );
+    setIsDarkDom(dark);
+  }, [
+    prefs.themePreset,
+    prefs.customBg,
+    prefs.customSurface,
+    prefs.customText,
+    prefs.customAccent,
+    prefs.uiStyle,
+    prefs.cornerRadius,
+    prefs.bgGradient,
+    prefs.wallpaperUrl,
+    prefs.glassBlur,
+    prefs.surfaceOpacity,
+    prefs.uiFont,
+    prefs.chatFont,
+    prefs.codeFont,
+    prefs.fontSize,
+    prefs.zenMode,
+    resolvedTheme,
+  ]);
+
+  // Global keyboard shortcuts (Ctrl+Alt+P Studio, Ctrl+Alt+L RU/EN, Ctrl+Alt+H Zen)
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.ctrlKey && e.altKey) {
+        const k = e.key.toLowerCase();
+        if (k === "p") {
+          e.preventDefault();
+          setSettingsOpen((v) => !v);
+        } else if (k === "l") {
+          e.preventDefault();
+          prefs.setPref("lang", prefs.lang === "ru" ? "en" : "ru");
+        } else if (k === "h") {
+          e.preventDefault();
+          prefs.setPref("zenMode", !prefs.zenMode);
+        }
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [prefs]);
 
   const refreshModels = useCallback(async () => {
     try {
@@ -169,10 +273,16 @@ export function AppShell() {
       setGpus(res.gpu || []);
       if (res.platform_context) setPlatformCtx(res.platform_context);
       setSelectedModel((prev) => prev || res.roles?.agent || res.models?.[0]?.id || "");
+      if (res.orchestrator) {
+        prefs.patchPrefs({
+          orchestratorModel: res.orchestrator.model || prefs.orchestratorModel,
+          useOrchestrator: Boolean(res.orchestrator.enabled),
+        });
+      }
     } catch {
       // ignore initial offline race
     }
-  }, []);
+  }, [prefs]);
 
   const refreshProjects = useCallback(async () => {
     try {
@@ -210,27 +320,107 @@ export function AppShell() {
     }
   }, []);
 
-  useEffect(() => {
-    void refreshModels();
-    void refreshProjects();
-    void refreshMemories();
-    void refreshSessions();
-    void refreshMedia();
+  const loadWorkspaceData = useCallback(async () => {
+    await Promise.all([
+      refreshModels(),
+      refreshProjects(),
+      refreshMemories(),
+      refreshSessions(),
+      refreshMedia(),
+    ]);
   }, [refreshModels, refreshProjects, refreshMemories, refreshSessions, refreshMedia]);
 
+  // Initial auth check
+  useEffect(() => {
+    let active = true;
+    api
+      .getMe()
+      .then((res) => {
+        if (!active) return;
+        setUser(res.user);
+        if (res.user?.prefs && Object.keys(res.user.prefs).length > 0) {
+          prefs.patchPrefs(res.user.prefs);
+        }
+        hydratedRef.current = true;
+        setAuthChecked(true);
+        void loadWorkspaceData();
+      })
+      .catch(() => {
+        if (!active) return;
+        setUser(null);
+        setAuthChecked(true);
+      });
+    return () => {
+      active = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Cross-device account preference sync (debounced)
+  const syncKey = JSON.stringify(extractSyncablePrefs(prefs));
+  useEffect(() => {
+    if (!user || !hydratedRef.current) return;
+    const timer = setTimeout(() => {
+      void api.saveUserPrefs(JSON.parse(syncKey)).catch(() => {});
+    }, 900);
+    return () => clearTimeout(timer);
+  }, [user, syncKey]);
+
+  const handleLogin = async (username: string, password: string) => {
+    const res = await api.login(username, password);
+    setUser(res.user);
+    setSid("");
+    setMessages([]);
+    setPromptTokens(0);
+    if (res.user?.prefs && Object.keys(res.user.prefs).length > 0) {
+      prefs.patchPrefs(res.user.prefs);
+    }
+    hydratedRef.current = true;
+    await loadWorkspaceData();
+  };
+
+  const handleLogout = async () => {
+    runIdRef.current += 1;
+    abortRef.current?.abort();
+    setIsRunning(false);
+    try {
+      await api.logout();
+    } catch {
+      // ignore
+    }
+    hydratedRef.current = false;
+    setUser(null);
+    setSid("");
+    setMessages([]);
+    setSessions([]);
+    setProjects([]);
+    setMemories([]);
+    prefs.setPref("activeProjectId", "");
+  };
+
   const activeSession = useMemo(() => sessions.find((s) => s.id === sid) || null, [sessions, sid]);
-
   const effectiveProjectId = sid && activeSession ? activeSession.project_id : prefs.activeProjectId || "";
-
   const activeProject = useMemo(
     () => projects.find((p) => p.id === effectiveProjectId) || null,
     [projects, effectiveProjectId],
   );
 
-  const visibleSessions = useMemo(() => {
-    if (!prefs.activeProjectId) return sessions;
-    return sessions.filter((s) => s.project_id === prefs.activeProjectId);
-  }, [sessions, prefs.activeProjectId]);
+  const sessionsByProject = useMemo(() => {
+    const map = new Map<string, SessionSummary[]>();
+    const unowned: SessionSummary[] = [];
+    const q = chatSearch.trim().toLowerCase();
+    for (const s of sessions) {
+      if (q && !s.title.toLowerCase().includes(q)) continue;
+      if (s.project_id && projects.some((p) => p.id === s.project_id)) {
+        const list = map.get(s.project_id) || [];
+        list.push(s);
+        map.set(s.project_id, list);
+      } else {
+        unowned.push(s);
+      }
+    }
+    return { byProject: map, recent: unowned };
+  }, [sessions, projects, chatSearch]);
 
   const effectiveMaxCtx = useMemo(() => {
     const m = models.find((x) => x.id === selectedModel);
@@ -242,15 +432,16 @@ export function AppShell() {
     [promptTokens, effectiveMaxCtx],
   );
 
-  const handleNewThread = () => {
+  const handleNewThread = (forProjectId?: string) => {
     runIdRef.current += 1;
     abortRef.current?.abort();
     setIsRunning(false);
     setSid("");
     setMessages([]);
     setPromptTokens(0);
-    const scopeProj = projects.find((p) => p.id === prefs.activeProjectId);
-    setTone(scopeProj?.tone || prefs.defaultTone);
+    if (forProjectId !== undefined) {
+      prefs.setPref("activeProjectId", forProjectId);
+    }
     setTab("chat");
     setDrawerOpen(false);
   };
@@ -263,7 +454,10 @@ export function AppShell() {
     setDrawerOpen(false);
     setSid(session.id);
     if (session.model) setSelectedModel(session.model);
-    if (session.tone) setTone(session.tone as TonePreset);
+    if (session.project_id) {
+      prefs.setPref("activeProjectId", session.project_id);
+      setExpandedProjects((prev) => ({ ...prev, [session.project_id]: true }));
+    }
     try {
       const res = await api.getMessages(session.id);
       if (runIdRef.current !== openRun) return;
@@ -306,20 +500,20 @@ export function AppShell() {
 
   const handleCompact = async () => {
     if (!sid) {
-      toast.info("Open or start a thread before compacting.");
+      toast.info(ru ? "Сначала откройте или начните диалог." : "Open or start a thread before compacting.");
       return;
     }
     setIsCompacting(true);
     try {
       const res = await api.compactSession(sid, selectedModel);
       if (!res.compacted) {
-        toast.info("Thread is still short; nothing to compact yet.");
+        toast.info(ru ? "Диалог ещё короткий — сжимать нечего." : "Thread is still short; nothing to compact yet.");
       } else {
         const refreshed = await api.getMessages(sid);
         setMessages(mapStoredMessages(refreshed.messages || []));
         setPromptTokens(res.after_tokens || 0);
         await refreshMemories();
-        toast.success(`Compacted ${res.before} -> ${res.after} messages`);
+        toast.success(ru ? `Сжато сообщений: ${res.before} → ${res.after}` : `Compacted ${res.before} -> ${res.after}`);
       }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Compact failed");
@@ -328,20 +522,43 @@ export function AppShell() {
     }
   };
 
+  const handleExportMarkdown = () => {
+    if (messages.length === 0) {
+      toast.info(ru ? "Нет сообщений для экспорта" : "No messages to export");
+      return;
+    }
+    const title = activeSession?.title || "miyori-chat";
+    const lines = [`# ${title}`, ""];
+    for (const m of messages) {
+      lines.push(`## ${m.role === "user" ? (ru ? "Пользователь" : "User") : "Miyori"}`);
+      lines.push(m.text || "");
+      lines.push("");
+    }
+    const blob = new Blob([lines.join("\n")], { type: "text/markdown;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${title.replace(/[^a-zA-Z0-9а-яА-Я_-]+/g, "-").slice(0, 40) || "chat"}.md`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
   const handleSendMessage = async (text: string, images: string[]) => {
     if (isRunning) return;
+    if (text.trim()) prefs.pushPromptHistory(text.trim());
     const myRun = ++runIdRef.current;
     const uid = `u_${Date.now()}_${Math.random().toString(16).slice(2, 6)}`;
     const aid = `a_${Date.now()}_${Math.random().toString(16).slice(2, 6)}`;
     setMessages((prev) => [
       ...prev,
       { id: uid, role: "user", text: text || "[image]", images },
-      { id: aid, role: "assistant", text: "", statusNote: "Connecting…" },
+      { id: aid, role: "assistant", text: "", statusNote: String(t.connectingStatus) },
     ]);
     setIsRunning(true);
 
     const ac = new AbortController();
     abortRef.current = ac;
+    let touchedFiles = false;
 
     const patchAssistant = (fn: (cur: UiChatMessage) => UiChatMessage) => {
       if (runIdRef.current !== myRun) return;
@@ -362,8 +579,13 @@ export function AppShell() {
           session_id: sid || undefined,
           model: selectedModel || undefined,
           project_id: effectiveProjectId,
-          tone,
+          tone: prefs.defaultTone,
           custom_tone: prefs.customTone || "",
+          traits: prefs.traits,
+          thinking: prefs.thinking,
+          effort: prefs.effort,
+          use_orchestrator: prefs.useOrchestrator,
+          orchestrator_model: prefs.useOrchestrator ? prefs.orchestratorModel : undefined,
           images,
           auto_compact: prefs.autoCompact,
         }),
@@ -397,6 +619,8 @@ export function AppShell() {
             const kind = String(ev.type || "");
             if (kind === "session" && typeof ev.id === "string") {
               if (runIdRef.current === myRun) setSid(ev.id);
+            } else if (kind === "orchestrator") {
+              patchAssistant((cur) => ({ ...cur, orchestrator: String(ev.orchestrator || "") }));
             } else if (kind === "memory_report") {
               const items = (ev.items as UiChatMessage["memories"]) || [];
               patchAssistant((cur) => ({ ...cur, memories: items }));
@@ -412,9 +636,6 @@ export function AppShell() {
               };
               if (runIdRef.current === myRun) setPromptTokens(comp.after_tokens);
               patchAssistant((cur) => ({ ...cur, compaction: comp }));
-              toast.info(
-                `Context ${comp.mode === "auto" ? "auto-compressed" : "compacted"} (${comp.tier}): ${comp.before_tokens.toLocaleString()} -> ${comp.after_tokens.toLocaleString()} tok`,
-              );
               if (comp.saved_memories && comp.saved_memories.length > 0) {
                 void refreshMemories();
               }
@@ -441,6 +662,7 @@ export function AppShell() {
               }));
             } else if (kind === "tool") {
               const tname = String(ev.name || "tool");
+              if (tname === "write_file" || tname === "edit_file") touchedFiles = true;
               const targs = ev.args ? JSON.stringify(ev.args) : "";
               patchAssistant((cur) => ({
                 ...cur,
@@ -501,6 +723,9 @@ export function AppShell() {
       }
       if (runIdRef.current === myRun) {
         await refreshSessions();
+        if (touchedFiles) {
+          setFilesRefreshTick((n) => n + 1);
+        }
       }
     } catch (err) {
       if ((err as Error)?.name !== "AbortError" && runIdRef.current === myRun) {
@@ -515,20 +740,152 @@ export function AppShell() {
     }
   };
 
+  // Auto-dispatch queued follow-up once streaming ends
+  useEffect(() => {
+    if (!isRunning && queuedFollowUp.trim()) {
+      const next = queuedFollowUp;
+      setQueuedFollowUp("");
+      void handleSendMessage(next, []);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isRunning, queuedFollowUp]);
+
+  const handleRegenerate = (assistantMsgId: string) => {
+    const idx = messages.findIndex((m) => m.id === assistantMsgId);
+    for (let i = idx - 1; i >= 0; i--) {
+      if (messages[i].role === "user") {
+        void handleSendMessage(messages[i].text, []);
+        return;
+      }
+    }
+  };
+
+  const handlePinMemory = async (text: string) => {
+    const summary = text.trim().replace(/\s+/g, " ").slice(0, 320);
+    if (!summary) return;
+    try {
+      await api.addMemory({ content: summary, scope: effectiveProjectId || "global" });
+      await refreshMemories();
+      toast.success(String(t.pinnedToMemory));
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const handleSlashCommand = (cmd: string) => {
+    if (cmd === "/compact") void handleCompact();
+    else if (cmd === "/memory") setTab("memory");
+    else if (cmd === "/export") handleExportMarkdown();
+    else if (cmd === "/clear") handleNewThread();
+    else if (cmd === "/orchestrate") {
+      if (!prefs.orchestratorModel) {
+        setSettingsTab("providers");
+        setSettingsOpen(true);
+        toast.info(ru ? "Сначала подключите модель-оркестратор" : "Connect an orchestrator model first");
+      } else {
+        const next = !prefs.useOrchestrator;
+        prefs.setPref("useOrchestrator", next);
+        void api.setOrchestrator(prefs.orchestratorModel, next);
+      }
+    }
+  };
+
+  if (!authChecked) {
+    return (
+      <div className="flex h-[100dvh] items-center justify-center bg-[var(--bg)] text-sm text-[var(--muted)]">
+        Miyori Studio…
+      </div>
+    );
+  }
+
+  if (!user) {
+    return <LoginView onLogin={handleLogin} />;
+  }
+
   const enabledMemoriesCount = memories.filter((m) => m.enabled).length;
   const onlineModelsCount = models.filter((m) => m.online).length;
+
+  const renderSessionRow = (s: SessionSummary) => (
+    <div
+      key={s.id}
+      className={`group flex h-8 items-center justify-between rounded-lg px-2 text-xs ${
+        sid === s.id
+          ? "bg-[var(--accent-soft)] font-medium text-[var(--text)]"
+          : "text-[var(--text-2)] hover:bg-[var(--surface-2)]"
+      }`}
+    >
+      {editingSid === s.id ? (
+        <div className="flex w-full items-center gap-1">
+          <input
+            autoFocus
+            value={editingTitle}
+            onChange={(e) => setEditingTitle(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") void handleSaveRename(s.id);
+              if (e.key === "Escape") setEditingSid("");
+            }}
+            className="w-full rounded border border-[var(--accent)] bg-[var(--surface)] px-1.5 py-0.5 text-xs focus:outline-none"
+          />
+          <button
+            type="button"
+            aria-label="Save thread title"
+            onClick={() => void handleSaveRename(s.id)}
+            className="cursor-pointer text-[var(--ok)]"
+          >
+            <Check className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      ) : (
+        <>
+          <button
+            type="button"
+            onClick={() => void handleOpenSession(s)}
+            className="min-w-0 flex-1 cursor-pointer truncate text-left"
+            title={s.title}
+          >
+            {s.title}
+          </button>
+          <div
+            className={`ml-1 items-center gap-0.5 ${
+              sid === s.id ? "flex" : "flex lg:hidden lg:group-hover:flex"
+            }`}
+          >
+            <button
+              type="button"
+              aria-label="Rename thread"
+              onClick={() => {
+                setEditingSid(s.id);
+                setEditingTitle(s.title);
+              }}
+              className="cursor-pointer p-1 text-[var(--muted)] hover:text-[var(--text)]"
+            >
+              <Pencil className="h-3 w-3" />
+            </button>
+            <button
+              type="button"
+              aria-label="Delete thread"
+              onClick={() => void handleDeleteSession(s.id)}
+              className="cursor-pointer p-1 text-[var(--muted)] hover:text-[var(--danger)]"
+            >
+              <Trash2 className="h-3 w-3" />
+            </button>
+          </div>
+        </>
+      )}
+    </div>
+  );
 
   const sidebarContent = (
     <div className="flex h-full flex-col bg-[var(--surface)]">
       <div className="flex items-center justify-between border-b border-[var(--border)] px-3.5 py-3">
         <div className="flex items-center gap-2">
           <img src="/icon.svg" alt="Miyori" className="h-6 w-6 rounded-md" />
-          <span className="font-semibold tracking-tight text-[var(--text)]">Miyori Studio</span>
+          <span className="font-semibold tracking-tight text-[var(--text)]">{t.appName}</span>
         </div>
         <button
           type="button"
           onClick={() => setDrawerOpen(false)}
-          aria-label="Close navigation"
+          aria-label={String(t.closeNav)}
           className="cursor-pointer rounded-lg p-1 text-[var(--muted)] hover:text-[var(--text)] lg:hidden"
         >
           <X className="h-4 w-4" />
@@ -538,22 +895,22 @@ export function AppShell() {
       <div className="p-3">
         <button
           type="button"
-          onClick={handleNewThread}
+          onClick={() => handleNewThread("")}
           className="flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-[var(--accent)] px-3 py-2 text-xs font-medium text-white shadow-sm transition-colors hover:bg-[var(--accent-hover)]"
         >
           <Plus className="h-3.5 w-3.5" />
-          <span>New thread</span>
+          <span>{t.newChat}</span>
         </button>
       </div>
 
+      {/* Main Navigation — NO standalone Projects tab (Gemini/Antigravity sidebar style) */}
       <nav className="space-y-0.5 px-2.5">
         {(
           [
-            { id: "chat", label: "Chat", icon: MessageSquare },
-            { id: "create", label: "Create Media", icon: ImageIcon, pill: "GPU 2" },
-            { id: "projects", label: "Projects", icon: FolderKanban, count: projects.length },
-            { id: "memory", label: "Memory", icon: Brain, count: enabledMemoriesCount },
-            { id: "models", label: "Models & VRAM", icon: Cpu, count: onlineModelsCount },
+            { id: "chat", label: t.navChat, icon: MessageSquare },
+            { id: "create", label: t.navCreate, icon: ImageIcon, pill: "GPU 2" },
+            { id: "memory", label: t.navMemory, icon: Brain, count: enabledMemoriesCount },
+            { id: "models", label: t.navModels, icon: Cpu, count: onlineModelsCount },
           ] as const
         ).map((item) => {
           const Icon = item.icon;
@@ -574,7 +931,7 @@ export function AppShell() {
             >
               <span className="flex items-center gap-2.5">
                 <Icon className="h-4 w-4 shrink-0" />
-                <span>{item.label}</span>
+                <span>{String(item.label)}</span>
               </span>
               {"pill" in item && item.pill ? (
                 <span className="font-mono text-xs tabular-nums text-[var(--muted)]">{item.pill}</span>
@@ -586,167 +943,280 @@ export function AppShell() {
         })}
       </nav>
 
-      {projects.length > 0 && (
-        <div className="mt-4 border-t border-[var(--border)] px-3 pt-3">
-          <div className="mb-2 text-xs font-medium text-[var(--muted)]">Project scope</div>
-          <div className="flex flex-wrap gap-1">
-            <button
-              type="button"
-              onClick={() => prefs.setPref("activeProjectId", "")}
-              className={`cursor-pointer rounded-md px-2 py-1 text-xs ${
-                !prefs.activeProjectId
-                  ? "bg-[var(--accent-soft)] font-medium text-[var(--accent)]"
-                  : "bg-[var(--surface-2)] text-[var(--text-2)]"
-              }`}
-            >
-              All
-            </button>
-            {projects.map((p) => (
+      {/* Collapsible Gemini/Antigravity Projects + Recent Threads */}
+      <div className="mt-3 flex-1 overflow-y-auto border-t border-[var(--border)] px-2.5 py-2.5">
+        {/* Projects Header + [📁+] Popover */}
+        <div className="relative mb-1.5 flex items-center justify-between px-1">
+          <button
+            type="button"
+            onClick={() => setProjectsOpen((v) => !v)}
+            className="flex cursor-pointer items-center gap-1 text-xs font-medium text-[var(--muted)] hover:text-[var(--text)]"
+          >
+            <span>{t.projectsTitle}</span>
+            {projectsOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+          </button>
+
+          <button
+            type="button"
+            title={String(t.createNewProjectTooltip)}
+            aria-label={String(t.createNewProjectTooltip)}
+            onClick={() => setProjectMenuOpen((v) => !v)}
+            className="cursor-pointer rounded-lg p-1 text-[var(--muted)] hover:bg-[var(--surface-2)] hover:text-[var(--accent)]"
+          >
+            <FolderPlus className="h-4 w-4" />
+          </button>
+
+          {projectMenuOpen && (
+            <div className="absolute right-0 top-7 z-30 w-44 rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] p-1 shadow-xl">
               <button
-                key={p.id}
                 type="button"
                 onClick={() => {
-                  prefs.setPref("activeProjectId", p.id);
-                  setTone(p.tone);
+                  setProjectMenuOpen(false);
+                  setEditingProject(null);
+                  setProjectModalKind("local");
+                  setProjectModalOpen(true);
                 }}
-                className={`max-w-[120px] cursor-pointer truncate rounded-md px-2 py-1 text-xs ${
-                  prefs.activeProjectId === p.id
-                    ? "bg-[var(--accent-soft)] font-medium text-[var(--accent)]"
-                    : "bg-[var(--surface-2)] text-[var(--text-2)]"
-                }`}
-                title={p.name}
+                className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-[var(--text)] hover:bg-[var(--surface-2)]"
               >
-                {p.name}
+                <FolderPlus className="h-3.5 w-3.5 text-[var(--accent)]" />
+                <span>{t.menuNewProject}</span>
               </button>
-            ))}
-          </div>
-        </div>
-      )}
-
-      <div className="mt-3 flex-1 overflow-y-auto border-t border-[var(--border)] px-2.5 py-3">
-        <div className="mb-2 flex items-center justify-between px-1 text-xs font-medium text-[var(--muted)]">
-          <span>Recent threads</span>
-          <span className="font-mono tabular-nums">{visibleSessions.length}</span>
-        </div>
-        <div className="space-y-1">
-          {visibleSessions.map((s) => (
-            <div
-              key={s.id}
-              className={`group flex h-9 items-center justify-between rounded-lg px-2 text-xs ${
-                sid === s.id
-                  ? "bg-[var(--accent-soft)] font-medium text-[var(--text)]"
-                  : "text-[var(--text-2)] hover:bg-[var(--surface-2)]"
-              }`}
-            >
-              {editingSid === s.id ? (
-                <div className="flex w-full items-center gap-1">
-                  <input
-                    autoFocus
-                    value={editingTitle}
-                    onChange={(e) => setEditingTitle(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") void handleSaveRename(s.id);
-                      if (e.key === "Escape") setEditingSid("");
-                    }}
-                    className="w-full rounded border border-[var(--accent)] bg-[var(--surface)] px-1.5 py-0.5 text-xs focus:outline-none"
-                  />
-                  <button
-                    type="button"
-                    aria-label="Save thread title"
-                    onClick={() => void handleSaveRename(s.id)}
-                    className="cursor-pointer text-[var(--ok)]"
-                  >
-                    <Check className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-              ) : (
-                <>
-                  <button
-                    type="button"
-                    onClick={() => void handleOpenSession(s)}
-                    className="min-w-0 flex-1 cursor-pointer truncate text-left"
-                    title={s.title}
-                  >
-                    {s.title}
-                  </button>
-                  <div
-                    className={`ml-1 items-center gap-1 ${
-                      sid === s.id ? "flex" : "flex lg:hidden lg:group-hover:flex"
-                    }`}
-                  >
-                    <button
-                      type="button"
-                      aria-label="Rename thread"
-                      onClick={() => {
-                        setEditingSid(s.id);
-                        setEditingTitle(s.title);
-                      }}
-                      className="cursor-pointer p-1 text-[var(--muted)] hover:text-[var(--text)]"
-                    >
-                      <Pencil className="h-3.5 w-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      aria-label="Delete thread"
-                      onClick={() => void handleDeleteSession(s.id)}
-                      className="cursor-pointer p-1 text-[var(--muted)] hover:text-[var(--danger)]"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
-                </>
-              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setProjectMenuOpen(false);
+                  setEditingProject(null);
+                  setProjectModalKind("remote");
+                  setProjectModalOpen(true);
+                }}
+                className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-[var(--text)] hover:bg-[var(--surface-2)]"
+              >
+                <Terminal className="h-3.5 w-3.5 text-[var(--accent)]" />
+                <span>{t.menuRemoteHost}</span>
+              </button>
             </div>
-          ))}
-          {visibleSessions.length === 0 && (
-            <div className="px-2 py-3 text-xs text-[var(--muted)]">No threads yet</div>
           )}
+        </div>
+
+        {projectsOpen && (
+          <div className="mb-3 space-y-1">
+            {projects.length === 0 ? (
+              <div className="px-2 py-1 text-[11px] text-[var(--muted)]">{t.noProjectsYet}</div>
+            ) : (
+              projects.map((p) => {
+                const isSelected = prefs.activeProjectId === p.id;
+                const isExpanded = expandedProjects[p.id] ?? isSelected;
+                const pSessions = sessionsByProject.byProject.get(p.id) || [];
+                return (
+                  <div key={p.id} className="space-y-0.5">
+                    <div
+                      className={`group flex h-8 items-center justify-between rounded-lg px-1.5 text-xs ${
+                        isSelected
+                          ? "bg-[var(--accent-soft)] font-medium text-[var(--accent)]"
+                          : "text-[var(--text-2)] hover:bg-[var(--surface-2)]"
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          prefs.setPref("activeProjectId", isSelected ? "" : p.id);
+                          setExpandedProjects((prev) => ({ ...prev, [p.id]: !isExpanded }));
+                        }}
+                        title={
+                          p.workspace_path
+                            ? `${p.kind === "remote" ? `SSH ${p.ssh_host}:` : ""}${p.workspace_path}`
+                            : p.name
+                        }
+                        className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left"
+                      >
+                        {p.kind === "remote" ? (
+                          <Cloud className="h-3.5 w-3.5 shrink-0" />
+                        ) : (
+                          <Folder className="h-3.5 w-3.5 shrink-0" />
+                        )}
+                        <span className="truncate">{p.name}</span>
+                      </button>
+
+                      <div className="ml-1 flex items-center gap-0.5 opacity-100 lg:opacity-0 lg:group-hover:opacity-100">
+                        <button
+                          type="button"
+                          title={String(t.newChat)}
+                          onClick={() => handleNewThread(p.id)}
+                          className="cursor-pointer p-1 text-[var(--muted)] hover:text-[var(--accent)]"
+                        >
+                          <Plus className="h-3 w-3" />
+                        </button>
+                        <button
+                          type="button"
+                          title={String(t.filesDrawerBtn)}
+                          onClick={() => {
+                            prefs.setPref("activeProjectId", p.id);
+                            setArtifactMode("files");
+                            setArtifactDrawerOpen(true);
+                            setDrawerOpen(false);
+                          }}
+                          className="cursor-pointer p-1 text-[var(--muted)] hover:text-[var(--accent)]"
+                        >
+                          <FolderArchive className="h-3 w-3" />
+                        </button>
+                        <button
+                          type="button"
+                          title={ru ? "Настройки проекта" : "Edit project"}
+                          onClick={() => {
+                            setEditingProject(p);
+                            setProjectModalKind(p.kind === "remote" ? "remote" : "local");
+                            setProjectModalOpen(true);
+                          }}
+                          className="cursor-pointer p-1 text-[var(--muted)] hover:text-[var(--text)]"
+                        >
+                          <Settings2 className="h-3 w-3" />
+                        </button>
+                        <button
+                          type="button"
+                          title={ru ? "Удалить проект" : "Delete project"}
+                          onClick={async () => {
+                            await api.deleteProject(p.id);
+                            if (prefs.activeProjectId === p.id) prefs.setPref("activeProjectId", "");
+                            await refreshProjects();
+                            await refreshSessions();
+                          }}
+                          className="cursor-pointer p-1 text-[var(--muted)] hover:text-[var(--danger)]"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
+                      </div>
+                    </div>
+
+                    {isExpanded && pSessions.length > 0 && (
+                      <div className="ml-3.5 border-l border-[var(--border)] pl-2 space-y-0.5">
+                        {pSessions.map(renderSessionRow)}
+                      </div>
+                    )}
+                  </div>
+                );
+              })
+            )}
+          </div>
+        )}
+
+        {/* Search & Recent Chats */}
+        <div className="border-t border-[var(--border)] pt-2.5">
+          <div className="mb-1.5 flex items-center justify-between px-1 text-xs font-medium text-[var(--muted)]">
+            <span>{t.recentThreads}</span>
+            <span className="font-mono tabular-nums">{sessionsByProject.recent.length}</span>
+          </div>
+          <div className="relative mb-2">
+            <Search className="pointer-events-none absolute left-2 top-2 h-3 w-3 text-[var(--muted)]" />
+            <input
+              value={chatSearch}
+              onChange={(e) => setChatSearch(e.target.value)}
+              placeholder={String(t.searchChats)}
+              className="h-7 w-full rounded-lg border border-[var(--border)] bg-[var(--surface-2)] pl-7 pr-2 text-xs text-[var(--text)] placeholder:text-[var(--muted)] focus:border-[var(--accent)] focus:outline-none"
+            />
+          </div>
+          <div className="space-y-0.5">
+            {sessionsByProject.recent.map(renderSessionRow)}
+            {sessionsByProject.recent.length === 0 && (
+              <div className="px-2 py-2 text-xs text-[var(--muted)]">{t.noThreadsYet}</div>
+            )}
+          </div>
         </div>
       </div>
 
-      <div className="flex items-center justify-between border-t border-[var(--border)] p-2.5">
-        <button
-          type="button"
-          onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
-          className="flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-1.5 text-xs text-[var(--text-2)] hover:border-[var(--accent)] hover:text-[var(--text)]"
-        >
-          {mounted && theme === "dark" ? (
-            <>
-              <Sun className="h-3.5 w-3.5" />
-              <span>Light</span>
-            </>
-          ) : (
-            <>
-              <Moon className="h-3.5 w-3.5" />
-              <span>Dark</span>
-            </>
-          )}
-        </button>
+      {/* Account + Theme + Rudex Studio footer */}
+      <div className="space-y-2 border-t border-[var(--border)] p-2.5">
+        <div className="flex items-center justify-between rounded-lg bg-[var(--surface-2)] px-2.5 py-1.5 text-xs">
+          <div className="flex min-w-0 items-center gap-1.5">
+            <User className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+            <span className="truncate font-mono font-medium text-[var(--text)]">{user.username}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => void handleLogout()}
+            className="inline-flex cursor-pointer items-center gap-1 text-[11px] text-[var(--muted)] hover:text-[var(--danger)]"
+          >
+            <LogOut className="h-3 w-3" />
+            <span>{t.logoutBtn}</span>
+          </button>
+        </div>
 
-        <button
-          type="button"
-          onClick={() => setSettingsOpen(true)}
-          className="flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-1.5 text-xs text-[var(--text-2)] hover:border-[var(--accent)] hover:text-[var(--text)]"
-        >
-          <SlidersHorizontal className="h-3.5 w-3.5" />
-          <span>Customize</span>
-        </button>
+        <div className="flex items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={() => prefs.setPref("themePreset", isDarkDom ? "miyori-light" : "miyori-dark")}
+            className="flex flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 py-1.5 text-xs text-[var(--text-2)] hover:border-[var(--accent)] hover:text-[var(--text)]"
+          >
+            {mounted && isDarkDom ? (
+              <>
+                <Sun className="h-3.5 w-3.5" />
+                <span>{t.lightMode}</span>
+              </>
+            ) : (
+              <>
+                <Moon className="h-3.5 w-3.5" />
+                <span>{t.darkMode}</span>
+              </>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setSettingsTab("appearance");
+              setSettingsOpen(true);
+            }}
+            className="flex flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 py-1.5 text-xs text-[var(--text-2)] hover:border-[var(--accent)] hover:text-[var(--text)]"
+          >
+            <SlidersHorizontal className="h-3.5 w-3.5" />
+            <span>{t.customizeBtn}</span>
+          </button>
+        </div>
       </div>
     </div>
   );
 
   return (
-    <div className="flex h-[100dvh] w-full overflow-hidden bg-[var(--bg)] text-[var(--text)]">
+    <div className="relative flex h-[100dvh] w-full overflow-hidden bg-transparent text-[var(--text)]">
+      {/* Subtle Rudex atmosphere snow particles */}
+      {prefs.atmosphereSnow &&
+        SNOW_PARTICLES.map((p, idx) => (
+          <span
+            key={idx}
+            aria-hidden="true"
+            className="miyori-snowflake"
+            style={{
+              left: p.left,
+              width: p.size,
+              height: p.size,
+              animationDuration: p.duration,
+              animationDelay: p.delay,
+            }}
+          />
+        ))}
+
+      {/* Zen Floating Exit Pill */}
+      {prefs.zenMode && (
+        <button
+          type="button"
+          onClick={() => prefs.setPref("zenMode", false)}
+          className="fixed right-3 top-3 z-50 cursor-pointer rounded-full border border-[var(--accent-border)] bg-[var(--surface)] px-3 py-1 text-xs font-medium text-[var(--accent)] shadow-lg"
+        >
+          {t.zenExitBtn}
+        </button>
+      )}
+
       {/* Desktop sidebar */}
-      <aside className="hidden w-[264px] shrink-0 border-r border-[var(--border)] lg:block">
-        {sidebarContent}
-      </aside>
+      {!prefs.zenMode && (
+        <aside className="hidden w-[272px] shrink-0 border-r border-[var(--border)] lg:block">
+          {sidebarContent}
+        </aside>
+      )}
 
       {/* Mobile drawer */}
-      {drawerOpen && (
+      {drawerOpen && !prefs.zenMode && (
         <div className="fixed inset-0 z-40 flex lg:hidden">
           <div className="fixed inset-0 bg-black/40" onClick={() => setDrawerOpen(false)} />
-          <aside className="relative z-50 w-[276px] max-w-[82vw] border-r border-[var(--border)] bg-[var(--surface)] shadow-xl">
+          <aside className="relative z-50 w-[280px] max-w-[85vw] border-r border-[var(--border)] bg-[var(--surface)] shadow-xl">
             {sidebarContent}
           </aside>
         </div>
@@ -754,132 +1224,244 @@ export function AppShell() {
 
       {/* Main workspace */}
       <div className="flex min-w-0 flex-1 flex-col">
-        <header className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--surface)] px-3 sm:px-5">
-          <div className="flex min-w-0 items-center gap-2">
-            <button
-              type="button"
-              onClick={() => setDrawerOpen(true)}
-              aria-label="Open menu"
-              className="inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg border border-[var(--border)] text-[var(--text-2)] lg:hidden"
-            >
-              <Menu className="h-4 w-4" />
-            </button>
-            <span className="truncate text-sm font-medium text-[var(--text)]">
-              {tab === "chat"
-                ? activeSession?.title || "New Thread"
-                : tab === "create"
-                  ? "Create & Edit Media (GPU 2)"
-                  : tab === "projects"
-                    ? "Projects & Workspaces"
-                    : tab === "memory"
-                      ? "Explicit Memory"
-                      : "Models & GPU Telemetry"}
-            </span>
-            {activeProject && (
-              <span className="hidden rounded-md border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2 py-0.5 text-xs font-medium text-[var(--accent)] sm:inline-block">
-                {activeProject.name}
-              </span>
-            )}
-          </div>
-
-          <div className="flex shrink-0 items-center gap-2">
-            <div
-              title={`Strict context budget: ${promptTokens.toLocaleString()} / ${effectiveMaxCtx.toLocaleString()} tokens (${prefs.autoCompact ? "auto-compress @ 85% ON" : "auto-compress OFF"})`}
-              className="flex items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 py-1 font-mono text-xs tabular-nums text-[var(--text-2)] sm:px-2.5"
-            >
-              <span>
-                {fmtK(promptTokens)} / {fmtK(effectiveMaxCtx)} ({ctxPct}%)
-              </span>
-              <span className="hidden h-1.5 w-12 overflow-hidden rounded-full bg-[var(--border)] sm:block">
-                <span
-                  className={`block h-full ${
-                    ctxPct >= 85
-                      ? "bg-[var(--danger)]"
-                      : ctxPct >= 65
-                        ? "bg-[var(--warn)]"
-                        : "bg-[var(--ok)]"
-                  }`}
-                  style={{ width: `${ctxPct}%` }}
-                />
-              </span>
-            </div>
-
-            {tab === "chat" && (
+        {!prefs.zenMode && (
+          <header className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--surface)] px-3 sm:px-5">
+            <div className="flex min-w-0 items-center gap-2">
               <button
                 type="button"
-                onClick={() => void handleCompact()}
-                disabled={isCompacting || isRunning || !sid}
-                title="Run explicit /compact checkpoint and preserve durable facts"
-                className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2.5 text-xs text-[var(--text-2)] hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:opacity-45"
+                onClick={() => setDrawerOpen(true)}
+                aria-label={String(t.openMenu)}
+                className="inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg border border-[var(--border)] text-[var(--text-2)] lg:hidden"
               >
-                <Minimize2 className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">{isCompacting ? "Compacting…" : "Compact"}</span>
+                <Menu className="h-4 w-4" />
               </button>
+              <span className="truncate text-sm font-medium text-[var(--text)]">
+                {tab === "chat"
+                  ? activeSession?.title || t.newThreadTitle
+                  : tab === "create"
+                    ? ru
+                      ? "Медиа-студия (GPU 2)"
+                      : "Create & Edit Media (GPU 2)"
+                    : tab === "memory"
+                      ? ru
+                        ? "Память аккаунта"
+                        : "Explicit Memory"
+                      : ru
+                        ? "Модели, API и GPU"
+                        : "Models & GPU Telemetry"}
+              </span>
+              {activeProject && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setArtifactMode("files");
+                    setArtifactDrawerOpen(true);
+                  }}
+                  className="hidden cursor-pointer items-center gap-1 rounded-md border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2 py-0.5 text-xs font-medium text-[var(--accent)] sm:inline-flex"
+                >
+                  {activeProject.kind === "remote" ? <Cloud className="h-3 w-3" /> : <Folder className="h-3 w-3" />}
+                  <span>{activeProject.name}</span>
+                </button>
+              )}
+            </div>
+
+            <div className="flex shrink-0 items-center gap-1.5">
+              {/* 512K strict meter */}
+              <div
+                title={`${promptTokens.toLocaleString()} / ${effectiveMaxCtx.toLocaleString()} tok`}
+                className="flex items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 py-1 font-mono text-xs tabular-nums text-[var(--text-2)]"
+              >
+                <span>
+                  {fmtK(promptTokens)} / {fmtK(effectiveMaxCtx)} ({ctxPct}%)
+                </span>
+                <span className="hidden h-1.5 w-10 overflow-hidden rounded-full bg-[var(--border)] sm:block">
+                  <span
+                    className={`block h-full ${
+                      ctxPct >= 85
+                        ? "bg-[var(--danger)]"
+                        : ctxPct >= 65
+                          ? "bg-[var(--warn)]"
+                          : "bg-[var(--ok)]"
+                    }`}
+                    style={{ width: `${ctxPct}%` }}
+                  />
+                </span>
+              </div>
+
+              {/* Quick RU/EN toggle */}
+              <button
+                type="button"
+                onClick={() => prefs.setPref("lang", prefs.lang === "ru" ? "en" : "ru")}
+                title="RU / EN (Ctrl+Alt+L)"
+                className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 font-mono text-xs text-[var(--text-2)] hover:border-[var(--accent)]"
+              >
+                <Globe className="h-3.5 w-3.5" />
+                <span>{prefs.lang.toUpperCase()}</span>
+              </button>
+
+              {tab === "chat" && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setArtifactMode("files");
+                      setArtifactDrawerOpen((v) => !v);
+                    }}
+                    title={String(t.filesDrawerBtn)}
+                    className={`inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg border px-2 text-xs ${
+                      artifactDrawerOpen
+                        ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                        : "border-[var(--border)] bg-[var(--surface-2)] text-[var(--text-2)] hover:border-[var(--accent)]"
+                    }`}
+                  >
+                    <FolderArchive className="h-3.5 w-3.5" />
+                    <span className="hidden md:inline">{ru ? "Файлы" : "Files"}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleExportMarkdown}
+                    disabled={messages.length === 0}
+                    title={String(t.exportMdBtn)}
+                    className="hidden h-8 cursor-pointer items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 text-xs text-[var(--text-2)] hover:border-[var(--accent)] disabled:opacity-40 sm:inline-flex"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => void handleCompact()}
+                    disabled={isCompacting || isRunning || !sid}
+                    className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 text-xs text-[var(--text-2)] hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:opacity-45"
+                  >
+                    <Minimize2 className="h-3.5 w-3.5" />
+                    <span className="hidden sm:inline">{isCompacting ? t.compactingBtn : t.compactBtn}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => prefs.setPref("zenMode", true)}
+                    title={String(t.zenEnterBtn)}
+                    className="hidden h-8 cursor-pointer items-center rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 text-xs text-[var(--text-2)] hover:border-[var(--accent)] md:inline-flex"
+                  >
+                    <EyeOff className="h-3.5 w-3.5" />
+                  </button>
+                </>
+              )}
+            </div>
+          </header>
+        )}
+
+        <main className="flex min-h-0 flex-1 overflow-hidden">
+          <div className="min-w-0 flex-1 overflow-hidden">
+            {tab === "chat" && (
+              <ChatView
+                sessionKey={sid || `proj:${effectiveProjectId || "root"}`}
+                lang={prefs.lang}
+                messages={messages}
+                isRunning={isRunning}
+                models={models}
+                selectedModel={selectedModel}
+                onSelectModel={setSelectedModel}
+                thinking={prefs.thinking}
+                onToggleThinking={() => prefs.setPref("thinking", !prefs.thinking)}
+                effort={prefs.effort}
+                onChangeEffort={(lv: EffortLevel) => prefs.setPref("effort", lv)}
+                useOrchestrator={prefs.useOrchestrator}
+                orchestratorModel={prefs.orchestratorModel}
+                activeProject={activeProject}
+                chatWidth={prefs.chatWidth}
+                showTelemetry={prefs.showTelemetry}
+                promptHistory={prefs.promptHistory}
+                queuedFollowUp={queuedFollowUp}
+                onQueueFollowUp={setQueuedFollowUp}
+                onSendMessage={handleSendMessage}
+                onCancelRun={() => abortRef.current?.abort()}
+                onRegenerate={handleRegenerate}
+                onEditResend={() => {}}
+                onPinMemory={handlePinMemory}
+                onOpenArtifact={(art) => {
+                  setActiveArtifact(art);
+                  setArtifactMode("snippet");
+                  setArtifactDrawerOpen(true);
+                }}
+                onOpenProjectFiles={() => {
+                  setArtifactMode("files");
+                  setFilesRefreshTick((n) => n + 1);
+                  setArtifactDrawerOpen(true);
+                }}
+                onSlashCommand={handleSlashCommand}
+              />
+            )}
+
+            {tab === "create" && (
+              <CreateStudioView
+                mediaItems={mediaItems}
+                onRefreshMedia={() => refreshMedia()}
+                onSendPromptToChat={(p) => {
+                  setTab("chat");
+                  void handleSendMessage(p, []);
+                }}
+              />
+            )}
+
+            {tab === "memory" && (
+              <MemoryView
+                memories={memories}
+                projects={projects}
+                onRefresh={() => refreshMemories()}
+              />
+            )}
+
+            {tab === "models" && (
+              <ModelsView
+                models={models}
+                gpus={gpus}
+                onRefresh={() => refreshModels()}
+                onOpenApiSettings={() => {
+                  setSettingsTab("providers");
+                  setSettingsOpen(true);
+                }}
+              />
             )}
           </div>
-        </header>
 
-        <main className="min-h-0 flex-1">
           {tab === "chat" && (
-            <ChatView
-              messages={messages}
-              isRunning={isRunning}
-              models={models}
-              selectedModel={selectedModel}
-              onSelectModel={setSelectedModel}
-              tone={tone}
-              onChangeTone={setTone}
-              activeProject={activeProject}
-              chatWidth={prefs.chatWidth}
-              showTelemetry={prefs.showTelemetry}
-              onSendMessage={handleSendMessage}
-              onCancelRun={() => abortRef.current?.abort()}
-            />
-          )}
-
-          {tab === "create" && (
-            <CreateStudioView
-              mediaItems={mediaItems}
-              onRefreshMedia={() => refreshMedia()}
-              onSendPromptToChat={(p) => {
-                setTab("chat");
-                void handleSendMessage(p, []);
-              }}
-            />
-          )}
-
-          {tab === "projects" && (
-            <ProjectsView
-              projects={projects}
-              activeProjectId={prefs.activeProjectId}
-              onSelectProject={(id) => {
-                prefs.setPref("activeProjectId", id);
-                const found = projects.find((p) => p.id === id);
-                if (found?.tone) setTone(found.tone);
-              }}
-              onRefresh={() => refreshProjects()}
-            />
-          )}
-
-          {tab === "memory" && (
-            <MemoryView
-              memories={memories}
-              projects={projects}
-              onRefresh={() => refreshMemories()}
-            />
-          )}
-
-          {tab === "models" && (
-            <ModelsView
-              models={models}
-              gpus={gpus}
-              onRefresh={() => refreshModels()}
+            <ArtifactDrawer
+              open={artifactDrawerOpen}
+              lang={prefs.lang}
+              mode={artifactMode}
+              onModeChange={setArtifactMode}
+              artifact={activeArtifact}
+              project={activeProject}
+              refreshSignal={filesRefreshTick}
+              onClose={() => setArtifactDrawerOpen(false)}
             />
           )}
         </main>
       </div>
 
-      <SettingsDialog open={settingsOpen} onClose={() => setSettingsOpen(false)} />
+      <SettingsDialog
+        open={settingsOpen}
+        initialTab={settingsTab}
+        user={user}
+        models={models}
+        onRefreshModels={refreshModels}
+        onClose={() => setSettingsOpen(false)}
+      />
+
+      <ProjectCreateModal
+        open={projectModalOpen}
+        lang={prefs.lang}
+        initialKind={projectModalKind}
+        editingProject={editingProject}
+        onClose={() => setProjectModalOpen(false)}
+        onSaved={(proj) => {
+          void refreshProjects();
+          prefs.setPref("activeProjectId", proj.id);
+          setExpandedProjects((prev) => ({ ...prev, [proj.id]: true }));
+        }}
+      />
     </div>
   );
 }

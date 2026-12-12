@@ -1,9 +1,13 @@
-"""Session, project, and explicit memory store for the Miyori agent daemon."""
+"""Session, project, account, auth-token, and explicit memory store for the Miyori agent daemon."""
 from __future__ import annotations
 
 from contextlib import closing
+import hashlib
+import hmac
 import json
 import os
+import re
+import secrets
 import sqlite3
 import time
 import uuid
@@ -12,6 +16,8 @@ from typing import Any
 
 ROOT = Path(os.environ.get("MIYORI_ROOT", Path.home() / "miyori"))
 DB = Path(os.environ.get("MIYORI_SESSIONS_DB", ROOT / "agent" / "sessions.sqlite"))
+
+_VALID_USER_RE = re.compile(r"^[A-Za-z0-9_.-]{2,48}$")
 
 
 def _con() -> sqlite3.Connection:
@@ -22,10 +28,12 @@ def _con() -> sqlite3.Connection:
     con.execute("""CREATE TABLE IF NOT EXISTS sessions(
         id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '',
         created REAL NOT NULL, updated REAL NOT NULL,
-        project_id TEXT NOT NULL DEFAULT '', tone TEXT NOT NULL DEFAULT 'balanced')""")
+        project_id TEXT NOT NULL DEFAULT '', tone TEXT NOT NULL DEFAULT 'balanced',
+        owner TEXT NOT NULL DEFAULT '')""")
     for col, ddl in (
         ("project_id", "TEXT NOT NULL DEFAULT ''"),
         ("tone", "TEXT NOT NULL DEFAULT 'balanced'"),
+        ("owner", "TEXT NOT NULL DEFAULT ''"),
     ):
         try:
             con.execute(f"ALTER TABLE sessions ADD COLUMN {col} {ddl}")
@@ -41,11 +49,31 @@ def _con() -> sqlite3.Connection:
         description TEXT NOT NULL DEFAULT '',
         instructions TEXT NOT NULL DEFAULT '',
         tone TEXT NOT NULL DEFAULT 'balanced',
+        kind TEXT NOT NULL DEFAULT 'local',
+        workspace_path TEXT NOT NULL DEFAULT '',
+        ssh_host TEXT NOT NULL DEFAULT '',
+        owner TEXT NOT NULL DEFAULT '',
         created REAL NOT NULL, updated REAL NOT NULL)""")
+    for col, ddl in (
+        ("kind", "TEXT NOT NULL DEFAULT 'local'"),
+        ("workspace_path", "TEXT NOT NULL DEFAULT ''"),
+        ("ssh_host", "TEXT NOT NULL DEFAULT ''"),
+        ("owner", "TEXT NOT NULL DEFAULT ''"),
+    ):
+        try:
+            con.execute(f"ALTER TABLE projects ADD COLUMN {col} {ddl}")
+        except sqlite3.OperationalError:
+            pass
     con.execute("""CREATE TABLE IF NOT EXISTS memories(
         id TEXT PRIMARY KEY, scope TEXT NOT NULL DEFAULT 'global',
         content TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
+        owner TEXT NOT NULL DEFAULT '',
         created REAL NOT NULL, updated REAL NOT NULL)""")
+    for col, ddl in (("owner", "TEXT NOT NULL DEFAULT ''"),):
+        try:
+            con.execute(f"ALTER TABLE memories ADD COLUMN {col} {ddl}")
+        except sqlite3.OperationalError:
+            pass
     con.execute("""CREATE TABLE IF NOT EXISTS compaction_snapshots(
         id TEXT PRIMARY KEY,
         session_id TEXT NOT NULL,
@@ -57,51 +85,283 @@ def _con() -> sqlite3.Connection:
         archived_json TEXT NOT NULL DEFAULT '[]',
         created REAL NOT NULL)""")
     con.execute("CREATE INDEX IF NOT EXISTS cmp_session ON compaction_snapshots(session_id, created)")
+    con.execute("""CREATE TABLE IF NOT EXISTS users(
+        username TEXT PRIMARY KEY,
+        pass_hash TEXT NOT NULL,
+        role TEXT NOT NULL DEFAULT 'member',
+        display_name TEXT NOT NULL DEFAULT '',
+        prefs_json TEXT NOT NULL DEFAULT '{}',
+        created REAL NOT NULL,
+        updated REAL NOT NULL)""")
+    con.execute("""CREATE TABLE IF NOT EXISTS auth_sessions(
+        token_hash TEXT PRIMARY KEY,
+        username TEXT NOT NULL,
+        created REAL NOT NULL,
+        expires REAL NOT NULL)""")
     con.commit()
     return con
 
 
-def new_session(model: str, title: str = "", project_id: str = "", tone: str = "balanced") -> str:
+def _owner_clause(owner: str | None, allow_legacy: bool = False) -> tuple[str, list[Any]]:
+    if owner is None:
+        return "", []
+    if allow_legacy:
+        return "(owner=? OR owner='')", [owner]
+    return "owner=?", [owner]
+
+
+# ---------------------------------------------------------------- users & auth
+
+def _hash_password(password: str, salt_hex: str | None = None) -> str:
+    salt = bytes.fromhex(salt_hex) if salt_hex else os.urandom(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 240_000)
+    return f"pbkdf2_sha256$240000${salt.hex()}${dk.hex()}"
+
+
+def _verify_password(password: str, stored: str) -> bool:
+    parts = (stored or "").split("$")
+    if len(parts) != 4 or parts[0] != "pbkdf2_sha256":
+        return False
+    try:
+        iters = int(parts[1])
+        salt = bytes.fromhex(parts[2])
+        expected = bytes.fromhex(parts[3])
+    except ValueError:
+        return False
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iters)
+    return hmac.compare_digest(dk, expected)
+
+
+def create_user(username: str, password: str, role: str = "member", display_name: str = "") -> dict[str, Any]:
+    clean = (username or "").strip()
+    if not _VALID_USER_RE.fullmatch(clean):
+        raise ValueError("username must be 2-48 chars: A-Z a-z 0-9 _ . -")
+    if len(password or "") < 4:
+        raise ValueError("password must be at least 4 characters")
+    eff_role = "admin" if role == "admin" else "member"
+    now = time.time()
+    ph = _hash_password(password)
+    with closing(_con()) as con:
+        exists = con.execute("select 1 from users where username=?", (clean,)).fetchone()
+        if exists:
+            raise ValueError(f"user '{clean}' already exists")
+        con.execute(
+            "insert into users(username, pass_hash, role, display_name, prefs_json, created, updated) values(?,?,?,?,?,?,?)",
+            (clean, ph, eff_role, (display_name or clean).strip()[:80], "{}", now, now),
+        )
+        con.commit()
+    return {"username": clean, "role": eff_role, "display_name": (display_name or clean).strip()[:80], "created": now}
+
+
+def list_users() -> list[dict[str, Any]]:
+    with closing(_con()) as con:
+        rows = con.execute(
+            "select username, role, display_name, created, updated from users order by created asc"
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def update_user_password(username: str, new_password: str) -> bool:
+    if len(new_password or "") < 4:
+        raise ValueError("password must be at least 4 characters")
+    ph = _hash_password(new_password)
+    now = time.time()
+    with closing(_con()) as con:
+        cur = con.execute("update users set pass_hash=?, updated=? where username=?", (ph, now, username))
+        con.commit()
+        return cur.rowcount > 0
+
+
+def delete_user(username: str) -> bool:
+    with closing(_con()) as con:
+        con.execute("delete from auth_sessions where username=?", (username,))
+        cur = con.execute("delete from users where username=?", (username,))
+        con.commit()
+        return cur.rowcount > 0
+
+
+def get_user_prefs(username: str) -> dict[str, Any]:
+    if not username:
+        return {}
+    with closing(_con()) as con:
+        row = con.execute("select prefs_json from users where username=?", (username,)).fetchone()
+    if not row:
+        return {}
+    try:
+        parsed = json.loads(row["prefs_json"] or "{}")
+    except ValueError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def set_user_prefs(username: str, prefs: dict[str, Any], role_hint: str = "member") -> dict[str, Any]:
+    clean = prefs if isinstance(prefs, dict) else {}
+    encoded = json.dumps(clean, ensure_ascii=False)[:65536]
+    now = time.time()
+    with closing(_con()) as con:
+        row = con.execute("select username from users where username=?", (username,)).fetchone()
+        if row:
+            con.execute("update users set prefs_json=?, updated=? where username=?", (encoded, now, username))
+        else:
+            # Env bootstrap admin can still sync prefs across devices cleanly
+            con.execute(
+                "insert into users(username, pass_hash, role, display_name, prefs_json, created, updated) values(?,?,?,?,?,?,?)",
+                (username, "", role_hint, username, encoded, now, now),
+            )
+        con.commit()
+    return clean
+
+
+def verify_user_credentials(username: str, password: str,
+                            admin_user: str = "", admin_pass: str = "") -> dict[str, Any] | None:
+    clean = (username or "").strip()
+    if not clean or not password:
+        return None
+    with closing(_con()) as con:
+        row = con.execute(
+            "select username, pass_hash, role, display_name, prefs_json from users where username=?",
+            (clean,),
+        ).fetchone()
+    if row and row["pass_hash"] and _verify_password(password, row["pass_hash"]):
+        try:
+            prefs = json.loads(row["prefs_json"] or "{}")
+        except ValueError:
+            prefs = {}
+        return {
+            "username": row["username"],
+            "role": "admin" if row["username"] == admin_user else (row["role"] or "member"),
+            "display_name": row["display_name"] or row["username"],
+            "prefs": prefs if isinstance(prefs, dict) else {},
+        }
+    if admin_user and admin_pass and hmac.compare_digest(clean.encode(), admin_user.encode()) and hmac.compare_digest(password.encode(), admin_pass.encode()):
+        return {
+            "username": admin_user,
+            "role": "admin",
+            "display_name": admin_user,
+            "prefs": get_user_prefs(admin_user),
+        }
+    return None
+
+
+def get_user_public(username: str, admin_user: str = "") -> dict[str, Any]:
+    with closing(_con()) as con:
+        row = con.execute(
+            "select username, role, display_name, prefs_json from users where username=?",
+            (username,),
+        ).fetchone()
+    if row:
+        try:
+            prefs = json.loads(row["prefs_json"] or "{}")
+        except ValueError:
+            prefs = {}
+        return {
+            "username": row["username"],
+            "role": "admin" if row["username"] == admin_user else (row["role"] or "member"),
+            "display_name": row["display_name"] or row["username"],
+            "prefs": prefs if isinstance(prefs, dict) else {},
+        }
+    return {
+        "username": username,
+        "role": "admin" if username == admin_user else "member",
+        "display_name": username,
+        "prefs": {},
+    }
+
+
+def _token_digest(raw: str) -> str:
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def issue_auth_token(username: str, ttl_seconds: int = 30 * 86400) -> str:
+    tok = secrets.token_urlsafe(32)
+    now = time.time()
+    exp = now + max(60, int(ttl_seconds))
+    with closing(_con()) as con:
+        con.execute("delete from auth_sessions where expires < ?", (now,))
+        con.execute(
+            "insert into auth_sessions(token_hash, username, created, expires) values(?,?,?,?)",
+            (_token_digest(tok), username, now, exp),
+        )
+        con.commit()
+    return tok
+
+
+def resolve_auth_token(raw_token: str) -> str | None:
+    if not raw_token:
+        return None
+    now = time.time()
+    with closing(_con()) as con:
+        row = con.execute(
+            "select username, expires from auth_sessions where token_hash=?",
+            (_token_digest(raw_token),),
+        ).fetchone()
+        if not row:
+            return None
+        if float(row["expires"]) < now:
+            con.execute("delete from auth_sessions where token_hash=?", (_token_digest(raw_token),))
+            con.commit()
+            return None
+        return str(row["username"])
+
+
+def revoke_auth_token(raw_token: str) -> None:
+    if not raw_token:
+        return
+    with closing(_con()) as con:
+        con.execute("delete from auth_sessions where token_hash=?", (_token_digest(raw_token),))
+        con.commit()
+
+
+# ---------------------------------------------------------------- sessions
+
+def new_session(model: str, title: str = "", project_id: str = "", tone: str = "balanced", owner: str = "") -> str:
     sid = uuid.uuid4().hex[:16]
     now = time.time()
     with closing(_con()) as con:
         con.execute(
-            "insert into sessions(id, title, model, created, updated, project_id, tone) values(?,?,?,?,?,?,?)",
-            (sid, title, model, now, now, project_id or "", tone or "balanced"),
+            "insert into sessions(id, title, model, created, updated, project_id, tone, owner) values(?,?,?,?,?,?,?,?)",
+            (sid, title, model, now, now, project_id or "", tone or "balanced", owner or ""),
         )
         con.commit()
     return sid
 
 
 def ensure_session(session_id: str, model: str, title: str = "",
-                   project_id: str = "", tone: str = "balanced") -> str:
+                   project_id: str = "", tone: str = "balanced", owner: str = "") -> str:
     now = time.time()
     with closing(_con()) as con:
         con.execute(
-            "insert or ignore into sessions(id, title, model, created, updated, project_id, tone) values(?,?,?,?,?,?,?)",
-            (session_id, title, model, now, now, project_id or "", tone or "balanced"),
+            "insert or ignore into sessions(id, title, model, created, updated, project_id, tone, owner) values(?,?,?,?,?,?,?,?)",
+            (session_id, title, model, now, now, project_id or "", tone or "balanced", owner or ""),
         )
         con.commit()
     return session_id
 
 
-def get_session(session_id: str) -> dict[str, Any] | None:
+def get_session(session_id: str, owner: str | None = None, allow_legacy: bool = False) -> dict[str, Any] | None:
+    clause, params = _owner_clause(owner, allow_legacy)
+    q = "select id, title, model, created, updated, project_id, tone, owner from sessions where id=?"
+    args: list[Any] = [session_id]
+    if clause:
+        q += f" and {clause}"
+        args.extend(params)
     with closing(_con()) as con:
-        row = con.execute(
-            "select id, title, model, created, updated, project_id, tone from sessions where id=?",
-            (session_id,),
-        ).fetchone()
+        row = con.execute(q, args).fetchone()
     if not row:
         return None
     return {
         "id": row["id"], "title": row["title"] or "(untitled)",
         "model": row["model"], "created": row["created"], "updated": row["updated"],
         "project_id": row["project_id"] or "", "tone": row["tone"] or "balanced",
+        "owner": row["owner"] or "",
     }
 
 
 def update_session(session_id: str, title: str | None = None,
-                   project_id: str | None = None, tone: str | None = None) -> dict[str, Any] | None:
+                   project_id: str | None = None, tone: str | None = None,
+                   owner: str | None = None, allow_legacy: bool = False) -> dict[str, Any] | None:
+    if not get_session(session_id, owner=owner, allow_legacy=allow_legacy):
+        return None
     sets: list[str] = ["updated=?"]
     vals: list[Any] = [time.time()]
     if title is not None:
@@ -117,7 +377,7 @@ def update_session(session_id: str, title: str | None = None,
     with closing(_con()) as con:
         con.execute(f"update sessions set {', '.join(sets)} where id=?", vals)
         con.commit()
-    return get_session(session_id)
+    return get_session(session_id, owner=owner, allow_legacy=allow_legacy)
 
 
 def touch(session_id: str, title: str | None = None) -> None:
@@ -154,24 +414,29 @@ def history(session_id: str, limit: int = 40) -> list[dict]:
     return out
 
 
-def sessions(limit: int = 50, project_id: str | None = None) -> list[dict]:
+def sessions(limit: int = 50, project_id: str | None = None,
+             owner: str | None = None, allow_legacy: bool = False) -> list[dict]:
+    wheres: list[str] = []
+    args: list[Any] = []
+    if project_id is not None:
+        wheres.append("project_id=?")
+        args.append(project_id)
+    clause, oparams = _owner_clause(owner, allow_legacy)
+    if clause:
+        wheres.append(clause)
+        args.extend(oparams)
+    where_sql = ("where " + " and ".join(wheres)) if wheres else ""
+    args.append(limit)
     with closing(_con()) as con:
-        if project_id is not None:
-            rows = con.execute(
-                "select id, title, model, created, updated, project_id, tone from sessions "
-                "where project_id=? order by updated desc limit ?",
-                (project_id, limit),
-            ).fetchall()
-        else:
-            rows = con.execute(
-                "select id, title, model, created, updated, project_id, tone from sessions "
-                "order by updated desc limit ?",
-                (limit,),
-            ).fetchall()
+        rows = con.execute(
+            f"select id, title, model, created, updated, project_id, tone, owner from sessions {where_sql} "
+            "order by updated desc limit ?",
+            args,
+        ).fetchall()
     return [{
         "id": r["id"], "title": r["title"] or "(untitled)", "model": r["model"],
         "updated": r["updated"], "project_id": r["project_id"] or "",
-        "tone": r["tone"] or "balanced",
+        "tone": r["tone"] or "balanced", "owner": r["owner"] or "",
     } for r in rows]
 
 
@@ -246,51 +511,70 @@ def list_compactions(session_id: str, limit: int = 20) -> list[dict[str, Any]]:
     return [dict(r) for r in rows]
 
 
-def drop(session_id: str) -> None:
+def drop(session_id: str, owner: str | None = None, allow_legacy: bool = False) -> bool:
+    if owner is not None and not get_session(session_id, owner=owner, allow_legacy=allow_legacy):
+        return False
     with closing(_con()) as con:
         con.execute("delete from messages where session_id=?", (session_id,))
-        con.execute("delete from sessions where id=?", (session_id,))
+        cur = con.execute("delete from sessions where id=?", (session_id,))
         con.commit()
+        return cur.rowcount > 0
 
 
 # ---------------------------------------------------------------- projects
 
-def list_projects() -> list[dict[str, Any]]:
+def list_projects(owner: str | None = None, allow_legacy: bool = False) -> list[dict[str, Any]]:
+    clause, params = _owner_clause(owner, allow_legacy)
+    where_sql = f"where {clause}" if clause else ""
     with closing(_con()) as con:
         rows = con.execute(
-            "select id, name, description, instructions, tone, created, updated "
-            "from projects order by updated desc"
+            f"select id, name, description, instructions, tone, kind, workspace_path, ssh_host, owner, created, updated "
+            f"from projects {where_sql} order by updated desc",
+            params,
         ).fetchall()
     return [dict(r) for r in rows]
 
 
-def get_project(project_id: str) -> dict[str, Any] | None:
+def get_project(project_id: str, owner: str | None = None, allow_legacy: bool = False) -> dict[str, Any] | None:
     if not project_id:
         return None
+    clause, params = _owner_clause(owner, allow_legacy)
+    q = "select id, name, description, instructions, tone, kind, workspace_path, ssh_host, owner, created, updated from projects where id=?"
+    args: list[Any] = [project_id]
+    if clause:
+        q += f" and {clause}"
+        args.extend(params)
     with closing(_con()) as con:
-        row = con.execute(
-            "select id, name, description, instructions, tone, created, updated from projects where id=?",
-            (project_id,),
-        ).fetchone()
+        row = con.execute(q, args).fetchone()
     return dict(row) if row else None
 
 
 def create_project(name: str, description: str = "", instructions: str = "",
-                   tone: str = "balanced") -> dict[str, Any]:
+                   tone: str = "balanced", kind: str = "local",
+                   workspace_path: str = "", ssh_host: str = "", owner: str = "") -> dict[str, Any]:
     pid = "proj_" + uuid.uuid4().hex[:10]
     now = time.time()
+    eff_kind = "remote" if kind == "remote" else "local"
     with closing(_con()) as con:
         con.execute(
-            "insert into projects(id, name, description, instructions, tone, created, updated) values(?,?,?,?,?,?,?)",
-            (pid, name.strip()[:120] or "Untitled Project", description.strip(), instructions.strip(), tone or "balanced", now, now),
+            "insert into projects(id, name, description, instructions, tone, kind, workspace_path, ssh_host, owner, created, updated) "
+            "values(?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                pid, name.strip()[:120] or "Untitled Project", description.strip(),
+                instructions.strip(), tone or "balanced", eff_kind,
+                (workspace_path or "").strip(), (ssh_host or "").strip(), owner or "", now, now,
+            ),
         )
         con.commit()
     return get_project(pid) or {"id": pid}
 
 
 def update_project(project_id: str, name: str | None = None, description: str | None = None,
-                   instructions: str | None = None, tone: str | None = None) -> dict[str, Any] | None:
-    if not get_project(project_id):
+                   instructions: str | None = None, tone: str | None = None,
+                   kind: str | None = None, workspace_path: str | None = None,
+                   ssh_host: str | None = None, owner: str | None = None,
+                   allow_legacy: bool = False) -> dict[str, Any] | None:
+    if not get_project(project_id, owner=owner, allow_legacy=allow_legacy):
         return None
     sets: list[str] = ["updated=?"]
     vals: list[Any] = [time.time()]
@@ -306,14 +590,25 @@ def update_project(project_id: str, name: str | None = None, description: str | 
     if tone is not None:
         sets.append("tone=?")
         vals.append(tone or "balanced")
+    if kind is not None:
+        sets.append("kind=?")
+        vals.append("remote" if kind == "remote" else "local")
+    if workspace_path is not None:
+        sets.append("workspace_path=?")
+        vals.append(workspace_path.strip())
+    if ssh_host is not None:
+        sets.append("ssh_host=?")
+        vals.append(ssh_host.strip())
     vals.append(project_id)
     with closing(_con()) as con:
         con.execute(f"update projects set {', '.join(sets)} where id=?", vals)
         con.commit()
-    return get_project(project_id)
+    return get_project(project_id, owner=owner, allow_legacy=allow_legacy)
 
 
-def delete_project(project_id: str) -> bool:
+def delete_project(project_id: str, owner: str | None = None, allow_legacy: bool = False) -> bool:
+    if not get_project(project_id, owner=owner, allow_legacy=allow_legacy):
+        return False
     with closing(_con()) as con:
         con.execute("update sessions set project_id='' where project_id=?", (project_id,))
         cur = con.execute("delete from projects where id=?", (project_id,))
@@ -324,63 +619,82 @@ def delete_project(project_id: str) -> bool:
 
 # ---------------------------------------------------------------- explicit memory
 
-def list_memories(scope: str | None = None) -> list[dict[str, Any]]:
+def list_memories(scope: str | None = None, owner: str | None = None, allow_legacy: bool = False) -> list[dict[str, Any]]:
+    wheres: list[str] = []
+    args: list[Any] = []
+    if scope is not None:
+        wheres.append("scope=?")
+        args.append(scope)
+    clause, oparams = _owner_clause(owner, allow_legacy)
+    if clause:
+        wheres.append(clause)
+        args.extend(oparams)
+    where_sql = ("where " + " and ".join(wheres)) if wheres else ""
     with closing(_con()) as con:
-        if scope is not None:
-            rows = con.execute(
-                "select id, scope, content, enabled, created, updated from memories where scope=? order by updated desc",
-                (scope,),
-            ).fetchall()
-        else:
-            rows = con.execute(
-                "select id, scope, content, enabled, created, updated from memories order by updated desc"
-            ).fetchall()
+        rows = con.execute(
+            f"select id, scope, content, enabled, owner, created, updated from memories {where_sql} order by updated desc",
+            args,
+        ).fetchall()
     return [{**dict(r), "enabled": bool(r["enabled"])} for r in rows]
 
 
-def active_memories(project_id: str = "") -> list[dict[str, Any]]:
+def active_memories(project_id: str = "", owner: str | None = None, allow_legacy: bool = False) -> list[dict[str, Any]]:
     scopes = ["global"]
     if project_id:
         scopes.append(project_id)
+    args: list[Any] = list(scopes)
+    clause, oparams = _owner_clause(owner, allow_legacy)
+    owner_sql = f"and {clause}" if clause else ""
+    args.extend(oparams)
     with closing(_con()) as con:
-        q = f"select id, scope, content, enabled, created, updated from memories where enabled=1 and scope in ({','.join('?' for _ in scopes)}) order by updated desc limit 40"
-        rows = con.execute(q, scopes).fetchall()
+        q = (
+            f"select id, scope, content, enabled, owner, created, updated from memories "
+            f"where enabled=1 and scope in ({','.join('?' for _ in scopes)}) {owner_sql} "
+            f"order by updated desc limit 40"
+        )
+        rows = con.execute(q, args).fetchall()
     return [{**dict(r), "enabled": True} for r in rows]
 
 
-def add_memory(content: str, scope: str = "global") -> dict[str, Any]:
+def add_memory(content: str, scope: str = "global", owner: str = "") -> dict[str, Any]:
     mid = "mem_" + uuid.uuid4().hex[:10]
     now = time.time()
     with closing(_con()) as con:
         con.execute(
-            "insert into memories(id, scope, content, enabled, created, updated) values(?,?,?,?,?,?)",
-            (mid, (scope or "global").strip() or "global", content.strip()[:2000], 1, now, now),
+            "insert into memories(id, scope, content, enabled, owner, created, updated) values(?,?,?,?,?,?,?)",
+            (mid, (scope or "global").strip() or "global", content.strip()[:2000], 1, owner or "", now, now),
         )
         con.commit()
         row = con.execute(
-            "select id, scope, content, enabled, created, updated from memories where id=?",
+            "select id, scope, content, enabled, owner, created, updated from memories where id=?",
             (mid,),
         ).fetchone()
     return {**dict(row), "enabled": bool(row["enabled"])}
 
 
-def add_memory_if_new(content: str, scope: str = "global") -> dict[str, Any] | None:
+def add_memory_if_new(content: str, scope: str = "global",
+                      owner: str = "", allow_legacy: bool = False) -> dict[str, Any] | None:
     cleaned = content.strip()[:2000]
     if not cleaned:
         return None
     eff_scope = (scope or "global").strip() or "global"
+    clause, oparams = _owner_clause(owner if owner else None, allow_legacy)
+    owner_sql = f"and {clause}" if clause else ""
     with closing(_con()) as con:
         existing = con.execute(
-            "select 1 from memories where scope=? and lower(trim(content))=lower(trim(?)) limit 1",
-            (eff_scope, cleaned),
+            f"select 1 from memories where scope=? {owner_sql} and lower(trim(content))=lower(trim(?)) limit 1",
+            [eff_scope, *oparams, cleaned],
         ).fetchone()
     if existing:
         return None
-    return add_memory(cleaned, scope=eff_scope)
+    return add_memory(cleaned, scope=eff_scope, owner=owner)
 
 
 def update_memory(memory_id: str, content: str | None = None,
-                  enabled: bool | None = None, scope: str | None = None) -> dict[str, Any] | None:
+                  enabled: bool | None = None, scope: str | None = None,
+                  owner: str | None = None, allow_legacy: bool = False) -> dict[str, Any] | None:
+    clause, oparams = _owner_clause(owner, allow_legacy)
+    owner_sql = f"and {clause}" if clause else ""
     sets: list[str] = ["updated=?"]
     vals: list[Any] = [time.time()]
     if content is not None:
@@ -394,21 +708,26 @@ def update_memory(memory_id: str, content: str | None = None,
         vals.append(scope.strip() or "global")
     vals.append(memory_id)
     with closing(_con()) as con:
-        existing = con.execute("select id from memories where id=?", (memory_id,)).fetchone()
+        existing = con.execute(
+            f"select id from memories where id=? {owner_sql}",
+            [memory_id, *oparams],
+        ).fetchone()
         if not existing:
             return None
         con.execute(f"update memories set {', '.join(sets)} where id=?", vals)
         con.commit()
         row = con.execute(
-            "select id, scope, content, enabled, created, updated from memories where id=?",
+            "select id, scope, content, enabled, owner, created, updated from memories where id=?",
             (memory_id,),
         ).fetchone()
     return {**dict(row), "enabled": bool(row["enabled"])}
 
 
-def delete_memory(memory_id: str) -> bool:
+def delete_memory(memory_id: str, owner: str | None = None, allow_legacy: bool = False) -> bool:
+    clause, oparams = _owner_clause(owner, allow_legacy)
+    owner_sql = f"and {clause}" if clause else ""
     with closing(_con()) as con:
-        cur = con.execute("delete from memories where id=?", (memory_id,))
+        cur = con.execute(f"delete from memories where id=? {owner_sql}", [memory_id, *oparams])
         con.commit()
         ok = cur.rowcount > 0
     return ok

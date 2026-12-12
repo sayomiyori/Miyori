@@ -3,21 +3,20 @@
 <img src="assets/hero-banner.svg" alt="Miyori — локальное агентное пространство на 1× RTX 3090" width="100%" />
 
 <p>
-  <a href="README.md">English</a> ·
-  <strong>Русский</strong>
-  &nbsp;&nbsp;|&nbsp;&nbsp;
-  <a href="ARCHITECTURE.md">Архитектура</a> ·
-  <a href="CURRENT-STATE.md">Текущий статус</a> ·
-  <a href="docs/decisions/ADR-0009-streamable-http-mcp-and-single-gpu-vision.md">ADR-0009</a> ·
-  <a href="https://github.com/sayomiyori/qwen4-35b-a3b-lab">qwen4-35b-a3b-lab</a> ·
-  <a href="https://github.com/sayomiyori/3x3090-ai-lab">3x3090-ai-lab</a>
+  <a href="README.md"><img src="https://img.shields.io/badge/Lang-English-0B152B?style=for-the-badge&labelColor=0F2042" alt="English" /></a>
+  <a href="README.ru.md"><img src="https://img.shields.io/badge/Язык-Русский%20(Активен)-2563EB?style=for-the-badge&labelColor=0B152B" alt="Русский" /></a>
+  <a href="ARCHITECTURE.md"><img src="https://img.shields.io/badge/Архитектура-Specs-1E40AF?style=for-the-badge&labelColor=0B152B" alt="Архитектура" /></a>
+  <a href="CURRENT-STATE.md"><img src="https://img.shields.io/badge/Статус-Live-1D4ED8?style=for-the-badge&labelColor=0B152B" alt="Текущий статус" /></a>
+  <a href="docs/decisions/ADR-0009-streamable-http-mcp-and-single-gpu-vision.md"><img src="https://img.shields.io/badge/ADR--0009-MCP%20%2B%20Vision-0284C7?style=for-the-badge&labelColor=0B152B" alt="ADR-0009" /></a>
+  <a href="https://github.com/sayomiyori/qwen4-35b-a3b-lab"><img src="https://img.shields.io/badge/Repo-qwen4--35b--a3b--lab-0369A1?style=for-the-badge&logo=github&labelColor=0B152B" alt="qwen4-35b-a3b-lab" /></a>
+  <a href="https://github.com/sayomiyori/3x3090-ai-lab"><img src="https://img.shields.io/badge/Repo-3x3090--ai--lab-0369A1?style=for-the-badge&logo=github&labelColor=0B152B" alt="3x3090-ai-lab" /></a>
 </p>
 
 <p>
   <img src="https://img.shields.io/badge/Engine-seppia%20v0.6.4%20(644.6%20t%2Fs)-1D4ED8?style=flat-square&labelColor=0B152B" alt="Движок seppia v0.6.4" />
   <img src="https://img.shields.io/badge/Context-512K%20Default%20%7C%201M%20seal2-2563EB?style=flat-square&labelColor=0B152B" alt="Контекст 512K по умолчанию / 1M opt-in" />
   <img src="https://img.shields.io/badge/MCP-stdio%20%2B%20Streamable--HTTP-0284C7?style=flat-square&labelColor=0B152B" alt="MCP stdio и Streamable-HTTP" />
-  <img src="https://img.shields.io/badge/Tests-136%20Win%20%7C%20138%20Linux-0EA5E9?style=flat-square&labelColor=0B152B" alt="136 Win / 138 Linux тестов пройдено" />
+  <img src="https://img.shields.io/badge/Tests-149%20Win%20%7C%20Linux%20CI-0EA5E9?style=flat-square&labelColor=0B152B" alt="149 тестов пройдено" />
   <img src="https://img.shields.io/badge/License-Apache--2.0-1E40AF?style=flat-square&labelColor=0B152B" alt="Лицензия Apache-2.0" />
 </p>
 
@@ -34,14 +33,14 @@
 </p>
 
 <p>
-  <a href="#архитектура">Архитектура</a> ·
-  <a href="#бенчмарки">Замеры</a> ·
-  <a href="#топология-gpu">Топология GPU</a> ·
-  <a href="#компоненты">Компоненты</a> ·
-  <a href="#политика-контекста">Контекст 512K</a> ·
-  <a href="#быстрый-старт">Быстрый старт</a> ·
-  <a href="#безопасность">Безопасность</a> ·
-  <a href="#документация">Документация</a>
+  <a href="#архитектура"><img src="https://img.shields.io/badge/Архитектура-0F2042?style=for-the-badge" alt="Архитектура" /></a>
+  <a href="#бенчмарки"><img src="https://img.shields.io/badge/Замеры-102956?style=for-the-badge" alt="Замеры" /></a>
+  <a href="#топология-gpu"><img src="https://img.shields.io/badge/Топология%20GPU-1E3A8A?style=for-the-badge" alt="Топология GPU" /></a>
+  <a href="#компоненты"><img src="https://img.shields.io/badge/Компоненты-1D4ED8?style=for-the-badge" alt="Компоненты" /></a>
+  <a href="#политика-контекста"><img src="https://img.shields.io/badge/Контекст%20512K-2563EB?style=for-the-badge" alt="Контекст 512K" /></a>
+  <a href="#быстрый-старт"><img src="https://img.shields.io/badge/Быстрый%20старт-0284C7?style=for-the-badge" alt="Быстрый старт" /></a>
+  <a href="#безопасность"><img src="https://img.shields.io/badge/Безопасность-0369A1?style=for-the-badge" alt="Безопасность" /></a>
+  <a href="#документация"><img src="https://img.shields.io/badge/Документация-0B152B?style=for-the-badge" alt="Документация" /></a>
 </p>
 
 </div>
@@ -141,8 +140,8 @@ flowchart LR
 
 | Модуль | Назначение |
 | :--- | :--- |
-| [`agent/`](agent/) | FastAPI-цикл агента: стриминг tool-вызовов, сквозной проброс `image_url`, сессии, проекты, явная память и снимки явного сжатия в SQLite WAL, компактный индекс `SKILL.md`, клиент MCP (`stdio` + `Streamable-HTTP 2025-06-18`) |
-| [`web/`](web/) | Мобильный PWA-интерфейс **Miyori Studio** (Next.js 15 + `@assistant-ui/react` + Tailwind v4): светлая (`#FAF9F7` + приглушённый красный `#B24C4A`) и тёмная (`#121011`) темы, проекты, память, студия медиа на `GPU 2`, счётчик `512K` и кнопка `/compact` |
+| [`agent/`](agent/) | FastAPI-цикл агента: изоляция сессий/проектов по аккаунтам (`PBKDF2` + HttpOnly cookie), локальные и удалённые SSH-проекты, файлы проекта / живое sandbox-превью / `.zip`, хранилище контекста SQLite FTS5 BM25 (`ctx_index.py`, по идее [`mksglu/context-mode`](https://github.com/mksglu/context-mode)), мульти-API оркестратор (`OpenAI`/`Anthropic`/`Gemini`), явное 2-уровневое сжатие, `SKILL.md` и MCP (`stdio` + `Streamable-HTTP`) |
+| [`web/`](web/) | Мобильный PWA-интерфейс **Miyori Studio** на русском (Next.js 15 + `@assistant-ui/react` + Tailwind v4): экран входа, **Студия Rudex** (16 тем, 4 стиля UI, шрифты, Дзен), `Мышление` + `Усилие` в чате vs. манера общения в настройках, проекты в боковой панели и Холст с живым превью `.html` |
 | [`models/`](models/) | Кроссплатформенный свитчборд (`seppia`, `vllm`, `llama.cpp`, `external`): пиннинг GPU, проверка портов и путей, строгий бюджет `512K`, безопасный `stop()` по времени старта PID |
 | [`hub/`](hub/) | Панель моделей и GPU, история замеров скорости в SQLite, автотесты моделей |
 | [`gateway/`](gateway/) | Единая точка входа (`:8775`) с префиксами `/hub`, `/agent`, `/`, изоляцией `Connection: close` и пробросом WebSocket |
@@ -150,7 +149,7 @@ flowchart LR
 | [`bin/`](bin/) | CLI `miyori-model.py` (`check`, `list`, `start`, `stop`, `autostart`, `test`) и генератор `sync-mcp.sh` |
 | [`config/mcp/`](config/mcp/) | Docker Compose стек на `127.0.0.1` для `Obscura --slim` (`:9100`, схема ~940 токенов) и сайдкаров FastMCP |
 
-**Встроенные инструменты агента:** `shell`, `read_file`, `write_file`, `edit_file`, `list_dir`, `grep`, `http_fetch` (с SSRF-проверкой IP и редиректов), `web_search`, `model_list`, `gpu_status`, `skill_list`, `skill_read`, а также любые MCP-инструменты `mcp__<server>__<tool>` (картинки `type: "image"` от MCP автоматически сохраняются в `workspace/media/`, не засоряя историю base64-строками).
+**Встроенные инструменты агента:** `shell`, `read_file`, `write_file`, `edit_file`, `list_dir`, `grep`, `http_fetch` (с SSRF-проверкой IP и редиректов), `web_search`, `model_list`, `gpu_status`, `skill_list`, `skill_read`, `ctx_search`, `ctx_index`, `ctx_stats` (локальное SQLite FTS5 BM25 хранилище по идее [`mksglu/context-mode`](https://github.com/mksglu/context-mode)), а также любые MCP-инструменты `mcp__<server>__<tool>` (картинки `type: "image"` от MCP автоматически сохраняются в `workspace/media/`, не засоряя историю base64-строками).
 
 ---
 
@@ -165,6 +164,7 @@ flowchart LR
 - Запросы, превышающие `max`, отклоняются с явной ошибкой `context_exceeds_model_limit` — **без молчаливого обрезания или скрытой суммаризации**.
 - Для длинных сессий выше `MIYORI_AUTO_COMPACT_THRESHOLD` (`0.85` от `max`, не меняя системный промпт на индексе 0 ради KV-кеша `seppia`) работает **двухуровневое явное сжатие контекста с сохранением памяти**:
   - **Уровень 1 (Observation Masking без лишнего вызова LLM):** маскирует устаревшие громоздкие выводы инструментов (`>= 1200` символов) до свежего хвоста.
+  - **Хранилище контекста SQLite FTS5 BM25 (`agent/ctx_index.py`, clean-room по идее [`mksglu/context-mode`](https://github.com/mksglu/context-mode)):** крупные выводы тулов (`>= 4096` симв. индексируются без потерь; `> 16000` симв. выносятся с сохранением начала/конца и `source_id`) и файлы рабочей папки (`ctx_index`) доступны через ранжированный поиск `ctx_search` (с изоляцией по `owner`) без раздувания промпта.
   - **Уровень 2 (Структурированный 5-секционный handoff + память):** сжимает старые ходы с сохранением цели, файлов, ID и ошибок, архивирует оригинал в `compaction_snapshots`, извлекает дедуплицированные факты в `memories` и отправляет в UI явное событие `compacted`.
 - Режим `1M` (`qwen4-35b-a3b-1m`) подключается вручную и жёстко зафиксирован на `kv_quant: "seal2"` (`int8` KV на 1M падает при генерации, тогда как `seal2` проходит 2/2 иглы на глубине `974K`).
 

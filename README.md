@@ -3,21 +3,20 @@
 <img src="assets/hero-banner.svg" alt="Miyori — Self-Hosted Local AI Agent Workspace on 1x RTX 3090" width="100%" />
 
 <p>
-  <strong>English</strong> ·
-  <a href="README.ru.md">Русский</a>
-  &nbsp;&nbsp;|&nbsp;&nbsp;
-  <a href="ARCHITECTURE.md">Architecture</a> ·
-  <a href="CURRENT-STATE.md">Current State</a> ·
-  <a href="docs/decisions/ADR-0009-streamable-http-mcp-and-single-gpu-vision.md">ADR-0009</a> ·
-  <a href="https://github.com/sayomiyori/qwen4-35b-a3b-lab">qwen4-35b-a3b-lab</a> ·
-  <a href="https://github.com/sayomiyori/3x3090-ai-lab">3x3090-ai-lab</a>
+  <a href="README.md"><img src="https://img.shields.io/badge/Lang-English%20(Active)-2563EB?style=for-the-badge&labelColor=0B152B" alt="English" /></a>
+  <a href="README.ru.md"><img src="https://img.shields.io/badge/Язык-Русский-0B152B?style=for-the-badge&labelColor=0F2042" alt="Русский" /></a>
+  <a href="ARCHITECTURE.md"><img src="https://img.shields.io/badge/Architecture-Specs-1E40AF?style=for-the-badge&labelColor=0B152B" alt="Architecture" /></a>
+  <a href="CURRENT-STATE.md"><img src="https://img.shields.io/badge/Current%20State-Live-1D4ED8?style=for-the-badge&labelColor=0B152B" alt="Current State" /></a>
+  <a href="docs/decisions/ADR-0009-streamable-http-mcp-and-single-gpu-vision.md"><img src="https://img.shields.io/badge/ADR--0009-MCP%20%2B%20Vision-0284C7?style=for-the-badge&labelColor=0B152B" alt="ADR-0009" /></a>
+  <a href="https://github.com/sayomiyori/qwen4-35b-a3b-lab"><img src="https://img.shields.io/badge/Repo-qwen4--35b--a3b--lab-0369A1?style=for-the-badge&logo=github&labelColor=0B152B" alt="qwen4-35b-a3b-lab" /></a>
+  <a href="https://github.com/sayomiyori/3x3090-ai-lab"><img src="https://img.shields.io/badge/Repo-3x3090--ai--lab-0369A1?style=for-the-badge&logo=github&labelColor=0B152B" alt="3x3090-ai-lab" /></a>
 </p>
 
 <p>
   <img src="https://img.shields.io/badge/Engine-seppia%20v0.6.4%20(644.6%20t%2Fs)-1D4ED8?style=flat-square&labelColor=0B152B" alt="Engine seppia v0.6.4" />
   <img src="https://img.shields.io/badge/Context-512K%20Default%20%7C%201M%20seal2-2563EB?style=flat-square&labelColor=0B152B" alt="Context 512K default / 1M opt-in" />
   <img src="https://img.shields.io/badge/MCP-stdio%20%2B%20Streamable--HTTP-0284C7?style=flat-square&labelColor=0B152B" alt="MCP stdio and Streamable-HTTP" />
-  <img src="https://img.shields.io/badge/Tests-136%20Win%20%7C%20138%20Linux-0EA5E9?style=flat-square&labelColor=0B152B" alt="136 Win / 138 Linux tests pass" />
+  <img src="https://img.shields.io/badge/Tests-149%20Win%20%7C%20Linux%20CI-0EA5E9?style=flat-square&labelColor=0B152B" alt="149 Win / Linux tests pass" />
   <img src="https://img.shields.io/badge/License-Apache--2.0-1E40AF?style=flat-square&labelColor=0B152B" alt="Apache-2.0 License" />
 </p>
 
@@ -34,14 +33,14 @@
 </p>
 
 <p>
-  <a href="#architecture">Architecture</a> ·
-  <a href="#benchmarks">Benchmarks</a> ·
-  <a href="#gpu-topology">GPU Topology</a> ·
-  <a href="#what-is-in-the-box">Components</a> ·
-  <a href="#context-policy">Context Policy</a> ·
-  <a href="#quick-start">Quick Start</a> ·
-  <a href="#security-model">Security</a> ·
-  <a href="#documentation">Docs</a>
+  <a href="#architecture"><img src="https://img.shields.io/badge/Architecture-0F2042?style=for-the-badge" alt="Architecture" /></a>
+  <a href="#benchmarks"><img src="https://img.shields.io/badge/Benchmarks-102956?style=for-the-badge" alt="Benchmarks" /></a>
+  <a href="#gpu-topology"><img src="https://img.shields.io/badge/GPU%20Topology-1E3A8A?style=for-the-badge" alt="GPU Topology" /></a>
+  <a href="#what-is-in-the-box"><img src="https://img.shields.io/badge/Components-1D4ED8?style=for-the-badge" alt="Components" /></a>
+  <a href="#context-policy"><img src="https://img.shields.io/badge/Context%20Policy-2563EB?style=for-the-badge" alt="Context Policy" /></a>
+  <a href="#quick-start"><img src="https://img.shields.io/badge/Quick%20Start-0284C7?style=for-the-badge" alt="Quick Start" /></a>
+  <a href="#security-model"><img src="https://img.shields.io/badge/Security-0369A1?style=for-the-badge" alt="Security" /></a>
+  <a href="#documentation"><img src="https://img.shields.io/badge/Docs-0B152B?style=for-the-badge" alt="Docs" /></a>
 </p>
 
 </div>
@@ -141,8 +140,8 @@ On `3× RTX 3090` (`hardpro-llm`), Miyori enforces strict card isolation via `CU
 
 | Component | Purpose |
 | :--- | :--- |
-| [`agent/`](agent/) | FastAPI loop: streaming tool calls, multimodal `image_url` pass-through, SQLite WAL sessions, projects, explicit memory, non-silent two-tier auto-compaction snapshots, compact `SKILL.md` loader, `stdio` + `Streamable-HTTP` MCP client (`2025-06-18`) |
-| [`web/`](web/) | **Miyori Studio** mobile-first PWA (Next.js 15 + `@assistant-ui/react` + Tailwind v4): warm `#FAF9F7` / muted-red `#B24C4A` light & `#121011` dark themes, Projects, Explicit Memory, `Create Media` on `GPU 2`, live `512K ContextMeter`, and explicit `/compact` |
+| [`agent/`](agent/) | FastAPI loop: streaming tool calls, per-user cookie auth & SQLite ownership isolation, local + remote SSH projects, autonomous project files/preview/ZIP routes, SQLite FTS5 BM25 Context Vault (`ctx_index.py`, inspired by [`mksglu/context-mode`](https://github.com/mksglu/context-mode)), external API orchestrator (`openai` / `anthropic` / `gemini` / `openrouter`), two-tier auto-compaction, `SKILL.md` loader, `stdio` + `Streamable-HTTP` MCP client |
+| [`web/`](web/) | **Miyori Studio** Russian-first PWA (Next.js 15 + `@assistant-ui/react` + Tailwind v4): per-user login, **Rudex Studio** customization (16 themes, 4 UI styles, fonts, Zen UI), composer `Thinking` + `Effort` vs. settings demeanor, Antigravity sidebar local/remote projects, `/build` workspace file tree + live HTML preview + `.zip` export, image annotator, slash commands |
 | [`models/`](models/) | Cross-platform switchboard (`seppia`, `vllm`, `llama.cpp`, `external`): GPU pinning, port conflict checks, `512K` context budget enforcement, process-identity-safe `stop()` |
 | [`hub/`](hub/) | Live model board, GPU telemetry cards, benchmark history in SQLite, automated model test panel |
 | [`gateway/`](gateway/) | Single TCP entry point (`:8775`) routing `/hub`, `/agent`, and `/` with `Connection: close` isolation and WebSocket pass-through |
@@ -150,7 +149,7 @@ On `3× RTX 3090` (`hardpro-llm`), Miyori enforces strict card isolation via `CU
 | [`bin/`](bin/) | `miyori-model.py` (`check`, `list`, `start`, `stop`, `autostart`, `test`) and `sync-mcp.sh` generator |
 | [`config/mcp/`](config/mcp/) | Loopback-bound (`127.0.0.1`) Docker Compose stack for `Obscura --slim` (`:9100`, ~940 tok schema) and FastMCP fleet |
 
-**Built-in agent tools:** `shell`, `read_file`, `write_file`, `edit_file`, `list_dir`, `grep`, `http_fetch` (with SSRF destination pinning), `web_search`, `model_list`, `gpu_status`, `skill_list`, `skill_read`, plus any MCP tool exposed as `mcp__<server>__<tool>` (with binary `type: "image"` MCP payloads saved automatically to `workspace/media/` instead of bloating prompt history).
+**Built-in agent tools:** `shell`, `read_file`, `write_file`, `edit_file`, `list_dir`, `grep`, `http_fetch` (with SSRF destination pinning), `web_search`, `model_list`, `gpu_status`, `skill_list`, `skill_read`, `ctx_search`, `ctx_index`, `ctx_stats` (lossless local SQLite FTS5 BM25 vault inspired by [`mksglu/context-mode`](https://github.com/mksglu/context-mode)), plus any MCP tool exposed as `mcp__<server>__<tool>` (with binary `type: "image"` MCP payloads saved automatically to `workspace/media/` instead of bloating prompt history).
 
 ---
 
@@ -165,6 +164,7 @@ The platform baseline is **524,288 tokens** (`512K`):
 - Requests that exceed `max` are rejected explicitly with `context_exceeds_model_limit` — **never silently truncated or summarized without telling the caller**.
 - Long-horizon sessions enable opt-outable **Two-Tier Non-Silent Auto-Compression** above `MIYORI_AUTO_COMPACT_THRESHOLD` (`0.85` of `max`, keeping static index-0 system prompt intact for `seppia` KV prefix cache):
   - **Tier 1 (Zero-LLM Observation Masking):** masks bulky stale tool outputs older than the recent tail (`>= 1,200` chars) with zero extra model calls.
+  - **SQLite FTS5 BM25 Context Vault (`agent/ctx_index.py`, clean-room design inspired by [`mksglu/context-mode`](https://github.com/mksglu/context-mode)):** bulky tool outputs (`>= 4,096` chars indexed losslessly; `> 16,000` chars externalized with head + tail + `source_id` pointer) and indexed workspace files (`ctx_index`) stay queryable via `ctx_search` (`bm25` ranking, per-user owner isolated) instead of flooding prompt history.
   - **Tier 2 (Structured Handoff + Durable Memory):** summarizes older turns in 5 fixed sections, archives full pre-compaction messages in `compaction_snapshots`, extracts deduplicated durable facts into explicit `memories`, and emits a visible `compacted` event to the UI.
 - `1M` (`qwen4-35b-a3b-1m`) is opt-in only and pinned to `kv_quant: "seal2"` (lab tests proved `1M` on `int8` KV crashes during generation, whereas `seal2` passes 2/2 needles at `974K`).
 

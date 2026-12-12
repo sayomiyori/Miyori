@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AssistantRuntimeProvider,
   ComposerPrimitive,
@@ -14,74 +14,125 @@ import {
 import {
   ArrowDown,
   ArrowUp,
+  BookmarkPlus,
   Brain,
   ChevronDown,
   ChevronRight,
+  Code2,
+  Copy,
+  FolderArchive,
+  History,
   ImagePlus,
+  Mic,
+  MicOff,
   Minimize2,
+  Pencil,
+  RefreshCw,
+  Shuffle,
+  SlidersHorizontal,
   Square,
   Wrench,
   X,
+  Zap,
 } from "lucide-react";
-import { humanToolName } from "@/lib/api";
-import type { ModelCard, ProjectItem, TonePreset, UiChatMessage } from "@/lib/types";
+import { toast } from "sonner";
+import { dict, effortLabel, humanToolName, pluralSteps } from "@/lib/i18n";
+import type {
+  ArtifactItem,
+  EffortLevel,
+  ModelCard,
+  ProjectItem,
+  UiChatMessage,
+  UiLang,
+} from "@/lib/types";
+import { ImageAnnotatorModal } from "./ImageAnnotatorModal";
 import { MarkdownView } from "./MarkdownView";
 
 interface ChatViewProps {
+  sessionKey: string;
+  lang: UiLang;
   messages: UiChatMessage[];
   isRunning: boolean;
   models: ModelCard[];
   selectedModel: string;
   onSelectModel: (m: string) => void;
-  tone: TonePreset;
-  onChangeTone: (t: TonePreset) => void;
+  thinking: boolean;
+  onToggleThinking: () => void;
+  effort: EffortLevel;
+  onChangeEffort: (e: EffortLevel) => void;
+  useOrchestrator: boolean;
+  orchestratorModel: string;
   activeProject?: ProjectItem | null;
   chatWidth: number;
   showTelemetry: boolean;
+  promptHistory: string[];
+  queuedFollowUp: string;
+  onQueueFollowUp: (txt: string) => void;
   onSendMessage: (text: string, images: string[]) => Promise<void>;
   onCancelRun: () => void;
+  onRegenerate: (assistantMsgId: string) => void;
+  onEditResend: (userText: string) => void;
+  onPinMemory: (text: string) => void;
+  onOpenArtifact: (art: ArtifactItem) => void;
+  onOpenProjectFiles: () => void;
+  onSlashCommand: (cmd: string) => void;
 }
 
-const SUGGESTIONS = [
-  "Check workspace files and active GPU status",
-  "Summarize today's server logs cleanly",
-  "Inspect 1C MCP connection status",
-  "Help me prepare a ComfyUI image prompt for GPU 2",
-];
-
-function formatUsage(m: UiChatMessage): string {
+function formatUsage(m: UiChatMessage, ru: boolean): string {
   const u = m.usage;
   const parts: string[] = [];
-  if (u?.prompt_tokens !== undefined) parts.push(`${u.prompt_tokens.toLocaleString()} in`);
-  if (u?.completion_tokens !== undefined) parts.push(`${u.completion_tokens.toLocaleString()} out`);
+  if (u?.prompt_tokens !== undefined) parts.push(`${u.prompt_tokens.toLocaleString()} ${ru ? "вх" : "in"}`);
+  if (u?.completion_tokens !== undefined) parts.push(`${u.completion_tokens.toLocaleString()} ${ru ? "вых" : "out"}`);
   const cached = u?.prompt_tokens_details?.cached_tokens;
   if (u?.prompt_tokens && cached) {
-    parts.push(`${Math.round((cached / u.prompt_tokens) * 100)}% cached`);
+    parts.push(`${Math.round((cached / u.prompt_tokens) * 100)}% ${ru ? "кэш" : "cached"}`);
   }
-  if (m.wall_s !== undefined) parts.push(`${m.wall_s} s`);
+  if (m.wall_s !== undefined) parts.push(`${m.wall_s} ${ru ? "с" : "s"}`);
   if (m.tok_s && m.tok_s > 0) parts.push(`${m.tok_s} tok/s`);
   return parts.join(" · ");
 }
 
 function MiyoriAssistantMessage({
   msg,
+  lang,
   isStreaming,
   showTelemetry,
+  onRegenerate,
+  onPinMemory,
+  onOpenArtifact,
+  onOpenProjectFiles,
 }: {
   msg: UiChatMessage;
+  lang: UiLang;
   isStreaming: boolean;
   showTelemetry: boolean;
+  onRegenerate: () => void;
+  onPinMemory: (text: string) => void;
+  onOpenArtifact: (art: ArtifactItem) => void;
+  onOpenProjectFiles: () => void;
 }) {
+  const t = dict(lang);
+  const ru = lang !== "en";
   const [thinkOpen, setThinkOpen] = useState(false);
   const [toolsOpen, setToolsOpen] = useState(false);
   const [memOpen, setMemOpen] = useState(false);
 
-  const regularTools = (msg.tools || []).filter((t) => !t.pinned);
-  const pinnedTools = (msg.tools || []).filter((t) => t.pinned);
-  const usageText = showTelemetry ? formatUsage(msg) : "";
+  const regularTools = (msg.tools || []).filter((tool) => !tool.pinned);
+  const pinnedTools = (msg.tools || []).filter((tool) => tool.pinned);
+  const builtFiles = (msg.tools || []).some((tool) => /^(write_file|edit_file)$/.test(tool.name));
+  const usageText = showTelemetry ? formatUsage(msg, ru) : "";
 
   return (
     <div className="w-full space-y-2 py-2">
+      {msg.orchestrator && (
+        <div className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2.5 py-1 font-mono text-[11px] text-[var(--accent)]">
+          <Shuffle className="h-3 w-3" />
+          <span>
+            {t.orchestratorActive}: {msg.orchestrator}
+          </span>
+        </div>
+      )}
+
       {msg.reasoning && (
         <div className="rounded-xl border border-dashed border-[var(--border-strong)] bg-[var(--surface-2)] px-3 py-2 text-xs">
           <button
@@ -90,10 +141,12 @@ function MiyoriAssistantMessage({
             className="flex w-full cursor-pointer items-center gap-1.5 font-mono text-[var(--muted)] hover:text-[var(--text)]"
           >
             {thinkOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
-            <span>Thinking · {msg.reasoning.length.toLocaleString()} chars</span>
+            <span>
+              {t.thinkingChars} · {msg.reasoning.length.toLocaleString()} {ru ? "симв." : "chars"}
+            </span>
           </button>
           {(thinkOpen || (isStreaming && !msg.text)) && (
-            <pre className="mt-2 max-h-20 overflow-y-auto whitespace-pre-wrap font-mono text-[12px] text-[var(--muted)]">
+            <pre className="mt-2 max-h-28 overflow-y-auto whitespace-pre-wrap font-mono text-[12px] text-[var(--muted)]">
               {msg.reasoning}
             </pre>
           )}
@@ -110,24 +163,24 @@ function MiyoriAssistantMessage({
             {toolsOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
             <Wrench className="h-3.5 w-3.5" />
             <span>
-              {regularTools.length} tool {regularTools.length === 1 ? "step" : "steps"} · latest:{" "}
-              {humanToolName(regularTools[regularTools.length - 1].name)}
+              {regularTools.length} {pluralSteps(regularTools.length, lang)} · {t.toolLatest}:{" "}
+              {humanToolName(regularTools[regularTools.length - 1].name, lang)}
             </span>
           </button>
           {toolsOpen && (
             <div className="mt-2 space-y-1.5">
-              {regularTools.map((t) => (
+              {regularTools.map((tool) => (
                 <div
-                  key={t.id}
+                  key={tool.id}
                   className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-2 font-mono text-xs"
                 >
-                  <div className="font-semibold text-[var(--text)]" title={t.name}>
-                    {humanToolName(t.name)}
+                  <div className="font-semibold text-[var(--text)]" title={tool.name}>
+                    {humanToolName(tool.name, lang)}
                   </div>
-                  {t.argsText && <pre className="mt-1 overflow-x-auto text-[var(--muted)]">{t.argsText}</pre>}
-                  {t.resultText && (
+                  {tool.argsText && <pre className="mt-1 overflow-x-auto text-[var(--muted)]">{tool.argsText}</pre>}
+                  {tool.resultText && (
                     <pre className="mt-1 max-h-40 overflow-auto border-t border-[var(--border)] pt-1 text-[var(--text-2)]">
-                      {t.resultText}
+                      {tool.resultText}
                     </pre>
                   )}
                 </div>
@@ -137,17 +190,17 @@ function MiyoriAssistantMessage({
         </div>
       )}
 
-      {pinnedTools.map((t) => (
+      {pinnedTools.map((tool) => (
         <div
-          key={t.id}
+          key={tool.id}
           className={`rounded-xl border p-3 font-mono text-xs ${
-            t.ok === false
+            tool.ok === false
               ? "border-[var(--danger)] bg-[var(--accent-soft)] text-[var(--danger)]"
               : "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--text)]"
           }`}
         >
-          <div className="font-semibold">{humanToolName(t.name)}</div>
-          {t.resultText && <pre className="mt-1 max-h-56 overflow-auto whitespace-pre-wrap">{t.resultText}</pre>}
+          <div className="font-semibold">{humanToolName(tool.name, lang)}</div>
+          {tool.resultText && <pre className="mt-1 max-h-56 overflow-auto whitespace-pre-wrap">{tool.resultText}</pre>}
         </div>
       ))}
 
@@ -156,25 +209,21 @@ function MiyoriAssistantMessage({
           <div className="flex flex-wrap items-center gap-1.5 font-mono text-xs font-medium text-[var(--accent)]">
             <Minimize2 className="h-3.5 w-3.5" />
             <span>
-              Context {msg.compaction.mode === "auto" ? "auto-compressed" : "compacted"} ({msg.compaction.tier}):{" "}
-              {msg.compaction.before_tokens.toLocaleString()} → {msg.compaction.after_tokens.toLocaleString()} tok
+              {ru
+                ? `Контекст ${msg.compaction.mode === "auto" ? "авто-сжат" : "сжат"} (${msg.compaction.tier}): ${msg.compaction.before_tokens.toLocaleString()} → ${msg.compaction.after_tokens.toLocaleString()} tok`
+                : `Context ${msg.compaction.mode === "auto" ? "auto-compressed" : "compacted"} (${msg.compaction.tier}): ${msg.compaction.before_tokens.toLocaleString()} → ${msg.compaction.after_tokens.toLocaleString()} tok`}
             </span>
-            {msg.compaction.masked_tools ? <span>· {msg.compaction.masked_tools} tool outputs masked</span> : null}
           </div>
-          {msg.compaction.saved_memories && msg.compaction.saved_memories.length > 0 && (
-            <div className="mt-1 text-xs text-[var(--text-2)]">
-              Saved {msg.compaction.saved_memories.length} durable{" "}
-              {msg.compaction.saved_memories.length === 1 ? "memory" : "memories"} to Memory tab
-            </div>
-          )}
         </div>
       )}
 
       {msg.text.trim() ? (
-        <div className="rounded-2xl border border-[var(--border)] border-l-2 border-l-[var(--accent)] bg-[var(--surface)] px-4 py-3">
+        <div className="miyori-card miyori-assistant-card border border-[var(--border)] border-l-2 border-l-[var(--accent)] bg-[var(--surface)] px-4 py-3">
           <MessagePrimitive.Parts
             components={{
-              Text: ({ text }) => <MarkdownView text={text} streaming={isStreaming} />,
+              Text: ({ text }) => (
+                <MarkdownView text={text} streaming={isStreaming} lang={lang} onOpenArtifact={onOpenArtifact} />
+              ),
             }}
           />
         </div>
@@ -184,16 +233,27 @@ function MiyoriAssistantMessage({
         !(msg.tools && msg.tools.length) &&
         !msg.compaction &&
         !msg.reasoning && (
-          <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] px-4 py-3 text-xs text-[var(--muted)]">
-            (empty response)
+          <div className="miyori-card border border-[var(--border)] bg-[var(--surface)] px-4 py-3 text-xs text-[var(--muted)]">
+            {t.emptyResponse}
           </div>
         )
       )}
 
+      {builtFiles && !isStreaming && (
+        <button
+          type="button"
+          onClick={onOpenProjectFiles}
+          className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3 py-1.5 text-xs font-medium text-[var(--accent)] hover:bg-[var(--accent)] hover:text-white"
+        >
+          <FolderArchive className="h-3.5 w-3.5" />
+          <span>{t.openProjectFilesCard}</span>
+        </button>
+      )}
+
       {isStreaming && !msg.text && !msg.error && (
-        <div className="flex items-center gap-2 px-1 text-xs font-mono text-[var(--muted)]">
+        <div className="flex items-center gap-2 px-1 font-mono text-xs text-[var(--muted)]">
           <span className="inline-block h-2 w-2 animate-pulse rounded-full bg-[var(--accent)]" />
-          <span>{msg.statusNote || "Working…"}</span>
+          <span>{msg.statusNote || t.workingStatus}</span>
         </div>
       )}
 
@@ -203,8 +263,9 @@ function MiyoriAssistantMessage({
         </div>
       )}
 
-      {(usageText || (msg.memories && msg.memories.length > 0)) && (
-        <div className="flex flex-wrap items-center gap-2 px-1 text-xs font-mono tabular-nums text-[var(--muted)]">
+      {/* Telemetry + Actions row */}
+      <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-xs text-[var(--muted)]">
+        <div className="flex flex-wrap items-center gap-2 font-mono tabular-nums">
           {usageText && <span>{usageText}</span>}
           {msg.memories && msg.memories.length > 0 && (
             <button
@@ -213,18 +274,67 @@ function MiyoriAssistantMessage({
               className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-[var(--border)] bg-[var(--surface-2)] px-2 py-0.5 text-[var(--text-2)] hover:border-[var(--accent)]"
             >
               <Brain className="h-3 w-3 text-[var(--accent)]" />
-              <span>Memory ({msg.memories.length})</span>
+              <span>
+                {t.memoryCount} ({msg.memories.length})
+              </span>
             </button>
           )}
-          {memOpen && msg.memories && (
-            <div className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface-2)] p-2 text-xs text-[var(--text-2)]">
-              {msg.memories.map((m) => (
-                <div key={m.id}>
-                  <span className="text-[var(--accent)]">[{m.scope}]</span> {m.content}
-                </div>
-              ))}
+        </div>
+
+        {!isStreaming && msg.text.trim() && (
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => {
+                navigator.clipboard?.writeText(msg.text);
+                toast.success(String(t.copied));
+              }}
+              className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-1 text-[11px] hover:bg-[var(--surface-2)] hover:text-[var(--text)]"
+            >
+              <Copy className="h-3 w-3" />
+              <span>{t.copy}</span>
+            </button>
+            <button
+              type="button"
+              onClick={onRegenerate}
+              className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-1 text-[11px] hover:bg-[var(--surface-2)] hover:text-[var(--text)]"
+            >
+              <RefreshCw className="h-3 w-3" />
+              <span>{t.regenerate}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onPinMemory(msg.text)}
+              className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-1 text-[11px] hover:bg-[var(--surface-2)] hover:text-[var(--text)]"
+            >
+              <BookmarkPlus className="h-3 w-3" />
+              <span>{t.pinMemory}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                onOpenArtifact({
+                  title: "response.md",
+                  language: "markdown",
+                  content: msg.text,
+                })
+              }
+              className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-1 text-[11px] hover:bg-[var(--surface-2)] hover:text-[var(--text)]"
+            >
+              <Code2 className="h-3 w-3" />
+              <span>{t.toCanvas}</span>
+            </button>
+          </div>
+        )}
+      </div>
+
+      {memOpen && msg.memories && (
+        <div className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface-2)] p-2 text-xs text-[var(--text-2)]">
+          {msg.memories.map((m) => (
+            <div key={m.id}>
+              <span className="text-[var(--accent)]">[{m.scope}]</span> {m.content}
             </div>
-          )}
+          ))}
         </div>
       )}
     </div>
@@ -233,22 +343,90 @@ function MiyoriAssistantMessage({
 
 export function ChatView(props: ChatViewProps) {
   const {
+    sessionKey,
+    lang,
     messages,
     isRunning,
     models,
     selectedModel,
     onSelectModel,
-    tone,
-    onChangeTone,
+    thinking,
+    onToggleThinking,
+    effort,
+    onChangeEffort,
+    useOrchestrator,
+    orchestratorModel,
     activeProject,
     chatWidth,
     showTelemetry,
+    promptHistory,
+    queuedFollowUp,
+    onQueueFollowUp,
     onSendMessage,
     onCancelRun,
+    onRegenerate,
+    onEditResend,
+    onPinMemory,
+    onOpenArtifact,
+    onOpenProjectFiles,
+    onSlashCommand,
   } = props;
 
+  const t = dict(lang);
+  const ru = lang !== "en";
+  const [draft, setDraft] = useState("");
   const [pendingImages, setPendingImages] = useState<string[]>([]);
+  const [annotateIndex, setAnnotateIndex] = useState<number | null>(null);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [listening, setListening] = useState(false);
+  const recognitionRef = useRef<{ stop: () => void } | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
+
+  const draftStorageKey = `miyori-draft:${sessionKey || "new"}`;
+
+  useEffect(() => {
+    try {
+      setDraft(localStorage.getItem(draftStorageKey) || "");
+    } catch {
+      setDraft("");
+    }
+  }, [draftStorageKey]);
+
+  const updateDraft = (val: string) => {
+    setDraft(val);
+    try {
+      if (val) localStorage.setItem(draftStorageKey, val);
+      else localStorage.removeItem(draftStorageKey);
+    } catch {
+      // ignore storage quota errors
+    }
+  };
+
+  const SLASH_COMMANDS = useMemo(
+    () => [
+      {
+        cmd: "/build",
+        desc: ru
+          ? "Собрать готовый проект (файлы .html/.js/.py на сервере + превью)"
+          : "Build full runnable project files on server + live preview",
+        insertOnly: true,
+      },
+      { cmd: "/compact", desc: ru ? "Сжать историю диалога с сохранением фактов" : "Compact thread & preserve facts" },
+      { cmd: "/plan", desc: ru ? "Составить пошаговый план задачи" : "Draft a step-by-step plan", insertOnly: true },
+      { cmd: "/orchestrate", desc: ru ? "Переключить режим API-оркестратора" : "Toggle API orchestrator mode" },
+      { cmd: "/memory", desc: ru ? "Открыть вкладку Память" : "Open Memory tab" },
+      { cmd: "/export", desc: ru ? "Скачать диалог в Markdown (.md)" : "Export chat as Markdown" },
+      { cmd: "/clear", desc: ru ? "Начать новый чат" : "Start a fresh chat" },
+    ],
+    [ru],
+  );
+
+  const slashOpen = draft.startsWith("/") && !draft.includes(" ") && !draft.includes("\n");
+  const filteredSlash = useMemo(() => {
+    if (!slashOpen) return [];
+    const q = draft.toLowerCase();
+    return SLASH_COMMANDS.filter((s) => s.cmd.startsWith(q));
+  }, [slashOpen, draft, SLASH_COMMANDS]);
 
   const msgMap = useMemo(() => new Map(messages.map((m) => [m.id, m])), [messages]);
 
@@ -262,6 +440,34 @@ export function ChatView(props: ChatViewProps) {
     [messages],
   );
 
+  const triggerSend = async (explicitText?: string) => {
+    const raw = (explicitText !== undefined ? explicitText : draft).trim();
+    const imgs = [...pendingImages];
+    if (!raw && imgs.length === 0) return;
+
+    if (raw.startsWith("/")) {
+      const head = raw.split(/\s+/)[0].toLowerCase();
+      if (["/compact", "/orchestrate", "/memory", "/export", "/clear"].includes(head)) {
+        updateDraft("");
+        onSlashCommand(head);
+        return;
+      }
+    }
+
+    if (isRunning) {
+      if (raw) {
+        onQueueFollowUp(raw);
+        updateDraft("");
+        toast.info(ru ? "Добавлено в очередь — отправится после ответа" : "Queued for next turn");
+      }
+      return;
+    }
+
+    updateDraft("");
+    setPendingImages([]);
+    await onSendMessage(raw, imgs);
+  };
+
   const runtime = useExternalStoreRuntime<ThreadMessageLike>({
     messages: threadMessages,
     isRunning,
@@ -272,10 +478,7 @@ export function ChatView(props: ChatViewProps) {
         .map((p) => p.text)
         .join("\n")
         .trim();
-      const imgs = [...pendingImages];
-      setPendingImages([]);
-      if (!txt && imgs.length === 0) return;
-      await onSendMessage(txt, imgs);
+      await triggerSend(txt || draft);
     },
     onCancel: async () => {
       onCancelRun();
@@ -298,12 +501,60 @@ export function ChatView(props: ChatViewProps) {
       });
   };
 
+  const toggleVoice = () => {
+    if (listening && recognitionRef.current) {
+      recognitionRef.current.stop();
+      setListening(false);
+      return;
+    }
+    const w = window as unknown as {
+      SpeechRecognition?: new () => {
+        lang: string;
+        interimResults: boolean;
+        onresult: (ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void;
+        onend: () => void;
+        onerror: () => void;
+        start: () => void;
+        stop: () => void;
+      };
+      webkitSpeechRecognition?: new () => {
+        lang: string;
+        interimResults: boolean;
+        onresult: (ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void;
+        onend: () => void;
+        onerror: () => void;
+        start: () => void;
+        stop: () => void;
+      };
+    };
+    const Rec = w.SpeechRecognition || w.webkitSpeechRecognition;
+    if (!Rec) {
+      toast.error(String(t.voiceUnsupported));
+      return;
+    }
+    const rec = new Rec();
+    rec.lang = ru ? "ru-RU" : "en-US";
+    rec.interimResults = false;
+    rec.onresult = (ev) => {
+      const said = Array.from(ev.results)
+        .map((r) => r[0]?.transcript || "")
+        .join(" ")
+        .trim();
+      if (said) updateDraft((draft ? `${draft} ` : "") + said);
+    };
+    rec.onend = () => setListening(false);
+    rec.onerror = () => setListening(false);
+    recognitionRef.current = rec;
+    setListening(true);
+    rec.start();
+  };
+
   const selectedOnline = Boolean(models.find((m) => m.id === selectedModel)?.online);
 
   return (
     <AssistantRuntimeProvider runtime={runtime}>
       <ThreadPrimitive.Root
-        className="flex h-full min-h-0 flex-col bg-[var(--bg)]"
+        className="flex h-full min-h-0 flex-col bg-transparent"
         onDragOver={(e) => e.preventDefault()}
         onDrop={(e) => {
           e.preventDefault();
@@ -321,26 +572,22 @@ export function ChatView(props: ChatViewProps) {
                     }`}
                   />
                   <span>
-                    {activeProject ? `Project · ${activeProject.name}` : "512K context · GPU 0 seppia · Vision"}
+                    {activeProject
+                      ? `${ru ? "Проект" : "Project"} · ${activeProject.name}${activeProject.kind === "remote" ? " (SSH)" : ""}`
+                      : t.heroBadgeDefault}
                   </span>
                 </div>
                 <h1 className="text-2xl font-medium tracking-tight text-[var(--text)] sm:text-3xl">
-                  {activeProject ? activeProject.name : "Miyori Studio"}
+                  {activeProject ? activeProject.name : t.appName}
                 </h1>
-                <p className="mt-2 max-w-md text-sm text-[var(--muted)]">
-                  Local Qwen4-35B-A3B workspace with{" "}
-                  <code className="rounded bg-[var(--surface-2)] px-1 py-0.5 font-mono text-xs">1C</code>,{" "}
-                  <code className="rounded bg-[var(--surface-2)] px-1 py-0.5 font-mono text-xs">Obscura</code>, and{" "}
-                  <code className="rounded bg-[var(--surface-2)] px-1 py-0.5 font-mono text-xs">GPU 2</code> media
-                  tools
-                </p>
+                <p className="mt-2 max-w-md text-sm text-[var(--muted)]">{t.heroSubtitle}</p>
                 <div className="mt-6 grid w-full max-w-xl grid-cols-1 gap-2 sm:grid-cols-2">
-                  {SUGGESTIONS.map((s) => (
+                  {(t.suggestions as readonly string[]).map((s) => (
                     <button
                       key={s}
                       type="button"
-                      onClick={() => onSendMessage(s, [])}
-                      className="cursor-pointer rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3.5 py-2.5 text-left text-xs text-[var(--text-2)] transition-colors hover:border-[var(--accent)] hover:text-[var(--text)]"
+                      onClick={() => void onSendMessage(s, [])}
+                      className="miyori-card cursor-pointer border border-[var(--border)] bg-[var(--surface)] px-3.5 py-2.5 text-left text-xs text-[var(--text-2)] transition-colors hover:border-[var(--accent)] hover:text-[var(--text)]"
                     >
                       {s}
                     </button>
@@ -354,9 +601,10 @@ export function ChatView(props: ChatViewProps) {
                 UserMessage: () => {
                   const id = useAuiState((s) => s.message.id);
                   const raw = msgMap.get(id);
+                  const cleanText = raw?.text || "";
                   return (
-                    <MessagePrimitive.Root className="mb-4 flex justify-end">
-                      <div className="max-w-[85%] rounded-2xl border border-[var(--accent-border)] bg-[var(--accent-soft)] px-4 py-2.5 text-[var(--text)]">
+                    <MessagePrimitive.Root className="group mb-4 flex flex-col items-end gap-1">
+                      <div className="miyori-card max-w-[85%] border border-[var(--accent-border)] bg-[var(--accent-soft)] px-4 py-2.5 text-[var(--text)]">
                         {raw?.images && raw.images.length > 0 && (
                           <div className="mb-2 flex flex-wrap gap-2">
                             {raw.images.map((src, idx) => (
@@ -369,9 +617,33 @@ export function ChatView(props: ChatViewProps) {
                             ))}
                           </div>
                         )}
-                        <div className="whitespace-pre-wrap break-words text-[15px]">
+                        <div className="miyori-chat-prose whitespace-pre-wrap break-words text-[15px]">
                           <MessagePrimitive.Parts />
                         </div>
+                      </div>
+                      <div className="flex items-center gap-1 opacity-100 transition-opacity lg:opacity-0 lg:group-hover:opacity-100">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            navigator.clipboard?.writeText(cleanText);
+                            toast.success(String(t.copied));
+                          }}
+                          className="inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-[var(--muted)] hover:text-[var(--text)]"
+                        >
+                          <Copy className="h-3 w-3" />
+                          <span>{t.copy}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            updateDraft(cleanText);
+                            onEditResend(cleanText);
+                          }}
+                          className="inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-[var(--muted)] hover:text-[var(--text)]"
+                        >
+                          <Pencil className="h-3 w-3" />
+                          <span>{t.editResend}</span>
+                        </button>
                       </div>
                     </MessagePrimitive.Root>
                   );
@@ -383,10 +655,17 @@ export function ChatView(props: ChatViewProps) {
                   if (!raw) {
                     return (
                       <MessagePrimitive.Root className="mb-4">
-                        <div className="rounded-2xl border border-[var(--border)] border-l-2 border-l-[var(--accent)] bg-[var(--surface)] px-4 py-3">
+                        <div className="miyori-card border border-[var(--border)] border-l-2 border-l-[var(--accent)] bg-[var(--surface)] px-4 py-3">
                           <MessagePrimitive.Parts
                             components={{
-                              Text: ({ text }) => <MarkdownView text={text} streaming={isRunning && isLast} />,
+                              Text: ({ text }) => (
+                                <MarkdownView
+                                  text={text}
+                                  streaming={isRunning && isLast}
+                                  lang={lang}
+                                  onOpenArtifact={onOpenArtifact}
+                                />
+                              ),
                             }}
                           />
                         </div>
@@ -397,8 +676,13 @@ export function ChatView(props: ChatViewProps) {
                     <MessagePrimitive.Root className="mb-4">
                       <MiyoriAssistantMessage
                         msg={raw}
+                        lang={lang}
                         isStreaming={isRunning && isLast}
                         showTelemetry={showTelemetry}
+                        onRegenerate={() => onRegenerate(raw.id)}
+                        onPinMemory={onPinMemory}
+                        onOpenArtifact={onOpenArtifact}
+                        onOpenProjectFiles={onOpenProjectFiles}
                       />
                     </MessagePrimitive.Root>
                   );
@@ -412,30 +696,110 @@ export function ChatView(props: ChatViewProps) {
         <ThreadPrimitive.ScrollToBottom asChild>
           <button
             type="button"
-            aria-label="Scroll to latest"
+            aria-label={String(t.scrollLatest)}
             className="mx-auto -mt-8 mb-2 inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-[var(--accent-border)] bg-[var(--surface)] px-3 py-1 text-xs font-medium text-[var(--accent)] shadow-sm transition-colors hover:border-[var(--accent)] disabled:hidden"
           >
             <ArrowDown className="h-3.5 w-3.5" />
-            <span>{isRunning ? "Working…" : "Latest"}</span>
+            <span>{isRunning ? t.workingStatus : t.scrollLatest}</span>
           </button>
         </ThreadPrimitive.ScrollToBottom>
 
-        {/* Unified assistant-ui Composer */}
+        {/* Unified Composer */}
         <div className="px-3 pb-[calc(12px+env(safe-area-inset-bottom))] pt-1 sm:px-6">
-          <div className="mx-auto w-full" style={{ maxWidth: `${chatWidth}px` }}>
+          <div className="relative mx-auto w-full" style={{ maxWidth: `${chatWidth}px` }}>
+            {/* Queued follow-up pill */}
+            {queuedFollowUp && (
+              <div className="mb-2 flex items-center justify-between gap-2 rounded-xl border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3 py-1.5 text-xs">
+                <span className="truncate text-[var(--text)]">
+                  <strong className="text-[var(--accent)]">{t.queuedBadge}:</strong> {queuedFollowUp}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => onQueueFollowUp("")}
+                  className="cursor-pointer text-[var(--muted)] hover:text-[var(--danger)]"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            )}
+
+            {/* Slash command palette */}
+            {filteredSlash.length > 0 && (
+              <div className="absolute bottom-full left-0 right-0 z-30 mb-2 overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] shadow-xl">
+                {filteredSlash.map((item) => (
+                  <button
+                    key={item.cmd}
+                    type="button"
+                    onClick={() => {
+                      if (item.insertOnly) {
+                        updateDraft(`${item.cmd} `);
+                      } else {
+                        updateDraft("");
+                        onSlashCommand(item.cmd);
+                      }
+                    }}
+                    className="flex w-full cursor-pointer items-center justify-between gap-3 border-b border-[var(--border)] px-3.5 py-2 text-left text-xs last:border-b-0 hover:bg-[var(--surface-2)]"
+                  >
+                    <span className="font-mono font-semibold text-[var(--accent)]">{item.cmd}</span>
+                    <span className="truncate text-[var(--text-2)]">{item.desc}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {/* Prompt History Popover */}
+            {historyOpen && (
+              <div className="absolute bottom-full left-0 z-30 mb-2 w-80 max-w-full rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] p-2 shadow-xl">
+                <div className="mb-1 flex items-center justify-between px-2 text-xs font-medium text-[var(--muted)]">
+                  <span>{ru ? "Недавние запросы" : "Prompt history"}</span>
+                  <button type="button" onClick={() => setHistoryOpen(false)} className="cursor-pointer">
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+                {promptHistory.length === 0 ? (
+                  <div className="px-2 py-2 text-xs text-[var(--muted)]">{t.historyEmpty}</div>
+                ) : (
+                  <div className="max-h-48 space-y-1 overflow-y-auto">
+                    {promptHistory.map((h, i) => (
+                      <button
+                        key={i}
+                        type="button"
+                        onClick={() => {
+                          updateDraft(h);
+                          setHistoryOpen(false);
+                        }}
+                        className="w-full cursor-pointer truncate rounded-lg px-2 py-1.5 text-left text-xs text-[var(--text-2)] hover:bg-[var(--surface-2)] hover:text-[var(--text)]"
+                      >
+                        {h}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Pending Images with Rudex Annotator trigger */}
             {pendingImages.length > 0 && (
               <div className="mb-2 flex flex-wrap gap-2">
                 {pendingImages.map((src, i) => (
-                  <div key={i} className="relative">
+                  <div key={i} className="group relative">
                     <img
                       src={src}
                       alt="attachment preview"
-                      className="h-14 w-14 rounded-lg border border-[var(--border)] object-cover"
+                      className="h-16 w-16 rounded-lg border border-[var(--border)] object-cover"
                     />
                     <button
                       type="button"
+                      title={String(t.annotateImage)}
+                      onClick={() => setAnnotateIndex(i)}
+                      className="absolute bottom-1 left-1 cursor-pointer rounded bg-black/75 p-1 text-white hover:bg-[var(--accent)]"
+                    >
+                      <Pencil className="h-3 w-3" />
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => setPendingImages((p) => p.filter((_, idx) => idx !== i))}
-                      className="absolute -right-1.5 -top-1.5 rounded-full bg-[var(--text)] p-0.5 text-[var(--surface)]"
+                      className="absolute -right-1.5 -top-1.5 cursor-pointer rounded-full bg-[var(--text)] p-0.5 text-[var(--surface)]"
                     >
                       <X className="h-3 w-3" />
                     </button>
@@ -444,15 +808,24 @@ export function ChatView(props: ChatViewProps) {
               </div>
             )}
 
-            <ComposerPrimitive.Root className="rounded-2xl border border-[var(--border-strong)] bg-[var(--surface)] p-2.5 shadow-sm transition-colors focus-within:border-[var(--accent)]">
-              <ComposerPrimitive.Input
-                placeholder="Message Miyori… (paste or drop images for GPU 0 Vision)"
-                className="max-h-40 min-h-[44px] w-full resize-none bg-transparent px-2 py-1.5 text-[var(--text)] placeholder:text-[var(--muted)] focus:outline-none"
+            <ComposerPrimitive.Root className="miyori-card miyori-composer-box border border-[var(--border-strong)] bg-[var(--surface)] p-2.5 shadow-sm transition-colors focus-within:border-[var(--accent)]">
+              <textarea
+                value={draft}
+                onChange={(e) => updateDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.shiftKey) {
+                    e.preventDefault();
+                    void triggerSend();
+                  }
+                }}
                 onPaste={(e) => handleFiles(e.clipboardData?.files ?? null)}
+                rows={2}
+                placeholder={String(t.composerPlaceholder)}
+                className="max-h-40 min-h-[44px] w-full resize-none bg-transparent px-2 py-1.5 text-[var(--text)] placeholder:text-[var(--muted)] focus:outline-none"
               />
 
-              <div className="mt-2 flex items-center justify-between gap-1.5 border-t border-[var(--border)] pt-2">
-                <div className="flex min-w-0 flex-1 items-center gap-1.5">
+              <div className="mt-2 flex flex-wrap items-center justify-between gap-1.5 border-t border-[var(--border)] pt-2">
+                <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
                   <input
                     ref={fileRef}
                     type="file"
@@ -464,17 +837,31 @@ export function ChatView(props: ChatViewProps) {
                   <button
                     type="button"
                     onClick={() => fileRef.current?.click()}
-                    title="Attach image for GPU 0 seppia --vision"
+                    title={String(t.attachImage)}
                     className="inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-[var(--border)] text-[var(--text-2)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
                   >
                     <ImagePlus className="h-4 w-4" />
                   </button>
 
+                  <button
+                    type="button"
+                    onClick={toggleVoice}
+                    title={listening ? String(t.voiceStop) : String(t.voiceStart)}
+                    className={`inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-lg border ${
+                      listening
+                        ? "border-[var(--danger)] bg-[var(--accent-soft)] text-[var(--danger)]"
+                        : "border-[var(--border)] text-[var(--text-2)] hover:border-[var(--accent)]"
+                    }`}
+                  >
+                    {listening ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
+                  </button>
+
+                  {/* Model selector */}
                   <select
-                    aria-label="Model profile"
+                    aria-label={ru ? "Модель" : "Model profile"}
                     value={selectedModel}
                     onChange={(e) => onSelectModel(e.target.value)}
-                    className="h-8 min-w-0 max-w-[132px] cursor-pointer truncate rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 text-xs text-[var(--text)] focus:border-[var(--accent)] focus:outline-none sm:max-w-[190px]"
+                    className="h-8 min-w-0 max-w-[140px] cursor-pointer truncate rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 text-xs text-[var(--text)] focus:border-[var(--accent)] focus:outline-none sm:max-w-[185px]"
                   >
                     {models.length === 0 ? (
                       <option value="">qwen4-35b-a3b</option>
@@ -487,37 +874,103 @@ export function ChatView(props: ChatViewProps) {
                     )}
                   </select>
 
-                  <select
-                    aria-label="Response mood and style"
-                    value={tone}
-                    onChange={(e) => onChangeTone(e.target.value as TonePreset)}
-                    className="h-8 min-w-0 max-w-[112px] cursor-pointer truncate rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 text-xs text-[var(--text-2)] focus:border-[var(--accent)] focus:outline-none sm:max-w-none"
+                  {/* Thinking ON/OFF toggle */}
+                  <button
+                    type="button"
+                    aria-pressed={thinking}
+                    onClick={onToggleThinking}
+                    title={thinking ? String(t.thinkingOnTitle) : String(t.thinkingOffTitle)}
+                    className={`inline-flex h-8 shrink-0 cursor-pointer items-center gap-1 rounded-lg border px-2.5 text-xs font-medium transition-colors ${
+                      thinking
+                        ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                        : "border-[var(--border)] bg-[var(--surface-2)] text-[var(--text-2)] hover:border-[var(--accent)]"
+                    }`}
                   >
-                    <option value="balanced">Mood: Balanced</option>
-                    <option value="concise">Mood: Concise</option>
-                    <option value="technical">Mood: Engineering</option>
-                    <option value="business_1c">Mood: 1C Business</option>
-                    <option value="creative">Mood: Creative</option>
-                  </select>
+                    <Brain className="h-3.5 w-3.5" />
+                    <span>{t.thinkingLabel}</span>
+                  </button>
+
+                  {/* Effort selector */}
+                  <div className="inline-flex h-8 items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 text-xs text-[var(--text-2)]">
+                    <Zap className="h-3 w-3 text-[var(--accent)]" />
+                    <select
+                      aria-label={String(t.effortLabel)}
+                      value={effort}
+                      onChange={(e) => onChangeEffort(e.target.value as EffortLevel)}
+                      className="cursor-pointer bg-transparent text-xs text-[var(--text)] focus:outline-none"
+                    >
+                      {(["low", "medium", "high", "max"] as EffortLevel[]).map((lv) => (
+                        <option key={lv} value={lv} className="bg-[var(--surface)] text-[var(--text)]">
+                          {t.effortLabel}: {effortLabel(lv, lang)}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  {/* Prompt history */}
+                  <button
+                    type="button"
+                    onClick={() => setHistoryOpen((v) => !v)}
+                    title={String(t.historyBtn)}
+                    className="inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-[var(--border)] text-[var(--text-2)] hover:border-[var(--accent)]"
+                  >
+                    <History className="h-3.5 w-3.5" />
+                  </button>
+
+                  {/* Server Project Files quick toggle */}
+                  <button
+                    type="button"
+                    onClick={onOpenProjectFiles}
+                    title={String(t.filesDrawerBtn)}
+                    className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-[var(--border)] px-2 text-xs text-[var(--text-2)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                  >
+                    <FolderArchive className="h-3.5 w-3.5" />
+                    <span className="hidden md:inline">{ru ? "Файлы" : "Files"}</span>
+                  </button>
+
+                  {useOrchestrator && orchestratorModel && (
+                    <span
+                      title={orchestratorModel}
+                      className="inline-flex items-center gap-1 rounded-md border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2 py-1 font-mono text-[11px] text-[var(--accent)]"
+                    >
+                      <SlidersHorizontal className="h-3 w-3" />
+                      <span className="hidden sm:inline">{t.orchestratorActive}</span>
+                    </span>
+                  )}
                 </div>
 
                 <div className="flex shrink-0 items-center gap-1.5">
                   {isRunning ? (
-                    <ComposerPrimitive.Cancel
-                      onPointerDown={(e) => e.preventDefault()}
-                      className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 text-xs font-medium text-white hover:bg-[var(--accent-hover)]"
-                    >
-                      <Square className="h-3.5 w-3.5 fill-current" />
-                      <span>Stop</span>
-                    </ComposerPrimitive.Cancel>
+                    <>
+                      {draft.trim() && (
+                        <button
+                          type="button"
+                          onClick={() => void triggerSend()}
+                          className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg border border-[var(--accent)] bg-[var(--accent-soft)] px-2.5 text-xs font-medium text-[var(--accent)]"
+                        >
+                          <ArrowUp className="h-3.5 w-3.5" />
+                          <span>{t.queueBtn}</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={onCancelRun}
+                        className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 text-xs font-medium text-white hover:bg-[var(--accent-hover)]"
+                      >
+                        <Square className="h-3.5 w-3.5 fill-current" />
+                        <span>{t.stopBtn}</span>
+                      </button>
+                    </>
                   ) : (
-                    <ComposerPrimitive.Send
-                      onPointerDown={(e) => e.preventDefault()}
+                    <button
+                      type="button"
+                      disabled={!draft.trim() && pendingImages.length === 0}
+                      onClick={() => void triggerSend()}
                       className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg bg-[var(--accent)] px-3 text-xs font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-45"
                     >
                       <ArrowUp className="h-3.5 w-3.5" />
-                      <span>Send</span>
-                    </ComposerPrimitive.Send>
+                      <span>{t.sendBtn}</span>
+                    </button>
                   )}
                 </div>
               </div>
@@ -525,6 +978,17 @@ export function ChatView(props: ChatViewProps) {
           </div>
         </div>
       </ThreadPrimitive.Root>
+
+      <ImageAnnotatorModal
+        open={annotateIndex !== null}
+        src={annotateIndex !== null ? pendingImages[annotateIndex] || "" : ""}
+        lang={lang}
+        onClose={() => setAnnotateIndex(null)}
+        onSave={(editedUrl) => {
+          if (annotateIndex === null) return;
+          setPendingImages((prev) => prev.map((item, idx) => (idx === annotateIndex ? editedUrl : item)));
+        }}
+      />
     </AssistantRuntimeProvider>
   );
 }

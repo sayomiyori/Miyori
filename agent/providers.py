@@ -1,0 +1,541 @@
+"""External LLM API providers and Orchestrator model routing.
+
+Secrets are stored only in an untracked file (`MIYORI_PROVIDERS_FILE` or
+`config/miyori/providers.json`, mode 0600 on POSIX) and masked in every read API.
+"""
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import re
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+ROOT = Path(os.environ.get("MIYORI_ROOT", Path.home() / "miyori"))
+
+PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
+    "openai": {
+        "label": "OpenAI",
+        "base": "https://api.openai.com/v1",
+        "protocol": "openai",
+        "models": ["gpt-5.4", "gpt-5.4-mini", "o3"],
+        "context_max": 272000,
+    },
+    "anthropic": {
+        "label": "Anthropic Claude",
+        "base": "https://api.anthropic.com/v1",
+        "protocol": "anthropic",
+        "models": ["claude-opus-4-6", "claude-sonnet-4-6", "claude-haiku-4-5"],
+        "context_max": 200000,
+    },
+    "gemini": {
+        "label": "Google Gemini",
+        "base": "https://generativelanguage.googleapis.com/v1beta/openai",
+        "protocol": "openai",
+        "models": ["gemini-2.5-pro", "gemini-2.5-flash"],
+        "context_max": 1000000,
+    },
+    "openrouter": {
+        "label": "OpenRouter",
+        "base": "https://openrouter.ai/api/v1",
+        "protocol": "openai",
+        "models": ["anthropic/claude-sonnet-4.6", "openai/gpt-5.4", "deepseek/deepseek-r1"],
+        "context_max": 200000,
+    },
+    "deepseek": {
+        "label": "DeepSeek",
+        "base": "https://api.deepseek.com/v1",
+        "protocol": "openai",
+        "models": ["deepseek-chat", "deepseek-reasoner"],
+        "context_max": 128000,
+    },
+    "groq": {
+        "label": "Groq",
+        "base": "https://api.groq.com/openai/v1",
+        "protocol": "openai",
+        "models": ["llama-3.3-70b-versatile", "qwen-qwq-32b"],
+        "context_max": 131072,
+    },
+    "xai": {
+        "label": "xAI Grok",
+        "base": "https://api.x.ai/v1",
+        "protocol": "openai",
+        "models": ["grok-3", "grok-3-mini"],
+        "context_max": 131072,
+    },
+    "custom": {
+        "label": "Custom OpenAI-Compatible",
+        "base": "",
+        "protocol": "openai",
+        "models": [],
+        "context_max": 524288,
+    },
+}
+
+_VALID_PID = re.compile(r"^[A-Za-z0-9_-]{1,48}$")
+
+
+def _providers_file() -> Path:
+    env = (os.environ.get("MIYORI_PROVIDERS_FILE") or "").strip()
+    if env:
+        return Path(env).expanduser()
+    root = Path(os.environ.get("MIYORI_ROOT", str(ROOT)))
+    return root / "config" / "miyori" / "providers.json"
+
+
+def _read_state() -> dict[str, Any]:
+    path = _providers_file()
+    if not path.is_file():
+        return {"providers": {}, "orchestrator_model": "", "orchestrator_enabled": False}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"providers": {}, "orchestrator_model": "", "orchestrator_enabled": False}
+    if not isinstance(raw, dict):
+        return {"providers": {}, "orchestrator_model": "", "orchestrator_enabled": False}
+    provs = raw.get("providers")
+    return {
+        "providers": provs if isinstance(provs, dict) else {},
+        "orchestrator_model": str(raw.get("orchestrator_model") or ""),
+        "orchestrator_enabled": bool(raw.get("orchestrator_enabled")),
+    }
+
+
+def _write_state(data: dict[str, Any]) -> None:
+    path = _providers_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+    with contextlib.suppress(OSError):
+        os.chmod(path, 0o600)
+
+
+def mask_key(raw: str) -> str:
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    if len(s) < 8:
+        return "****"
+    return f"{s[:3]}...{s[-4:]}"
+
+
+def _public_entry(pid: str, item: dict[str, Any]) -> dict[str, Any]:
+    key = str(item.get("api_key") or "")
+    return {
+        "id": pid,
+        "kind": str(item.get("kind") or "custom"),
+        "label": str(item.get("label") or pid),
+        "base": str(item.get("base") or ""),
+        "protocol": str(item.get("protocol") or "openai"),
+        "models": [str(m) for m in (item.get("models") or []) if str(m).strip()],
+        "enabled": bool(item.get("enabled", True)),
+        "context_max": int(item.get("context_max") or 524288),
+        "has_key": bool(key),
+        "masked_key": mask_key(key),
+    }
+
+
+def list_providers_public() -> dict[str, Any]:
+    st = _read_state()
+    items = [_public_entry(pid, entry) for pid, entry in st["providers"].items() if isinstance(entry, dict)]
+    return {
+        "providers": items,
+        "orchestrator_model": st["orchestrator_model"],
+        "orchestrator_enabled": st["orchestrator_enabled"],
+        "presets": PROVIDER_PRESETS,
+    }
+
+
+def _slug_id(kind: str, label: str, existing: dict[str, Any]) -> str:
+    base = re.sub(r"[^a-zA-Z0-9_-]+", "-", (kind or label or "provider").strip().lower()).strip("-")[:32] or "provider"
+    if base not in existing:
+        return base
+    for i in range(2, 100):
+        cand = f"{base}-{i}"
+        if cand not in existing:
+            return cand
+    return f"{base}-{os.urandom(2).hex()}"
+
+
+def upsert_provider(spec: dict[str, Any]) -> dict[str, Any]:
+    st = _read_state()
+    kind = str(spec.get("kind") or "custom").strip().lower()
+    preset = PROVIDER_PRESETS.get(kind, PROVIDER_PRESETS["custom"])
+    raw_id = str(spec.get("id") or "").strip()
+    pid = raw_id or _slug_id(kind, str(spec.get("label") or ""), st["providers"])
+    if not _VALID_PID.fullmatch(pid):
+        raise ValueError("provider id: 1-48 chars [A-Za-z0-9_-]")
+
+    prev = st["providers"].get(pid) if isinstance(st["providers"].get(pid), dict) else {}
+    base = str(spec.get("base") if spec.get("base") is not None else (prev.get("base") or preset["base"])).strip().rstrip("/")
+    if not re.match(r"^https?://", base, flags=re.IGNORECASE):
+        raise ValueError("base URL must start with http:// or https://")
+
+    protocol = str(spec.get("protocol") or prev.get("protocol") or preset["protocol"]).strip().lower()
+    if protocol not in ("openai", "anthropic"):
+        raise ValueError("protocol must be openai or anthropic")
+
+    label = str(spec.get("label") or prev.get("label") or preset["label"]).strip()[:80] or pid
+    raw_models = spec.get("models")
+    if isinstance(raw_models, str):
+        models = [m.strip() for m in raw_models.replace("\n", ",").split(",") if m.strip()]
+    elif isinstance(raw_models, list):
+        models = [str(m).strip() for m in raw_models if str(m).strip()]
+    else:
+        models = list(prev.get("models") or preset["models"])
+
+    api_key = prev.get("api_key", "")
+    if spec.get("clear_key"):
+        api_key = ""
+    elif spec.get("api_key") is not None and str(spec.get("api_key")).strip():
+        api_key = str(spec.get("api_key")).strip()
+
+    default_ctx = 200000 if protocol == "anthropic" else int(preset.get("context_max") or 524288)
+    context_max = max(4096, int(spec.get("context_max") or prev.get("context_max") or default_ctx))
+    enabled = bool(spec.get("enabled", prev.get("enabled", True)))
+
+    st["providers"][pid] = {
+        "kind": kind,
+        "label": label,
+        "base": base,
+        "protocol": protocol,
+        "api_key": api_key,
+        "models": models,
+        "enabled": enabled,
+        "context_max": context_max,
+    }
+    _write_state(st)
+    return _public_entry(pid, st["providers"][pid])
+
+
+def delete_provider(provider_id: str) -> bool:
+    st = _read_state()
+    if provider_id not in st["providers"]:
+        return False
+    st["providers"].pop(provider_id)
+    if st["orchestrator_model"].startswith(f"api:{provider_id}/"):
+        st["orchestrator_model"] = ""
+        st["orchestrator_enabled"] = False
+    _write_state(st)
+    return True
+
+
+def set_orchestrator(model: str, enabled: bool) -> dict[str, Any]:
+    st = _read_state()
+    clean_model = (model or "").strip()
+    if clean_model.startswith("api:"):
+        resolve_model(clean_model)
+    st["orchestrator_model"] = clean_model
+    st["orchestrator_enabled"] = bool(enabled and clean_model)
+    _write_state(st)
+    return {"model": st["orchestrator_model"], "enabled": st["orchestrator_enabled"]}
+
+
+def get_orchestrator() -> dict[str, Any]:
+    st = _read_state()
+    return {"model": st["orchestrator_model"], "enabled": bool(st["orchestrator_enabled"] and st["orchestrator_model"])}
+
+
+def resolve_model(model_id: str) -> dict[str, Any] | None:
+    if not model_id or not model_id.startswith("api:"):
+        return None
+    rest = model_id[4:]
+    pid, sep, remote = rest.partition("/")
+    if not sep or not pid or not remote:
+        raise RuntimeError(f"invalid API model id: {model_id}")
+    st = _read_state()
+    prov = st["providers"].get(pid)
+    if not isinstance(prov, dict):
+        raise RuntimeError(f"API provider '{pid}' is not configured")
+    if not prov.get("enabled", True):
+        raise RuntimeError(f"API provider '{pid}' is disabled")
+    return {
+        "provider_id": pid,
+        "label": str(prov.get("label") or pid),
+        "protocol": str(prov.get("protocol") or "openai"),
+        "base": str(prov.get("base") or "").rstrip("/"),
+        "api_key": str(prov.get("api_key") or ""),
+        "remote_model": remote,
+        "context_max": int(prov.get("context_max") or 524288),
+        "enabled": True,
+    }
+
+
+def _is_local_url(base: str) -> bool:
+    return bool(re.match(r"^https?://(127\.0\.0\.1|localhost|192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)", base, re.I))
+
+
+def as_model_cards() -> list[dict[str, Any]]:
+    st = _read_state()
+    orch = st["orchestrator_model"] if st["orchestrator_enabled"] else ""
+    cards: list[dict[str, Any]] = []
+    for pid, prov in st["providers"].items():
+        if not isinstance(prov, dict) or not prov.get("enabled", True):
+            continue
+        ctx = int(prov.get("context_max") or 524288)
+        online = bool(prov.get("api_key") or _is_local_url(str(prov.get("base") or "")))
+        for remote in prov.get("models") or []:
+            rname = str(remote).strip()
+            if not rname:
+                continue
+            mid = f"api:{pid}/{rname}"
+            cards.append({
+                "id": mid,
+                "label": f"{prov.get('label', pid)} · {rname}",
+                "backend": f"api:{prov.get('protocol', 'openai')}",
+                "gpus": [],
+                "port": None,
+                "online": online,
+                "running": online,
+                "vram_mib": None,
+                "n_ctx": ctx,
+                "context": {"default": min(ctx, 524288), "max": ctx},
+                "roles": ["orchestrator"] if orch == mid else [],
+                "note": f"API · {prov.get('base', '')}",
+            })
+    return cards
+
+
+def openai_chat_url(base: str) -> str:
+    b = base.rstrip("/")
+    if b.endswith(("/v1", "/openai")):
+        return f"{b}/chat/completions"
+    return f"{b}/v1/chat/completions"
+
+
+def openai_models_urls(base: str) -> list[str]:
+    b = base.rstrip("/")
+    if b.endswith(("/v1", "/openai")):
+        return [f"{b}/models"]
+    return [f"{b}/models", f"{b}/v1/models"]
+
+
+async def test_provider_connection(provider_id: str) -> dict[str, Any]:
+    st = _read_state()
+    prov = st["providers"].get(provider_id)
+    if not isinstance(prov, dict):
+        raise RuntimeError(f"provider not found: {provider_id}")
+    base = str(prov.get("base") or "").rstrip("/")
+    protocol = str(prov.get("protocol") or "openai")
+    api_key = str(prov.get("api_key") or "")
+
+    async with httpx.AsyncClient(timeout=20) as cli:
+        if protocol == "anthropic":
+            headers = {"anthropic-version": "2023-06-01"}
+            if api_key:
+                headers["x-api-key"] = api_key
+            last_err = ""
+            for url in openai_models_urls(base):
+                try:
+                    resp = await cli.get(url, headers=headers)
+                    if resp.status_code == 200:
+                        data = resp.json().get("data") or []
+                        models = [str(m.get("id")) for m in data if isinstance(m, dict) and m.get("id")]
+                        if models:
+                            prov["models"] = models[:50]
+                            _write_state(st)
+                        return {"ok": True, "models": prov["models"], "count": len(prov["models"]), "protocol": "anthropic"}
+                    last_err = f"HTTP {resp.status_code}: {resp.text[:200]}"
+                except httpx.HTTPError as exc:
+                    last_err = f"{type(exc).__name__}: {exc}"
+            # Fallback check: some Anthropic-compatible proxies only expose /messages
+            msg_url = f"{base}/messages" if base.endswith("/v1") else f"{base}/v1/messages"
+            try:
+                model_hint = (prov.get("models") or ["claude-sonnet-4-6"])[0]
+                r = await cli.post(
+                    msg_url,
+                    headers={**headers, "content-type": "application/json"},
+                    json={"model": model_hint, "max_tokens": 1, "messages": [{"role": "user", "content": "ok"}]},
+                )
+                if r.status_code == 200:
+                    return {"ok": True, "models": prov.get("models") or [], "count": len(prov.get("models") or []), "protocol": "anthropic"}
+                last_err = f"HTTP {r.status_code}: {r.text[:200]}"
+            except httpx.HTTPError as exc:
+                last_err = f"{type(exc).__name__}: {exc}"
+            return {"ok": False, "error": last_err, "models": prov.get("models") or []}
+
+        headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+        last_err = ""
+        for url in openai_models_urls(base):
+            try:
+                resp = await cli.get(url, headers=headers)
+                if resp.status_code == 200:
+                    data = resp.json().get("data") or []
+                    models = [str(m.get("id")) for m in data if isinstance(m, dict) and m.get("id")]
+                    if models:
+                        prov["models"] = models[:50]
+                        _write_state(st)
+                    return {"ok": True, "models": prov["models"], "count": len(prov["models"]), "protocol": "openai"}
+                last_err = f"HTTP {resp.status_code}: {resp.text[:200]}"
+            except httpx.HTTPError as exc:
+                last_err = f"{type(exc).__name__}: {exc}"
+        return {"ok": False, "error": last_err, "models": prov.get("models") or []}
+
+
+def _to_anthropic_payload(messages: list[dict], schema: list[dict]) -> tuple[str, list[dict], list[dict]]:
+    sys_parts: list[str] = []
+    out_msgs: list[dict] = []
+
+    def _conv_content(content: Any) -> Any:
+        if isinstance(content, str):
+            return content
+        if not isinstance(content, list):
+            return str(content or "")
+        blocks: list[dict] = []
+        for p in content:
+            if not isinstance(p, dict):
+                continue
+            if p.get("type") == "text":
+                blocks.append({"type": "text", "text": str(p.get("text") or "")})
+            elif p.get("type") == "image_url":
+                url = str((p.get("image_url") or {}).get("url") or "")
+                m = re.match(r"^data:(image/[a-zA-Z0-9.+-]+);base64,(.+)$", url, flags=re.DOTALL)
+                if m:
+                    blocks.append({
+                        "type": "image",
+                        "source": {"type": "base64", "media_type": m.group(1), "data": m.group(2).strip()},
+                    })
+        return blocks or ""
+
+    for msg in messages:
+        role = msg.get("role")
+        if role == "system":
+            if msg.get("content"):
+                sys_parts.append(str(msg["content"]))
+            continue
+        if role == "tool":
+            block = {
+                "type": "tool_result",
+                "tool_use_id": str(msg.get("tool_call_id") or ""),
+                "content": str(msg.get("content") or ""),
+            }
+            if out_msgs and out_msgs[-1]["role"] == "user" and isinstance(out_msgs[-1]["content"], list):
+                out_msgs[-1]["content"].append(block)
+            else:
+                out_msgs.append({"role": "user", "content": [block]})
+            continue
+        if role == "assistant" and msg.get("tool_calls"):
+            blocks: list[dict] = []
+            if msg.get("content"):
+                blocks.append({"type": "text", "text": str(msg["content"])})
+            for tc in msg["tool_calls"]:
+                fn = tc.get("function") or {}
+                try:
+                    parsed = json.loads(fn.get("arguments") or "{}")
+                except ValueError:
+                    parsed = {}
+                blocks.append({
+                    "type": "tool_use",
+                    "id": str(tc.get("id") or "toolu_0"),
+                    "name": str(fn.get("name") or ""),
+                    "input": parsed if isinstance(parsed, dict) else {},
+                })
+            out_msgs.append({"role": "assistant", "content": blocks})
+            continue
+        out_msgs.append({
+            "role": "assistant" if role == "assistant" else "user",
+            "content": _conv_content(msg.get("content")),
+        })
+
+    tools_out = []
+    for entry in schema:
+        fn = entry.get("function") or {}
+        tools_out.append({
+            "name": fn.get("name", ""),
+            "description": fn.get("description", ""),
+            "input_schema": fn.get("parameters") or {"type": "object", "properties": {}},
+        })
+    return "\n\n".join(sys_parts), out_msgs, tools_out
+
+
+async def stream_anthropic(
+    messages: list[dict],
+    schema: list[dict],
+    base: str,
+    remote_model: str,
+    api_key: str,
+    max_tokens: int,
+    thinking: bool = False,
+    effort: str = "medium",
+) -> tuple[str, str, list[dict], dict]:
+    """Call Anthropic native /v1/messages SSE stream and return OpenAI-compatible 4-tuple."""
+    system_txt, anth_msgs, anth_tools = _to_anthropic_payload(messages, schema)
+    url = f"{base.rstrip('/')}/messages" if base.rstrip("/").endswith("/v1") else f"{base.rstrip('/')}/v1/messages"
+    body: dict[str, Any] = {
+        "model": remote_model,
+        "max_tokens": max(256, int(max_tokens)),
+        "messages": anth_msgs,
+        "stream": True,
+    }
+    if system_txt:
+        body["system"] = system_txt
+    if anth_tools:
+        body["tools"] = anth_tools
+    if thinking and int(max_tokens) >= 2048:
+        budget_map = {"low": 1024, "medium": 2048, "high": 6144, "max": 10240}
+        b_tok = min(int(max_tokens) - 512, budget_map.get(effort, 2048))
+        if b_tok >= 1024:
+            body["thinking"] = {"type": "enabled", "budget_tokens": b_tok}
+
+    headers = {
+        "x-api-key": api_key,
+        "anthropic-version": "2023-06-01",
+        "content-type": "application/json",
+    }
+    content: list[str] = []
+    reasoning: list[str] = []
+    tool_blocks: dict[int, dict] = {}
+    usage: dict[str, Any] = {}
+
+    async with httpx.AsyncClient(timeout=httpx.Timeout(20, read=600)) as cli:
+        async with cli.stream("POST", url, json=body, headers=headers) as resp:
+            if resp.status_code != 200:
+                raw = (await resp.aread())[:400].decode("utf-8", "replace")
+                raise RuntimeError(f"anthropic HTTP {resp.status_code}: {raw}")
+            async for line in resp.aiter_lines():
+                if not line or not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if not data or data == "[DONE]":
+                    continue
+                try:
+                    ev = json.loads(data)
+                except ValueError:
+                    continue
+                etype = ev.get("type")
+                if etype == "message_start":
+                    u = (ev.get("message") or {}).get("usage") or {}
+                    if "input_tokens" in u:
+                        usage["prompt_tokens"] = int(u["input_tokens"])
+                elif etype == "message_delta":
+                    u = ev.get("usage") or {}
+                    if "output_tokens" in u:
+                        usage["completion_tokens"] = int(u["output_tokens"])
+                elif etype == "content_block_start":
+                    idx = int(ev.get("index", 0))
+                    cb = ev.get("content_block") or {}
+                    if cb.get("type") == "tool_use":
+                        tool_blocks[idx] = {
+                            "id": str(cb.get("id") or f"call_{idx}"),
+                            "type": "function",
+                            "function": {"name": str(cb.get("name") or ""), "arguments": ""},
+                        }
+                elif etype == "content_block_delta":
+                    idx = int(ev.get("index", 0))
+                    delta = ev.get("delta") or {}
+                    dtype = delta.get("type")
+                    if dtype == "text_delta":
+                        content.append(str(delta.get("text") or ""))
+                    elif dtype == "thinking_delta":
+                        reasoning.append(str(delta.get("thinking") or ""))
+                    elif dtype == "input_json_delta" and idx in tool_blocks:
+                        tool_blocks[idx]["function"]["arguments"] += str(delta.get("partial_json") or "")
+
+    calls = [tool_blocks[k] for k in sorted(tool_blocks)]
+    if "prompt_tokens" in usage or "completion_tokens" in usage:
+        usage["total_tokens"] = int(usage.get("prompt_tokens", 0)) + int(usage.get("completion_tokens", 0))
+    return "".join(content), "".join(reasoning), calls, usage

@@ -1,7 +1,42 @@
+export type UiLang = "ru" | "en";
 export type ThemeMode = "light" | "dark" | "system";
 export type AccentTone = "crimson" | "rose" | "terracotta" | "graphite";
 export type FontChoice = "ibm" | "inter" | "system" | "mono";
-export type TonePreset = "balanced" | "concise" | "technical" | "business_1c" | "creative";
+export type EffortLevel = "low" | "medium" | "high" | "max";
+export type UiStyleId = "antigravity" | "claude" | "codex" | "opencode";
+export type BgGradientId = "none" | "warm-glow" | "northern-mist" | "crimson-aurora" | "midnight-grid";
+export type TonePreset =
+  | "balanced"
+  | "warm"
+  | "concise"
+  | "formal"
+  | "mentor"
+  | "witty"
+  | "technical"
+  | "business_1c"
+  | "creative";
+
+export interface AgentTraits {
+  warmth: "restrained" | "default" | "warm";
+  brevity: "short" | "balanced" | "detailed";
+  structure: "prose" | "balanced" | "lists";
+  emoji: "none" | "rare" | "moderate";
+}
+
+export interface AuthUser {
+  username: string;
+  role: "admin" | "member" | string;
+  display_name: string;
+  prefs: Record<string, unknown>;
+}
+
+export interface AccountEntry {
+  username: string;
+  role: string;
+  display_name: string;
+  created: number;
+  updated: number;
+}
 
 export interface ModelCard {
   id: string;
@@ -34,8 +69,49 @@ export interface ProjectItem {
   description: string;
   instructions: string;
   tone: TonePreset;
+  kind?: "local" | "remote";
+  workspace_path?: string;
+  ssh_host?: string;
+  owner?: string;
   created: number;
   updated: number;
+}
+
+export interface FsDirEntry {
+  name: string;
+  path: string;
+}
+
+export interface FsBrowseResult {
+  ok: boolean;
+  kind: "local" | "remote";
+  ssh_host?: string;
+  current: string;
+  parent: string;
+  dirs: FsDirEntry[];
+}
+
+export interface WorkspaceFileEntry {
+  path: string;
+  size: number;
+  mtime: number;
+}
+
+export interface WorkspaceFilesResult {
+  ok: boolean;
+  root: string;
+  files: WorkspaceFileEntry[];
+  entry_html: string;
+  preview_token: string;
+  project_id?: string;
+  preview_user?: string;
+  error?: string;
+}
+
+export interface ArtifactItem {
+  title: string;
+  language: string;
+  content: string;
 }
 
 export interface MemoryItem {
@@ -54,6 +130,7 @@ export interface SessionSummary {
   updated: number;
   project_id: string;
   tone: TonePreset | string;
+  owner?: string;
 }
 
 export interface MediaItem {
@@ -90,6 +167,34 @@ export interface CompactionEvent {
   summary_preview?: string;
 }
 
+export interface ProviderPreset {
+  label: string;
+  base: string;
+  protocol: "openai" | "anthropic";
+  models: string[];
+  context_max: number;
+}
+
+export interface ProviderItem {
+  id: string;
+  kind: string;
+  label: string;
+  base: string;
+  protocol: "openai" | "anthropic" | string;
+  models: string[];
+  enabled: boolean;
+  context_max: number;
+  has_key: boolean;
+  masked_key: string;
+}
+
+export interface ProvidersState {
+  providers: ProviderItem[];
+  orchestrator_model: string;
+  orchestrator_enabled: boolean;
+  presets: Record<string, ProviderPreset>;
+}
+
 export interface UiChatMessage {
   id: string;
   role: "user" | "assistant" | "system";
@@ -100,8 +205,16 @@ export interface UiChatMessage {
   usage?: UsageStats;
   wall_s?: number;
   tok_s?: number;
+  orchestrator?: string;
   memories?: { id: string; scope: string; content: string }[];
   compaction?: CompactionEvent;
   error?: string;
   statusNote?: string;
+}
+
+export interface SavedRudexPreset {
+  id: string;
+  name: string;
+  created: number;
+  data: Record<string, unknown>;
 }
