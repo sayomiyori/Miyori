@@ -57,7 +57,8 @@ def _load_default_env() -> None:
             _load_env(p)
 
 
-_load_default_env()
+if not os.environ.get("PYTEST_CURRENT_TEST"):
+    _load_default_env()
 
 from models import registry  # noqa: E402
 

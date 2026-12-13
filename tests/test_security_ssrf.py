@@ -74,6 +74,7 @@ def test_allowlist_is_an_exact_host_match(monkeypatch):
 def test_fetch_refuses_private_destination(monkeypatch):
     from agent import security, tools
 
+    monkeypatch.delenv("MIYORI_FETCH_ALLOW", raising=False)
     def blocked(host, port):
         raise security.DestinationBlocked(f"{host} resolves to a non-public address")
 
