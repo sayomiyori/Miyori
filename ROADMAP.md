@@ -31,32 +31,29 @@ Exit criterion: after a reboot, `web/`, `agent`, `hub`, `gateway`, and `seppia` 
 
 Per `ADR-0010` (2026-12-13), **Miyori Studio (`web/`) + FastAPI `agent/`** is the settled core stack; LibreChat (`config/librechat/`) is retained only as an optional historical template.
 
-## PHASE 2 — Durable sessions *(engine: Temporal, ADR-0008)*
+## PHASE 2 — Durable sessions *(core shipped 2026-12-13: `T-2.1` + `T-2.2`; remaining: Temporal multi-worker / subagent concurrency)*
 
-1. Persist in-flight turns so a restart resumes or cleanly fails a task — Temporal
-   workflows, not a hand-rolled queue.
-2. Task ids and cancellation that survive a client disconnect.
-3. Bounded concurrency for subagents (today: single loop, one turn at a time).
+1. **Done (`T-2.1`, `328f211`):** Durable SQLite `turns` table, immutable terminal states, startup `"interrupted"` recovery, and graceful lifespan shutdown (`cancel_all_active_turns()`).
+2. **Done (`T-2.2`, `328f211`):** Cooperative `cancel_turn` API, `anyio.CancelScope(shield=True)` ASGI disconnect handling, synthetic tool-pair replies, and frontend cancel propagation.
+3. **Open:** Temporal workflows for multi-day durable orchestration and bounded subagent concurrency (`ADR-0008`).
 
 Exit criterion: kill the agent mid-turn; on restart the session shows a terminal
-state, never a hung "working".
+state, never a hung "working". *(Local SQLite exit criterion verified 2026-12-13.)*
 
-## PHASE 3 — Tools and MCP hardening *(FastMCP + ToolHive, ADR-0008)*
+## PHASE 3 — Tools and MCP hardening *(approvals & MCP health shipped 2026-12-13: `T-3.1` + `T-3.2`; remaining: ToolHive + skills versioning)*
 
-1. Per-tool permissions: read-only, write, dangerous; approval for the dangerous set.
-2. MCP servers rewritten on FastMCP; registry with health, timeouts and a call log.
-3. Isolation for third-party MCP servers — ToolHive, not a shared compose file.
-4. Skills versioning: a skill directory is a git subtree, validated by tests.
+1. **Done (`T-3.1`, `e14ee6a`):** Per-tool risk classification (`read`/`write`/`dangerous`), `permission_mode="ask"`, fail-closed approval flow (`/api/approvals*`), and `ApprovalDialog.tsx` in Miyori Studio.
+2. **Done (`T-3.2`, `0aba1a9`):** Non-destructive `health_probe()`, transport-only circuit breaker (`closed`/`open`/`half_open`), secret-redacted 200-entry call log, `/api/mcp/{status,logs,reset}`.
+3. **Open:** Third-party MCP server sandboxing (ToolHive) and git-subtree skills versioning.
 
 Exit criterion: a malicious MCP server cannot read files outside the workspace, and
 every consequential tool call is in the log.
 
-## PHASE 4 — Observability *(partial live: `agent/telemetry.py` + Prometheus `/metrics`; remaining: OTel + Grafana + Langfuse)*
+## PHASE 4 — Observability *(partial live: `agent/telemetry.py` + Prometheus `/metrics` + `bin/miyori-bench.py`; remaining: OTel + Grafana + Langfuse)*
 
 1. **Done (`T-6.3`):** Prometheus `/metrics`, live `seppia /v1/stats`, NVML GPU telemetry, and `/proc/stat` snapshots (`agent/telemetry.py`).
-2. **Open:** Structured JSON logs with correlation ids per turn; OTel traces across `web/` → `agent` → `seppia`.
-3. **Open:** Langfuse for prompt/trace review; Grafana dashboards for the rig.
-4. **Open:** Benchmark CLI (`T-4.2`) emitting dated median and p95 reports.
+2. **Done (`T-4.2`):** Benchmark CLI (`bin/miyori-bench.py`) emitting dated median + p95 JSON/Markdown reports and failing (`exit 2`) on regression above threshold.
+3. **Open:** Structured JSON logs with correlation ids per turn; OTel traces across `web/` → `agent` → `seppia`; Langfuse + Grafana dashboards.
 
 Exit criterion: a regression above 3% on the direct path is visible in a dashboard
 without reading logs.
@@ -103,13 +100,13 @@ Exit criterion: a 300-page scan is searchable with page-accurate citations.
 Exit criterion: a spoken question gets a spoken answer in under two seconds to first
 audio, on the same tools and the same policy as text.
 
-## PHASE 10 — Content *(ComfyUI 0.47 + Comfy-MCP)*
+## PHASE 10 — Content *(GPU 2 Media Router `:8180` + `mcp-comfy :9102` + `CreateStudioView.tsx` live)*
 
-1. Image and video generation on card 2 through Comfy-MCP.
-2. Workflow templates as data, one call per asset, results into the workspace.
+1. **Done (`T-1.11`, 2026-12-13):** Image, video, and 2x/4x upscale generation on `GPU 2` via unified `media_router :8180` and `mcp-comfy :9102`; Miyori Studio `CreateStudioView.tsx` updated for `:8180` router controls (`image`/`video`/`upscale`, `ROUTER_MODELS` presets, `frames`, `2x`/`4x`).
+2. Workflow templates as data, one call per asset, results saved cleanly into `workspace/media/`.
 
 Exit criterion: "make me three variants" produces three files the agent can then edit,
-with the workflow named in the transcript.
+with the workflow named in the transcript. *(Verified for single-asset `image`/`edit`/`video`/`upscale` generation; multi-variant batch helper open.)*
 
 
 ## Non-goals

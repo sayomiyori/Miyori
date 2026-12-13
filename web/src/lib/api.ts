@@ -234,14 +234,17 @@ export const api = {
   // Media GPU 2
   getMedia: () => reqJson<{ items: MediaItem[] }>("/agent/api/media"),
   generateMedia: (body: {
-    mode: "image" | "edit" | "video";
-    prompt: string;
+    mode: "image" | "video" | "upscale";
+    prompt?: string;
     negative_prompt?: string;
     width?: number;
     height?: number;
     steps?: number;
     seed?: number;
     source_image?: string;
+    model?: string;
+    frames?: number;
+    scale?: number;
   }) =>
     reqJson<{ ok: boolean; content?: string; error?: string }>("/agent/api/media/generate", {
       method: "POST",

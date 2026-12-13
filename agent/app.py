@@ -223,7 +223,7 @@ class ApprovalDecisionIn(BaseModel):
 
 class MediaGenIn(BaseModel):
     mode: str = "image"  # image | edit | video | upscale
-    prompt: str
+    prompt: str = ""
     negative_prompt: str = ""
     width: int = 1024
     height: int = 1024
@@ -1249,20 +1249,61 @@ async def api_media_file(name: str, user: str = Depends(auth)) -> FileResponse:
     return FileResponse(target)
 
 
+def _normalize_mcp_media_result(res: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(res, dict):
+        return {"ok": False, "error": "invalid MCP response"}
+    if res.get("ok") is True and isinstance(res.get("content"), str):
+        txt = res["content"].strip()
+        if txt.startswith("{"):
+            try:
+                parsed = json.loads(txt)
+                if isinstance(parsed, dict) and parsed.get("ok") is False:
+                    return {**parsed, "ok": False, "content": res["content"]}
+            except ValueError:
+                pass
+    return res
+
+
+def _resolve_media_path_for_mcp(raw: str, user: str) -> str:
+    clean = (raw or "").strip()
+    if not clean:
+        return ""
+    if clean.startswith("data:image/"):
+        saved = _persist_user_images([clean], user)
+        if not saved:
+            raise HTTPException(400, "invalid uploaded image")
+        clean = saved[0]
+    for prefix in ("/agent/api/media/file/", "api/media/file/"):
+        if clean.startswith(prefix):
+            fname = clean[len(prefix):].split("?", 1)[0].strip("/")
+            media_dir = _user_media_dir(user)
+            target = (media_dir / fname).resolve()
+            if media_dir not in target.parents or not target.is_file():
+                raise HTTPException(404, "media file not found")
+            ws_root = core.WORKSPACE.resolve()
+            try:
+                return target.relative_to(ws_root).as_posix()
+            except ValueError:
+                return str(target)
+    return clean
+
+
 @app.post("/api/media/generate")
-async def api_media_generate(body: MediaGenIn, _: str = Depends(auth)) -> JSONResponse:
+async def api_media_generate(body: MediaGenIn, user: str = Depends(auth)) -> JSONResponse:
     if body.mode == "upscale":
         src = (body.source_image or body.prompt).strip()
         if not src:
             raise HTTPException(400, "empty upscale source")
+        resolved_src = _resolve_media_path_for_mcp(src, user)
         await core.init_mcp()
         if "mcp__comfy__upscale_image" in core.tools.REGISTRY:
             res = await asyncio.to_thread(
                 core.tools.call,
                 "mcp__comfy__upscale_image",
-                {"path": src, "model": body.model, "scale": body.scale},
+                {"path": resolved_src, "model": body.model, "scale": body.scale},
             )
-            return JSONResponse(res)
+            norm = _normalize_mcp_media_result(res)
+            return JSONResponse(norm, status_code=200 if norm.get("ok", True) else 502)
         raise HTTPException(
             503,
             "GPU 2 media MCP server (mcp__comfy__upscale_image) is not connected; "
@@ -1286,9 +1327,10 @@ async def api_media_generate(body: MediaGenIn, _: str = Depends(auth)) -> JSONRe
         if body.mode == "video":
             args["frames"] = body.frames
         if body.source_image:
-            args["image_path"] = body.source_image
+            args["image_path"] = _resolve_media_path_for_mcp(body.source_image, user)
         res = await asyncio.to_thread(core.tools.call, tool_name, args)
-        return JSONResponse(res)
+        norm = _normalize_mcp_media_result(res)
+        return JSONResponse(norm, status_code=200 if norm.get("ok", True) else 502)
     raise HTTPException(
         503,
         "GPU 2 media MCP server (mcp__comfy__gen_image / gen_video) is not connected; "

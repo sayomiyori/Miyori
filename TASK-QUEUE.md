@@ -20,6 +20,10 @@ the code exists.
 | 11 | ~~**T-1.2** Rig `miyori-*` systemd cutover & `web/` deploy~~ | **done 2026-12-13** — `miyori-{agent,hub,web,gateway}.service` `enabled` & `active` (`Linger=yes`, `ExecStartPre=miyori-model.py check`), protected CPU contour (`catalog`/`widget`/tunnels/`hardpro-openwebui :8765`) & `GPU 1` untouched *(physical reboot deferred)* |
 | 12 | ~~**T-1.3** Context policy against `seppia`~~ | **done 2026-12-13** — live `:9444` `512K` refusal (`context_exceeds_model_limit`) + live `:8003` (`512K`) & `:8013` (`1M`) engine parity (`MATCH=True`) verified |
 | 13 | ~~**T-1.11** `GPU 2` Media Router (`mcp-comfy`) & `seppia` Stock vs `SC117` eval~~ | **done 2026-12-13** — `mcp-comfy :9102` wired to unified `GPU 2` `media_router :8180` + container UID/GID `1000:1000` (`f59008d`, `6ad03b6`), live media eval (`flux2-klein` `2.95 s`, `pulse2x` `0.39 s`, `minimax-h3` `22.08 s`, `z-image-turbo` `7.77 s` warm, `wan2.2-a14b` `47.19 s`, `/api/media/generate` `200`, `daily` restored) + `GPU 0` `Stock` (`628.6 tok/s`, `5/5`) vs `SC117` (`647.0 tok/s`, `5/5`, `benchmarks/0.2/t111-comparative-eval.md`); **Phase 1 complete** |
+| 14 | ~~**T-2.1** & **T-2.2** Durable turn state, startup recovery & clean cancellation~~ | **done 2026-12-13** (`328f211`) — SQLite `turns` table, lifespan `interrupted` recovery + `await cancel_all_active_turns()`, synthetic tool-pair responses on mid-batch cancel, `POST /api/turns/{id}/cancel`, `anyio.CancelScope(shield=True)` ASGI disconnect handling, PWA `AbortController` + cancel propagation |
+| 15 | ~~**T-3.1** Interactive per-tool approval flow~~ | **done 2026-12-13** (`e14ee6a`) — `permission_mode="ask"`, `classify_tool_risk`, secret-redacted `args_preview`, `GET /api/approvals`, `POST /api/approvals/{id}`, fail-closed timeout/deny/cancel, `ApprovalDialog.tsx` + `SettingsDialog` `"ask"` card |
+| 16 | ~~**T-3.2** MCP health probes, circuit breaker & redacted call logs~~ | **done 2026-12-13** (`0aba1a9`) — `McpServer.health_probe()`, transport-only circuit breaker (`closed`/`open`/`half_open`, epoch guard), per-`rid` stdio waiter demux, 200-entry redacted call log, `/api/mcp/status`, admin `/api/mcp/logs`, `/api/mcp/{name}/reset` |
+| 17 | ~~**T-4.2** Benchmark CLI & `CreateStudioView` GPU 2 Media Router upgrade~~ | **done 2026-12-13** — `bin/miyori-bench.py` (`raw`/`agent`/`mcp`/`all`, median + p95 JSON/MD reports, `--fail-regression-pct` exit code `2`) + `CreateStudioView.tsx` updated for `GPU 2 · Media Router :8180` (`image`/`video`/`upscale`, `ROUTER_MODELS` presets, `frames`, `2x`/`4x`) |
 
 *(Pre-`ADR-0005`/`ADR-0010` freeze rule on UI/transport decisions retired after `T-1.5`, `T-1.6`, `ADR-0009`, and `T-6.1`–`T-6.3` shipped.)*
 
@@ -299,16 +303,16 @@ miyori-model check        -> on the rig: no problems; on this Windows box: names
 
 | # | Task | Notes |
 |---|---|---|
-| T-1.11 | `GPU 2` Media Router (`mcp-comfy`) & `seppia` Stock vs `SC117` eval | **done 2026-12-13** — `benchmarks/0.2/t111-comparative-eval.md` (`flux2-klein`/`pulse2x`/`minimax-h3`/`z-image-turbo`/`wan2.2-a14b` live via `:9102 -> :8180`, `Stock` vs `SC117` `5/5` tool-calling + Vision on `GPU 0`, opt-in `qwen4-35b-a3b-sc117` profile) |
-| T-2.1 | Durable turn state | Persist in-flight turns so a restart never leaves a session `"working"` (Temporal, Phase 2) |
-| T-2.2 | Cancellation across reconnects | Client disconnect stops the loop cleanly instead of orphaning it |
-| T-3.1 | Interactive per-tool approval UI | Backend already supports `permission_mode` (`auto`/`no_shell`/`safe_read`) + `disabled_tools`; add interactive approval dialog for dangerous calls |
-| T-3.2 | MCP registry with health | Replace flat JSON lookup with health timers, circuit breaker, and structured call log |
+| ~~T-1.11~~ | `GPU 2` Media Router (`mcp-comfy`) & `seppia` Stock vs `SC117` eval | **done 2026-12-13** — `benchmarks/0.2/t111-comparative-eval.md` (`flux2-klein`/`pulse2x`/`minimax-h3`/`z-image-turbo`/`wan2.2-a14b` live via `:9102 -> :8180`, `Stock` vs `SC117` `5/5` tool-calling + Vision on `GPU 0`, opt-in `qwen4-35b-a3b-sc117` profile) |
+| T-2.1 | ~~Durable turn state~~ | **done 2026-12-13 (`328f211`)** — SQLite `turns` table, terminal immutability, startup `"interrupted"` recovery (lightweight local engine ahead of Temporal multi-turn workflows) |
+| T-2.2 | ~~Cancellation across reconnects~~ | **done 2026-12-13 (`328f211`)** — cooperative `cancel_turn`, `anyio.CancelScope(shield=True)` disconnect cleanup, synthetic tool replies, and frontend cancel propagation |
+| T-3.1 | ~~Interactive per-tool approval UI~~ | **done 2026-12-13 (`e14ee6a`)** — `permission_mode="ask"`, `classify_tool_risk`, `/api/approvals*`, `ApprovalDialog.tsx` + `SettingsDialog` `"ask"` card |
+| T-3.2 | ~~MCP registry with health~~ | **done 2026-12-13 (`0aba1a9`)** — `health_probe()`, transport-only circuit breaker, secret-redacted 200-entry call log, `/api/mcp/{status,logs,reset}` |
 | T-3.4 | Streamable-HTTP MCP client | **done 2026-12-12 (`T-1.9`, `ADR-0009`)** |
 | T-3.5 | Vision behind the agent | **done 2026-12-13 (`ADR-0009`)** — `seppia --vision` (`auto`) + `mmproj-BF16.gguf` verified live (`16x16` PNG -> `'red'` in `116.0 ms`, `+0 MiB` GPU 0 VRAM) |
 | T-3.6 | Review lane through `ask_model` / `agent/providers.py` | Provider orchestrator exists; configure live `qwen4-review` key/endpoint on rig |
 | T-4.1 | Full Observability (OTel + Grafana + Langfuse) | `agent/telemetry.py` + Prometheus `/metrics` already live (`T-6.3`); wire OTel traces, Grafana dashboard, and Langfuse |
-| T-4.2 | Benchmark CLI | Single command emitting dated median + p95 regression report |
+| T-4.2 | ~~Benchmark CLI~~ | **done 2026-12-13** — `bin/miyori-bench.py` (`--mode raw|agent|mcp|all`, median + p95 JSON/MD report, `--baseline` + `--fail-regression-pct` exit code `2`) |
 | T-5.1 | Device agent | Outbound pairing, per-device tokens, capability manifest |
 | T-6.1–T-6.3 | Miyori Studio PWA (`web/`) | **done 2026-12-12** — Next.js 15 + `@assistant-ui/react`, RU/EN, Rudex Studio, Recharts/Mermaid, Telemetry HUD, FTS5 Vault, multi-user auth isolation |
 

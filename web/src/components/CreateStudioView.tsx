@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useState } from "react";
-import { Film, Image as ImageIcon, Loader2, RefreshCw, Upload, Wand2 } from "lucide-react";
+import { ArrowUpRight, Film, Image as ImageIcon, Loader2, RefreshCw, Upload } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "@/lib/api";
 import type { MediaItem } from "@/lib/types";
@@ -21,7 +21,10 @@ export function CreateStudioView({
   const lang = usePrefsStore((s) => s.lang);
   const ru = lang !== "en";
 
-  const [mode, setMode] = useState<"image" | "edit" | "video">("image");
+  const [mode, setMode] = useState<"image" | "video" | "upscale">("image");
+  const [modelPreset, setModelPreset] = useState("");
+  const [framesRaw, setFramesRaw] = useState("39");
+  const [scale, setScale] = useState<2 | 4>(2);
   const [prompt, setPrompt] = useState("");
   const [negative, setNegative] = useState("blurry, low quality, distorted");
   const [ratio, setRatio] = useState<"1:1" | "16:9" | "9:16" | "4:3">("1:1");
@@ -30,6 +33,38 @@ export function CreateStudioView({
   const [sourceImage, setSourceImage] = useState("");
   const [running, setRunning] = useState(false);
   const [lastOutput, setLastOutput] = useState("");
+
+  const modelChoices: Record<"image" | "video" | "upscale", { id: string; label: string }[]> = {
+    image: [
+      { id: "", label: ru ? "Авто (router default)" : "Auto (router default)" },
+      { id: "flux2-klein", label: "flux2-klein" },
+      { id: "z-image-turbo", label: "z-image-turbo" },
+    ],
+    video: [
+      { id: "", label: ru ? "Авто (router default)" : "Auto (router default)" },
+      { id: "minimax-h3", label: "minimax-h3" },
+      { id: "minimax-h3-fast", label: "minimax-h3-fast" },
+      { id: "wan2.2-a14b", label: "wan2.2-a14b" },
+      { id: "wan2.2-5b", label: "wan2.2-5b" },
+    ],
+    upscale: [
+      { id: "", label: ru ? "Авто (pulse2x)" : "Auto (pulse2x)" },
+      { id: "pulse2x", label: "pulse2x" },
+      { id: "realplksr", label: "realplksr" },
+      { id: "dat2", label: "dat2" },
+      { id: "kandinsky-sr", label: "kandinsky-sr" },
+      { id: "artegra-dehalo", label: "artegra-dehalo" },
+      { id: "relayvsr", label: "relayvsr" },
+      { id: "seedvr2", label: "seedvr2" },
+      { id: "artegra-v6", label: "artegra-v6" },
+    ],
+  };
+
+  const switchMode = (next: "image" | "video" | "upscale") => {
+    setMode(next);
+    const valid = modelChoices[next].some((m) => m.id === modelPreset);
+    if (!valid) setModelPreset("");
+  };
 
   const dims = {
     "1:1": { w: 1024, h: 1024 },
@@ -44,27 +79,43 @@ export function CreateStudioView({
     reader.onload = () => {
       if (typeof reader.result === "string") {
         setSourceImage(reader.result);
-        setMode("edit");
+        switchMode("upscale");
       }
     };
     reader.readAsDataURL(file);
   };
 
+  const clampFrames = (raw: string): number => {
+    const n = Number.parseInt(raw, 10);
+    if (Number.isNaN(n)) return 39;
+    return Math.max(9, Math.min(121, n));
+  };
+
+  const canRun = mode === "upscale" ? Boolean(sourceImage.trim()) : Boolean(prompt.trim());
+
   const submit = async () => {
-    if (!prompt.trim()) return;
+    if (!canRun) return;
+    const effFrames = clampFrames(framesRaw);
+    setFramesRaw(String(effFrames));
     setRunning(true);
     setLastOutput("");
     try {
       const res = await api.generateMedia({
         mode,
-        prompt: prompt.trim(),
-        negative_prompt: negative.trim(),
+        prompt: mode === "upscale" ? "" : prompt.trim(),
+        negative_prompt: mode === "upscale" ? "" : negative.trim(),
         width: dims.w,
         height: dims.h,
         steps,
         seed,
-        source_image: mode === "edit" ? sourceImage : "",
+        source_image: mode === "upscale" ? sourceImage : "",
+        model: modelPreset || undefined,
+        frames: mode === "video" ? effFrames : undefined,
+        scale: mode === "upscale" ? scale : undefined,
       });
+      if (res.ok === false) {
+        throw new Error(res.error || res.content || "Media job failed on GPU 2");
+      }
       setLastOutput(res.content || JSON.stringify(res));
       toast.success(ru ? "Генерация на GPU 2 завершена" : "Media job completed on GPU 2");
       await onRefreshMedia();
@@ -89,7 +140,7 @@ export function CreateStudioView({
               {ru
                 ? "Генерация изображений и видео строго на "
                 : "Dedicated image & video generation routed strictly to "}
-              <span className="font-mono text-[var(--accent)]">GPU 2 · ComfyUI :8188</span>
+              <span className="font-mono text-[var(--accent)]">GPU 2 · Media Router :8180</span>
             </p>
           </div>
           <button
@@ -107,9 +158,9 @@ export function CreateStudioView({
             <div className="grid grid-cols-3 gap-1.5 rounded-xl bg-[var(--surface-2)] p-1">
               {(
                 [
-                  { id: "image", label: ru ? "Создать" : "Generate", icon: ImageIcon },
-                  { id: "edit", label: ru ? "Изменить" : "Edit Photo", icon: Wand2 },
+                  { id: "image", label: ru ? "Создать" : "Image", icon: ImageIcon },
                   { id: "video", label: ru ? "Видео" : "Video", icon: Film },
+                  { id: "upscale", label: ru ? "Апскейл" : "Upscale", icon: ArrowUpRight },
                 ] as const
               ).map((tab) => {
                 const Icon = tab.icon;
@@ -118,8 +169,8 @@ export function CreateStudioView({
                   <button
                     key={tab.id}
                     type="button"
-                    onClick={() => setMode(tab.id)}
-                    className={`flex cursor-pointer items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs font-medium transition-colors ${
+                    onClick={() => switchMode(tab.id)}
+                    className={`flex cursor-pointer items-center justify-center gap-1 rounded-lg py-1.5 text-xs font-medium transition-colors ${
                       active
                         ? "border border-[var(--accent-border)] bg-[var(--surface)] text-[var(--accent)] shadow-xs"
                         : "text-[var(--muted)] hover:text-[var(--text)]"
@@ -132,7 +183,7 @@ export function CreateStudioView({
               })}
             </div>
 
-            {mode === "edit" && (
+            {mode === "upscale" && (
               <div className="rounded-xl border border-dashed border-[var(--border-strong)] bg-[var(--surface-2)] p-3 text-center">
                 {sourceImage ? (
                   <div className="space-y-2">
@@ -164,70 +215,118 @@ export function CreateStudioView({
               </div>
             )}
 
-            <div>
-              <label className="mb-1 block text-xs font-medium text-[var(--text-2)]">
-                {ru ? "Промпт" : "Prompt"}
-              </label>
-              <textarea
-                rows={4}
-                value={prompt}
-                onChange={(e) => setPrompt(e.target.value)}
-                placeholder={ru ? "Предметная съёмка в студии, мягкий свет..." : "Studio product shot, clean lighting..."}
-                className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--surface-2)] p-2.5 text-sm text-[var(--text)] placeholder:text-[var(--muted)] focus:border-[var(--accent)] focus:outline-none"
-              />
-            </div>
+            {mode !== "upscale" && (
+              <>
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-[var(--text-2)]">
+                    {ru ? "Промпт" : "Prompt"}
+                  </label>
+                  <textarea
+                    rows={4}
+                    value={prompt}
+                    onChange={(e) => setPrompt(e.target.value)}
+                    placeholder={ru ? "Предметная съёмка в студии, мягкий свет..." : "Studio product shot, clean lighting..."}
+                    className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--surface-2)] p-2.5 text-sm text-[var(--text)] placeholder:text-[var(--muted)] focus:border-[var(--accent)] focus:outline-none"
+                  />
+                </div>
 
-            <div>
-              <label className="mb-1 block text-xs font-medium text-[var(--text-2)]">
-                {ru ? "Исключить (негативный промпт)" : "Negative Prompt"}
-              </label>
-              <input
-                value={negative}
-                onChange={(e) => setNegative(e.target.value)}
-                className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-1.5 text-xs text-[var(--text)] focus:border-[var(--accent)] focus:outline-none"
-              />
-            </div>
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-[var(--text-2)]">
+                    {ru ? "Исключить (негативный промпт)" : "Negative Prompt"}
+                  </label>
+                  <input
+                    value={negative}
+                    onChange={(e) => setNegative(e.target.value)}
+                    className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-1.5 text-xs text-[var(--text)] focus:border-[var(--accent)] focus:outline-none"
+                  />
+                </div>
 
-            <div className="grid grid-cols-3 gap-2">
+                <div className="grid grid-cols-3 gap-2">
+                  <div>
+                    <label className="mb-1 block text-[11px] text-[var(--muted)]">{ru ? "Формат" : "Aspect"}</label>
+                    <select
+                      value={ratio}
+                      onChange={(e) => setRatio(e.target.value as "1:1" | "16:9" | "9:16" | "4:3")}
+                      className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 py-1.5 text-xs text-[var(--text)]"
+                    >
+                      <option value="1:1">1:1 (1024)</option>
+                      <option value="16:9">16:9 HD</option>
+                      <option value="9:16">9:16 Вертик.</option>
+                      <option value="4:3">4:3 Студия</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] text-[var(--muted)]">{ru ? "Шаги" : "Steps"}</label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={60}
+                      value={steps}
+                      onChange={(e) => setSteps(Number(e.target.value) || 20)}
+                      className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 py-1.5 font-mono text-xs text-[var(--text)]"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] text-[var(--muted)]">Seed</label>
+                    <input
+                      type="number"
+                      value={seed}
+                      onChange={(e) => setSeed(Number(e.target.value))}
+                      className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 py-1.5 font-mono text-xs text-[var(--text)]"
+                    />
+                  </div>
+                </div>
+              </>
+            )}
+
+            <div className="grid grid-cols-2 gap-2">
               <div>
-                <label className="mb-1 block text-[11px] text-[var(--muted)]">{ru ? "Формат" : "Aspect"}</label>
+                <label className="mb-1 block text-[11px] text-[var(--muted)]">{ru ? "Модель GPU 2" : "GPU 2 Model"}</label>
                 <select
-                  value={ratio}
-                  onChange={(e) => setRatio(e.target.value as "1:1" | "16:9" | "9:16" | "4:3")}
-                  className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 py-1.5 text-xs text-[var(--text)]"
+                  value={modelPreset}
+                  onChange={(e) => setModelPreset(e.target.value)}
+                  className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 py-1.5 font-mono text-xs text-[var(--text)]"
                 >
-                  <option value="1:1">1:1 (1024)</option>
-                  <option value="16:9">16:9 HD</option>
-                  <option value="9:16">9:16 Вертик.</option>
-                  <option value="4:3">4:3 Студия</option>
+                  {modelChoices[mode].map((m) => (
+                    <option key={m.id || "auto"} value={m.id}>
+                      {m.label}
+                    </option>
+                  ))}
                 </select>
               </div>
-              <div>
-                <label className="mb-1 block text-[11px] text-[var(--muted)]">{ru ? "Шаги" : "Steps"}</label>
-                <input
-                  type="number"
-                  min={1}
-                  max={60}
-                  value={steps}
-                  onChange={(e) => setSteps(Number(e.target.value) || 20)}
-                  className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 py-1.5 font-mono text-xs text-[var(--text)]"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-[11px] text-[var(--muted)]">Seed</label>
-                <input
-                  type="number"
-                  value={seed}
-                  onChange={(e) => setSeed(Number(e.target.value))}
-                  className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 py-1.5 font-mono text-xs text-[var(--text)]"
-                />
-              </div>
+              {mode === "video" && (
+                <div>
+                  <label className="mb-1 block text-[11px] text-[var(--muted)]">{ru ? "Кадры" : "Frames"}</label>
+                  <input
+                    type="number"
+                    min={9}
+                    max={121}
+                    value={framesRaw}
+                    onChange={(e) => setFramesRaw(e.target.value)}
+                    onBlur={() => setFramesRaw(String(clampFrames(framesRaw)))}
+                    className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 py-1.5 font-mono text-xs text-[var(--text)]"
+                  />
+                </div>
+              )}
+              {mode === "upscale" && (
+                <div>
+                  <label className="mb-1 block text-[11px] text-[var(--muted)]">{ru ? "Масштаб" : "Scale"}</label>
+                  <select
+                    value={scale}
+                    onChange={(e) => setScale(Number(e.target.value) === 4 ? 4 : 2)}
+                    className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 py-1.5 font-mono text-xs text-[var(--text)]"
+                  >
+                    <option value={2}>2x</option>
+                    <option value={4}>4x</option>
+                  </select>
+                </div>
+              )}
             </div>
 
             <div className="flex gap-2">
               <button
                 type="button"
-                disabled={running || !prompt.trim()}
+                disabled={running || !canRun}
                 onClick={submit}
                 className="flex flex-1 cursor-pointer items-center justify-center gap-2 rounded-xl bg-[var(--accent)] py-2.5 text-sm font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-45"
               >
@@ -244,7 +343,7 @@ export function CreateStudioView({
                       : `Refine and run this media workflow prompt via ComfyUI: ${prompt}`,
                   )
                 }
-                className="cursor-pointer rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 text-xs font-medium text-[var(--text-2)] hover:border-[var(--accent)]"
+                className="cursor-pointer rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 text-xs font-medium text-[var(--text-2)] hover:border-[var(--accent)] disabled:opacity-45"
               >
                 {ru ? "Через агента" : "Ask Agent"}
               </button>
@@ -288,11 +387,11 @@ export function CreateStudioView({
                           type="button"
                           onClick={() => {
                             setSourceImage(item.url);
-                            setMode("edit");
+                            switchMode("upscale");
                           }}
-                          className="cursor-pointer text-[var(--accent)] hover:underline"
+                          className="cursor-pointer shrink-0 text-[var(--accent)] hover:underline"
                         >
-                          {ru ? "Изменить" : "Edit"}
+                          {ru ? "Апскейл 2x/4x" : "Upscale"}
                         </button>
                       )}
                     </div>

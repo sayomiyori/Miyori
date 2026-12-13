@@ -3,8 +3,8 @@
 **Version 0.1.0.** Single live status of `sayomiyori/Miyori` and `hardpro-llm`, not a marketing page.
 
 Last verified:
-- **Windows (`D:\Programming\Miyori`, Python 3.14.0, 2026-12-13):** `161 passed, 4 skipped` (22 test files, 165 tests total; passes without `NO_PROXY` even with Windows system HTTP proxy active), `compileall` exit 0.
-- **Linux (`hardpro-llm`, Python 3.12.3, `~/miyori-repo/.venv`, 2026-12-13):** `163 passed, 2 skipped`, `compileall` exit 0, `web/.next` built and running behind `:8775`.
+- **Windows (`D:\Programming\Miyori`, Python 3.14.0, 2026-12-13):** `182 passed, 4 skipped` (26 test files; passes without `NO_PROXY` even with Windows system HTTP proxy active), `compileall` exit 0, `cd web && npx tsc --noEmit` exit 0.
+- **Linux (`hardpro-llm`, Python 3.12.3, `~/miyori-repo/.venv`, 2026-12-13):** `182 passed, 2 skipped` verified at `0aba1a9` (`T-2.1`..`T-3.2` live; `T-4.2` + `CreateStudioView` cut over next), `compileall` exit 0, `web/.next` built and running behind `:8775`.
 - **Live rig snapshot (`hardpro-llm`, verified 2026-12-13):** `miyori-{agent,hub,web,gateway}.service` all `enabled` + `active` (`Linger=yes`, `ExecStartPre=miyori-model.py check`); `seppia v0.6.4 cu135` live on `GPU 0 :8003` with Vision + `512K`/`1M` parity (`T-1.3`) + `Stock` vs `SC117` `5/5` eval (`T-1.11` done); `GPU 2` `media_router :8180` live (`daily` + `comfy` auto-switch); `GPU 1` untouched at `4 MiB`; all 6 `miyori-mcp-*` containers up on `127.0.0.1:9100..9105` under host-aligned UID/GID `1000:1000`.
 
 **Repository state:** Active `main` branch tracking `https://github.com/sayomiyori/Miyori`. `.gitignore` excludes local secrets (`*.env`, `agent/mcp.json`, `auth.json`), model weights, SQLite files, `.venv/`, `web/.next/`, and `.serena/`.
@@ -15,17 +15,17 @@ Last verified:
 
 | Area | State | Evidence |
 |---|---|---|
-| Agent loop with tool calls | works | FastAPI loop (`agent/core.py`, `agent/app.py`), streaming SSE + OpenAI-compatible endpoint, step budget, and external API orchestrator (`agent/providers.py`) |
+| Agent loop with durable turns & approvals | works | FastAPI loop (`agent/core.py`, `agent/app.py`), SQLite `turns` table + startup recovery (`T-2.1`), `cancel_turn` + ASGI disconnect shield (`T-2.2`), `permission_mode="ask"` + `/api/approvals*` (`T-3.1`), OpenAI shim, external orchestrator |
 | Tool belt (15 built-in tools) | works | `shell`, file tools, `grep`, `http_fetch` (SSRF pinned), `web_search`, `model_list`, `gpu_status`, `skill_list`, `skill_read`, `ctx_search`, `ctx_index`, `ctx_stats`, plus `delegate_to_local_agent` / `ask_model` |
-| MCP `stdio` + `Streamable-HTTP` | works | JSON-RPC `2025-06-18`; persistent `Streamable-HTTP` (`TCP_NODELAY=1`, `Mcp-Session-Id`, `${ENV_VAR}` expansion, SSE + JSON parsing); `type: "image"` saved to `workspace/media/` |
+| MCP `stdio` + `Streamable-HTTP` & health | works | JSON-RPC `2025-06-18`; persistent `Streamable-HTTP` (`TCP_NODELAY=1`, `Mcp-Session-Id`), per-`rid` stdio demux, `health_probe()`, transport-only circuit breaker, secret-redacted 200-entry call log (`/api/mcp/{status,logs,reset}`, `T-3.2`) |
 | Skills index & CRUD | works | `SKILL.md` front matter parsed, compact prompt block (`MIYORI_SKILL_PROMPT_LIMIT=30`, `MIYORI_SKILL_DESC_MAX=100`), `/api/skills` CRUD (`T-6.3`) |
 | Session store & multi-user auth | works | SQLite WAL (`agent/store.py`), per-user PBKDF2 + `HttpOnly` cookie ownership isolation, `ephemeral` mode, account export, `X-Miyori-Session-Id` reuse |
 | Model switchboard | works | `models/registry.py`: `seppia` (`MODEL`, `--vision`, `--quant kv=...,vision=...`, `--model-id`), `vllm`, `llama.cpp`, `external` (`health_path`); strict `GPU 0` + `GPU 2` (`GPU 1` untouched, `ADR-0009`) |
 | Process liveness and stop | works | POSIX `/proc` zombie-safe (`_alive_posix` + `_reap`) and Windows `FILETIME` + `taskkill` (`_alive_windows`), tested on both platforms |
 | Context policy (`512K`) + FTS5 Vault | works | `assert_fits` 524,288 ceiling + opt-outable two-tier non-silent compaction (`0.85` threshold) + clean-room SQLite FTS5 BM25 Context Vault (`agent/ctx_index.py`, auto-externalizing `>16KB` tool payloads) |
-| Miyori Studio PWA (`web/`) | works | Next.js 15 + `@assistant-ui/react@0.15.40` (`web/`): RU/EN UI, 10-section Settings Center & Rudex Studio (+6 presets), Recharts + Mermaid blocks, Telemetry HUD + `/?view=telemetry`, Projects preview/ZIP, mobile `375px` composer; `agent/ui.html` kept as zero-build fallback |
-| Live Telemetry & Prometheus | works | `agent/telemetry.py`: `seppia /v1/stats` + `nvidia-smi` + `/proc/stat` + `/agent/api/telemetry/prometheus` |
-| Test suite & compile check | **165 tests** (`161 passed, 4 skipped` Win; `163 passed, 2 skipped` Linux) | `python -m pytest -q` (local URLs bypass system proxy via `trust_env=not _is_local_url(...)`) + `python -m compileall -q agent gateway models hub traceproxy bin config/mcp/miyori_mcp` |
+| Miyori Studio PWA (`web/`) | works | Next.js 15 + `@assistant-ui/react@0.15.40` (`web/`): RU/EN UI, `ApprovalDialog` (`ask` mode), GPU 2 Media Router Studio (`image`/`video`/`upscale`), 10-section Settings Center & Rudex Studio, Recharts + Mermaid, Telemetry HUD + `/?view=telemetry`, Projects preview/ZIP, mobile `375px` |
+| Live Telemetry, Prometheus & Bench CLI | works | `agent/telemetry.py` (`seppia /v1/stats` + `nvidia-smi` + `/proc/stat` + Prometheus `/metrics`) + `bin/miyori-bench.py` (`T-4.2`: `raw`/`agent`/`mcp`/`all`, median/p95 JSON+MD, `--fail-regression-pct`) |
+| Test suite & compile check | **186 tests** (`182 passed, 4 skipped` Win; `182 passed, 2 skipped` Linux at `0aba1a9`) | `python -m pytest -q` + `python -m compileall -q agent gateway models hub traceproxy bin` + `cd web && npx tsc --noEmit` |
 | 0.2 & T-1.11 Benchmarks | measured | `experiments/02-three-way/` + live evals in `benchmarks/0.2/ab-three-way.md`, `mcp-transport.md`, `t19-after-ab.md`, and `t111-comparative-eval.md` |
 | License | Apache-2.0 | `LICENSE`, `NOTICE`, `pyproject.toml` |
 
@@ -47,9 +47,8 @@ Last verified:
 | Gap | Status / Why it matters |
 |---|---|
 | Full host reboot test (`T-1.2` tail) | User systemd cutover (`Linger=yes`, all 4 `miyori-*` units `enabled` + `active`, restart verified) is live; physical box reboot deferred to maintenance window |
-| Durable task turns & cancellation (`T-2.1`, `T-2.2`) | In-flight turn lives in one HTTP request; process restart leaves turn incomplete (Temporal planned in Phase 2) |
-| Interactive per-tool approval dialog (`T-3.1`) | Backend supports `permission_mode` (`auto`/`no_shell`/`safe_read`) + `disabled_tools`, but interactive per-call approval prompt + MCP health registry (`T-3.2`) are open |
-| Per-device tokens & full audit trail | Multi-user PBKDF2 + `HttpOnly` cookie isolation works (`T-6.2`), while per-device pairing/tokens and immutable audit logging wait for Phase 5 / Phase 10 |
+| Temporal / ToolHive / OTel / T-5.1 | SQLite durable turns (`T-2.1`), clean cancel (`T-2.2`), interactive approvals (`T-3.1`), MCP health/CB (`T-3.2`), and `bin/miyori-bench.py` (`T-4.2`) are shipped; Temporal multi-worker durability, ToolHive sandboxing, OTel/Langfuse/Grafana (`T-4.1`), and device agents (`T-5.1`) remain open |
+| Per-device tokens & full audit trail | Multi-user PBKDF2 + `HttpOnly` cookie isolation works (`T-6.2`) and redacted MCP call logs exist (`T-3.2`), while per-device pairing/tokens and immutable audit logging wait for Phase 5 / Phase 10 |
 | Windows `shell` tool | `shell` uses `bash`; absent on Windows by design |
 | `workspace/` content | Private user projects/skills stay outside git; created on first run |
 
@@ -60,8 +59,9 @@ Last verified:
 **Windows (`D:\Programming\Miyori`, Python 3.14.0, 2026-12-13):**
 
 ```
-python -m pytest -q                                                    -> 161 passed, 4 skipped
-python -m compileall -q agent gateway models hub traceproxy bin config/mcp/miyori_mcp -> exit 0
+python -m pytest -q                                                    -> 182 passed, 4 skipped
+python -m compileall -q agent gateway models hub traceproxy bin        -> exit 0
+cd web && npx tsc --noEmit                                             -> exit 0
 ```
 
 **Windows `web/` & compose (2026-12-12, `3dc5c6e`):**
@@ -75,7 +75,7 @@ Desktop (1366x860) & Mobile (375x812) Browser QA                       -> PASS (
 **Linux (`hardpro-llm`, Python 3.12.3, `~/miyori-repo/.venv`, 2026-12-13):**
 
 ```
-python -m pytest -q                                                    -> 163 passed, 2 skipped
+python -m pytest -q                                                    -> 182 passed, 2 skipped (at 0aba1a9)
 python -m compileall -q agent gateway models hub traceproxy bin config/mcp/miyori_mcp -> exit 0
 docker compose -f config/mcp/docker-compose.yml config -q              -> exit 0
 MIYORI_MODELS_FILE=config/miyori/profiles.json bin/miyori-model.py check -> ok: true, problems: []
@@ -123,6 +123,10 @@ T-1.11 Stock vs SC117 live agent eval (GPU 0 :8003 + :9444)            -> Stock 
 
 | Date | Change | Evidence |
 |---|---|---|
+| 2026-12-13 | **`T-4.2` Benchmark CLI & `CreateStudioView` GPU 2 Media Router Upgrade:** Added `bin/miyori-bench.py` (`--mode raw|agent|mcp|all`, median/p95 JSON+MD, `--fail-regression-pct` exit code `2`) and updated `CreateStudioView.tsx` + `api_media_generate` for `GPU 2 · Media Router :8180` (`image`/`video`/`upscale`, `ROUTER_MODELS` presets, `frames`, `2x`/`4x`, path normalization) | `tests/test_bench_cli.py`, `tests/test_projects_memory_media.py`, `182 passed, 4 skipped` Win, `tsc --noEmit` exit `0` |
+| 2026-12-13 | **`T-3.2` MCP Health Probes, Circuit Breaker & Redacted Call Log (`0aba1a9`):** Added per-`rid` stdio demux, transport-only circuit breaker + epoch guard, `health_probe()`, 200-entry redacted ring log, `/api/mcp/{status,logs,reset}`, `mcp_health` in `/api/tools` | `tests/test_mcp_registry_health.py`, Linux `182 passed, 2 skipped`, live `:9444/api/mcp/status?probe=1` (`5/5` closed & `probe_ok=True`) |
+| 2026-12-13 | **`T-3.1` Interactive Per-Tool Approval Flow (`e14ee6a`):** Added `permission_mode="ask"`, `classify_tool_risk`, secret-redacted `args_preview`, `/api/approvals*`, `ApprovalDialog.tsx`, and `"ask"` UI cards | `tests/test_tool_approvals.py`, Linux `177 passed, 2 skipped`, live `GET /api/approvals` `200`, `next build` ok |
+| 2026-12-13 | **`T-2.1` & `T-2.2` Durable Turn State & Cancellation (`328f211`):** Added SQLite `turns` table, lifespan `interrupted` recovery + `cancel_all_active_turns()`, `anyio.CancelScope(shield=True)` ASGI disconnect handling, synthetic tool replies, and frontend cancel propagation | `tests/test_turns_durable_cancel.py`, Linux `171 passed, 2 skipped`, live `GET /api/turns` `200`, `next build` ok |
 | 2026-12-13 | **`T-1.11` Done — `GPU 2` `media_router` (`:8180`) Integration & Live Comparative Evals (`f59008d`, `6ad03b6`):** Wired `comfy_srv.py` & `/api/media/generate` to unified `:8180` router, aligned container UID/GID (`1000:1000` + `HOME=/tmp`), added opt-in `qwen4-35b-a3b-sc117` profile, and ran live GPU 2 media + GPU 0 Stock vs `SC117` comparative evals | `benchmarks/0.2/t111-comparative-eval.md`; `flux2-klein` `2.95 s`, `pulse2x` `0.39 s`, `minimax-h3` `22.08 s`, `z-image-turbo` `7.77 s` warm, `wan2.2-a14b` `47.19 s`; `Stock` (`628.6 tok/s`, `5/5`) vs `SC117` (`647.0 tok/s`, `5/5`); `pytest` Win + Linux |
 | 2026-12-13 | **`mcp-comfy` & `mcp-media` Host-Loopback Fix (`dcb07a9`):** Switched `mcp-comfy :9102` and `mcp-media :9104` to `network_mode: host` + `MCP_HOST=127.0.0.1`, mounted `config/mcp/workflows:/app/workflows:ro`, pinned container `COMFY_OUTPUT_DIR=/out`, and added `tests/test_mcp_sidecars_config.py` | All `9100..9105` on `127.0.0.1`, `media_probe` HTTP 200, live `analyze_image` `'Red'` (`633.1 ms`), `comfy_workflows` ok, `comfy_status` `:8188` loopback ok, `pytest` Win + Linux |
 | 2026-12-13 | **`T-1.2` Cutover, `T-1.3` 1M Parity & `3dc5c6e` Mermaid QA:** Cut over `:9444/:9443/:8080/:8775` on `hardpro-llm` to `miyori-{agent,hub,web,gateway}.service` (`ExecStartPre=miyori-model.py check`, `Linger=yes`) preserving protected CPU/tunnel services; closed `T-1.3` (`512K` `:9444` refusal + live `:8003`/`512K` & `:8013`/`1M` parity); verified `3dc5c6e` `MermaidBlock` SVG preservation in live browser | Linux `pytest` (`157 passed, 2 skipped`), `systemctl --user`, `/healthz`, `/api/telemetry`, `/prometheus`, live `:8013` `1M`, Browser QA PASS |

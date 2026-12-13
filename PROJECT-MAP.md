@@ -28,6 +28,7 @@ Single unified map for `sayomiyori/Miyori` — repository layout, cross-repo sou
 | **2026-12-12 (Lab)** | Qwen4 25-stage completion & ComfyUI bench | `qwen4-35b-a3b-lab` (`8d16012`), `rtx3090-videogen-lab` (`5e8cd0e`) | Enabled bare-metal PCIe 4.0 BAR1 P2P (`OK` 6/6 pairs); re-measured `QEngine 2.2.0` + `DFlash2` (closed Issue #1); HumanEval 164; `seppia main` `cu135` (`680.0 tok/s` `seal2` 512K); uncensored winner `SC117 UD-IQ4_XS`; 72 ComfyUI runs |
 | **2026-12-12 (Miyori)** | Settled stack sprint (`T-1.9`, `T-6.1`–`T-6.3`) | `Miyori` (`9d4135c` → `3dc5c6e`) | `ADR-0009` (`GPU 0` `seppia` + Host-RAM `--vision`, `GPU 1` untouched, `GPU 2` ComfyUI, Streamable-HTTP MCP `Obscura --slim` + 5 FastMCP containers on `127.0.0.1`); post-`T-1.9` `T-1.5` (`−81.3%` tokens, `−65%` cold TTFT); **Miyori Studio PWA** (`web/`, Next.js 15 + `@assistant-ui/react`, RU/EN UI, multi-user PBKDF2/cookie isolation, FTS5 BM25 Context Vault, external API orchestrator, 10-section Settings + Rudex Studio, Recharts/Mermaid, live `seppia` Telemetry HUD + Prometheus) |
 | **2026-12-13** | Source-of-truth reconciliation | `Miyori` (`ADR-0010`) | Read-only audit of `hardpro-llm` (`156 passed, 2 skipped` at `3dc5c6e`, `web/.next` built); reconciled `DECISIONS.md`, `CURRENT-STATE.md`, `ARCHITECTURE.md`, `TASK-QUEUE.md`, `ROADMAP.md`, `HANDOFF.md`, `docs/08-STACK-BOM.md`; marked `docs/00..07` historical; aligned remaining cutover & ops backlog |
+| **2026-12-13** | Backlog sprint (`T-2.1`..`T-4.2` & Studio GPU 2 UI) | `Miyori` (`328f211` → `0aba1a9` → Slice 4) | Closed `T-2.1`/`T-2.2` durable turns + cancellation (`328f211`, verified live on `hardpro-llm`), `T-3.1` interactive approvals + `ApprovalDialog.tsx` (`e14ee6a`, verified live on `hardpro-llm`), `T-3.2` MCP health/circuit/logs (`0aba1a9`, verified live on `hardpro-llm`), `T-4.2` `bin/miyori-bench.py`, and `CreateStudioView.tsx` GPU 2 Media Router `:8180` controls |
 
 ---
 
@@ -68,7 +69,7 @@ Miyori/
 │   ├── next.config.ts         Next.js config
 │   └── src/
 │       ├── app/               App Router pages + /agent and /hub reverse proxy routes
-│       ├── components/        AppShell, ChatView, CreateStudioView, SettingsDialog, TelemetryHud/View, Charts, Mermaid, Memory, Models
+│       ├── components/        AppShell, ApprovalDialog, ChatView, CreateStudioView (:8180), SettingsDialog, TelemetryHud/View, Charts, Mermaid, Memory, Models
 │       ├── lib/               API client, i18n (RU/EN), presets, proxy helpers, Rudex themes, types
 │       └── store/             client preferences store
 ├── gateway/
@@ -88,6 +89,7 @@ Miyori/
 │   └── run.sh                 standalone launcher
 ├── bin/
 │   ├── miyori-model.py        CLI over models.registry (check, list, start, stop, autostart, test)
+│   ├── miyori-bench.py        benchmark CLI (T-4.2): raw/agent/mcp median & p95 JSON/MD reports
 │   └── sync-mcp.sh            generates agent/mcp.json from config/mcp/servers.json
 ├── config/
 │   ├── miyori/                rig profiles.json (GPU 0 + GPU 2, GPU 1 excluded) & miyori.env.example
@@ -98,7 +100,7 @@ Miyori/
 │   ├── miyori.env.example     documented MIYORI_* environment variables
 │   ├── mcp.example.json       example stdio MCP config
 │   └── systemd/               miyori-agent.service, miyori-hub.service, miyori-web.service, miyori-gateway.service
-├── tests/                     20 test files (159 tests: 155 pass / 4 skip on Win; 157 pass / 2 skip on Linux; no GPU/network)
+├── tests/                     26 test files (186 tests: 182 pass / 4 skip on Win; no GPU/network)
 ├── benchmarks/0.2/            ab-three-way, mcp-transport, t19-after-ab reports + raw JSONs
 ├── experiments/02-three-way/  tap.py, bench_three.py, ui_bench.py, run-c.sh, report_c.py
 ├── docs/

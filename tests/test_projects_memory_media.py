@@ -122,3 +122,32 @@ def test_manual_compact_and_media_safety(monkeypatch, tmp_path):
 
     r_gen = client.post("/api/media/generate", auth=auth, headers=hdr, json={"prompt": "studio chair"})
     assert r_gen.status_code == 503
+
+    # Upscale normalizes gallery URL ('api/media/file/...') & promotes FastMCP fail() JSON to 502.
+    captured_calls: list[tuple[str, dict]] = []
+
+    def fake_upscale(**kwargs):
+        captured_calls.append(("upscale_image", kwargs))
+        return {"ok": True, "content": json.dumps({"ok": False, "error": "mock upscaler error"})}
+
+    monkeypatch.setitem(core.tools.REGISTRY, "mcp__comfy__upscale_image", fake_upscale)
+    monkeypatch.setattr(core, "_mcp_ready", True)
+    r_up = client.post(
+        "/api/media/generate",
+        auth=auth,
+        headers=hdr,
+        json={"mode": "upscale", "source_image": "api/media/file/render_01.png", "model": "pulse2x", "scale": 2},
+    )
+    assert r_up.status_code == 502
+    assert captured_calls == [("upscale_image", {"path": "media/render_01.png", "model": "pulse2x", "scale": 2})]
+    assert r_up.json()["ok"] is False
+
+    # Base64 data URI is saved into user media dir and forwarded as relative media/... path.
+    r_b64 = client.post(
+        "/api/media/generate",
+        auth=auth,
+        headers=hdr,
+        json={"mode": "upscale", "source_image": "data:image/png;base64,iVBORw0KGgo=", "model": "pulse2x", "scale": 4},
+    )
+    assert r_b64.status_code == 502
+    assert captured_calls[-1][1]["path"].startswith("media/upload_")
