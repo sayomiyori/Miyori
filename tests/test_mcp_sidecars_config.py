@@ -54,6 +54,12 @@ def test_mcp_compose_loopback_and_host_network_invariants() -> None:
     ), f"mcp-comfy must mount workspace at /workspace: {volumes}"
 
     for name, svc in services.items():
+        if name != "mcp-browser":
+            user_val = str(svc.get("user") or "")
+            assert user_val == "${MCP_UID:-1000}:${MCP_GID:-1000}", (
+                f"{name} must map operator UID/GID for writable mounts: {user_val!r}"
+            )
+            assert user_val not in {"0", "0:0", "root"}
         if name in ("mcp-comfy", "mcp-media"):
             continue
         ports = svc.get("ports") or []

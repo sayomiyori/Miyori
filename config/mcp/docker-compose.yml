@@ -18,6 +18,7 @@ services:
       dockerfile: Dockerfile
     container_name: miyori-mcp-docs
     restart: unless-stopped
+    user: '${MCP_UID:-1000}:${MCP_GID:-1000}'
     command: ['python', '-m', 'miyori_mcp.docs_srv']
     ports:
       - '127.0.0.1:9101:9101'
@@ -32,6 +33,7 @@ services:
       dockerfile: Dockerfile
     container_name: miyori-mcp-comfy
     restart: unless-stopped
+    user: '${MCP_UID:-1000}:${MCP_GID:-1000}'
     command: ['python', '-m', 'miyori_mcp.comfy_srv']
     # Host network avoids Linux UFW drops on bridge->host-gateway and reaches
     # ComfyUI bound strictly to 127.0.0.1; MCP_HOST keeps :9102 loopback-only.
@@ -53,6 +55,7 @@ services:
       dockerfile: Dockerfile
     container_name: miyori-mcp-onec
     restart: unless-stopped
+    user: '${MCP_UID:-1000}:${MCP_GID:-1000}'
     command: ['python', '-m', 'miyori_mcp.onec_srv']
     ports:
       - '127.0.0.1:9103:9103'
@@ -65,6 +68,7 @@ services:
       dockerfile: Dockerfile
     container_name: miyori-mcp-media
     restart: unless-stopped
+    user: '${MCP_UID:-1000}:${MCP_GID:-1000}'
     command: ['python', '-m', 'miyori_mcp.media_srv']
     network_mode: host
     env_file:
@@ -80,6 +84,7 @@ services:
       dockerfile: Dockerfile
     container_name: miyori-mcp-shell
     restart: unless-stopped
+    user: '${MCP_UID:-1000}:${MCP_GID:-1000}'
     command: ['python', '-m', 'miyori_mcp.shell_srv']
     ports:
       - '127.0.0.1:9105:9105'

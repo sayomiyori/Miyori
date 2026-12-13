@@ -3,7 +3,8 @@ FROM python:3.12-slim
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
-    PIP_NO_CACHE_DIR=1
+    PIP_NO_CACHE_DIR=1 \
+    HOME=/tmp
 
 # ffmpeg for the media server (frame sampling). Switch Debian sources to HTTPS first
 # because plain :80 HTTP mirrors may be blocked/timeout on restricted networks.
