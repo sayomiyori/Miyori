@@ -200,14 +200,17 @@ class SessionPatch(BaseModel):
 
 
 class MediaGenIn(BaseModel):
-    mode: str = "image"  # image | edit | video
+    mode: str = "image"  # image | edit | video | upscale
     prompt: str
     negative_prompt: str = ""
     width: int = 1024
     height: int = 1024
-    steps: int = 20
+    steps: int = 0
     seed: int = -1
     source_image: str = ""
+    model: str = ""
+    frames: int = 39
+    scale: int = 2
 
 
 class ProviderIn(BaseModel):
@@ -1148,21 +1151,48 @@ async def api_media_file(name: str, user: str = Depends(auth)) -> FileResponse:
 
 @app.post("/api/media/generate")
 async def api_media_generate(body: MediaGenIn, _: str = Depends(auth)) -> JSONResponse:
+    if body.mode == "upscale":
+        src = (body.source_image or body.prompt).strip()
+        if not src:
+            raise HTTPException(400, "empty upscale source")
+        await core.init_mcp()
+        if "mcp__comfy__upscale_image" in core.tools.REGISTRY:
+            res = await asyncio.to_thread(
+                core.tools.call,
+                "mcp__comfy__upscale_image",
+                {"path": src, "model": body.model, "scale": body.scale},
+            )
+            return JSONResponse(res)
+        raise HTTPException(
+            503,
+            "GPU 2 media MCP server (mcp__comfy__upscale_image) is not connected; "
+            "ensure mcp-comfy (:9102) and GPU 2 media router (:8180) are running.",
+        )
     if not body.prompt.strip():
         raise HTTPException(400, "empty prompt")
     await core.init_mcp()
     tool_name = "mcp__comfy__gen_video" if body.mode == "video" else "mcp__comfy__gen_image"
     if tool_name in core.tools.REGISTRY:
-        args = {"prompt": body.prompt, "negative_prompt": body.negative_prompt,
-                "width": body.width, "height": body.height, "steps": body.steps, "seed": body.seed}
+        args: dict[str, Any] = {
+            "prompt": body.prompt,
+            "negative_prompt": body.negative_prompt,
+            "width": body.width,
+            "height": body.height,
+            "steps": body.steps,
+            "seed": body.seed,
+        }
+        if body.model:
+            args["model"] = body.model
+        if body.mode == "video":
+            args["frames"] = body.frames
         if body.source_image:
             args["image_path"] = body.source_image
         res = await asyncio.to_thread(core.tools.call, tool_name, args)
         return JSONResponse(res)
     raise HTTPException(
         503,
-        "GPU 2 ComfyUI MCP server (mcp__comfy__gen_image / gen_video) is not connected; "
-        "ensure mcp-comfy (:9102) and ComfyUI (:8188) workflows are configured.",
+        "GPU 2 media MCP server (mcp__comfy__gen_image / gen_video) is not connected; "
+        "ensure mcp-comfy (:9102) and GPU 2 media router (:8180) are running.",
     )
 
 

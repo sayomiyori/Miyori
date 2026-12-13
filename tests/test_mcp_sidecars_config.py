@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import ast
+import json
 from pathlib import Path
 
 import yaml
 
 HERE = Path(__file__).resolve().parents[1]
 COMPOSE_PATH = HERE / "config/mcp/docker-compose.yml"
+SERVERS_PATH = HERE / "config/mcp/servers.json"
+PROFILES_PATH = HERE / "config/miyori/profiles.json"
 SIDECARS = (
     HERE / "config/mcp/miyori_mcp/comfy_srv.py",
     HERE / "config/mcp/miyori_mcp/media_srv.py",
@@ -46,6 +49,9 @@ def test_mcp_compose_loopback_and_host_network_invariants() -> None:
     assert any(
         isinstance(v, str) and v.endswith(":/app/workflows:ro") for v in volumes
     ), f"mcp-comfy must mount workflows read-only at /app/workflows: {volumes}"
+    assert any(
+        isinstance(v, str) and v.endswith(":/workspace") for v in volumes
+    ), f"mcp-comfy must mount workspace at /workspace: {volumes}"
 
     for name, svc in services.items():
         if name in ("mcp-comfy", "mcp-media"):
@@ -84,3 +90,22 @@ def test_mcp_host_network_sidecars_read_mcp_host_env() -> None:
             and isinstance(host_kw.value.args[1], ast.Constant)
             and host_kw.value.args[1].value == "0.0.0.0"
         ), f"FastMCP host must be env('MCP_HOST', '0.0.0.0') in {path.name}"
+
+
+def test_mcp_servers_and_profiles_gpu2_router_and_sc117() -> None:
+    servers_cfg = json.loads(SERVERS_PATH.read_text(encoding="utf-8"))
+    assert int(servers_cfg["servers"]["comfy"]["timeout_ms"]) >= 600000
+
+    profiles_cfg = json.loads(PROFILES_PATH.read_text(encoding="utf-8"))
+    profs = profiles_cfg["profiles"]
+
+    sc117 = profs["qwen4-35b-a3b-sc117"]
+    assert sc117["gpus"] == [0]
+    assert sc117["autostart"] is False
+    assert sc117["kv_quant"] == "seal2"
+    assert int(sc117["n_ctx"]) == 524288
+
+    gpu2 = profs["comfyui"]
+    assert gpu2["gpus"] == [2]
+    assert int(gpu2["port"]) == 8180
+    assert gpu2["health_path"] == "/health"

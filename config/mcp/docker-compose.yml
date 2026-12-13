@@ -45,6 +45,7 @@ services:
     volumes:
       - ${COMFY_OUTPUT_DIR:-./data/comfy}:/out
       - ${COMFY_WORKFLOWS_HOST_DIR:-./workflows}:/app/workflows:ro
+      - ${MIYORI_WORKSPACE:-./data/workspace}:/workspace
 
   mcp-onec:
     build:

@@ -40,8 +40,8 @@
     "comfy": {
       "transport": "streamable-http",
       "url": "http://127.0.0.1:9102/mcp",
-      "purpose": "image and video generation on GPU 2",
-      "timeout_ms": 300000
+      "purpose": "image, video, and upscaling on GPU 2 via media_router (:8180) and ComfyUI",
+      "timeout_ms": 600000
     },
     "onec": {
       "transport": "streamable-http",
