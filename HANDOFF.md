@@ -17,23 +17,23 @@ Updated: **2026-12-13**, Windows bench (`D:\Programming\Miyori`, `sayomiyori/Miy
   - Added [`docs/decisions/ADR-0010-settled-stack-and-source-of-truth.md`](docs/decisions/ADR-0010-settled-stack-and-source-of-truth.md) and [`examples/systemd/miyori-web.service`](examples/systemd/miyori-web.service) (wired into `miyori-gateway.service`).
   - Rebuilt `PROJECT-MAP.md` and reconciled `DECISIONS.md`, `CURRENT-STATE.md`, `ARCHITECTURE.md`, `TASK-QUEUE.md`, `ROADMAP.md`, `DEVELOPMENT.md`, `SECURITY.md`, `README.md`, `README.ru.md`, `assets/dashboard/badge-tests.svg`, `docs/08-PWA-UI-SPEC.md`, and `docs/08-STACK-BOM.md`, marking `docs/00-STACK.md`, `01-WIRING.md`, `03-BEFORE-PUSH.md`, and `07-RIG.md` as historical.
 
+  - Fixed Windows system HTTP proxy interception on loopback/LAN model & provider URLs in `agent/providers.py` and `agent/core.py` (`trust_env=not _is_local_url(...)`) with regression test in `tests/test_providers_projects_effort.py`.
+
 ## Verified
 
 ```
 Windows (D:\Programming\Miyori, Python 3.14.0, 2026-12-13):
-NO_PROXY=127.0.0.1,localhost python -m pytest -q                       -> 154 passed, 4 skipped
+python -m pytest -q                                                    -> 155 passed, 4 skipped (without NO_PROXY)
 python -m compileall -q agent gateway models hub traceproxy bin        -> exit 0
 
 Linux (hardpro-llm, ~/miyori-repo/.venv, Python 3.12.3 at 3dc5c6e, 2026-12-13):
-python -m pytest -q                                                    -> 156 passed, 2 skipped (10.65s)
+python -m pytest -q                                                    -> 156 passed, 2 skipped (10.65s; re-run post-push)
 python -m compileall -q agent gateway models hub traceproxy bin        -> exit 0
 docker compose -f config/mcp/docker-compose.yml config -q              -> exit 0
 MIYORI_MODELS_FILE=config/miyori/profiles.json bin/miyori-model.py check -> ok: true, problems: []
 POST :8003/v1/chat/completions (16x16 red PNG)                         -> HTTP 200 in 116.0ms ('red', +0 MiB VRAM)
 T-1.3 (512K live parity + 512K/1M assert_fits refusal)                 -> MATCH=True, RegistryError raised
 ```
-
-*(With a local system proxy active on Windows, `httpx` loopback tests require `NO_PROXY=127.0.0.1,localhost`.)*
 
 ## Not verified
 
@@ -53,7 +53,7 @@ One branch `main`, `pull.rebase` and `rebase.autoStash` on, break work by area (
 
 | Symptom | Cause | How not to repeat |
 |---|---|---|
-| `test_thinking_effort_demeanor_and_providers_orchestrator` fails with `HTTP 503` on Windows | Windows system HTTP proxy intercepts `127.0.0.1` inside `httpx.AsyncClient` | Run with `NO_PROXY=127.0.0.1,localhost` when a local proxy is active |
+| `test_thinking_effort_demeanor_and_providers_orchestrator` fails with `HTTP 503` on Windows | Windows system HTTP proxy intercepts `127.0.0.1` inside `httpx.AsyncClient` | Fixed in `agent/providers.py` and `agent/core.py` via `trust_env=not _is_local_url(...)`; keep `trust_env=False` for loopback calls |
 | `GPU 2` `ComfyUI` generation cannot use full 24 GiB VRAM | `Strata` (`:8095`) holds `21.7 GiB` on `GPU 2` alongside idle `ComfyUI` (`256 MiB`) | Stop `Strata` on `GPU 2` before heavy `ComfyUI` image/video runs |
 | Stopping `hardpro-openwebui` (`:8765`) during cutover breaks SpaceWeb | System unit `hardpro-mobile-webui` reverse-tunnels `127.0.0.1:8765` to SpaceWeb | Leave `hardpro-openwebui` (`:8765`) untouched; cut over only `:8775/:9444/:9443/:8080` |
 | Windows process dies when "checked" | `os.kill(pid, 0)` is `TerminateProcess` on Windows | use `registry._alive()` |

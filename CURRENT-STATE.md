@@ -3,8 +3,8 @@
 **Version 0.1.0.** Single live status of `sayomiyori/Miyori` and `hardpro-llm`, not a marketing page.
 
 Last verified:
-- **Windows (`D:\Programming\Miyori`, Python 3.14.0, 2026-12-13):** `154 passed, 4 skipped` (`NO_PROXY=127.0.0.1,localhost`, 20 test files, 158 tests total), `compileall` exit 0.
-- **Linux (`hardpro-llm`, Python 3.12.3, `~/miyori-repo/.venv` at `3dc5c6e`, 2026-12-13):** `156 passed, 2 skipped` in `10.65s`, `compileall` exit 0, `web/.next` built on disk.
+- **Windows (`D:\Programming\Miyori`, Python 3.14.0, 2026-12-13):** `155 passed, 4 skipped` (20 test files, 159 tests total; passes without `NO_PROXY` even with Windows system HTTP proxy active), `compileall` exit 0.
+- **Linux (`hardpro-llm`, Python 3.12.3, `~/miyori-repo/.venv`, 2026-12-13):** `156 passed, 2 skipped` at `3dc5c6e` (158 tests; re-run for 159-test suite after push), `compileall` exit 0, `web/.next` built on disk.
 - **Live rig snapshot (`hardpro-llm`, read-only 2026-12-13):** `~/miyori-repo` clean at `3dc5c6e`; `seppia v0.6.4` live on `GPU 0 :8003` with native Vision verified (`'red'`, `116 ms`, `+0 MiB` VRAM) and 512K context parity verified (`524288 == 524288`); `miyori-model check` (`ok: true`) + `docker compose config -q` (`exit 0`) + all 6 `miyori-mcp-*` containers (`127.0.0.1:9100..9105`) verified; `miyori-*` systemd cutover (`T-1.2`) and `web/` (`:8080`) rig startup pending.
 
 **Repository state:** Active `main` branch tracking `https://github.com/sayomiyori/Miyori`. `.gitignore` excludes local secrets (`*.env`, `agent/mcp.json`, `auth.json`), model weights, SQLite files, `.venv/`, `web/.next/`, and `.serena/`.
@@ -25,7 +25,7 @@ Last verified:
 | Context policy (`512K`) + FTS5 Vault | works | `assert_fits` 524,288 ceiling + opt-outable two-tier non-silent compaction (`0.85` threshold) + clean-room SQLite FTS5 BM25 Context Vault (`agent/ctx_index.py`, auto-externalizing `>16KB` tool payloads) |
 | Miyori Studio PWA (`web/`) | works | Next.js 15 + `@assistant-ui/react@0.15.40` (`web/`): RU/EN UI, 10-section Settings Center & Rudex Studio (+6 presets), Recharts + Mermaid blocks, Telemetry HUD + `/?view=telemetry`, Projects preview/ZIP, mobile `375px` composer; `agent/ui.html` kept as zero-build fallback |
 | Live Telemetry & Prometheus | works | `agent/telemetry.py`: `seppia /v1/stats` + `nvidia-smi` + `/proc/stat` + `/agent/api/telemetry/prometheus` |
-| Test suite & compile check | **158 tests** (`154 passed, 4 skipped` Win; `156 passed, 2 skipped` Linux) | `python -m pytest -q` (with `NO_PROXY=127.0.0.1,localhost` when a local Windows HTTP proxy is active) + `python -m compileall -q agent gateway models hub traceproxy bin` |
+| Test suite & compile check | **159 tests** (`155 passed, 4 skipped` Win; `157 passed, 2 skipped` target on Linux) | `python -m pytest -q` (local URLs bypass system proxy via `trust_env=not _is_local_url(...)`) + `python -m compileall -q agent gateway models hub traceproxy bin` |
 | 0.2 Benchmarks (`T-1.5`, `T-1.6`) | measured | In-repo harness `experiments/02-three-way/`; reports in `benchmarks/0.2/ab-three-way.md`, `mcp-transport.md`, `t19-after-ab.md` (LibreChat Scenario C closed by `ADR-0010`) |
 | License | Apache-2.0 | `LICENSE`, `NOTICE`, `pyproject.toml` |
 
@@ -62,11 +62,9 @@ Last verified:
 **Windows (`D:\Programming\Miyori`, Python 3.14.0, 2026-12-13):**
 
 ```
-NO_PROXY=127.0.0.1,localhost python -m pytest -q                       -> 154 passed, 4 skipped in 30.01s
+python -m pytest -q                                                    -> 155 passed, 4 skipped in 28.73s
 python -m compileall -q agent gateway models hub traceproxy bin        -> exit 0
 ```
-
-*(Note: on Windows hosts with a local HTTP proxy configured in system settings, `httpx` needs `NO_PROXY=127.0.0.1,localhost` so loopback provider tests do not route through the proxy.)*
 
 **Windows `web/` & compose (2026-12-12, `3dc5c6e`):**
 
@@ -124,6 +122,7 @@ T-1.3 parity + refusal (512K live :8003 + assert_fits 512K/1M)         -> MATCH=
 
 | Date | Change | Evidence |
 |---|---|---|
+| 2026-12-13 | **Local-URL HTTP Proxy Bypass (`agent/providers.py`, `agent/core.py`):** Bypassed `trust_env` system HTTP proxy for local/LAN provider & model URLs (`trust_env=not _is_local_url(...)`), plus regression test in `tests/test_providers_projects_effort.py` | Windows `pytest -q` without `NO_PROXY` (`155 passed, 4 skipped`), `compileall` exit 0 |
 | 2026-12-13 | **ADR-0010 & Source-of-Truth Reconciliation (`T-1.10`):** Unified `PROJECT-MAP.md` (cross-repo matrix, continuous Nov–Dec 13 history, full tree, live rig cutover status), added `ADR-0010` + `examples/systemd/miyori-web.service`, and resolved drift across `DECISIONS.md`, `CURRENT-STATE.md`, `ARCHITECTURE.md`, `TASK-QUEUE.md`, `ROADMAP.md`, `HANDOFF.md`, `README*`, `DEVELOPMENT.md`, `SECURITY.md`, and `docs/00..08` | Read-only SSH snapshot + Linux `pytest` (`156 passed, 2 skipped` at `3dc5c6e`), Windows `pytest` (`154 passed, 4 skipped`), `compileall` exit 0 |
 | 2026-12-12 | **T-6.3 Settings Center, Presets, Recharts/Mermaid, Telemetry HUD & Mobile UI:** `agent/telemetry.py`, permission modes, `/api/skills` CRUD, account export, `ChartBlock` + `MermaidBlock`, `TelemetryHud` + `/?view=telemetry`, 6 presets, `375px` mobile composer | `pytest`, `npm run build` exit 0, Desktop/Mobile QA PASS |
 | 2026-12-12 | **T-6.2 RU Localization, Rudex Studio, Multi-User Auth Isolation, FTS5 Vault & Multi-API Orchestrator:** `agent/providers.py`, `agent/ctx_index.py`, PBKDF2 + `HttpOnly` cookie isolation, `/build` preview & ZIP | `pytest`, `next build`, Browser QA |

@@ -323,7 +323,7 @@ async def test_provider_connection(provider_id: str) -> dict[str, Any]:
     protocol = str(prov.get("protocol") or "openai")
     api_key = str(prov.get("api_key") or "")
 
-    async with httpx.AsyncClient(timeout=20) as cli:
+    async with httpx.AsyncClient(timeout=20, trust_env=not _is_local_url(base)) as cli:
         if protocol == "anthropic":
             headers = {"anthropic-version": "2023-06-01"}
             if api_key:
@@ -491,7 +491,7 @@ async def stream_anthropic(
     tool_blocks: dict[int, dict] = {}
     usage: dict[str, Any] = {}
 
-    async with httpx.AsyncClient(timeout=httpx.Timeout(20, read=600)) as cli:
+    async with httpx.AsyncClient(timeout=httpx.Timeout(20, read=600), trust_env=not _is_local_url(base)) as cli:
         async with cli.stream("POST", url, json=body, headers=headers) as resp:
             if resp.status_code != 200:
                 raw = (await resp.aread())[:400].decode("utf-8", "replace")

@@ -332,7 +332,7 @@ async def _chat_stream(messages: list[dict], schema: list[dict],
     reasoning: list[str] = []
     calls: list[dict] = []
     usage: dict[str, Any] = {}
-    async with httpx.AsyncClient(timeout=httpx.Timeout(20, read=900)) as cli:
+    async with httpx.AsyncClient(timeout=httpx.Timeout(20, read=900), trust_env=not providers_mod._is_local_url(url)) as cli:
         headers = {"Authorization": f"Bearer {token}"} if token else {}
         async with cli.stream("POST", url, json=body, headers=headers) as resp:
             if resp.status_code != 200:

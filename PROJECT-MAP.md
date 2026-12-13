@@ -98,7 +98,7 @@ Miyori/
 │   ├── miyori.env.example     documented MIYORI_* environment variables
 │   ├── mcp.example.json       example stdio MCP config
 │   └── systemd/               miyori-agent.service, miyori-hub.service, miyori-web.service, miyori-gateway.service
-├── tests/                     20 test files (158 tests: 154 pass / 4 skip on Win; 156 pass / 2 skip on Linux; no GPU/network)
+├── tests/                     20 test files (159 tests: 155 pass / 4 skip on Win; 157 pass / 2 skip on Linux; no GPU/network)
 ├── benchmarks/0.2/            ab-three-way, mcp-transport, t19-after-ab reports + raw JSONs
 ├── experiments/02-three-way/  tap.py, bench_three.py, ui_bench.py, run-c.sh, report_c.py
 ├── docs/

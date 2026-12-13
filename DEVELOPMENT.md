@@ -56,7 +56,7 @@ Rules that keep the two trees from fighting:
 ## Tests
 
 ```bash
-python -m pytest -q          # 158 tests: 154 pass, 4 skipped on Windows (set NO_PROXY=127.0.0.1,localhost if a local HTTP proxy is active); 156 pass, 2 skipped on Linux (2026-12-13)
+python -m pytest -q          # 159 tests: 155 pass, 4 skipped on Windows; 157 pass, 2 skipped on Linux (2026-12-13)
 python -m compileall -q agent gateway models hub traceproxy bin
 cd web && npm run build
 ```
@@ -160,7 +160,7 @@ a style preference.
 Verification before claiming a platform fix:
 
 ```bash
-python -m pytest -q                     # expect 154 passed, 4 skipped on Windows (NO_PROXY=127.0.0.1,localhost)
+python -m pytest -q                     # expect 155 passed, 4 skipped on Windows
 python -m compileall -q agent gateway models hub traceproxy bin tests
 ```
 

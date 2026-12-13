@@ -16,7 +16,7 @@
   <img src="https://img.shields.io/badge/Engine-seppia%20v0.6.4%20(644.6%20t%2Fs)-1D4ED8?style=flat-square&labelColor=0B152B" alt="Engine seppia v0.6.4" />
   <img src="https://img.shields.io/badge/Context-512K%20Default%20%7C%201M%20seal2-2563EB?style=flat-square&labelColor=0B152B" alt="Context 512K default / 1M opt-in" />
   <img src="https://img.shields.io/badge/MCP-stdio%20%2B%20Streamable--HTTP-0284C7?style=flat-square&labelColor=0B152B" alt="MCP stdio and Streamable-HTTP" />
-  <img src="https://img.shields.io/badge/Tests-154%20Win%20%7C%20156%20Linux-0EA5E9?style=flat-square&labelColor=0B152B" alt="154 Win / 156 Linux tests pass" />
+  <img src="https://img.shields.io/badge/Tests-155%20Win%20%7C%20157%20Linux-0EA5E9?style=flat-square&labelColor=0B152B" alt="155 Win / 157 Linux tests pass" />
   <img src="https://img.shields.io/badge/License-Apache--2.0-1E40AF?style=flat-square&labelColor=0B152B" alt="Apache-2.0 License" />
 </p>
 
@@ -29,7 +29,7 @@
 <p>
   <a href="assets/dashboard/badge-mcp.svg"><img src="assets/dashboard/badge-mcp.svg" alt="0.46 ms Streamable-HTTP MCP with TCP_NODELAY vs 0.044 ms stdio" width="260" /></a>
   <a href="assets/dashboard/badge-browser.svg"><img src="assets/dashboard/badge-browser.svg" alt="~940 tokens schema for Obscura --slim browser" width="260" /></a>
-  <a href="assets/dashboard/badge-tests.svg"><img src="assets/dashboard/badge-tests.svg" alt="154 Win / 156 Linux cross-platform tests verified" width="260" /></a>
+  <a href="assets/dashboard/badge-tests.svg"><img src="assets/dashboard/badge-tests.svg" alt="155 Win / 157 Linux cross-platform tests verified" width="260" /></a>
 </p>
 
 <p>

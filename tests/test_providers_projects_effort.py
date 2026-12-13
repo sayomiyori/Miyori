@@ -263,3 +263,50 @@ def test_thinking_effort_demeanor_and_providers_orchestrator(monkeypatch, tmp_pa
         assert "executive business tone" in seen_bodies[0]["messages"][0]["content"]
     finally:
         srv.shutdown()
+
+
+def test_local_provider_bypasses_system_http_proxy(monkeypatch, tmp_path):
+    agent_app, _, _, _, _ = _setup_app(monkeypatch, tmp_path)
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            return
+
+        def do_GET(self):
+            if self.path in ("/v1/models", "/models"):
+                payload = json.dumps({"object": "list", "data": [{"id": "local-model"}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        cli = TestClient(agent_app.app)
+        hdr = {"X-Miyori-Request": "1"}
+        auth = ("admin", "admin-pass-123")
+        r_add = cli.post("/api/providers", auth=auth, headers=hdr, json={
+            "id": "local-proxy-bypass",
+            "kind": "custom",
+            "label": "Local Proxy Bypass",
+            "base": f"http://127.0.0.1:{port}/v1",
+            "api_key": "",
+        })
+        assert r_add.status_code == 200
+        r_test = cli.post("/api/providers/local-proxy-bypass/test", auth=auth, headers=hdr)
+        assert r_test.status_code == 200
+        body = r_test.json()
+        assert body["ok"] is True
+        assert "local-model" in body["models"]
+    finally:
+        srv.shutdown()

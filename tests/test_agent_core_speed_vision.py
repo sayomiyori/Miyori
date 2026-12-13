@@ -67,8 +67,8 @@ def test_chat_stream_sends_enable_thinking_false_by_default(monkeypatch):
             yield "data: [DONE]"
 
     class _FakeClient:
-        def __init__(self, timeout=None):
-            pass
+        def __init__(self, timeout=None, **kwargs):
+            captured.append({"init_kwargs": kwargs})
 
         async def __aenter__(self):
             return self
@@ -87,12 +87,13 @@ def test_chat_stream_sends_enable_thinking_false_by_default(monkeypatch):
         core._chat_stream([{"role": "user", "content": "hi"}], [], "http://127.0.0.1:8003", "qwen4", max_tokens=512)
     )
     assert content == "ok"
-    assert captured[0]["json"]["max_tokens"] == 512
-    assert captured[0]["json"]["chat_template_kwargs"] == {"enable_thinking": False}
+    assert captured[0]["init_kwargs"].get("trust_env") is False
+    assert captured[1]["json"]["max_tokens"] == 512
+    assert captured[1]["json"]["chat_template_kwargs"] == {"enable_thinking": False}
 
     monkeypatch.setenv("MIYORI_CHAT_TEMPLATE_KWARGS", "{}")
     asyncio.run(core._chat_stream([{"role": "user", "content": "hi"}], [], "http://127.0.0.1:8003", "qwen4"))
-    assert "chat_template_kwargs" not in captured[1]["json"]
+    assert "chat_template_kwargs" not in captured[3]["json"]
 
 
 def test_run_turn_clamps_budget_and_forwards_multimodal_user_content(tmp_path, monkeypatch):
