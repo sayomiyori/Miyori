@@ -85,7 +85,9 @@ def json_safe(value: Any) -> Any:
 
 
 _mcp_servers: list[mcp_mod.McpServer] = []
+_mcp_init_errors: list[str] = []
 _mcp_ready = False
+_mcp_init_lock = asyncio.Lock()
 _active_turns: dict[str, dict[str, Any]] = {}
 _pending_approvals: dict[str, dict[str, Any]] = {}
 
@@ -588,44 +590,98 @@ def _system_prompt(project: dict[str, Any] | None = None,
     return "\n\n".join(parts)
 
 
-async def init_mcp() -> dict[str, Any]:
-    """Start stdio MCP servers once, expose their tools as mcp__<server>__<tool>."""
-    global _mcp_ready
-    if _mcp_ready:
-        names = sorted(n for n in tools.REGISTRY if n.startswith("mcp__"))
-        return {"servers": [s.name for s in _mcp_servers], "tools": len(names), "errors": []}
-    _mcp_ready = True
-    servers = mcp_mod.load_servers(MCP_CONFIG)
+def _register_mcp_server_tools(srv: mcp_mod.McpServer, listed: list[dict[str, Any]]) -> dict[str, Callable[..., dict]]:
     registered: dict[str, Callable[..., dict]] = {}
-    errors: list[str] = []
-    for srv in servers:
-        try:
-            listed = await asyncio.to_thread(srv.initialize)
-        except (mcp_mod.McpError, OSError) as exc:
-            errors.append(f"{srv.name}: {exc}")
+    skip = set(srv.name and [t for t in (srv.env.get("MIYORI_SKIP") or "").split(",") if t] or [])
+    existing = {entry.get("function", {}).get("name") for entry in tools.SCHEMA}
+    for tool in listed:
+        tname = tool.get("name")
+        if not tname or tname in skip:
             continue
-        skip = set(srv.name and [t for t in (srv.env.get("MIYORI_SKIP") or "").split(",") if t] or [])
-        existing = {entry.get("function", {}).get("name") for entry in tools.SCHEMA}
-        for tool in listed:
-            tname = tool.get("name")
-            if not tname or tname in skip:
+        full = f"mcp__{srv.name}__{tname}"
+        schema = tool.get("inputSchema") or {"type": "object", "properties": {}}
+
+        def _call(_srv=srv, _name=tname, **kwargs):
+            return _srv.call(_name, kwargs)
+
+        registered[full] = _call
+        if full not in existing:
+            tools.SCHEMA.append({"type": "function", "function": {
+                "name": full,
+                "description": (tool.get("description") or "")[:500],
+                "parameters": schema}})
+            existing.add(full)
+    if registered:
+        tools.register_mcp(registered)
+    return registered
+
+
+async def init_mcp() -> dict[str, Any]:
+    """Start configured MCP servers once under a lock; retain failed servers for status & reset."""
+    global _mcp_ready
+    async with _mcp_init_lock:
+        if _mcp_ready:
+            names = sorted(n for n in tools.REGISTRY if n.startswith("mcp__"))
+            return {
+                "servers": [s.name for s in _mcp_servers if s._initialized],
+                "tools": len(names),
+                "errors": list(_mcp_init_errors),
+            }
+        _mcp_init_errors.clear()
+        servers = mcp_mod.load_servers(MCP_CONFIG)
+        total_registered = 0
+        for srv in servers:
+            try:
+                listed = await asyncio.to_thread(srv.initialize)
+            except (mcp_mod.McpError, OSError) as exc:
+                await asyncio.to_thread(srv.stop)
+                clean_exc = mcp_mod._scrub_secret_text(str(exc))[:300]
+                srv.mark_init_failed(clean_exc)
+                _mcp_init_errors.append(f"{srv.name}: {clean_exc}")
+                _mcp_servers.append(srv)
                 continue
-            full = f"mcp__{srv.name}__{tname}"
-            schema = tool.get("inputSchema") or {"type": "object", "properties": {}}
+            reg = _register_mcp_server_tools(srv, listed)
+            total_registered += len(reg)
+            _mcp_servers.append(srv)
+        _mcp_ready = True
+        return {
+            "servers": [s.name for s in _mcp_servers if s._initialized],
+            "tools": total_registered,
+            "errors": list(_mcp_init_errors),
+        }
 
-            def _call(_srv=srv, _name=tname, **kwargs):
-                return _srv.call(_name, kwargs)
 
-            registered[full] = _call
-            if full not in existing:
-                tools.SCHEMA.append({"type": "function", "function": {
-                    "name": full,
-                    "description": (tool.get("description") or "")[:500],
-                    "parameters": schema}})
-                existing.add(full)
-        _mcp_servers.append(srv)
-    tools.register_mcp(registered)
-    return {"servers": [s.name for s in _mcp_servers], "tools": len(registered), "errors": errors}
+async def mcp_status(probe: bool = False) -> dict[str, Any]:
+    """Return MCP server health snapshots, optionally probing active servers."""
+    init_info = await init_mcp()
+    if probe and _mcp_servers:
+        async def _probe_one(srv: mcp_mod.McpServer) -> dict[str, Any]:
+            was_init = srv._initialized
+            snap = await asyncio.to_thread(srv.health_probe)
+            if not was_init and srv._initialized and srv._tools:
+                _register_mcp_server_tools(srv, srv._tools)
+            return snap
+
+        snaps = list(await asyncio.gather(*(_probe_one(srv) for srv in _mcp_servers)))
+    else:
+        snaps = [srv.snapshot() for srv in _mcp_servers]
+    return {"servers": snaps, "errors": list(init_info.get("errors") or [])}
+
+
+async def mcp_reset(name: str) -> dict[str, Any] | None:
+    """Reset the transport circuit breaker for MCP server `name`."""
+    await init_mcp()
+    target = (name or "").strip()
+    for srv in _mcp_servers:
+        if srv.name == target:
+            srv.reset_circuit()
+            return {"ok": True, "server": srv.snapshot()}
+    return None
+
+
+def mcp_logs(server: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+    """Return recent secret-redacted MCP call logs."""
+    return mcp_mod.recent_call_logs(server=server, limit=limit)
 
 
 def shutdown_mcp() -> None:

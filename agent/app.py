@@ -622,6 +622,30 @@ async def api_mcp(_: str = Depends(auth)) -> JSONResponse:
     return JSONResponse({**info, "tools": names})
 
 
+@app.get("/api/mcp/status")
+async def api_mcp_status(probe: bool = False, _: str = Depends(auth)) -> JSONResponse:
+    return JSONResponse(await core.mcp_status(probe=bool(probe)))
+
+
+@app.get("/api/mcp/logs")
+async def api_mcp_logs(
+    server: str | None = None,
+    limit: int = 50,
+    info: dict[str, Any] = Depends(auth_info),
+) -> JSONResponse:
+    _require_admin(info)
+    return JSONResponse({"logs": core.mcp_logs(server=server, limit=limit)})
+
+
+@app.post("/api/mcp/{name}/reset")
+async def api_mcp_reset(name: str, info: dict[str, Any] = Depends(auth_info)) -> JSONResponse:
+    _require_admin(info)
+    res = await core.mcp_reset(name)
+    if res is None:
+        raise HTTPException(404, "mcp server not found")
+    return JSONResponse(res)
+
+
 def _tool_category(name: str) -> str:
     if name.startswith("mcp__"):
         return "mcp"
@@ -667,6 +691,7 @@ async def api_tools_catalog(_: str = Depends(auth)) -> JSONResponse:
     return JSONResponse({
         "tools": items,
         "mcp": {**mcp_info, "configured": configured},
+        "mcp_health": [s.snapshot() for s in core._mcp_servers],
     })
 
 

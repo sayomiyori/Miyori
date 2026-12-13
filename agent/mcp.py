@@ -5,6 +5,8 @@ Sync on purpose; the agent calls it through asyncio.to_thread.
 from __future__ import annotations
 
 import base64
+from collections import deque
+import copy
 import json
 import os
 import queue
@@ -13,6 +15,7 @@ import socket
 import subprocess
 import threading
 import time
+from urllib.parse import urlsplit
 import uuid
 from pathlib import Path
 from typing import Any
@@ -29,6 +32,103 @@ def _cwd(explicit: str | None) -> str:
 
 PROTOCOL_VERSION = "2025-06-18"
 _VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+_SENSITIVE_KEY_RE = re.compile(
+    r"(pass(word|phrase)?|secret|token|api[_-]?key|auth(orization)?|cookie|credential|private[_-]?key)",
+    re.IGNORECASE,
+)
+_INLINE_AUTH_RE = re.compile(r"((?:Bearer|Basic|Token)\s+)[^\s'\";]+", re.IGNORECASE)
+_URL_USERINFO_RE = re.compile(r"(https?://)([^:/\s@]+):([^@/\s]+)@")
+_QUERY_SECRET_RE = re.compile(
+    r"([?&](?:token|access_token|api[_-]?key|key|secret|pass(?:word|phrase)?|auth|credential)=)[^&\s'\";#]+",
+    re.IGNORECASE,
+)
+
+_CALL_LOG_MAX = 200
+_CALL_LOG: deque[dict[str, Any]] = deque(maxlen=_CALL_LOG_MAX)
+_CALL_LOG_LOCK = threading.Lock()
+
+
+def _scrub_secret_text(text: str) -> str:
+    text = _INLINE_AUTH_RE.sub(r"\1***", text)
+    text = _URL_USERINFO_RE.sub(r"\1***:***@", text)
+    text = _QUERY_SECRET_RE.sub(r"\1***", text)
+    return text
+
+
+def _redact_args(obj: Any, depth: int = 0) -> Any:
+    if depth >= 4:
+        return "..."
+    if isinstance(obj, dict):
+        out: dict[str, Any] = {}
+        for k, v in list(obj.items())[:40]:
+            ks = str(k)
+            out[ks] = "***" if _SENSITIVE_KEY_RE.search(ks) else _redact_args(v, depth + 1)
+        return out
+    if isinstance(obj, (list, tuple)):
+        return [_redact_args(item, depth + 1) for item in list(obj)[:25]]
+    if isinstance(obj, str):
+        scrubbed = _scrub_secret_text(obj)
+        return scrubbed if len(scrubbed) <= 240 else scrubbed[:240] + "...[truncated]"
+    if isinstance(obj, (int, float, bool)) or obj is None:
+        return obj
+    return _scrub_secret_text(str(obj))[:240]
+
+
+def _safe_url_label(url: str | None) -> str:
+    if not url:
+        return ""
+    try:
+        sp = urlsplit(url)
+        host = sp.hostname or ""
+        port = f":{sp.port}" if sp.port else ""
+        return f"{sp.scheme}://{host}{port}{sp.path}"
+    except ValueError:
+        return _scrub_secret_text(url.split("?", 1)[0])
+
+
+def record_call_log(
+    *,
+    server: str,
+    tool: str,
+    args: Any,
+    ok: bool,
+    latency_ms: float,
+    error: str = "",
+    status: str = "ok",
+) -> None:
+    clean_err = _scrub_secret_text(error or "")[:300]
+    entry = {
+        "ts": round(time.time(), 3),
+        "server": str(server),
+        "tool": str(tool),
+        "ok": bool(ok),
+        "status": str(status),
+        "latency_ms": round(float(latency_ms), 2),
+        "error": clean_err,
+        "args": _redact_args(args),
+    }
+    with _CALL_LOG_LOCK:
+        _CALL_LOG.append(entry)
+
+
+def recent_call_logs(server: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+    eff_limit = max(1, min(_CALL_LOG_MAX, int(limit)))
+    srv = (server or "").strip()
+    with _CALL_LOG_LOCK:
+        items = list(_CALL_LOG)
+    out: list[dict[str, Any]] = []
+    for item in reversed(items):
+        if srv and item.get("server") != srv:
+            continue
+        out.append(copy.deepcopy(item))
+        if len(out) >= eff_limit:
+            break
+    return out
+
+
+def clear_call_logs() -> None:
+    with _CALL_LOG_LOCK:
+        _CALL_LOG.clear()
 
 
 def _expand_vars(value: str, extra_env: dict[str, str]) -> str:
@@ -41,6 +141,18 @@ def _expand_vars(value: str, extra_env: dict[str, str]) -> str:
 
 class McpError(RuntimeError):
     pass
+
+
+class McpTransportError(McpError):
+    """Transport/connectivity failure that counts toward the server circuit breaker."""
+
+
+class McpRpcError(McpError):
+    """JSON-RPC application-level error (proves transport responded; does not trip circuit breaker)."""
+
+
+class McpCircuitOpenError(McpError):
+    """Raised immediately while a server's transport circuit breaker is open."""
 
 
 class McpServer:
@@ -65,40 +177,166 @@ class McpServer:
         self.proc: subprocess.Popen[str] | None = None
         self._http: httpx.Client | None = None
         self._session_id: str = ""
-        self._q: queue.Queue[dict[str, Any] | None] = queue.Queue()
+        self._waiters: dict[int, queue.Queue[dict[str, Any] | None]] = {}
+        self._waiters_lock = threading.Lock()
+        self._closed_eof = False
         self._id = 0
         self._tools: list[dict[str, Any]] = []
+        self._initialized = False
         self._err: str = ""
+        self._rpc_lock = threading.RLock()
+        self._state_lock = threading.Lock()
+        self.cb_threshold = max(1, int(os.environ.get("MIYORI_MCP_CB_THRESHOLD", "3")))
+        self.cb_cooldown = max(0.05, float(os.environ.get("MIYORI_MCP_CB_COOLDOWN", "30")))
+        self._cb_state = "closed"
+        self._cb_epoch = 0
+        self._consecutive_failures = 0
+        self._opened_at = 0.0
+        self._half_open_in_flight = False
+        self._last_error = ""
+        self._last_ok_ts: float | None = None
+        self._last_err_ts: float | None = None
+        self._last_probe_ts: float | None = None
+        self._last_probe_ok: bool | None = None
+        self._last_probe_ms: float | None = None
+        self._total_calls = 0
+        self._total_errors = 0
+
+    def _allow_call(self) -> tuple[bool, bool, float, int]:
+        with self._state_lock:
+            epoch = self._cb_epoch
+            if self._cb_state == "closed":
+                return True, False, 0.0, epoch
+            if self._cb_state == "open":
+                elapsed = time.monotonic() - self._opened_at
+                if elapsed < self.cb_cooldown:
+                    return False, False, max(0.0, self.cb_cooldown - elapsed), epoch
+                self._cb_state = "half_open"
+                self._half_open_in_flight = True
+                return True, True, 0.0, epoch
+            if self._half_open_in_flight:
+                return False, False, 1.0, epoch
+            self._half_open_in_flight = True
+            return True, True, 0.0, epoch
+
+    def _record_transport_ok(self, epoch: int, *, clear_error: bool = True) -> None:
+        with self._state_lock:
+            if epoch != self._cb_epoch:
+                return
+            self._cb_state = "closed"
+            self._consecutive_failures = 0
+            self._half_open_in_flight = False
+            if clear_error:
+                self._last_ok_ts = time.time()
+                self._last_error = ""
+
+    def _record_transport_failure(self, err: str, *, was_half_open: bool, epoch: int) -> None:
+        with self._state_lock:
+            if epoch != self._cb_epoch:
+                return
+            self._consecutive_failures += 1
+            self._half_open_in_flight = False
+            self._last_err_ts = time.time()
+            self._last_error = _scrub_secret_text(err)[:300]
+            if was_half_open or self._consecutive_failures >= self.cb_threshold:
+                self._cb_state = "open"
+                self._opened_at = time.monotonic()
+
+    def _release_half_open(self, epoch: int) -> None:
+        with self._state_lock:
+            if epoch == self._cb_epoch:
+                self._half_open_in_flight = False
+
+    def mark_init_failed(self, err: str) -> None:
+        """Record a startup initialization failure without losing server visibility."""
+        with self._state_lock:
+            self._initialized = False
+            self._total_errors += 1
+            self._consecutive_failures += 1
+            self._last_err_ts = time.time()
+            self._last_error = _scrub_secret_text(err)[:300]
+            if self._consecutive_failures >= self.cb_threshold:
+                self._cb_state = "open"
+                self._opened_at = time.monotonic()
+
+    def reset_circuit(self) -> None:
+        """Manually reset transport circuit breaker and clear stale session state."""
+        with self._rpc_lock:
+            self._session_id = ""
+            if self.proc is not None and self.proc.poll() is not None:
+                self.proc = None
+        with self._state_lock:
+            self._cb_epoch += 1
+            self._cb_state = "closed"
+            self._consecutive_failures = 0
+            self._opened_at = 0.0
+            self._half_open_in_flight = False
+            self._last_error = ""
+
+    def snapshot(self) -> dict[str, Any]:
+        """Return safe non-secret health and circuit-breaker metrics."""
+        with self._state_lock:
+            retry_after = 0.0
+            state = self._cb_state
+            if state == "open":
+                retry_after = max(0.0, self.cb_cooldown - (time.monotonic() - self._opened_at))
+            return {
+                "name": self.name,
+                "transport": "http" if self.url else "stdio",
+                "endpoint": _safe_url_label(self.url) if self.url else Path(self.command).name,
+                "initialized": self._initialized,
+                "tools_count": len(self._tools),
+                "circuit_state": state,
+                "consecutive_failures": self._consecutive_failures,
+                "cb_threshold": self.cb_threshold,
+                "cb_cooldown_s": self.cb_cooldown,
+                "retry_after_s": round(retry_after, 2),
+                "total_calls": self._total_calls,
+                "total_errors": self._total_errors,
+                "last_error": self._last_error,
+                "last_ok_ts": self._last_ok_ts,
+                "last_err_ts": self._last_err_ts,
+                "last_probe_ts": self._last_probe_ts,
+                "last_probe_ok": self._last_probe_ok,
+                "last_probe_ms": self._last_probe_ms,
+            }
 
     # ---------- transport ----------
     def start(self) -> None:
-        if self.url:
-            try:
-                transport = httpx.HTTPTransport(
-                    socket_options=[(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)]
+        with self._rpc_lock:
+            if self.url:
+                if self._http is not None:
+                    return
+                try:
+                    transport = httpx.HTTPTransport(
+                        socket_options=[(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)]
+                    )
+                except TypeError:
+                    transport = httpx.HTTPTransport()
+                self._http = httpx.Client(
+                    transport=transport,
+                    trust_env=False,
+                    timeout=httpx.Timeout(min(10.0, self.timeout), read=self.timeout),
                 )
-            except TypeError:
-                transport = httpx.HTTPTransport()
-            self._http = httpx.Client(
-                transport=transport,
-                trust_env=False,
-                timeout=httpx.Timeout(min(10.0, self.timeout), read=self.timeout),
-            )
-            return
-        if not self.command:
-            raise McpError(f"{self.name}: neither command nor url is configured")
-        environ = dict(os.environ)
-        environ.update(self.env)
-        try:
-            self.proc = subprocess.Popen(
-                [self.command, *self.args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE, text=True, bufsize=1, env=environ,
-                cwd=_cwd(self.cwd),
-            )
-        except OSError as exc:
-            raise McpError(f"{self.name}: {exc}") from exc
-        threading.Thread(target=self._reader, args=(self.proc,), daemon=True).start()
-        threading.Thread(target=self._stderr, args=(self.proc,), daemon=True).start()
+                return
+            if self.proc is not None and self.proc.poll() is None and not self._closed_eof:
+                return
+            if not self.command:
+                raise McpError(f"{self.name}: neither command nor url is configured")
+            environ = dict(os.environ)
+            environ.update(self.env)
+            try:
+                self.proc = subprocess.Popen(
+                    [self.command, *self.args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE, text=True, bufsize=1, env=environ,
+                    cwd=_cwd(self.cwd),
+                )
+            except OSError as exc:
+                raise McpTransportError(f"{self.name}: {exc}") from exc
+            with self._waiters_lock:
+                self._closed_eof = False
+            threading.Thread(target=self._reader, args=(self.proc,), daemon=True).start()
+            threading.Thread(target=self._stderr, args=(self.proc,), daemon=True).start()
 
     def _reader(self, proc: subprocess.Popen[str]) -> None:
         assert proc.stdout is not None
@@ -107,10 +345,22 @@ class McpServer:
             if not line:
                 continue
             try:
-                self._q.put(json.loads(line))
+                msg = json.loads(line)
             except ValueError:
                 continue
-        self._q.put(None)
+            if not isinstance(msg, dict):
+                continue
+            rid = msg.get("id")
+            if isinstance(rid, int) and not isinstance(rid, bool):
+                with self._waiters_lock:
+                    q = self._waiters.get(rid)
+                if q is not None:
+                    q.put(msg)
+        with self._waiters_lock:
+            if self.proc is proc:
+                self._closed_eof = True
+                for q in self._waiters.values():
+                    q.put(None)
 
     def _stderr(self, proc: subprocess.Popen[str]) -> None:
         assert proc.stderr is not None
@@ -118,23 +368,31 @@ class McpServer:
             self._err = (self._err + line)[-2000:]
 
     def stop(self) -> None:
-        if self._http is not None:
-            if self._session_id and self.url:
+        with self._rpc_lock:
+            if self._http is not None:
+                if self._session_id and self.url:
+                    try:
+                        self._http.delete(self.url, headers=self._http_headers(), timeout=5.0)
+                    except httpx.HTTPError:
+                        pass
                 try:
-                    self._http.delete(self.url, headers=self._http_headers(), timeout=5.0)
-                except httpx.HTTPError:
-                    pass
-            try:
-                self._http.close()
-            finally:
-                self._http = None
-                self._session_id = ""
-        if self.proc and self.proc.poll() is None:
-            self.proc.terminate()
-            try:
-                self.proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                self.proc.kill()
+                    self._http.close()
+                finally:
+                    self._http = None
+                    self._session_id = ""
+            if self.proc is not None:
+                if self.proc.poll() is None:
+                    self.proc.terminate()
+                    try:
+                        self.proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        self.proc.kill()
+                self.proc = None
+            with self._waiters_lock:
+                self._closed_eof = True
+                for q in self._waiters.values():
+                    q.put(None)
+                self._waiters.clear()
 
     # ---------- rpc ----------
     def _http_headers(self) -> dict[str, str]:
@@ -165,7 +423,7 @@ class McpServer:
                         last_msg = msg
                         if msg.get("id") == rid:
                             if "error" in msg:
-                                raise McpError(f"{self.name}: {msg['error'].get('message', 'rpc error')}")
+                                raise McpRpcError(f"{self.name}: {msg['error'].get('message', 'rpc error')}")
                             return msg.get("result") or {}
                 continue
             if line.startswith("data:"):
@@ -177,103 +435,131 @@ class McpServer:
                     last_msg = msg
                     if msg.get("id") == rid:
                         if "error" in msg:
-                            raise McpError(f"{self.name}: {msg['error'].get('message', 'rpc error')}")
+                            raise McpRpcError(f"{self.name}: {msg['error'].get('message', 'rpc error')}")
                         return msg.get("result") or {}
             except ValueError:
                 pass
         if last_msg and "error" in last_msg:
-            raise McpError(f"{self.name}: {last_msg['error'].get('message', 'rpc error')}")
-        raise McpError(f"{self.name}: missing SSE result for id {rid}")
+            raise McpRpcError(f"{self.name}: {last_msg['error'].get('message', 'rpc error')}")
+        raise McpTransportError(f"{self.name}: missing SSE result for id {rid}")
 
     def _http_request(self, method: str, params: dict[str, Any] | None,
                       timeout: float) -> dict[str, Any]:
-        if self._http is None:
-            self.start()
-        assert self._http is not None and self.url is not None
-        self._id += 1
-        rid = self._id
+        with self._rpc_lock:
+            if self._http is None:
+                self.start()
+            if self._http is None or self.url is None:
+                raise McpTransportError(f"{self.name}: http client not initialized")
+            self._id += 1
+            rid = self._id
+            headers = self._http_headers()
+            http_cli = self._http
         payload = {"jsonrpc": "2.0", "id": rid, "method": method, "params": params or {}}
         try:
-            resp = self._http.post(
-                self.url, json=payload, headers=self._http_headers(), timeout=timeout
+            resp = http_cli.post(
+                self.url, json=payload, headers=headers, timeout=timeout
             )
         except httpx.HTTPError as exc:
-            raise McpError(f"{self.name}: {type(exc).__name__}: {exc}") from exc
+            raise McpTransportError(f"{self.name}: {type(exc).__name__}: {exc}") from exc
         sid = resp.headers.get("mcp-session-id")
         if sid:
-            self._session_id = sid
+            with self._rpc_lock:
+                self._session_id = sid
+        if resp.status_code >= 500:
+            raise McpTransportError(f"{self.name}: HTTP {resp.status_code}: {resp.text[:300]}")
         if resp.status_code >= 400:
-            raise McpError(f"{self.name}: HTTP {resp.status_code}: {resp.text[:300]}")
+            raise McpRpcError(f"{self.name}: HTTP {resp.status_code}: {resp.text[:300]}")
         ctype = (resp.headers.get("content-type") or "").lower()
         if "text/event-stream" in ctype:
             return self._parse_sse_result(resp.text, rid)
         try:
             msg = resp.json()
         except ValueError as exc:
-            raise McpError(f"{self.name}: invalid JSON response: {exc}") from exc
+            raise McpTransportError(f"{self.name}: invalid JSON response: {exc}") from exc
         if isinstance(msg, dict) and "error" in msg:
-            raise McpError(f"{self.name}: {msg['error'].get('message', 'rpc error')}")
+            raise McpRpcError(f"{self.name}: {msg['error'].get('message', 'rpc error')}")
         return (msg.get("result") or {}) if isinstance(msg, dict) else {}
 
     def _http_notify(self, method: str, params: dict[str, Any] | None) -> None:
-        if self._http is None:
-            self.start()
-        assert self._http is not None and self.url is not None
+        with self._rpc_lock:
+            if self._http is None:
+                self.start()
+            if self._http is None or self.url is None:
+                raise McpTransportError(f"{self.name}: http client not initialized")
+            headers = self._http_headers()
+            http_cli = self._http
         payload = {"jsonrpc": "2.0", "method": method, "params": params or {}}
         try:
-            resp = self._http.post(
-                self.url, json=payload, headers=self._http_headers(), timeout=15.0
+            resp = http_cli.post(
+                self.url, json=payload, headers=headers, timeout=15.0
             )
         except httpx.HTTPError as exc:
-            raise McpError(f"{self.name}: {type(exc).__name__}: {exc}") from exc
+            raise McpTransportError(f"{self.name}: {type(exc).__name__}: {exc}") from exc
         sid = resp.headers.get("mcp-session-id")
         if sid:
-            self._session_id = sid
+            with self._rpc_lock:
+                self._session_id = sid
+        if resp.status_code >= 500:
+            raise McpTransportError(f"{self.name}: notify HTTP {resp.status_code}: {resp.text[:300]}")
         if resp.status_code not in (200, 202, 204):
-            raise McpError(f"{self.name}: notify HTTP {resp.status_code}: {resp.text[:300]}")
+            raise McpRpcError(f"{self.name}: notify HTTP {resp.status_code}: {resp.text[:300]}")
 
     def _send(self, payload: dict[str, Any]) -> None:
         if not self.proc or self.proc.poll() is not None or self.proc.stdin is None:
-            raise McpError(f"{self.name}: process is not running {self._err[-300:]}")
-        self.proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
-        self.proc.stdin.flush()
+            raise McpTransportError(f"{self.name}: process is not running {self._err[-300:]}")
+        try:
+            self.proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
+            self.proc.stdin.flush()
+        except OSError as exc:
+            raise McpTransportError(f"{self.name}: {exc}") from exc
 
-    def _await(self, rid: int, timeout: float) -> dict[str, Any]:
-        deadline = time.monotonic() + timeout
-        while True:
-            left = deadline - time.monotonic()
-            if left <= 0:
-                raise McpError(f"{self.name}: response timeout")
-            try:
-                msg = self._q.get(timeout=left)
-            except queue.Empty:
-                raise McpError(f"{self.name}: response timeout") from None
-            if msg is None:
-                raise McpError(f"{self.name}: process closed stdout {self._err[-300:]}")
-            if msg.get("id") == rid:
-                if "error" in msg:
-                    raise McpError(f"{self.name}: {msg['error'].get('message', 'rpc error')}")
-                return msg.get("result") or {}
+    def _await_waiter(self, waiter: queue.Queue[dict[str, Any] | None], rid: int, timeout: float) -> dict[str, Any]:
+        try:
+            msg = waiter.get(timeout=max(0.05, float(timeout)))
+        except queue.Empty:
+            raise McpTransportError(f"{self.name}: response timeout") from None
+        if msg is None:
+            raise McpTransportError(f"{self.name}: process closed stdout {self._err[-300:]}")
+        if not isinstance(msg, dict) or msg.get("id") != rid:
+            raise McpTransportError(f"{self.name}: mismatched stdio response")
+        if "error" in msg:
+            raise McpRpcError(f"{self.name}: {msg['error'].get('message', 'rpc error')}")
+        return msg.get("result") or {}
 
     def request(self, method: str, params: dict[str, Any] | None = None,
                 timeout: float = 60) -> dict[str, Any]:
         if self.url:
             return self._http_request(method, params, timeout)
-        self._id += 1
-        rid = self._id
-        self._send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params or {}})
-        return self._await(rid, timeout)
+        waiter: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=1)
+        with self._rpc_lock:
+            self._id += 1
+            rid = self._id
+            with self._waiters_lock:
+                if self._closed_eof:
+                    raise McpTransportError(f"{self.name}: process closed stdout {self._err[-300:]}")
+                self._waiters[rid] = waiter
+            try:
+                self._send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params or {}})
+            except BaseException:
+                with self._waiters_lock:
+                    self._waiters.pop(rid, None)
+                raise
+        try:
+            return self._await_waiter(waiter, rid, timeout)
+        finally:
+            with self._waiters_lock:
+                self._waiters.pop(rid, None)
 
     def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
         if self.url:
             self._http_notify(method, params)
             return
-        self._send({"jsonrpc": "2.0", "method": method, "params": params or {}})
+        with self._rpc_lock:
+            self._send({"jsonrpc": "2.0", "method": method, "params": params or {}})
 
     # ---------- lifecycle ----------
     def initialize(self) -> list[dict[str, Any]]:
-        if not self.proc and not self._http:
-            self.start()
+        self.start()
         self.request("initialize", {
             "protocolVersion": PROTOCOL_VERSION,
             "capabilities": {"tools": {}, "roots": {"listChanged": False}},
@@ -281,12 +567,131 @@ class McpServer:
         }, timeout=30)
         self.notify("notifications/initialized")
         listed = self.request("tools/list", {}, timeout=30)
-        self._tools = listed.get("tools", []) or []
-        return self._tools
+        tools_list = (listed.get("tools", []) if isinstance(listed, dict) else []) or []
+        with self._state_lock:
+            self._tools = tools_list
+            self._initialized = True
+            self._cb_state = "closed"
+            self._consecutive_failures = 0
+            self._half_open_in_flight = False
+            self._last_error = ""
+            self._last_ok_ts = time.time()
+        return tools_list
+
+    def health_probe(self, timeout: float = 5.0) -> dict[str, Any]:
+        """Run a non-destructive tools/list probe (and respawn dead transport if needed)."""
+        allowed, was_half_open, retry_after, epoch = self._allow_call()
+        t0 = time.perf_counter()
+        if not allowed:
+            snap = self.snapshot()
+            snap["probe_ok"] = False
+            snap["probe_error"] = f"circuit open (retry in {retry_after:.1f}s)"
+            return snap
+        released = False
+        probe_ok = False
+        probe_error = ""
+        try:
+            with self._waiters_lock:
+                stdio_closed = self._closed_eof
+            needs_init = not self._initialized or (
+                not self.url and (self.proc is None or self.proc.poll() is not None or stdio_closed)
+            )
+            if needs_init:
+                if not self.url:
+                    self.stop()
+                self.initialize()
+                released = True
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                self._record_transport_ok(epoch, clear_error=True)
+                probe_ok = True
+                with self._state_lock:
+                    self._last_probe_ts = time.time()
+                    self._last_probe_ok = True
+                    self._last_probe_ms = round(elapsed_ms, 2)
+            else:
+                listed = self.request("tools/list", {}, timeout=max(0.2, float(timeout)))
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                with self._state_lock:
+                    if isinstance(listed, dict) and isinstance(listed.get("tools"), list):
+                        self._tools = listed["tools"]
+                    self._last_probe_ts = time.time()
+                    self._last_probe_ok = True
+                    self._last_probe_ms = round(elapsed_ms, 2)
+                self._record_transport_ok(epoch, clear_error=True)
+                released = True
+                probe_ok = True
+        except McpRpcError as exc:
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            probe_error = _scrub_secret_text(str(exc))[:300]
+            self._record_transport_ok(epoch, clear_error=False)
+            released = True
+            with self._state_lock:
+                self._last_probe_ts = time.time()
+                self._last_probe_ok = False
+                self._last_probe_ms = round(elapsed_ms, 2)
+                self._last_error = probe_error
+        except (McpTransportError, McpError, OSError) as exc:
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            probe_error = _scrub_secret_text(str(exc))[:300]
+            self._record_transport_failure(probe_error, was_half_open=was_half_open, epoch=epoch)
+            released = True
+            with self._state_lock:
+                self._last_probe_ts = time.time()
+                self._last_probe_ok = False
+                self._last_probe_ms = round(elapsed_ms, 2)
+        finally:
+            if was_half_open and not released:
+                self._release_half_open(epoch)
+        snap = self.snapshot()
+        snap["probe_ok"] = probe_ok
+        if probe_error:
+            snap["probe_error"] = probe_error
+        return snap
 
     def call(self, tool: str, arguments: dict[str, Any], timeout: float | None = None) -> dict[str, Any]:
         eff_timeout = max(self.timeout, 120.0) if timeout is None else float(timeout)
-        res = self.request("tools/call", {"name": tool, "arguments": arguments}, timeout=eff_timeout)
+        t0 = time.perf_counter()
+        allowed, was_half_open, retry_after, epoch = self._allow_call()
+        if not allowed:
+            err = f"{self.name}: circuit open (retry in {retry_after:.1f}s)"
+            record_call_log(
+                server=self.name, tool=tool, args=arguments, ok=False,
+                latency_ms=(time.perf_counter() - t0) * 1000.0, error=err, status="circuit_open",
+            )
+            raise McpCircuitOpenError(err)
+
+        with self._state_lock:
+            self._total_calls += 1
+
+        released = False
+        try:
+            res = self.request("tools/call", {"name": tool, "arguments": arguments}, timeout=eff_timeout)
+            self._record_transport_ok(epoch, clear_error=True)
+            released = True
+        except McpRpcError as exc:
+            self._record_transport_ok(epoch, clear_error=False)
+            released = True
+            with self._state_lock:
+                self._total_errors += 1
+            record_call_log(
+                server=self.name, tool=tool, args=arguments, ok=False,
+                latency_ms=(time.perf_counter() - t0) * 1000.0, error=str(exc), status="rpc_error",
+            )
+            raise
+        except (McpTransportError, McpError, OSError) as exc:
+            self._record_transport_failure(str(exc), was_half_open=was_half_open, epoch=epoch)
+            released = True
+            with self._state_lock:
+                self._total_errors += 1
+            record_call_log(
+                server=self.name, tool=tool, args=arguments, ok=False,
+                latency_ms=(time.perf_counter() - t0) * 1000.0, error=str(exc), status="transport_error",
+            )
+            raise
+        finally:
+            if was_half_open and not released:
+                self._release_half_open(epoch)
+
         parts: list[str] = []
         for item in res.get("content", []) or []:
             if not isinstance(item, dict):
@@ -314,7 +719,20 @@ class McpServer:
             elif itype == "resource":
                 parts.append(json.dumps(item.get("resource", {}), ensure_ascii=False)[:4000])
         text = "\n".join(p for p in parts if p).strip()
-        return {"ok": not res.get("isError"), "content": text[:20000] or "(empty)"}
+        is_err = bool(res.get("isError"))
+        if is_err:
+            with self._state_lock:
+                self._total_errors += 1
+        record_call_log(
+            server=self.name,
+            tool=tool,
+            args=arguments,
+            ok=not is_err,
+            latency_ms=(time.perf_counter() - t0) * 1000.0,
+            error=text[:240] if is_err else "",
+            status="tool_error" if is_err else "ok",
+        )
+        return {"ok": not is_err, "content": text[:20000] or "(empty)"}
 
 
 def load_servers(path: Path) -> list[McpServer]:
