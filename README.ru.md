@@ -16,7 +16,7 @@
   <img src="https://img.shields.io/badge/Engine-seppia%20v0.6.4%20(644.6%20t%2Fs)-1D4ED8?style=flat-square&labelColor=0B152B" alt="Движок seppia v0.6.4" />
   <img src="https://img.shields.io/badge/Context-512K%20Default%20%7C%201M%20seal2-2563EB?style=flat-square&labelColor=0B152B" alt="Контекст 512K по умолчанию / 1M opt-in" />
   <img src="https://img.shields.io/badge/MCP-stdio%20%2B%20Streamable--HTTP-0284C7?style=flat-square&labelColor=0B152B" alt="MCP stdio и Streamable-HTTP" />
-  <img src="https://img.shields.io/badge/Tests-149%20Win%20%7C%20Linux%20CI-0EA5E9?style=flat-square&labelColor=0B152B" alt="149 тестов пройдено" />
+  <img src="https://img.shields.io/badge/Tests-154%20Win%20%7C%20156%20Linux-0EA5E9?style=flat-square&labelColor=0B152B" alt="154 Win / 156 Linux тестов пройдено" />
   <img src="https://img.shields.io/badge/License-Apache--2.0-1E40AF?style=flat-square&labelColor=0B152B" alt="Лицензия Apache-2.0" />
 </p>
 
@@ -29,7 +29,7 @@
 <p>
   <a href="assets/dashboard/badge-mcp.svg"><img src="assets/dashboard/badge-mcp.svg" alt="0.46 мс Streamable-HTTP MCP с TCP_NODELAY и 0.044 мс stdio" width="260" /></a>
   <a href="assets/dashboard/badge-browser.svg"><img src="assets/dashboard/badge-browser.svg" alt="~940 токенов схемы браузера Obscura --slim" width="260" /></a>
-  <a href="assets/dashboard/badge-tests.svg"><img src="assets/dashboard/badge-tests.svg" alt="136 Win / 138 Linux кроссплатформенных тестов пройдено" width="260" /></a>
+  <a href="assets/dashboard/badge-tests.svg"><img src="assets/dashboard/badge-tests.svg" alt="154 Win / 156 Linux кроссплатформенных тестов пройдено" width="260" /></a>
 </p>
 
 <p>
@@ -68,13 +68,13 @@ flowchart LR
 
     GW -->|"/agent/*"| Agent["Agent Daemon :9444<br/>Цикл · Инструменты · Сессии · Vision"]
     GW -->|"/hub/*"| Hub["Model Hub :9443<br/>Профили · Замеры · Тесты моделей"]
-    GW -->|"/"| UI["Чат-фронтенд :8080<br/>или agent/ui.html"]
+    GW -->|"/"| UI["Miyori Studio PWA :8080<br/>или agent/ui.html"]
 
     Agent -->|"SSE / Chat Completions<br/>enable_thinking=false"| GPU0["GPU 0: seppia v0.6.4<br/>Qwen4-35B-A3B 512K seal2<br/>+ Host-RAM --vision (порт 8003)"]
     Hub -.->|"переключение<br/>start / stop / check"| GPU0
 
     Agent -->|"Streamable-HTTP<br/>TCP_NODELAY · 2025-06-18"| Obscura["Obscura --slim :9100<br/>9 инструментов (~940 tok)"]
-    Agent -->|"Streamable-HTTP<br/>127.0.0.1:9101..9105"| Fleet["FastMCP сайдкары<br/>Документы · Office · Таблицы"]
+    Agent -->|"Streamable-HTTP<br/>127.0.0.1:9101..9105"| Fleet["FastMCP сайдкары<br/>Docs · Comfy · 1C · Media · Shell"]
     Agent -->|"stdio / будущий 1С"| StdioMCP["stdio MCP серверы<br/>1С · Локальные тулы"]
 
     Agent -.->|"ComfyUI API"| GPU2["GPU 2: ComfyUI :8188<br/>Генерация медиа"]
@@ -209,7 +209,7 @@ python gateway/gateway.py                      # 127.0.0.1:8775 -> :8080 / :9444
 <details>
 <summary><strong>Полная карта документов и описание Rig Overlay</strong></summary>
 
-- **Архитектура и решения:** [ARCHITECTURE.md](ARCHITECTURE.md) · [DECISIONS.md](DECISIONS.md) · [ADR-0009](docs/decisions/ADR-0009-streamable-http-mcp-and-single-gpu-vision.md) · [ADR-0002 (512K)](docs/decisions/ADR-0002-context-512k.md)
+- **Архитектура и решения:** [ARCHITECTURE.md](ARCHITECTURE.md) · [DECISIONS.md](DECISIONS.md) · [ADR-0010 (Утверждённый стек и источник истины)](docs/decisions/ADR-0010-settled-stack-and-source-of-truth.md) · [ADR-0009](docs/decisions/ADR-0009-streamable-http-mcp-and-single-gpu-vision.md) · [ADR-0002 (512K)](docs/decisions/ADR-0002-context-512k.md)
 - **Состояние и план работ:** [CURRENT-STATE.md](CURRENT-STATE.md) · [TASK-QUEUE.md](TASK-QUEUE.md) · [ROADMAP.md](ROADMAP.md) · [PROJECT-MAP.md](PROJECT-MAP.md)
 - **Разработка и эксплуатация:** [DEVELOPMENT.md](DEVELOPMENT.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md) · [docs/00-STACK.md](docs/00-STACK.md) · [docs/07-RIG.md](docs/07-RIG.md) · [docs/08-PWA-UI-SPEC.md](docs/08-PWA-UI-SPEC.md)
 - **Слой стенда (`Rig Overlay`):** `config/`, `experiments/`, `docs/00-STACK.md`, `docs/05-THINKING.md`, `docs/06-ONEC-RELAY.md` и `docs/07-RIG.md` подключают `seppia` (`GPU 0`), `ComfyUI` (`GPU 2`), сайдкары `Obscura --slim` / FastMCP и будущую интеграцию с `1С:Предприятие` без лишних прокси на прямом пути инференса.

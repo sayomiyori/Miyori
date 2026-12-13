@@ -1,5 +1,8 @@
 # 03 — BEFORE PUSH, BEFORE TESTS
 
+> **Historical pre-publication note (2026-12-10) — superseded by `CURRENT-STATE.md` and `ADR-0010` (2026-12-13).**
+> `sayomiyori/Miyori` is already published (`main`), the repository layout is unified in [PROJECT-MAP.md](../PROJECT-MAP.md), and `LibreChat` is replaced by `web/` (Miyori Studio PWA). Kept for `.env` / secret-generation reference only.
+
 ## Where the repo actually is
 
 The Miyori working tree — the one with 55 staged files and zero commits — is not on this

@@ -1,5 +1,8 @@
 # 00 — STACK DECISION (2026-12-10)
 
+> **Historical snapshot — partially superseded by `ADR-0008`, `ADR-0009`, and `ADR-0010` (2026-12-13).**
+> LibreChat (`ADR-0005`), `Qwen3.8-27B` vision on `:8083`, and the older `AGENTS` / `models` assumptions below have been replaced by Miyori Studio PWA (`web/`), `agent/` FastAPI loop, native `seppia --vision` on `GPU 0`, and `Streamable-HTTP` MCP (`Obscura --slim` + FastMCP). See [PROJECT-MAP.md](../PROJECT-MAP.md), [CURRENT-STATE.md](../CURRENT-STATE.md), and [ADR-0010](decisions/ADR-0010-settled-stack-and-source-of-truth.md) for current truth.
+
 > **Narrowed on 2026-12-11 by ADR-0005.** LibreChat stays as the front-end; the
 > orchestrator row below is no longer LibreChat's `agents` endpoint — the loop is
 > Miyori's own agent. The comparison, the evidence and the measured badge stand; the

@@ -16,7 +16,7 @@
   <img src="https://img.shields.io/badge/Engine-seppia%20v0.6.4%20(644.6%20t%2Fs)-1D4ED8?style=flat-square&labelColor=0B152B" alt="Engine seppia v0.6.4" />
   <img src="https://img.shields.io/badge/Context-512K%20Default%20%7C%201M%20seal2-2563EB?style=flat-square&labelColor=0B152B" alt="Context 512K default / 1M opt-in" />
   <img src="https://img.shields.io/badge/MCP-stdio%20%2B%20Streamable--HTTP-0284C7?style=flat-square&labelColor=0B152B" alt="MCP stdio and Streamable-HTTP" />
-  <img src="https://img.shields.io/badge/Tests-149%20Win%20%7C%20Linux%20CI-0EA5E9?style=flat-square&labelColor=0B152B" alt="149 Win / Linux tests pass" />
+  <img src="https://img.shields.io/badge/Tests-154%20Win%20%7C%20156%20Linux-0EA5E9?style=flat-square&labelColor=0B152B" alt="154 Win / 156 Linux tests pass" />
   <img src="https://img.shields.io/badge/License-Apache--2.0-1E40AF?style=flat-square&labelColor=0B152B" alt="Apache-2.0 License" />
 </p>
 
@@ -29,7 +29,7 @@
 <p>
   <a href="assets/dashboard/badge-mcp.svg"><img src="assets/dashboard/badge-mcp.svg" alt="0.46 ms Streamable-HTTP MCP with TCP_NODELAY vs 0.044 ms stdio" width="260" /></a>
   <a href="assets/dashboard/badge-browser.svg"><img src="assets/dashboard/badge-browser.svg" alt="~940 tokens schema for Obscura --slim browser" width="260" /></a>
-  <a href="assets/dashboard/badge-tests.svg"><img src="assets/dashboard/badge-tests.svg" alt="136 Win / 138 Linux cross-platform tests verified" width="260" /></a>
+  <a href="assets/dashboard/badge-tests.svg"><img src="assets/dashboard/badge-tests.svg" alt="154 Win / 156 Linux cross-platform tests verified" width="260" /></a>
 </p>
 
 <p>
@@ -68,13 +68,13 @@ flowchart LR
 
     GW -->|"/agent/*"| Agent["Agent Daemon :9444<br/>Loop · Tools · Sessions · Vision Pass-Through"]
     GW -->|"/hub/*"| Hub["Model Hub :9443<br/>Board · Benchmarks · Tests"]
-    GW -->|"/"| UI["Chat Frontend :8080<br/>or agent/ui.html fallback"]
+    GW -->|"/"| UI["Miyori Studio PWA :8080<br/>or agent/ui.html fallback"]
 
     Agent -->|"SSE / Chat Completions<br/>enable_thinking=false"| GPU0["GPU 0: seppia v0.6.4<br/>Qwen4-35B-A3B 512K seal2<br/>+ Host-RAM --vision (Port 8003)"]
     Hub -.->|"switchboard<br/>start / stop / check"| GPU0
 
     Agent -->|"Streamable-HTTP<br/>TCP_NODELAY · 2025-06-18"| Obscura["Obscura --slim :9100<br/>9 tools (~940 tok)"]
-    Agent -->|"Streamable-HTTP<br/>127.0.0.1:9101..9105"| Fleet["FastMCP Sidecars<br/>Docs · Office · Sheets"]
+    Agent -->|"Streamable-HTTP<br/>127.0.0.1:9101..9105"| Fleet["FastMCP Sidecars<br/>Docs · Comfy · 1C · Media · Shell"]
     Agent -->|"stdio / future 1C"| StdioMCP["stdio MCP Servers<br/>1C · Local Tools"]
 
     Agent -.->|"ComfyUI API"| GPU2["GPU 2: ComfyUI :8188<br/>External Media Gen"]
@@ -209,7 +209,7 @@ python gateway/gateway.py                      # 127.0.0.1:8775 -> :8080 / :9444
 <details>
 <summary><strong>Full documentation map & rig overlay details</strong></summary>
 
-- **Architecture & Decisions:** [ARCHITECTURE.md](ARCHITECTURE.md) · [DECISIONS.md](DECISIONS.md) · [ADR-0009 (Single-GPU Vision & Streamable-HTTP MCP)](docs/decisions/ADR-0009-streamable-http-mcp-and-single-gpu-vision.md) · [ADR-0002 (512K Context)](docs/decisions/ADR-0002-context-512k.md)
+- **Architecture & Decisions:** [ARCHITECTURE.md](ARCHITECTURE.md) · [DECISIONS.md](DECISIONS.md) · [ADR-0010 (Settled Stack & Source of Truth)](docs/decisions/ADR-0010-settled-stack-and-source-of-truth.md) · [ADR-0009 (Single-GPU Vision & Streamable-HTTP MCP)](docs/decisions/ADR-0009-streamable-http-mcp-and-single-gpu-vision.md) · [ADR-0002 (512K Context)](docs/decisions/ADR-0002-context-512k.md)
 - **State & Roadmap:** [CURRENT-STATE.md](CURRENT-STATE.md) · [TASK-QUEUE.md](TASK-QUEUE.md) · [ROADMAP.md](ROADMAP.md) · [PROJECT-MAP.md](PROJECT-MAP.md)
 - **Engineering & Operations:** [DEVELOPMENT.md](DEVELOPMENT.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md) · [docs/00-STACK.md](docs/00-STACK.md) · [docs/07-RIG.md](docs/07-RIG.md) · [docs/08-PWA-UI-SPEC.md](docs/08-PWA-UI-SPEC.md)
 - **Rig Overlay:** `config/`, `experiments/`, `docs/00-STACK.md`, `docs/05-THINKING.md`, `docs/06-ONEC-RELAY.md`, and `docs/07-RIG.md` wire `seppia` (`GPU 0`), `ComfyUI` (`GPU 2`), `Obscura --slim` + FastMCP sidecars, and upcoming `1C:Enterprise` MCP integration cleanly into the gateway without adding proxies on the inference path.

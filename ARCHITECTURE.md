@@ -1,118 +1,134 @@
 # ARCHITECTURE.md
 
-Miyori is five cooperating processes plus a catalog file. Nothing is shared in
-memory; everything talks HTTP or file state, so any piece can be restarted, moved
-to another host, or replaced.
+Miyori is a self-hosted local AI agent workspace built as cooperating HTTP services
+plus a Next.js PWA frontend (`ADR-0010`). Nothing is shared in memory; services
+communicate over HTTP/SSE or file/SQLite state, so any piece can be restarted,
+moved to another host, or replaced without touching the rest.
 
 ## 1. Layers
 
 | # | Layer | Code | Responsibility |
 |---|---|---|---|
-| 1 | Entry point | `gateway/gateway.py` | one port, path-prefix routing, WebSocket pass-through |
-| 2 | Agent runtime | `agent/core.py`, `agent/tools.py`, `agent/mcp.py` | model loop, tool execution, MCP client |
-| 3 | HTTP surface | `agent/app.py`, `hub/app.py` | sessions, SSE streaming, OpenAI-compatible endpoint, panels |
-| 4 | State | `agent/store.py`, `models/state.json` | sessions, messages, tool traces, running processes |
-| 5 | Model control | `models/registry.py`, `models/api.py` | profiles, GPU pinning, roles, start/stop, context policy |
-| 6 | Observation | `traceproxy/`, `hub/model_tests.py` | speed footer, benchmark history, model checks |
+| 1 | Entry point | `gateway/gateway.py` | single TCP entry (`:8775`), path-prefix routing (`/`, `/agent/*`, `/hub/*`), `Connection: close`, WebSocket pass-through |
+| 2 | Primary UI | `web/` (Miyori Studio PWA), `agent/ui.html` (fallback) | Next.js 15 + `@assistant-ui/react` PWA (`:8080`, runtime `/agent/*` & `/hub/*` proxy routes, RU/EN, Rudex themes, Recharts/Mermaid, Seppia HUD); `agent/ui.html` zero-build dual-theme fallback |
+| 3 | Agent runtime | `agent/core.py`, `agent/tools.py`, `agent/mcp.py`, `agent/providers.py`, `agent/ctx_index.py`, `agent/skills.py` | streaming turn loop (`enable_thinking=false` default), tool belt, `stdio` + persistent `Streamable-HTTP` MCP client, opt-in multi-API orchestrator (`delegate_to_local_agent`), SQLite FTS5 BM25 Context Vault, `SKILL.md` index & CRUD |
+| 4 | HTTP & Auth surface | `agent/app.py`, `agent/security.py`, `hub/app.py` | FastAPI endpoints (`:9444` agent, `:9443` hub), OpenAI-compatible `/v1/chat/completions`, PBKDF2-HMAC-SHA256 + HttpOnly `miyori_session` cookie + Basic/Bearer auth, CSRF `X-Miyori-Request` + `Origin` guard, SSRF IP pinning (`http_fetch`) |
+| 5 | State | `agent/store.py`, `agent/ctx_index.py`, `models/state.json` | SQLite WAL (`users`, `sessions`, `messages`, `projects`, `memories`, `compaction_snapshots`, strict `owner` isolation), SQLite FTS5 BM25 vault, `flock`-guarded running process state |
+| 6 | Model control | `models/registry.py`, `models/api.py`, `config/miyori/profiles.json` | profiles, strict 3-GPU pinning (`seppia`, `vllm`, `llama.cpp`, `external`), start/stop with PID start-time verification, 512K context policy |
+| 7 | Telemetry & Observation | `agent/telemetry.py`, `hub/model_tests.py`, `traceproxy/` (opt-in) | live `seppia /v1/stats` + read-only `nvidia-smi` + CPU/RAM/Disk collector, Prometheus `/agent/api/telemetry/prometheus`, benchmark history, model tests, optional speed tap (`:9090`) |
 
-Deliberately absent: a second LLM proxy on the hot path, an internal message bus,
-a plugin sandbox. Each would be another process to keep alive on a single box.
+Deliberately absent on the direct path: an always-on LLM proxy, an internal message
+bus, or heavy external orchestrators (`ADR-0003`, `ADR-0010`).
 
-## 2. Two request paths
+## 2. Request paths
 
-**Direct path** — a chat frontend talks to a model:
-
-```
-client -> gateway:8775 -> chat frontend / model backend -> stream
-```
-
-No agent, no coordinator, no rewrite of the body. `traceproxy` is *not* mounted
-here by default; it is an opt-in observability tool (ADR-0003).
-
-**Agent path** — the client asks for work:
+**Direct path** — a client talks to a local model backend without an agent loop:
 
 ```
-client -> gateway -> agent:9444 -> model -> tool -> model -> ... -> event stream
+client -> gateway:8775 -> model backend (:8003) -> stream
 ```
 
-The agent emits typed events (`status`, `assistant`, `tool`, `tool_result`,
-`usage`, `error`, `done`). Any frontend can consume them; the bundled `agent/ui.html`
-is one consumer, the OpenAI-compatible endpoint is another.
+No agent, no coordinator, no body rewrite. `traceproxy` (`:9090`) is *not* mounted
+here by default; it is an opt-in observability tap (`ADR-0003`).
 
-## 3. Model catalog and GPU policy
+**Agent path** — Miyori Studio (`web/`) or an OpenAI-compatible client runs work:
 
-`models/profiles.json` is hand-written state, not a discovery result. Each profile
-declares backend, GPUs, port, weights, engine flags and a context block. The
-registry:
+```
+client -> gateway:8775 -> web:8080 / agent:9444 -> seppia:8003 (GPU 0)
+                                      ├──> built-in tools / skills / FTS5 vault
+                                      ├──> Streamable-HTTP MCP (127.0.0.1:9100..9105) / stdio MCP
+                                      └──> GPU 2 ComfyUI (:8188 via mcp-comfy / media routes)
+```
 
-- starts engines with `CUDA_VISIBLE_DEVICES` set, so one card belongs to one model;
-- evicts profiles that share a card or a port **before** measuring free VRAM;
-- refuses to start when `vram_mib` does not fit, unless memory data is unavailable
-  (then the engine decides);
-- keeps `state.json` under `flock`, because the board and the agent write it from
-  different processes;
-- exposes roles (`agent`, `chat`, `media`, ...) as movable labels.
+The agent emits typed SSE events (`status`, `orchestrator`, `assistant`, `reasoning`,
+`tool`, `tool_result`, `compacted`, `usage`, `error`, `done`). Both `web/` and the
+zero-build `agent/ui.html` fallback consume them; `/v1/chat/completions` exposes an
+OpenAI-compatible surface.
 
-Rules that keep this honest:
+**External API orchestrator path (opt-in)** — when explicitly enabled per user/session:
 
-1. One GPU is never assumed to be one pool with another. Multi-GPU means TP/PP
-   inside one engine that supports it — not "spread the tensors and hope".
-2. A profile that must stay loaded (a production model, a shared assistant) should
-   not share a card with an evictable profile.
-3. Health is `GET /health` on the model port, or `GET /v1/models` for external
-   backends. The `/v1/models` answer is the only trustworthy source for
-   `max_model_len`.
+```
+client -> agent:9444 -> external provider (agent/providers.py: OpenAI / Anthropic / Gemini / OpenRouter)
+                             └──> delegate_to_local_agent -> local worker (GPU 0 seppia:8003)
+```
 
-## 4. Context policy (platform standard: 512K)
+When disabled (default), there are zero external API calls and zero extra hops.
 
-`models/registry.py` is the single place that decides how much context a request may
-use.
+## 3. Model catalog and strict 3-GPU policy (`ADR-0009`)
+
+`config/miyori/profiles.json` (mirroring `models/profiles.json`) is hand-written
+policy, not auto-discovery. On `3x RTX 3090` (`hardpro-llm`):
+
+- **`GPU 0` (Agent Brain):** `seppia v0.6.4 cu134` (`qwen4-35b-a3b`, 512K default /
+  1M opt-in `seal2`), weights + `DFlash2` + `kv=seal2` in VRAM, `--embed-host` and
+  native `--vision <mmproj>` (`vision=int8`) in Pinned Host RAM (`+0 MiB` permanent VRAM).
+- **`GPU 1` (Website AI Assistant):** external production service — **never declared,
+  queried, touched, or evicted by Miyori**.
+- **`GPU 2` (Content Generator):** `ComfyUI` (`127.0.0.1:8188`, `backend: "external"`,
+  `health_path: "/system_stats"`, `context: {default: 0, max: 0}`).
+
+Registry invariants:
+
+- engines launch with explicit `CUDA_VISIBLE_DEVICES`, so one card belongs to one model;
+- profiles sharing a card or port are evicted **before** measuring free VRAM;
+- `state.json` stays under `flock`, and `stop()` verifies process start time before
+  signalling (`_alive()` / `_terminate()` across POSIX and Windows);
+- `/v1/models` is the authoritative source for live `max_model_len` and `input_modalities`.
+
+## 4. Context policy (platform standard: 512K, `ADR-0002`)
+
+`models/registry.py` enforces the platform context ceiling:
 
 ```
 context_limits(model) -> {"default": int, "max": int}
 assert_fits(model, prompt_tokens, max_tokens) -> int   # or raises
 ```
 
-- Platform default: **524 288 tokens** (`MIYORI_CONTEXT_DEFAULT`).
-- A profile may raise `max`; `default` may not exceed `max`.
-- `assert_fits` raises `context_exceeds_model_limit` when the prompt alone does not
-  fit, or when fewer than 64 tokens remain for the answer.
-- `agent/core.py` calls it on every step, with a deliberately pessimistic estimate
-  (characters / 3.5). The engine remains the final authority; the check exists so a
-  doomed request fails before it pays for a prefill.
+- Platform default: **524,288 tokens** (`MIYORI_CONTEXT_DEFAULT`).
+- A profile may raise `max` (e.g. `qwen4-35b-a3b-1m` on `seal2`); `default <= max` always.
+- Requests exceeding `max` (or leaving fewer than 64 tokens for completion) fail
+  explicitly with `context_exceeds_model_limit` — never silently truncated.
+- **Two-tier explicit auto-compression (`MIYORI_AUTO_COMPACT_THRESHOLD=0.85`):**
+  when a long-horizon session approaches the ceiling, `agent/core.py` leaves the
+  static index-0 system prompt untouched (preserving `seppia` KV prefix caching) and
+  runs:
+  1. **Tier 1 (Zero-LLM Observation Masking):** masks stale bulky tool outputs
+     (`>= 1,200` chars) before the recent tail without extra model calls.
+  2. **Tier 2 (Structured 5-section handoff):** summarizes older turns without
+     splitting `assistant(tool_calls)` + `tool` pairs, archives pre-compaction
+     history in `compaction_snapshots`, stores deduplicated `<durable_memories>` in
+     `memories`, and emits a visible `compacted` event to the UI.
+- **SQLite FTS5 BM25 Context Vault (`agent/ctx_index.py`):** tool payloads
+  `>= 4,096` chars are indexed losslessly per `owner`; payloads `> 16,000` chars are
+  externalized with head + tail + `source_id` pointer and retrieved via `ctx_search`.
 
-Why 512K: on a single 24 GB card, decode speed is flat between 512K and 1M (167 vs
-166 tok/s in our measurements) while time-to-first-token grows roughly 2.7x (92 s vs
-266 s at the far end of the window). 512K is the largest budget that stays
-interactive. A 1M profile exists in `models/profiles.json` as an explicit,
-opt-in choice.
-
-## 5. Tool contracts
+## 5. Tool & security contracts
 
 | Contract | Owner | Breaks what |
 |---|---|---|
-| `chat_template_kwargs.enable_thinking=false` | every Qwen-family client | reasoning text lands in `content` |
-| `max_tokens >= 12288` for code generation | coding sessions | truncated code that "does not compile" |
-| `tools[].function.name` unique across the registry | `agent/tools.py` | model calls the wrong tool or none |
-| `mcp__<server>__<tool>` naming | agent, UI, logs | session history and replay |
-| event dict schema (`type` + `text`) | agent, UI, OpenAI shim | frontends silently drop events |
-| SQLite tables `sessions`, `messages` | agent | history and replay |
+| `chat_template_kwargs.enable_thinking=false` (unless Thinking toggled on) | `agent/core.py` | reasoning leaks into `content` and hurts decode speed |
+| `effort` (`low`/`medium`/`high`/`max`) -> `max_tokens` / `max_steps` | `agent/core.py` | truncated code generation (`high` -> `12288`) |
+| `permission_mode` (`auto`/`no_shell`/`safe_read`) + `disabled_tools` | `agent/core.py`, `agent/tools.py` | enforcement of read-only / no-shell policies |
+| `mcp__<server>__<tool>` naming; `type: "image"` saved to `workspace/media/` | `agent/mcp.py` | session replay & prompt base64 bloat |
+| `X-Miyori-Request: 1` + `Origin` guard for Basic auth; `HttpOnly` cookie sessions | `agent/security.py`, `agent/app.py` | CSRF & cross-user data isolation (`owner`) |
+| `guarded_get` IP pinning + redirect re-check | `agent/security.py`, `agent/tools.py` | SSRF into loopback/LAN |
 
 ## 6. Failure behaviour
 
 | Failure | What happens |
 |---|---|
-| MCP server dies | tool call returns `{ok: false}`, loop continues; a note is emitted at init |
+| MCP server dies | tool call returns `{ok: false}`, loop continues; init warning emitted |
 | Model returns non-200 | turn ends with `error` event; session keeps partial output |
-| Model offline and `autostart` set | `launch()` is attempted once, note emitted, then the call fails loudly |
+| Model offline and `autostart` set | `launch()` attempted once, status emitted, then explicit error |
 | Gateway backend down | `502 backend not running`, gateway stays up |
-| Hub/agent password unset | endpoints answer `503`, they do not fall open |
-| Step limit reached | `error` event, work is not silently reported as done |
+| Hub/agent password unset | endpoints answer `503`, never fail open |
+| Step limit reached | `error` event, never silently reported as done |
 
 ## 7. Extension points
 
-- **New model backend**: add a profile with `backend: "llamacpp" | "vllm" | "external"`.
-- **New tool**: a function in `agent/tools.py` registered in `REGISTRY` + a schema entry.
-- **New MCP server**: an entry in `agent/mcp.json` (stdio).
-- **New skill**: a `SKILL.md` under `workspace/skills/<name>/`.
-- **New panel**: anything that consumes the agent's event stream or the registry API.
+- **New model backend:** add a profile with `backend: "seppia" | "llamacpp" | "vllm" | "external"`.
+- **New built-in tool:** function in `agent/tools.py` registered in `REGISTRY` + `SCHEMA`.
+- **New MCP server:** entry in `config/mcp/servers.json` (`stdio` or `streamable-http`), synced to `agent/mcp.json` via `bin/sync-mcp.sh`.
+- **New external API provider:** configured via `/api/providers` (`agent/providers.py`, stored in git-ignored `providers.json`).
+- **New skill:** `SKILL.md` under `workspace/skills/<name>/` (or via `/api/skills` CRUD).
+- **New UI / panel:** consume `/agent/*` SSE events, `/v1/chat/completions`, `/api/telemetry`, or `/api/models/*`.

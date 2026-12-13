@@ -1,6 +1,8 @@
 # 08 — Mobile-First PWA UI Specification (`assistant-ui` + Dual White/Muted-Red Theme)
 
-This document captures the locked-in product & design requirements for Miyori's upcoming primary Mobile-First PWA (`Next.js + assistant-ui + shadcn/ui + Vercel AI SDK`) serving both desktop and phone employees over SpaceWeb VPS + Gateway (`:8775`).
+> **Status (2026-12-13, `ADR-0010`):** Implemented in `web/` (`T-6.1`–`T-6.3`, Next.js 15 + `@assistant-ui/react@0.15.40`, verified `npm run build` and Browser QA on Windows; `web/.next` built on `hardpro-llm`, systemd cutover pending `T-1.2`). Items still pending implementation (such as interactive `ApprovalDialog` in `T-3.1`) are explicitly marked below.
+
+This document captures the product & design requirements for Miyori's primary Mobile-First PWA (`web/`, serving desktop and phone users over Gateway `:8775`).
 
 ---
 
@@ -34,11 +36,12 @@ This document captures the locked-in product & design requirements for Miyori's 
 2. **Thinking & Tool grouping (`ThinkingBlock` + `ToolCallBand`):**
    - Reasoning collapses by default (`Thinking · X chars`) with a 4-line auto-scrolling stream preview while generating.
    - Consecutive tool steps fold into one `ToolCallBand` with human-readable titles (`1C: Query`, `Obscura: Navigate`, `ComfyUI: Generate`), **never collapsing pending approvals, errors, or generated images/videos**.
-3. **Inline Tool Approval (`ApprovalDialog`):** compact inline bar right above the composer showing server name (`1C`, `Shell`), JSON arguments toggle, and approve/deny buttons (`Enter` / `Esc`).
+3. **Inline Tool Approval (`ApprovalDialog` — *open `T-3.1`*):** compact inline bar right above the composer showing server name (`1C`, `Shell`), JSON arguments toggle, and approve/deny buttons (`Enter` / `Esc`). *(Backend `permission_mode` `auto`/`no_shell`/`safe_read` and `disabled_tools` are implemented in `T-6.3`; interactive per-call prompt remains in `T-3.1`.)*
 4. **Mobile Keyboard & Scroll UX:**
    - `onPointerDown` `preventDefault()` on Send/Stop (`keepFocus`) so phone keyboards do not flicker shut.
    - Unified `ComposerTune` Bottom Sheet on mobile + `visualViewport` height tracking.
    - `ResizeObserver` sticky auto-scroll that pauses automatically when the user scrolls up and shows a floating `Working… ↓` pill.
-5. **512K Context Meter & Explicit Overflow (`ADR-0002` — non-negotiable):**
+5. **512K Context Meter & Explicit Non-Silent Compaction (`ADR-0002`, `T-6.1`–`T-6.2`):**
    - Header/composer pill shows `prompt_tokens / 524,288 (%)`.
-   - **Never silently truncate tool outputs or auto-compact history in the background:** silent compaction breaks 1C accounting/code accuracy and invalidates `seppia`'s prefix KV cache (`255×` warm speedup). Instead, provide an explicit user-triggered **`/compact`** button that asks confirmation before summarizing older turns into a new checkpoint.
+   - Requests over `max` fail loudly with `context_exceeds_model_limit` — **never silently truncated**.
+   - Static index-0 system prompt stays intact to preserve `seppia`'s prefix KV cache. Above `MIYORI_AUTO_COMPACT_THRESHOLD` (`0.85`), **Two-Tier Non-Silent Compaction** runs explicitly (Tier 1 observation masking -> Tier 2 5-section handoff + `compaction_snapshots` + deduplicated durable `memories`, emitting a visible `compacted` event to the UI), alongside manual `/compact` and the lossless SQLite FTS5 BM25 Context Vault (`agent/ctx_index.py`).

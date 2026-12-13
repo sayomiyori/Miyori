@@ -1,5 +1,8 @@
 # Miyori — agent rig (front-end + orchestration + tools)
 
+> **Historical rig-merge guide (2026-12-11) — partially superseded by `ADR-0009` and `ADR-0010` (2026-12-13).**
+> For the current canonical read order, repository map, and live `hardpro-llm` cutover status, start with [PROJECT-MAP.md](../PROJECT-MAP.md) and [CURRENT-STATE.md](../CURRENT-STATE.md).
+
 This tree is the deliverable configuration for the Miyori workspace: a ready front-end,
 a model/tool orchestrator, and the MCP tool fleet the agent needs. Nothing here replaces
 Miyori's own five processes; it plugs into them.

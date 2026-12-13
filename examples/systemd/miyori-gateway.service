@@ -1,7 +1,7 @@
 [Unit]
 Description=Miyori gateway (single entry: chat frontend, hub, agent)
-After=network-online.target miyori-hub.service miyori-agent.service
-Wants=miyori-hub.service miyori-agent.service
+After=network-online.target miyori-hub.service miyori-agent.service miyori-web.service
+Wants=miyori-hub.service miyori-agent.service miyori-web.service
 
 [Service]
 Type=simple

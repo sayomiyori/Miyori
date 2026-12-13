@@ -1,164 +1,133 @@
 # CURRENT-STATE.md
 
-**Version 0.1.0.** State of the public extraction, not a marketing page.
+**Version 0.1.0.** Single live status of `sayomiyori/Miyori` and `hardpro-llm`, not a marketing page.
 
-Last verified: 2026-12-12, Windows (Python 3.14, 154 passed / 4 skipped) and Linux `hardpro-llm` (Python 3.12.3, 151+ passed / 2 skipped).
+Last verified:
+- **Windows (`D:\Programming\Miyori`, Python 3.14.0, 2026-12-13):** `154 passed, 4 skipped` (`NO_PROXY=127.0.0.1,localhost`, 20 test files, 158 tests total), `compileall` exit 0.
+- **Linux (`hardpro-llm`, Python 3.12.3, `~/miyori-repo/.venv` at `3dc5c6e`, 2026-12-13):** `156 passed, 2 skipped` in `10.65s`, `compileall` exit 0, `web/.next` built on disk.
+- **Live rig snapshot (`hardpro-llm`, read-only 2026-12-13):** `~/miyori-repo` clean at `3dc5c6e`; `seppia v0.6.4` live on `GPU 0 :8003` with native Vision verified (`'red'`, `116 ms`, `+0 MiB` VRAM) and 512K context parity verified (`524288 == 524288`); `miyori-model check` (`ok: true`) + `docker compose config -q` (`exit 0`) + all 6 `miyori-mcp-*` containers (`127.0.0.1:9100..9105`) verified; `miyori-*` systemd cutover (`T-1.2`) and `web/` (`:8080`) rig startup pending.
 
-**Repository state:** Active `main` branch tracking `https://github.com/sayomiyori/Miyori`. `.gitignore` excludes local secrets (`*.env`, `agent/mcp.json`, `auth.json`), model weights, SQLite files, and `.serena/`.
+**Repository state:** Active `main` branch tracking `https://github.com/sayomiyori/Miyori`. `.gitignore` excludes local secrets (`*.env`, `agent/mcp.json`, `auth.json`), model weights, SQLite files, `.venv/`, `web/.next/`, and `.serena/`.
+
+---
 
 ## 1. What works
 
 | Area | State | Evidence |
 |---|---|---|
-| Agent loop with tool calls | works | runs in daily use on a local Qwen-class model; tool calls, streaming and step budget exercised |
-| Tool belt (12 tools) | works | `shell`, file tools, `grep`, `http_fetch`, `web_search`, `model_list`, `gpu_status`, skills |
-| MCP stdio + Streamable-HTTP client | works | JSON-RPC 2025-06-18; `stdio` and persistent `Streamable-HTTP` (`TCP_NODELAY=1`, `Mcp-Session-Id`, `${ENV_VAR}` header expansion, SSE + JSON parsing); `type: "image"` saved to `workspace/media/` |
-| Skills index | works | `SKILL.md` front matter parsed, compact prompt block (`MIYORI_SKILL_PROMPT_LIMIT=30`, `MIYORI_SKILL_DESC_MAX=100`), body read on demand |
-| Session store | works | SQLite WAL, sessions + messages + tool traces (`X-Miyori-Session-Id` reuse via `ensure_session`) |
-| Model switchboard | works | `seppia` (`serve MODEL --vision --quant kv=...,vision=... --model-id`), `vllm`, `llama.cpp`, `external` (`health_path`); strict `GPU 0` + `GPU 2` (`GPU 1` untouched) |
-| Process liveness and stop, cross-platform | works | POSIX and Windows paths split; verified on Windows (136 pass) and on Linux `hardpro-llm` (138 pass) |
-| Context policy (512K) + FTS5 Vault | implemented | `context_limits` / `assert_fits` + `budget` clamp + non-silent two-tier overflow guard + clean-room SQLite FTS5 BM25 Context Vault (`agent/ctx_index.py`: `ctx_search`, `ctx_index`, `ctx_stats`, auto-externalizing `>16KB` tool payloads per owner/session, inspired by `mksglu/context-mode`) |
-| Miyori Studio PWA (`web/`) + Multi-User Isolation | works | Next.js 15 + `@assistant-ui/react@0.15.40` PWA with Russian-first UI (`RU ↔ EN`), 10-section **Settings Center & Rudex Studio** (+6 starter workspace presets), interactive **Recharts + Mermaid** chat blocks, **Seppia Telemetry HUD** (docked left / free draggable + standalone `/?view=telemetry` & Prometheus `/metrics`), backend execution permissions (`auto`/`safe_read`/`no_shell`), `SKILL.md` manager, Temporary Chat (`ephemeral`), TTS/STT, and mobile-first single-row composer |
-| Test suite | **158 tests** (154 pass / 4 skipped on Win) | `python -m pytest -q` + `python -m compileall -q` |
+| Agent loop with tool calls | works | FastAPI loop (`agent/core.py`, `agent/app.py`), streaming SSE + OpenAI-compatible endpoint, step budget, and external API orchestrator (`agent/providers.py`) |
+| Tool belt (15 built-in tools) | works | `shell`, file tools, `grep`, `http_fetch` (SSRF pinned), `web_search`, `model_list`, `gpu_status`, `skill_list`, `skill_read`, `ctx_search`, `ctx_index`, `ctx_stats`, plus `delegate_to_local_agent` / `ask_model` |
+| MCP `stdio` + `Streamable-HTTP` | works | JSON-RPC `2025-06-18`; persistent `Streamable-HTTP` (`TCP_NODELAY=1`, `Mcp-Session-Id`, `${ENV_VAR}` expansion, SSE + JSON parsing); `type: "image"` saved to `workspace/media/` |
+| Skills index & CRUD | works | `SKILL.md` front matter parsed, compact prompt block (`MIYORI_SKILL_PROMPT_LIMIT=30`, `MIYORI_SKILL_DESC_MAX=100`), `/api/skills` CRUD (`T-6.3`) |
+| Session store & multi-user auth | works | SQLite WAL (`agent/store.py`), per-user PBKDF2 + `HttpOnly` cookie ownership isolation, `ephemeral` mode, account export, `X-Miyori-Session-Id` reuse |
+| Model switchboard | works | `models/registry.py`: `seppia` (`MODEL`, `--vision`, `--quant kv=...,vision=...`, `--model-id`), `vllm`, `llama.cpp`, `external` (`health_path`); strict `GPU 0` + `GPU 2` (`GPU 1` untouched, `ADR-0009`) |
+| Process liveness and stop | works | POSIX `/proc` zombie-safe (`_alive_posix` + `_reap`) and Windows `FILETIME` + `taskkill` (`_alive_windows`), tested on both platforms |
+| Context policy (`512K`) + FTS5 Vault | works | `assert_fits` 524,288 ceiling + opt-outable two-tier non-silent compaction (`0.85` threshold) + clean-room SQLite FTS5 BM25 Context Vault (`agent/ctx_index.py`, auto-externalizing `>16KB` tool payloads) |
+| Miyori Studio PWA (`web/`) | works | Next.js 15 + `@assistant-ui/react@0.15.40` (`web/`): RU/EN UI, 10-section Settings Center & Rudex Studio (+6 presets), Recharts + Mermaid blocks, Telemetry HUD + `/?view=telemetry`, Projects preview/ZIP, mobile `375px` composer; `agent/ui.html` kept as zero-build fallback |
+| Live Telemetry & Prometheus | works | `agent/telemetry.py`: `seppia /v1/stats` + `nvidia-smi` + `/proc/stat` + `/agent/api/telemetry/prometheus` |
+| Test suite & compile check | **158 tests** (`154 passed, 4 skipped` Win; `156 passed, 2 skipped` Linux) | `python -m pytest -q` (with `NO_PROXY=127.0.0.1,localhost` when a local Windows HTTP proxy is active) + `python -m compileall -q agent gateway models hub traceproxy bin` |
+| 0.2 Benchmarks (`T-1.5`, `T-1.6`) | measured | In-repo harness `experiments/02-three-way/`; reports in `benchmarks/0.2/ab-three-way.md`, `mcp-transport.md`, `t19-after-ab.md` (LibreChat Scenario C closed by `ADR-0010`) |
 | License | Apache-2.0 | `LICENSE`, `NOTICE`, `pyproject.toml` |
-| Three-way bench harness (0.2) | ready, **not run** | `raw` / `agent` / `tap` scenarios, VRAM sampling, p50/p95; lives outside the repo until the first commit |
 
-## 2. What is not here
+---
 
-| Missing | Why it matters |
+## 2. Live `hardpro-llm` Snapshot (verified 2026-12-13)
+
+- **Host:** `hardpro-llm` (`Ubuntu 24.04.5 LTS`, kernel `6.8.0-151-generic`, EPYC 7543, bare-metal BAR1 P2P `OK` 6/6 GPU pairs).
+- **GPU 0 (`20,337 / 24,576 MiB`):** `/srv/models/seppia134/bin/seppia` (`seppia v0.6.4`) via `hardpro-seppia-brain.service`, serving `qwen4-35b-a3b` (`UD-IQ4_XS` + `dflash2`, `kv=seal2`, `--embed-host`, `--ctx 524288`, `0.0.0.0:8003`). `seppia --vision` defaults to `auto`, auto-discovering `mmproj-BF16.gguf` (`861 MiB`): live `POST /v1/chat/completions` with a 16×16 red PNG returned `'red'` (`HTTP 200`, `116.0 ms`) and `GPU 0` VRAM stayed at `20,337 MiB` (`+0 MiB`, `T-3.5` done). `/v1/models` reports `max_model_len: 524288`, `input_modalities: ["text", "image"]`.
+- **GPU 1 (`4 / 24,576 MiB`):** Idle; excluded/untouched by Miyori (`ADR-0009`).
+- **GPU 2 (`22,009 / 24,576 MiB`):** `Strata` (`unbound-512.json`, `:8095`, orphan `PPID=1`, `21,668 MiB`) + `ComfyUI 0.46.0` (`127.0.0.1:8188`, `256 MiB` idle, `hardpro-3d-factory.service`). Heavy `GPU 2` generation requires freeing `Strata` first.
+- **Docker:** All 6 `miyori-mcp-*` containers up on `127.0.0.1:9100..9105` (`config/mcp/docker-compose.yml`); `hardpro-gpustack-pilot` (`v2.3.1`) up on `127.0.0.1:18935`.
+- **Service cutover gap:** `~/miyori-repo` is at `3dc5c6e` (`web/.next` built), `config/miyori/miyori.env` and `agent/mcp.json` are not yet populated in `~/miyori-repo`, **0 `miyori-*` systemd units** are installed yet, and `web/` (`:8080`) is not started. `agent :9444`, `hub :9443`, `gateway` (`LAN :8775`, proxying `/` to `hardpro-openwebui :8765`), and `trace :9090` still run out of `~/hardpro` under `hardpro-*.service` alongside the protected CPU production contour (`hardpro-catalog :8767`, `hardpro-widget :8766`, reverse SSH tunnels including `hardpro-mobile-webui -> :8765`).
+
+---
+
+## 3. Genuine Open Gaps (not yet implemented or deployed)
+
+| Gap | Status / Why it matters |
 |---|---|
-| `workspace/` content | user projects and skills stay private; the directory is created on first run |
-| Web chat frontend (PWA) | **implemented (`web/`)** | Next.js 15 (`web/`, port `:8080` behind Gateway `:8775`), verified `npm run build` + live Chromium QA (`1440x900`, `768x1024`, `375x812`); `agent/ui.html` retained as zero-build fallback |
-| Auth beyond Basic / Bearer | no per-user roles, no tokens per device, no audit trail |
-| `mmproj-BF16.gguf` on `hardpro-llm` | **downloaded & verified** | 861 MiB `GGUF` at `/srv/models/weights/coding/Qwen4-35B-A3B-UD-IQ4_XS/mmproj-BF16.gguf`; live `seppia :8003` reports `input_modalities: ["text", "image"]` |
-| `Obscura --slim` + FastMCP fleet | **running & verified** | All 6 containers `miyori-mcp-*` up on `127.0.0.1:9100..9105`; `Obscura` (`9` tools, `example.com` `399 ms`) + `docs`/`comfy`/`onec`/`media`/`shell` verified via `agent.mcp.McpServer` |
-| Post-`T-1.9` `T-1.5` benchmark | **measured (2026-12-12)** | Prompt shrank **81.3 %** (`13,854 -> 2,588` tok; `3,562` tok with `Obscura`), cold TTFT `2,091 -> 723–734 ms` (**−65 %**), engine decode `653.8 tok/s` |
-| Fallback UI (`agent/ui.html`) | **upgraded** | White + muted-red dual theme (`light` default + `dark` toggle), `assistant-ui` layout, `ThinkingBlock`, `ToolCallBand`, `.usage-line`, `512K` context meter; PWA spec in `docs/08-PWA-UI-SPEC.md` |
-| Durable task queue | a turn lives inside one HTTP request; a restart loses an in-flight turn |
-| Windows shell tool | `shell` uses `bash`; on Windows the agent loses that tool |
+| Rig `miyori-*` systemd cutover & `web/` deploy (`T-1.2`) | `agent`, `hub`, `gateway` still run from `~/hardpro`; `config/miyori/miyori.env` & `agent/mcp.json` not yet populated in `~/miyori-repo`; `web/` (`:8080`, `examples/systemd/miyori-web.service`) built on disk but not running (`hardpro-openwebui :8765` must stay up for SpaceWeb tunnel) |
+| Live `1M` context engine check (`T-1.3`) | `512K` live `seppia` parity (`524288 == 524288`) and `512K`/`1M` platform `context_exceeds_model_limit` refusal verified (`2026-12-13`); live `1M` engine boot deferred to avoid evicting `:8003` |
+| Live `3dc5c6e` Mermaid QA & `GPU 2` ComfyUI (`T-1.11`) | Linux `pytest` (`156 passed, 2 skipped`) and `GPU 0` Vision (`T-3.5`, `116.0 ms`, `'red'`, `+0 MiB`) verified on `2026-12-13`; remaining live checks: `MermaidBlock` theme-switch browser QA and `GPU 2` ComfyUI generation after freeing `Strata` |
+| Durable task turns & cancellation (`T-2.1`, `T-2.2`) | In-flight turn lives in one HTTP request; process restart leaves turn incomplete (Temporal planned in Phase 2) |
+| Interactive per-tool approval dialog (`T-3.1`) | Backend supports `permission_mode` (`auto`/`no_shell`/`safe_read`) + `disabled_tools`, but interactive per-call approval prompt + MCP health registry (`T-3.2`) are open |
+| Per-device tokens & full audit trail | Multi-user PBKDF2 + `HttpOnly` cookie isolation works (`T-6.2`), while per-device pairing/tokens and immutable audit logging wait for Phase 5 / Phase 10 |
+| Windows `shell` tool | `shell` uses `bash`; absent on Windows by design |
+| `workspace/` content | Private user projects/skills stay outside git; created on first run |
 
-## 3. Verified on this extraction
+---
 
-Windows (Python 3.14, 2026-12-12):
+## 4. Verified Evidence Log
+
+**Windows (`D:\Programming\Miyori`, Python 3.14.0, 2026-12-13):**
 
 ```
-python -m pytest -q                                                    -> 144 passed, 4 skipped
+NO_PROXY=127.0.0.1,localhost python -m pytest -q                       -> 154 passed, 4 skipped in 30.01s
+python -m compileall -q agent gateway models hub traceproxy bin        -> exit 0
+```
+
+*(Note: on Windows hosts with a local HTTP proxy configured in system settings, `httpx` needs `NO_PROXY=127.0.0.1,localhost` so loopback provider tests do not route through the proxy.)*
+
+**Windows `web/` & compose (2026-12-12, `3dc5c6e`):**
+
+```
+docker compose -f config/mcp/docker-compose.yml config -q              -> exit 0
+cd web && npm run build                                                -> exit 0
+Desktop (1366x860) & Mobile (375x812) Browser QA                       -> PASS (0 console errors)
+```
+
+**Linux (`hardpro-llm`, Python 3.12.3, `~/miyori-repo/.venv` at `3dc5c6e`, 2026-12-13):**
+
+```
+python -m pytest -q                                                    -> 156 passed, 2 skipped in 10.65s
 python -m compileall -q agent gateway models hub traceproxy bin        -> exit 0
 docker compose -f config/mcp/docker-compose.yml config -q              -> exit 0
-cd web && npm run build                                                -> exit 0 (314 kB First Load JS, dynamic /agent & /hub routes)
-Live adversarial QA (:8775 gateway & :18080 direct Next.js proxy)      -> multi-step tool loop, merged assistant history & uploaded PNG reload without SQLite base64 bloat, XSS link block, Unslop mobile 375x812 dark check, 0 HTTP 4xx/5xx
+MIYORI_MODELS_FILE=config/miyori/profiles.json bin/miyori-model.py check -> ok: true, problems: []
+POST :8003/v1/chat/completions (16x16 red PNG, enable_thinking=false)  -> HTTP 200 in 116.0ms, 'red', GPU 0 VRAM 20337 MiB (+0 MiB)
+T-1.3 parity + refusal (512K live :8003 + assert_fits 512K/1M)         -> MATCH=True (524288), RegistryError context_exceeds_model_limit
 ```
 
-Linux (`hardpro-llm`, Python 3.12.3, isolated `/tmp/miyori-verify-venv`, 2026-12-12):
+### Security remediation (`D16`, 2026-12-11)
 
-```
-python -m pytest -q                                                    -> 138 passed, 2 skipped in 2.96s
-python -m compileall -q agent gateway models hub traceproxy bin        -> exit 0
-MIYORI_MODELS_FILE=config/miyori/profiles.json bin/miyori-model.py check -> ok: true, problems: [] (verified against real /srv/models/seppia134 & GGUF)
-Live GPU 0 (:8003 seppia 512K) & GPU 2 (:8188 ComfyUI /system_stats)   -> OK (GPU 1 remained untouched)
-```
+- `hub/app.py`: removed undefined `CATALOG_TOKEN` branch and hard-coded target; credentials read from `api_key_env`.
+- `agent/security.py`: Basic-auth mutating requests require `X-Miyori-Request` + `Origin` check; `http_fetch` enforces DNS resolution check + redirect re-validation + IP pinning with `MIYORI_FETCH_ALLOW` exact-host allowlist.
+- `models/registry.py`: launch records process start time; `stop()` checks identity before signalling.
+- `constraints.txt`, `.gitignore`, HTML script escaping, tap loopback default, workspace cwd for MCP servers.
 
-### Security remediation (2026-12-11)
+### 0.2 Benchmark Summary (`benchmarks/0.2/`)
 
-Applied after the pre-publication audit; see D16 in `DECISIONS.md`.
+- **Pre-`T-1.9` (`T-1.5` A vs B, 2026-12-10):** Raw `seppia` (`66.4 ms` cold / `25.4 ms` warm TTFT, `752`/`763 tok/s`) vs Agent B₀ (`2,091.4 ms` cold / `343.9 ms` warm TTFT, `13,854` prompt tokens).
+- **Post-`T-1.9` (`benchmarks/0.2/t19-after-ab.md`, 2026-12-12):** Compacting the skill block + `enable_thinking=false` + `Obscura --slim` (`9` tools, `+974 tok`) cut prompt size by **81.3 %** (`13,854 -> 2,588` tok; `3,562` tok with Obscura), cold TTFT by **−65 %** (`2,091 -> 723–734 ms`), and restored engine decode to **653.8 tok/s**.
+- **MCP Transport (`T-1.6`, 2026-12-10):** `stdio` `0.044 ms` vs `Streamable-HTTP` (`TCP_NODELAY=1`) `0.462 ms` median warm call (naive HTTP without `TCP_NODELAY` hit `42 ms` Nagle artifact).
 
-| Finding | Change |
-|---|---|
-| M1 | `hub/app.py`: the undefined `CATALOG_TOKEN` branch and the hard-coded "manager" target are gone; per-target creds come from `api_key_env` |
-| M2 | `agent/security.py`: state-changing requests authenticated with Basic must carry `X-Miyori-Request`; a present `Origin` must match the host or `MIYORI_ALLOWED_ORIGINS`. Bearer is an explicit credential and is exempt |
-| M3 | `http_fetch` resolves the host, refuses any non-public answer (loopback, private, link-local, reserved, multicast, IPv4-mapped), re-checks every redirect, and pins the connection to the validated address while keeping SNI at the hostname; `MIYORI_FETCH_ALLOW` is the only bypass and matches the hostname exactly (no subdomains) |
-| M4 | launch records the process start time; `stop()` refuses to signal when identity is missing or different. The verification-to-signal window is narrowed, not eliminated — see the docstring |
-| M5 | `constraints.txt` pins the tested versions; README installs with `-c constraints.txt` |
-| M6 | `.gitignore`: `auth.json`, `*.jsonl`, experiment `data/` directories |
-| M7 | LibreChat image pinned by multi-arch digest |
-| L2 | hub state JSON is escaped before it enters the `<script>` block |
-| L3 | the tap refuses non-loopback binds without `--allow-public` |
-| L4 | MCP servers start in the workspace, not `$HOME` |
-| L5 | macOS claim corrected in README |
-| L6 | literal container IP removed from the docs |
+---
 
-### 0.2 benchmark, scenarios A and B (2026-12-10)
+## 5. Not verified & Known Rough Edges
 
-Same model, same GPU, same prompt, `temperature=0.6`, `max_tokens=3072`, thinking off,
-3 cold + 3 warm runs each, zero tool calls, VRAM unchanged at 20 218 MiB.
+### Not verified
+- **Rig cutover (`T-1.2`):** `examples/systemd/miyori-*.service` (including `miyori-web.service` for `:8080`) have not been installed or reboot-tested on `hardpro-llm` (`config/miyori/miyori.env` and `agent/mcp.json` still need populating in `~/miyori-repo`; `hardpro-openwebui :8765` remains protected for `hardpro-mobile-webui`).
+- **Context `1M` live engine (`T-1.3`):** `512K` live `seppia` parity + `512K`/`1M` platform refusal verified; live `1M` engine boot (`qwen4-35b-a3b-1m`) deferred to avoid evicting `:8003`.
+- **Live `3dc5c6e` Mermaid QA & `ComfyUI` (`GPU 2`) (`T-1.11`):** `3dc5c6e` (`MermaidBlock` theme-switch fix) passed `npm run build` (`exit 0`) without a follow-up live browser run; `GPU 2` `ComfyUI` generation requires freeing `Strata` (`21.7 GiB`) first.
+- **Container image digests & host ops:** `litellm:main-stable` and `h4ckf0r0day/obscura` remain tag-pinned rather than digest-pinned; legacy host credential rotation (external SSH-MCP & `gpustack` bootstrap) and LAN `ufw` policy (`8003/8095/8013`) are maintainer-owned host checks.
 
-| Scenario | Mode | TTFT med | TTFT p95 | Total | Engine prefill | Decode tok/s | prompt | completion |
-|---|---|---:|---:|---:|---:|---:|---:|---:|
-| A raw model | cold | 66.4 ms | 78.8 ms | 195.7 ms | 0.038 s | 752 | 81 | 98 |
-| A raw model | warm | 25.4 ms | 35.7 ms | 152.8 ms | 0.000 s | 763 | 69 | 98 |
-| B agent | cold | 2091.4 ms | 2144.6 ms | 2091.7 ms | 1.710 s | 473 | 13 854 | 116 |
-| B agent | warm | 343.9 ms | 359.4 ms | 344.2 ms | 0.001 s | 535 | 13 834 | 113 |
+### Known rough edges
+1. `agent/core.py` estimates prompt tokens by characters (`MIYORI_CHARS_PER_TOKEN`); a tool-heavy turn can still hit engine capacity before the heuristic does.
+2. `hub/app.py` stores benchmark history in SQLite without a schema version.
+3. `traceproxy` defaults to a fixed port map (`run.sh`), as an opt-in convenience.
+4. The OpenAI-compatible agent endpoint (`/v1/chat/completions`) uses its own tool belt rather than caller-supplied `tools`, and does not echo raw token counts in SSE chunks.
+5. No rate limiting on endpoints.
+6. `_alive_windows` treats `ERROR_ACCESS_DENIED` as "alive" (deliberate).
 
-Agent overhead versus raw: **+2025 ms cold** (×31.5) and **+318 ms warm** (×13.5), driven
-almost entirely by a ~13.8k-token system prompt (instructions + `AGENTS.md` + the 60-skill
-block). Warm runs pay no prefill (engine reuses a checkpoint) but still ~318 ms of loop
-work. `cold` here means a cold prefix/KV cache, not an engine cold start.
-
-Scenario C (LibreChat) was **not** run. The stated reason in earlier notes ("Docker is
-not installed") turned out to be wrong: Docker 29.1.3 is running and hosts GPUStack. C is
-blocked on **approval to run a container**, not on installation (see T-1.7). No UI
-conclusion follows from A/B alone. Full report:
-`benchmarks/0.2/ab-three-way.md`.
-
-### MCP transport comparison (T-1.6, 2026-12-10)
-
-Same hand-rolled MCP server, same tools and payloads: stdio via the repository client,
-HTTP via a minimal JSON-RPC client.
-
-| Metric | stdio | HTTP |
-|---|---:|---:|
-| cold init | 41.7 ms | 4.2 ms (warm server) |
-| server boot | — | 72.8 ms |
-| warm call median (20) | 0.044 ms | 0.462 ms |
-| 16 KB payload | 0.221 ms | 0.591 ms |
-| server RSS | 19.6 MiB | 20.2 MiB |
-| cleanup after exit | ok | ok |
-
-Both are sub-millisecond and irrelevant beside a 1.7–2.1 s model call, so latency does not
-decide the transport. Trap: a naive HTTP server without `TCP_NODELAY` measured 42 ms per
-call on loopback — a Nagle artifact, not a transport property.
-
-Import-time checks: `agent.app`, `hub.app`, `models.registry` import without a
-catalog, without `nvidia-smi` and without a GPU.
-
-## 4. Not verified (honest list)
-
-- **Live `seppia --vision <mmproj-BF16.gguf>` multimodal image completion on `GPU 0`:** deferred on purpose until `GPU 2` workflow configuration is completed (`mmproj-BF16.gguf` is already downloaded, `miyori-model check` passes with zero missing-projector warnings, and `seppia :8003` reports `input_modalities: ["text", "image"]`).
-- **T-1.5 full OpenAI-route usage echoing:** `agent/app.py` `/v1/chat/completions` does not emit raw token counts directly in OpenAI SSE, so exact `prompt_tokens` and `engine decode tok/s` for `T-1.9` were verified against `seppia :8003` using the exact generated prompt and tool schemas (`benchmarks/0.2/t19-after-ab.md`).
-- **MCP servers via `npx`**: needs Node and network access at first start.
-- **systemd units**: written from the working deployment, not installed from this updated tree.
-- **Windows `shell` tool**: absent by design (`bash`).
-- **LibreChat, LiteLLM**: templates live in `config/`; custom Mobile-First PWA is planned as the primary frontend. OpenClaw is retired (`archive/`).
-
-## 5. Known rough edges
-
-1. `agent/core.py` estimates prompt size by characters; a tool-heavy session can
-   still hit the engine limit before the estimate does.
-2. The hub stores benchmark history in SQLite without a schema version.
-3. `traceproxy` defaults to a fixed port map (`run.sh`), which is a convenience,
-   not a policy.
-4. The OpenAI-compatible agent endpoint ignores `tools` in the incoming request: it
-   always uses its own tool belt.
-5. No rate limiting on any endpoint.
-6. `_alive_windows` treats `ERROR_ACCESS_DENIED` as "alive": the pid exists but
-   belongs to another account. That is deliberate and documented in the code.
-7. Scenario C of the 0.2 benchmark is two numbers, not one: the agent leg from the
-   tap and the UI leg from the browser. They must be read together.
+---
 
 ## 6. Recent changes
 
 | Date | Change | Evidence |
 |---|---|---|
-| 2026-12-12 | **T-6.3 Full Settings Center, Built-In Presets, Interactive Recharts/Mermaid Charts, Live Server Telemetry HUD + Standalone Page (`?view=telemetry`), Permissions/Skills CRUD & Mobile UI Overhaul:** added `agent/telemetry.py` (`seppia /v1/stats` + `nvidia-smi` + `/proc/stat` CPU/RAM/Disk + Prometheus `/agent/api/telemetry/prometheus`), backend permission modes (`auto`/`no_shell`/`safe_read`) + `disabled_tools` filtering, `/api/skills` CRUD, `/api/account/export` + isolated `DELETE /api/sessions`, ephemeral incognito mode, `ChartBlock` (`recharts` bar/line/area/pie/table + CSV) & lazy `MermaidBlock` (`mermaid`) in chat/Canvas, `TelemetryHud` (docked seppia panel + draggable floating HUD), `TelemetryView` standalone dashboard, 10-section 2-column `SettingsDialog` with 6 built-in starter presets (`web/src/lib/presets.ts`), and responsive `375px` mobile single-row composer | `pytest` (154 pass / 4 skip Win), `npm run build` exit 0, Desktop (`1366x860`) & Mobile (`375x812`) Browser QA PASS (0 console errors) |
-| 2026-12-12 | **T-6.1 Miyori Studio Mobile-First PWA (`web/`) & Two-Tier Non-Silent Auto-Compression:** added Projects/Memories/Tone/Snapshots/Media backend endpoints (`agent/store.py`, `agent/core.py`, `agent/app.py`), two-tier explicit overflow compression (`MIYORI_AUTO_COMPACT_THRESHOLD=0.85`: Tier 1 tool-output masking -> Tier 2 5-section handoff + `compaction_snapshots` + deduplicated durable `memories`, keeping 524K rejection & index-0 KV prefix intact), and full Next.js 15 + `@assistant-ui/react` PWA (`web/`) | `pytest` (142 pass / 4 skip Win), `npm run build` exit 0, live browser QA behind Gateway `:18775` (`1440x900`, `768x1024`, `375x812`, light & dark) |
-| 2026-12-12 | **Hardpro-llm Live Fleet, `mmproj-BF16.gguf`, Post-`T-1.9` `T-1.5` Benchmark & White/Muted-Red `agent/ui.html`:** deployed `origin/main` to `/home/hp_local_llm/miyori-repo`, downloaded `mmproj-BF16.gguf` (861 MiB), fixed Docker Hub `obscura` entrypoint & HTTPS Debian apt mirrors, brought up all 6 `127.0.0.1:9100..9105` MCP containers, ran post-`T-1.9` `T-1.5` (`-81.3%` prompt tokens, `-65%` cold TTFT, `653.8 tok/s` decode), upgraded `agent/ui.html` to white/muted-red dual theme, and wrote `docs/08-PWA-UI-SPEC.md` | `docker ps`, live `agent.mcp.McpServer` tool calls, `benchmarks/0.2/t19-after-ab.md`, browser QA (`1280x800` + `390x844` light/dark), `pytest` Win + Linux |
-| 2026-12-11 | Security remediation before the first public push: CSRF header + Origin guard, SSRF destination pinning with redirect re-checks, process identity before stop, pinned dependencies and image digest, ignore rules, escaping and safe defaults | 102 passed, 4 skipped; 28 new tests in `tests/test_security_ssrf.py`, `test_csrf.py`, `test_process_identity.py`, `test_publication_hardening.py` |
-| 2026-12-10 | **T-1.6 done:** MCP stdio 0.044 ms vs HTTP 0.462 ms per warm call; Naive HTTP without `TCP_NODELAY` measured 42 ms (Nagle artifact) | 20 warm calls each, 16 KB payloads, RSS, cleanup, shutdown behaviour; `snapshot/t16/` |
-| 2026-12-10 | **T-1.7 analysis done:** Docker is already installed and running GPUStack; C is blocked on approval, not installation; DNAT bypasses ufw input policy | `docker 29.1.3`, compose 2.40.3, nft/iptables rules, ufw status |
-| 2026-12-10 | **T-1.5 A+B done:** raw model vs agent measured on the rig; agent costs +2.0 s cold / +0.32 s warm TTFT, mostly a 13.8k-token system prompt | 3 cold + 3 warm per scenario, zero tool calls, VRAM unchanged; `snapshot/t15/` |
-| 2026-12-10 | **T-1.4 done:** platform layer verified on Linux; `stop()` kills the whole tree in 0.2 s; external kill detected and pruned | 56 passed on Linux, 17/17 runtime checks, no leftover processes |
-| 2026-12-10 | Zombie handling: `_proc_state()` treats `/proc/<pid>/stat` state `Z` as dead, `_reap()` collects our own child | 3 new tests; `stop()` no longer waits out the timeout on a reaped-but-lingering pid |
-| 2026-12-10 | Windows PID probe no longer terminates the process; `stop()` made portable (`taskkill` on Windows, process groups on POSIX) | 14 new tests in `tests/test_registry_platform.py`; 56 passed |
-| 2026-12-10 | Three-way benchmark harness for raw model / agent / LibreChat-with-tap, with cold/warm runs, VRAM sampling, median and p95 | `experiments/02-three-way/` outside the repo; `--check` runs, target run pending |
-| 2026-12-10 | Architecture reconciliation of the two Miyori trees; 13 subsystems, 18 contradictions, 10 open questions | `ARCHITECTURE-RECONCILIATION.md` (outside the repo) |
-| 2026-12-10 | Decisions D11–D15 recorded in `DECISIONS.md` | this pass |
+| 2026-12-13 | **ADR-0010 & Source-of-Truth Reconciliation (`T-1.10`):** Unified `PROJECT-MAP.md` (cross-repo matrix, continuous Nov–Dec 13 history, full tree, live rig cutover status), added `ADR-0010` + `examples/systemd/miyori-web.service`, and resolved drift across `DECISIONS.md`, `CURRENT-STATE.md`, `ARCHITECTURE.md`, `TASK-QUEUE.md`, `ROADMAP.md`, `HANDOFF.md`, `README*`, `DEVELOPMENT.md`, `SECURITY.md`, and `docs/00..08` | Read-only SSH snapshot + Linux `pytest` (`156 passed, 2 skipped` at `3dc5c6e`), Windows `pytest` (`154 passed, 4 skipped`), `compileall` exit 0 |
+| 2026-12-12 | **T-6.3 Settings Center, Presets, Recharts/Mermaid, Telemetry HUD & Mobile UI:** `agent/telemetry.py`, permission modes, `/api/skills` CRUD, account export, `ChartBlock` + `MermaidBlock`, `TelemetryHud` + `/?view=telemetry`, 6 presets, `375px` mobile composer | `pytest`, `npm run build` exit 0, Desktop/Mobile QA PASS |
+| 2026-12-12 | **T-6.2 RU Localization, Rudex Studio, Multi-User Auth Isolation, FTS5 Vault & Multi-API Orchestrator:** `agent/providers.py`, `agent/ctx_index.py`, PBKDF2 + `HttpOnly` cookie isolation, `/build` preview & ZIP | `pytest`, `next build`, Browser QA |
+| 2026-12-12 | **T-6.1 Miyori Studio PWA (`web/`) & Two-Tier Non-Silent Auto-Compression:** Next.js 15 + `@assistant-ui/react`, `0.85` compaction + `compaction_snapshots` + `memories` | `pytest`, `npm run build`, Browser QA |
+| 2026-12-12 | **T-1.9 & Hardpro-llm Live MCP Fleet:** `ADR-0009`, `seppia` speed & `mmproj-BF16.gguf` on `GPU 0`, `GPU 1` exclusion, 6 `miyori-mcp-*` containers up, post-`T-1.9` `T-1.5` (`−81.3%` tokens, `653.8 tok/s`) | `docker ps`, `benchmarks/0.2/t19-after-ab.md`, `pytest` Win + Linux |
+| 2026-12-11 | **Security Remediation (`D16`) & `T-1.8` / `T-1.1` / `T-3.3`:** CSRF/SSRF/PID-identity hardening, `seppia` backend in `models/registry.py`, lazy `models/__init__.py` | `pytest`, `compileall`, live E2E |
+| 2026-12-10 | **`T-1.4` / `T-1.5` A+B / `T-1.6` / `T-1.7`:** Linux process-group/zombie fixes, initial A+B & MCP transport benchmarks, Docker readiness analysis | `pytest`, runtime checks, `benchmarks/0.2/` |

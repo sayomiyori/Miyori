@@ -43,9 +43,9 @@ Rules that keep the two trees from fighting:
   (`benchmarks/`, `experiments/**/*.jsonl`), the bench owns code, docs and config.
   Two machines editing one file in one day is the only real conflict source.
 - Machine-local, never committed: `config/*/.env`, `config/miyori/miyori.env`,
-  `config/librechat/data/`, `agent/mcp.json`, `models/state.json`, `*.log`,
-  `workspace/`. All of it is in `.gitignore`; if `git status` ever shows one of
-  these as tracked, that is a leak, not a file.
+  `config/librechat/data/`, `agent/mcp.json`, `agent/providers.json`,
+  `models/state.json`, `*.log`, `workspace/`. All of it is in `.gitignore`; if
+  `git status` ever shows one of these as tracked, that is a leak, not a file.
 - Line endings are normalised by `.gitattributes` (`eol=lf`, CRLF only for
   `*.ps1/*.bat/*.cmd`), so a Windows checkout does not show the whole tree as
   modified.
@@ -56,8 +56,9 @@ Rules that keep the two trees from fighting:
 ## Tests
 
 ```bash
-python -m pytest -q          # 120 tests: 116 pass, 4 platform-skipped (Windows, 2026-12-11)
+python -m pytest -q          # 158 tests: 154 pass, 4 skipped on Windows (set NO_PROXY=127.0.0.1,localhost if a local HTTP proxy is active); 156 pass, 2 skipped on Linux (2026-12-13)
 python -m compileall -q agent gateway models hub traceproxy bin
+cd web && npm run build
 ```
 
 Rules:
@@ -99,7 +100,7 @@ Everything start-up related is `MIYORI_*`, documented in
 ```jsonc
 "my-model": {
   "label": "My model",
-  "backend": "llamacpp",           // llamacpp | vllm | external
+  "backend": "seppia",             // seppia | llamacpp | vllm | external
   "gpus": [0],
   "port": 8003,
   "model_path": "/srv/models/my-model/model.gguf",
@@ -159,7 +160,7 @@ a style preference.
 Verification before claiming a platform fix:
 
 ```bash
-python -m pytest -q                     # expect 51 passed, 1 skipped on Windows
+python -m pytest -q                     # expect 154 passed, 4 skipped on Windows (NO_PROXY=127.0.0.1,localhost)
 python -m compileall -q agent gateway models hub traceproxy bin tests
 ```
 

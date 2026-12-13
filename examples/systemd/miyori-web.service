@@ -1,0 +1,17 @@
+[Unit]
+Description=Miyori Studio PWA frontend (Next.js 15)
+After=network-online.target miyori-agent.service miyori-hub.service
+
+[Service]
+Type=simple
+WorkingDirectory=%h/miyori/web
+EnvironmentFile=%h/miyori/config/miyori.env
+Environment=PORT=8080
+Environment=HOSTNAME=127.0.0.1
+Environment=PATH=%h/miyori/tools/node/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/env npm run start -- -H 127.0.0.1 -p 8080
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target

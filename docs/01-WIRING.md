@@ -1,5 +1,8 @@
 # 01 — WIRING, PORTS, TOOL BUDGET
 
+> **Historical snapshot — partially superseded by `ADR-0009` and `ADR-0010` (2026-12-13).**
+> The `:8080` frontend slot is now Miyori Studio PWA (`web/`) rather than LibreChat, `:9100` (`Obscura --slim`) is the default browser MCP, and Vision runs natively inside `seppia` on `GPU 0`. See [PROJECT-MAP.md](../PROJECT-MAP.md) and [CURRENT-STATE.md](../CURRENT-STATE.md) for live ports and cutover status.
+
 ## 1. What talks to what
 
 ```

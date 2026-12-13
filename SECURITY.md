@@ -10,12 +10,12 @@ commands as the service user".
 
 | Asset | Threat | Mitigation in 0.1.0 | Gap |
 |---|---|---|---|
-| Host filesystem | prompt injection asks the agent to read/write anywhere | workspace-relative paths by default, Basic auth | absolute paths are allowed; no allowlist |
-| Shell | arbitrary command execution | auth required, timeout per call | no command allowlist, no approval prompt |
-| MCP servers | a malicious server exfiltrates data | process isolation, stdio only | no sandbox, no per-tool permission |
-| Web content | fetched page injects instructions | tool returns text only | no prompt-injection filtering |
-| Model endpoints | key theft from config | `token_env` indirection | env file permissions are the operator's job |
-| Sessions | local disclosure of prompts | SQLite on disk, service user | no encryption at rest |
+| Host filesystem | prompt injection asks the agent to read/write anywhere | workspace-relative paths by default, per-user PBKDF2 `HttpOnly` cookie / Basic auth, `safe_read` permission mode & `disabled_tools` | absolute paths are allowed in `auto` mode; no path allowlist |
+| Shell | arbitrary command execution | auth required, `no_shell`/`safe_read` permission modes, timeout per call | no command allowlist, no interactive per-call approval dialog yet (`T-3.1`) |
+| MCP servers | a malicious server exfiltrates data | `stdio` process isolation + `127.0.0.1` loopback-bound Docker Compose sidecars (`Streamable-HTTP`) | no runtime sandbox/ToolHive (`Phase 3`), no per-call interactive approval |
+| Web content | fetched page injects instructions | `http_fetch` SSRF DNS/IP pinning + redirect re-checks (`agent/security.py`), tool returns text only | no prompt-injection filtering |
+| Model endpoints | key theft from config | `token_env` / `api_key_env` indirection, git-ignored `providers.json` (mode `600`, masked in API) | env/provider file permissions are the operator's job |
+| Sessions & multi-user state | local or cross-user disclosure | SQLite WAL on disk, strict `owner` isolation across sessions/projects/memories/FTS5 | no encryption at rest |
 
 ## Deployment rules
 
@@ -47,10 +47,10 @@ loopback and not leaving such helpers running outside a measurement session.
 
 ## Known weaknesses (deliberate, tracked)
 
-- No per-tool permissions yet (ROADMAP Phase 3).
-- No approval step for dangerous commands.
+- Backend execution modes (`auto`/`no_shell`/`safe_read`) + `disabled_tools` exist, but interactive per-call approval prompts are not yet implemented (`T-3.1`, ROADMAP Phase 3).
+- No runtime MCP isolation sandbox yet (sidecars share a loopback Docker Compose stack).
 - No rate limiting: one authenticated client can occupy the box.
-- `shell` runs with the full rights of the service user.
+- `shell` runs with the full rights of the service user when `permission_mode=auto`.
 
 ## Reporting
 

@@ -3,7 +3,9 @@
 Two kinds of records live here:
 
 - **ADR-NNNN** — a contested architectural choice with alternatives, in its own file
-  under `docs/decisions/`.
+  under `docs/decisions/`. Earlier pre-repo discovery ADRs (`ADR-0001..0006` in the Dec 9
+  local workspace) were consolidated into this single series (`ADR-0007` is intentionally
+  unused).
 - **D-NN** — a product or process decision that does not need a full ADR. Short,
   dated, with consequences. Numbering continues from the private project history, so
   the series starts at D11 on purpose: D1–D10 were packaging decisions taken before
@@ -19,8 +21,9 @@ Two kinds of records live here:
 | [0004](docs/decisions/ADR-0004-stdio-mcp-first.md) | MCP over stdio first; HTTP transport raises a clear error | **superseded by 0009** | 2026-12-09 |
 | [0005](docs/decisions/ADR-0005-librechat-is-the-ui.md) | LibreChat is the only UI; the loop, tools and approvals stay in Miyori's agent | **superseded by 0008** — the boundary survives, the UI changes | 2026-12-11 |
 | [0006](docs/decisions/ADR-0006-one-model-name.md) | One model id in the menu; review and vision are the agent's tools | accepted | 2026-12-11 |
-| [0008](docs/decisions/ADR-0008-platform-stack.md) | Platform stack: OpenClaw gateway, PydanticAI + Temporal, Next.js UI, FastMCP + ToolHive, memory, voice, OTel | accepted | 2026-12-11 |
+| [0008](docs/decisions/ADR-0008-platform-stack.md) | Platform stack: OpenClaw gateway, PydanticAI + Temporal, Next.js UI, FastMCP + ToolHive, memory, voice, OTel | **partially superseded by 0010** (future phases kept) | 2026-12-11 |
 | [0009](docs/decisions/ADR-0009-streamable-http-mcp-and-single-gpu-vision.md) | Streamable-HTTP MCP (`Obscura --slim`), native `seppia` Vision on `GPU 0`, and strict `GPU 1` exclusion | accepted | 2026-12-12 |
+| [0010](docs/decisions/ADR-0010-settled-stack-and-source-of-truth.md) | Settled Dec 12 stack (Miyori Studio PWA + FastAPI core + FTS5 Vault), single source of truth, and legacy `hardpro-*` cutover boundary | accepted | 2026-12-13 |
 
 ## D-series
 
@@ -30,7 +33,7 @@ Two kinds of records live here:
 | D12 | One main repository; infrastructure stays outside | 2026-12-10 | accepted |
 | D13 | Cross-platform is a goal; Windows is supported and tested | 2026-12-10 | accepted |
 | D14 | The 0.2 benchmark measures raw model / agent / external UI | 2026-12-10 | accepted |
-| D15 | The UI decision (Q2) waits for 0.2 numbers | 2026-12-10 | accepted |
+| D15 | The UI decision (Q2) waits for 0.2 numbers | 2026-12-10 | **superseded by ADR-0005 / ADR-0008 / ADR-0010** |
 | D16 | Pre-publication hardening: CSRF, SSRF pinning, process identity, pinned inputs | 2026-12-11 | accepted |
 | D17 | The old `hardpro-*` deployment is retired; the system is rebuilt on the chosen qwen4-35b configuration, and its snapshot is archived, not migrated | 2026-12-11 | accepted |
 
@@ -51,6 +54,12 @@ Ports it recorded as taken must be re-checked on the box, not trusted. Anything 
 still depends on a `hardpro-*` unit has to be re-pointed at a repo-defined service.
 Hardware facts worth keeping (three cards, weights tree) are re-stated where they are
 used, not carried as an inherited truth.
+
+**Refined by ADR-0010 (2026-12-13).** On `hardpro-llm`, the legacy CPU production
+contour (`hardpro-catalog`, `hardpro-widget`, `hardpro-onec-link`, `hardpro-stage-link`,
+`hardpro-ai-control`, `hardpro-ai-control-link`, `hardpro-flowise`) and `GPU 2`
+(`hardpro-3d-factory` / ComfyUI) remain live and protected. Only `agent`, `hub`,
+`gateway`, and `web/` migrate onto `miyori-*` units (`T-1.2`).
 
 ### D11 — Miyori is both an application and a platform
 
