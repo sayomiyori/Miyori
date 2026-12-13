@@ -974,12 +974,17 @@ export function SettingsDialog({
                     <Shield className="h-3.5 w-3.5 text-[var(--accent)]" />
                     <span>{ru ? "Режим безопасности и прав агента" : "Agent Execution Permission Mode"}</span>
                   </div>
-                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-3 text-xs">
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4 text-xs">
                     {([
                       {
                         id: "auto",
                         title: ru ? "Автопилот (Полный)" : "Auto (Full Access)",
                         desc: ru ? "Чтение, запись файлов, команды shell, MCP и веб-поиск." : "Full shell, file writes, MCP & web.",
+                      },
+                      {
+                        id: "ask",
+                        title: ru ? "🖐 Подтверждать" : "🖐 Ask Before Write/Exec",
+                        desc: ru ? "Чтение свободно; запись файлов, shell и мутации MCP ждут одобрения." : "Reads allowed; writes, shell & MCP mutations ask first.",
                       },
                       {
                         id: "no_shell",

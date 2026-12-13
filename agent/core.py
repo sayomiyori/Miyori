@@ -18,6 +18,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
+import anyio
 import httpx
 
 from . import ctx_index as ctx_index_mod
@@ -43,6 +44,31 @@ TEMPERATURE = float(os.environ.get("MIYORI_TEMPERATURE", "0.6"))
 MCP_CONFIG = Path(os.environ.get("MIYORI_MCP_CONFIG", ROOT / "agent" / "mcp.json"))
 AGENTS_MD_MAX_CHARS = int(os.environ.get("MIYORI_AGENTS_MD_MAX_CHARS", "4000"))
 IMAGE_TOKENS_ESTIMATE = 2048
+APPROVAL_TIMEOUT = max(0.05, float(os.environ.get("MIYORI_APPROVAL_TIMEOUT", "120")))
+
+_SENSITIVE_ARG_RE = re.compile(
+    r"(pass(word|phrase)?|secret|token|api[_-]?key|auth(orization)?|cookie|credential|private[_-]?key)",
+    re.IGNORECASE,
+)
+_INLINE_BEARER_RE = re.compile(r"(Bearer\s+)[^\s'\";]+", re.IGNORECASE)
+_URL_USERINFO_RE = re.compile(r"(https?://)([^:/\s@]+):([^@/\s]+)@")
+_MCP_DANGEROUS_SERVERS = frozenset({"shell", "ssh"})
+_MCP_DANGEROUS_WORDS = frozenset({
+    "exec", "shell", "run", "delete", "remove", "drop", "write", "create",
+    "update", "put", "post", "ssh", "restart", "stop", "kill", "gen",
+    "edit", "upscale", "upload", "commit", "push", "set", "patch", "modify",
+    "clear", "reset", "move", "rename", "copy", "mkdir", "send", "apply",
+    "alter", "eval", "grant", "revoke", "chmod", "chown",
+})
+_MCP_READ_WORDS = frozenset({
+    "get", "list", "read", "search", "find", "status", "health",
+    "info", "describe", "fetch", "query",
+})
+_READ_BUILTIN_TOOLS = frozenset({
+    "read_file", "list_dir", "grep", "http_fetch", "web_search",
+    "ctx_search", "ctx_stats", "model_list", "gpu_status",
+    "skill_list", "skill_read", "delegate_to_local_agent",
+})
 
 Emit = Callable[[dict[str, Any]], Awaitable[None]]
 
@@ -61,12 +87,231 @@ def json_safe(value: Any) -> Any:
 _mcp_servers: list[mcp_mod.McpServer] = []
 _mcp_ready = False
 _active_turns: dict[str, dict[str, Any]] = {}
+_pending_approvals: dict[str, dict[str, Any]] = {}
 
 
 def _owner_matches(entry_owner: str, owner: str | None, allow_legacy: bool) -> bool:
     if owner is None:
         return True
     return entry_owner == owner or (allow_legacy and entry_owner == "")
+
+
+def classify_tool_risk(name: str, args: dict[str, Any] | None = None) -> str:
+    """Classify tool call risk into 'read', 'write', or 'dangerous' (fail-safe to 'write')."""
+    _ = args
+    low = (name or "").strip().lower()
+    if low in _READ_BUILTIN_TOOLS:
+        return "read"
+    if low in ("shell", "model_switch", "model_stop"):
+        return "dangerous"
+    if low in ("write_file", "edit_file", "ctx_index"):
+        return "write"
+    if low.startswith("mcp__"):
+        parts = low.split("__", 2)
+        srv = parts[1] if len(parts) > 1 else ""
+        sub = parts[2] if len(parts) > 2 else low
+        if srv in _MCP_DANGEROUS_SERVERS:
+            return "dangerous"
+        words = [w for w in re.split(r"[_\-.]+", sub) if w]
+        if any(w in _MCP_DANGEROUS_WORDS for w in words):
+            return "dangerous"
+        if any(w in _MCP_READ_WORDS for w in words):
+            return "read"
+        return "write"
+    return "write"
+
+
+def _scrub_inline_secrets(text: str) -> str:
+    text = _INLINE_BEARER_RE.sub(r"\1***", text)
+    text = _URL_USERINFO_RE.sub(r"\1***:***@", text)
+    return text
+
+
+def _redact_approval_value(val: Any, depth: int = 0) -> Any:
+    if depth >= 4:
+        return "..."
+    if isinstance(val, dict):
+        out: dict[str, Any] = {}
+        for k, v in list(val.items())[:25]:
+            ks = str(k)
+            out[ks] = "***" if _SENSITIVE_ARG_RE.search(ks) else _redact_approval_value(v, depth + 1)
+        return out
+    if isinstance(val, (list, tuple)):
+        return [_redact_approval_value(item, depth + 1) for item in list(val)[:20]]
+    if isinstance(val, str):
+        scrubbed = _scrub_inline_secrets(val)
+        return scrubbed if len(scrubbed) <= 240 else scrubbed[:240] + "...[truncated]"
+    return val
+
+
+def _preview_tool_args(args: dict[str, Any] | None) -> str:
+    if not args:
+        return "{}"
+    redacted = _redact_approval_value(args)
+    raw = json.dumps(redacted, ensure_ascii=False, default=str)
+    return raw if len(raw) <= 500 else raw[:497] + "..."
+
+
+def cancel_approvals_for_turn(turn_id: str) -> int:
+    """Unblock and cancel any pending tool approvals owned by `turn_id`."""
+    count = 0
+    for entry in list(_pending_approvals.values()):
+        if entry.get("turn_id") == turn_id and entry.get("decision") is None:
+            entry["decision"] = "cancelled"
+            entry["event"].set()
+            count += 1
+    return count
+
+
+def list_pending_approvals(
+    owner: str | None = None,
+    allow_legacy: bool = False,
+    session_id: str | None = None,
+) -> list[dict[str, Any]]:
+    rows = []
+    for entry in list(_pending_approvals.values()):
+        if entry.get("decision") is not None:
+            continue
+        if session_id and entry.get("session_id") != session_id:
+            continue
+        if not _owner_matches(str(entry.get("owner") or ""), owner, allow_legacy):
+            continue
+        rows.append({
+            "id": entry["id"],
+            "turn_id": entry["turn_id"],
+            "session_id": entry["session_id"],
+            "tool": entry["tool"],
+            "risk": entry["risk"],
+            "args_preview": entry["args_preview"],
+            "created": entry["created"],
+            "expires": entry["expires"],
+        })
+    rows.sort(key=lambda r: float(r["created"]))
+    return rows
+
+
+def resolve_approval(
+    approval_id: str,
+    decision: str,
+    owner: str | None = None,
+    allow_legacy: bool = False,
+    reason: str = "",
+) -> tuple[int, dict[str, Any]]:
+    norm = (decision or "").strip().lower()
+    if norm in ("approved", "allow", "yes"):
+        norm = "approve"
+    elif norm in ("denied", "reject", "no"):
+        norm = "deny"
+    if norm not in ("approve", "deny"):
+        return 400, {"error": "decision must be 'approve' or 'deny'"}
+
+    entry = _pending_approvals.get(approval_id)
+    if entry is None or not _owner_matches(str(entry.get("owner") or ""), owner, allow_legacy):
+        return 404, {"error": "approval not found"}
+    if entry.get("decision") is not None:
+        return 409, {"error": f"approval already resolved: {entry['decision']}"}
+
+    entry["decision"] = norm
+    entry["reason"] = (reason or "").strip()[:300]
+    entry["event"].set()
+    return 200, {"ok": True, "id": approval_id, "decision": norm}
+
+
+async def request_tool_approval(
+    emit: Emit,
+    *,
+    turn_id: str,
+    session_id: str,
+    owner: str,
+    tool_name: str,
+    args: dict[str, Any],
+    risk: str,
+    cancel_event: asyncio.Event,
+) -> tuple[bool, str]:
+    """Pause turn execution until the user approves/denies, timeout expires, or turn is cancelled."""
+    aid = f"apr_{uuid.uuid4().hex[:12]}"
+    eff_timeout = max(0.05, float(APPROVAL_TIMEOUT))
+    now = time.time()
+    preview = _preview_tool_args(args)
+    entry: dict[str, Any] = {
+        "id": aid,
+        "turn_id": turn_id,
+        "session_id": session_id,
+        "owner": owner or "",
+        "tool": tool_name,
+        "risk": risk,
+        "args_preview": preview,
+        "created": now,
+        "expires": now + eff_timeout,
+        "decision": None,
+        "reason": "",
+        "event": asyncio.Event(),
+    }
+    wait_ev: asyncio.Task[Any] | None = None
+    wait_cancel: asyncio.Task[Any] | None = None
+    try:
+        _pending_approvals[aid] = entry
+        await emit({
+            "type": "approval_required",
+            "id": aid,
+            "turn_id": turn_id,
+            "session_id": session_id,
+            "tool": tool_name,
+            "risk": risk,
+            "args_preview": preview,
+            "timeout_s": eff_timeout,
+        })
+
+        wait_ev = asyncio.create_task(entry["event"].wait())
+        wait_cancel = asyncio.create_task(cancel_event.wait())
+        done, pending = await asyncio.wait(
+            [wait_ev, wait_cancel],
+            timeout=eff_timeout,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        for p in pending:
+            p.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
+        if cancel_event.is_set() or entry.get("decision") == "cancelled":
+            if entry.get("decision") is None:
+                entry["decision"] = "cancelled"
+            raise asyncio.CancelledError()
+
+        if not done and entry.get("decision") is None:
+            entry["decision"] = "timeout"
+            entry["reason"] = f"approval timed out after {eff_timeout:.1f}s"
+    finally:
+        to_await = []
+        for t in (wait_ev, wait_cancel):
+            if t is not None and not t.done():
+                t.cancel()
+                to_await.append(t)
+        if to_await:
+            with anyio.CancelScope(shield=True):
+                try:
+                    await asyncio.gather(*to_await, return_exceptions=True)
+                except Exception:
+                    pass
+        _pending_approvals.pop(aid, None)
+
+    dec = str(entry.get("decision") or "deny")
+    await emit({
+        "type": "approval_resolved",
+        "id": aid,
+        "turn_id": turn_id,
+        "tool": tool_name,
+        "decision": dec,
+    })
+    if cancel_event.is_set():
+        raise asyncio.CancelledError()
+    if dec == "approve":
+        return True, ""
+    if dec == "timeout":
+        return False, f"tool '{tool_name}' execution denied: {entry['reason']}"
+    suffix = f" ({entry['reason']})" if entry.get("reason") else ""
+    return False, f"tool '{tool_name}' execution denied by user{suffix}"
 
 
 def register_turn(
@@ -78,6 +323,7 @@ def register_turn(
 ) -> asyncio.Event:
     ev = cancel_event or asyncio.Event()
     _active_turns[turn_id] = {
+        "turn_id": turn_id,
         "cancel_event": ev,
         "task": None,
         "session_id": session_id,
@@ -107,6 +353,9 @@ def _cancel_active_entry(entry: dict[str, Any], *, shutdown: bool = False) -> No
     if shutdown:
         entry["shutdown"] = True
     entry["cancel_event"].set()
+    tid = str(entry.get("turn_id") or "")
+    if tid:
+        cancel_approvals_for_turn(tid)
     task = entry.get("task")
     if task is not None and not task.done() and not entry.get("task_cancelled"):
         entry["task_cancelled"] = True
@@ -949,6 +1198,7 @@ async def run_turn(session_id: str, text: str, emit: Emit, model: str | None = N
             )
         raise
     finally:
+        cancel_approvals_for_turn(tid)
         if self_registered:
             unregister_turn(tid)
 
@@ -1078,6 +1328,11 @@ async def _run_turn_inner(
         messages[0]["content"] += "\n\nSecurity policy: READ-ONLY mode is active. Do not attempt to write files or execute shell commands."
     elif eff_perm == "no_shell":
         messages[0]["content"] += "\n\nSecurity policy: NO-SHELL mode is active. File creation/edits are allowed, shell command execution is disabled."
+    elif eff_perm == "ask":
+        messages[0]["content"] += (
+            "\n\nSecurity policy: INTERACTIVE APPROVAL (ask) mode is active. Read-only tools run immediately; "
+            "write or dangerous tools pause for user confirmation and may be denied."
+        )
     if orchestrating:
         messages[0]["content"] += (
             f"\n\nOrchestrator mode active ({active_id}). You can coordinate high-level planning and call "
@@ -1185,31 +1440,53 @@ async def _run_turn_inner(
                         blocked_reason = _is_tool_blocked(name, eff_perm, disabled_set)
                         if blocked_reason:
                             result = {"ok": False, "error": blocked_reason}
-                        elif name == "delegate_to_local_agent" and orchestrating:
-                            w_base, w_name, w_tok, w_proto, _ = endpoint_info(worker_id)
-                            sub_task = str(args.get("task") or "")
-                            sub_ctx = str(args.get("context") or "")
-                            sub_msgs = [
-                                {"role": "system", "content": f"You are local GPU worker {w_name} helping orchestrator {active_id}. Active workspace: {active_ws}."},
-                                {"role": "user", "content": f"{sub_task}\n\n{sub_ctx}".strip()},
-                            ]
-                            w_tok_guard = _TURN_OPTS.set({
-                                "thinking": False,
-                                "effort": "medium",
-                                "protocol": w_proto,
-                                "cancel_event": eff_cancel,
-                            })
-                            try:
-                                w_content, _, _, w_usage = await _chat_stream(
-                                    sub_msgs, [], w_base, w_name, w_tok, max_tokens=2048
-                                )
-                                result = {"ok": True, "worker": worker_id, "content": w_content, "usage": w_usage}
-                            except (httpx.HTTPError, RuntimeError) as exc:
-                                result = {"ok": False, "worker": worker_id, "error": str(exc)}
-                            finally:
-                                _TURN_OPTS.reset(w_tok_guard)
                         else:
-                            result = await asyncio.to_thread(tools.call, name, args)
+                            approved = True
+                            deny_error = ""
+                            if eff_perm == "ask":
+                                risk = classify_tool_risk(name, args)
+                                if risk in ("write", "dangerous"):
+                                    approved, deny_error = await request_tool_approval(
+                                        emit,
+                                        turn_id=tid,
+                                        session_id=session_id,
+                                        owner=eff_owner or "",
+                                        tool_name=name,
+                                        args=args,
+                                        risk=risk,
+                                        cancel_event=eff_cancel,
+                                    )
+                            if not approved:
+                                result = {"ok": False, "error": deny_error}
+                            else:
+                                cur_task = asyncio.current_task()
+                                if eff_cancel.is_set() or (cur_task is not None and cur_task.cancelling() > 0):
+                                    raise asyncio.CancelledError()
+                                if name == "delegate_to_local_agent" and orchestrating:
+                                    w_base, w_name, w_tok, w_proto, _ = endpoint_info(worker_id)
+                                    sub_task = str(args.get("task") or "")
+                                    sub_ctx = str(args.get("context") or "")
+                                    sub_msgs = [
+                                        {"role": "system", "content": f"You are local GPU worker {w_name} helping orchestrator {active_id}. Active workspace: {active_ws}."},
+                                        {"role": "user", "content": f"{sub_task}\n\n{sub_ctx}".strip()},
+                                    ]
+                                    w_tok_guard = _TURN_OPTS.set({
+                                        "thinking": False,
+                                        "effort": "medium",
+                                        "protocol": w_proto,
+                                        "cancel_event": eff_cancel,
+                                    })
+                                    try:
+                                        w_content, _, _, w_usage = await _chat_stream(
+                                            sub_msgs, [], w_base, w_name, w_tok, max_tokens=2048
+                                        )
+                                        result = {"ok": True, "worker": worker_id, "content": w_content, "usage": w_usage}
+                                    except (httpx.HTTPError, RuntimeError) as exc:
+                                        result = {"ok": False, "worker": worker_id, "error": str(exc)}
+                                    finally:
+                                        _TURN_OPTS.reset(w_tok_guard)
+                                else:
+                                    result = await asyncio.to_thread(tools.call, name, args)
                     result = json_safe(result)
                     await emit({"type": "tool_result", "name": name, "result": result})
                     full_payload = json.dumps(result, ensure_ascii=False)

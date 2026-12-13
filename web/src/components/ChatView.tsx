@@ -938,6 +938,16 @@ export function ChatView(props: ChatViewProps) {
                       <span>{ru ? "Временный" : "Incognito"}</span>
                     </span>
                   )}
+                  {permissionMode === "ask" && (
+                    <button
+                      type="button"
+                      onClick={onOpenPermissionSettings}
+                      className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-[var(--warn)]/50 bg-[var(--surface-2)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--warn)]"
+                    >
+                      <Shield className="h-3 w-3" />
+                      <span>{ru ? "Подтверждение" : "Ask Mode"}</span>
+                    </button>
+                  )}
                   {permissionMode === "safe_read" && (
                     <button
                       type="button"

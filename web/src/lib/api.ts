@@ -7,6 +7,7 @@ import type {
   MediaItem,
   MemoryItem,
   ModelCard,
+  PendingApproval,
   ProjectItem,
   ProviderItem,
   ProvidersState,
@@ -94,6 +95,18 @@ export const api = {
     reqJson<{ ok: boolean; turn_id: string; status: string }>(
       `/agent/api/turns/${encodeURIComponent(turnId)}/cancel`,
       { method: "POST" },
+    ),
+  listApprovals: (sessionId?: string) =>
+    reqJson<{ approvals: PendingApproval[] }>(
+      sessionId ? `/agent/api/approvals?session_id=${encodeURIComponent(sessionId)}` : "/agent/api/approvals",
+    ),
+  resolveApproval: (approvalId: string, decision: "approve" | "deny", reason = "") =>
+    reqJson<{ ok: boolean; id: string; decision: string }>(
+      `/agent/api/approvals/${encodeURIComponent(approvalId)}`,
+      {
+        method: "POST",
+        body: JSON.stringify({ decision, reason }),
+      },
     ),
   getMessages: (sid: string) =>
     reqJson<{ messages: { role: string; content: string; extra: Record<string, unknown>; created: number }[] }>(

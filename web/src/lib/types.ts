@@ -212,9 +212,20 @@ export interface UiChatMessage {
   statusNote?: string;
 }
 
-export type PermissionMode = "auto" | "safe_read" | "no_shell";
+export type PermissionMode = "auto" | "ask" | "safe_read" | "no_shell";
 export type SendKeyMode = "enter" | "ctrl_enter";
 export type TelemetryHudMode = "docked" | "floating";
+
+export interface PendingApproval {
+  id: string;
+  turn_id: string;
+  session_id: string;
+  tool: string;
+  risk: "write" | "dangerous" | string;
+  args_preview: string;
+  created: number;
+  expires: number;
+}
 
 export interface TelemetryGpu {
   index: number;

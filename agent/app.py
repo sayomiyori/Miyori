@@ -216,6 +216,11 @@ class SessionPatch(BaseModel):
     tone: str | None = None
 
 
+class ApprovalDecisionIn(BaseModel):
+    decision: str
+    reason: str = ""
+
+
 class MediaGenIn(BaseModel):
     mode: str = "image"  # image | edit | video | upscale
     prompt: str
@@ -1336,6 +1341,35 @@ async def api_turn_cancel(turn_id: str, user: str = Depends(auth)) -> JSONRespon
     if res is None:
         raise HTTPException(404, "turn not found")
     return JSONResponse(res)
+
+
+@app.get("/api/approvals")
+async def api_approvals_list(session_id: str | None = None, user: str = Depends(auth)) -> JSONResponse:
+    return JSONResponse({
+        "approvals": core.list_pending_approvals(
+            owner=user,
+            allow_legacy=_allow_legacy(user),
+            session_id=session_id,
+        )
+    })
+
+
+@app.post("/api/approvals/{approval_id}")
+async def api_approval_resolve(
+    approval_id: str,
+    body: ApprovalDecisionIn,
+    user: str = Depends(auth),
+) -> JSONResponse:
+    code, payload = core.resolve_approval(
+        approval_id,
+        body.decision,
+        owner=user,
+        allow_legacy=_allow_legacy(user),
+        reason=body.reason,
+    )
+    if code != 200:
+        raise HTTPException(code, str(payload.get("error") or "approval error"))
+    return JSONResponse(payload)
 
 
 async def _cleanup_turn_task(task: asyncio.Task[Any], cancel_ev: asyncio.Event) -> None:

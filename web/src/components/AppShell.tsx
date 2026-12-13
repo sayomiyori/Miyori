@@ -48,6 +48,7 @@ import type {
   MediaItem,
   MemoryItem,
   ModelCard,
+  PendingApproval,
   ProjectItem,
   SessionSummary,
   TelemetrySample,
@@ -55,6 +56,7 @@ import type {
   UiChatMessage,
 } from "@/lib/types";
 import { extractSyncablePrefs, usePrefsStore } from "@/store/prefs";
+import { ApprovalDialog } from "./ApprovalDialog";
 import { ArtifactDrawer } from "./ArtifactDrawer";
 import { ChatView } from "./ChatView";
 import { CreateStudioView } from "./CreateStudioView";
@@ -234,6 +236,7 @@ export function AppShell() {
   const [isCompacting, setIsCompacting] = useState(false);
   const [promptTokens, setPromptTokens] = useState(0);
   const [queuedFollowUp, setQueuedFollowUp] = useState("");
+  const [pendingApprovals, setPendingApprovals] = useState<PendingApproval[]>([]);
 
   const [editingSid, setEditingSid] = useState<string>("");
   const [editingTitle, setEditingTitle] = useState<string>("");
@@ -247,6 +250,7 @@ export function AppShell() {
     const tid = activeTurnIdRef.current;
     activeTurnIdRef.current = "";
     setQueuedFollowUp("");
+    setPendingApprovals([]);
     abortRef.current?.abort();
     if (tid) {
       try {
@@ -585,6 +589,14 @@ export function AppShell() {
       setMessages(mapped);
       const lastWithUsage = [...mapped].reverse().find((m) => m.usage?.prompt_tokens);
       setPromptTokens(lastWithUsage?.usage?.prompt_tokens || 0);
+      try {
+        const apr = await api.listApprovals(session.id);
+        if (runIdRef.current === openRun && Array.isArray(apr.approvals)) {
+          setPendingApprovals(apr.approvals);
+        }
+      } catch {
+        // non-fatal
+      }
     } catch (err) {
       if (runIdRef.current === openRun) {
         toast.error(err instanceof Error ? err.message : "Failed to load session");
@@ -790,7 +802,33 @@ export function AppShell() {
               if (runIdRef.current === myRun && !isEphem) setSid(ev.id);
             } else if (kind === "turn" && typeof ev.id === "string") {
               if (runIdRef.current === myRun) activeTurnIdRef.current = ev.id;
+            } else if (kind === "approval_required" && typeof ev.id === "string") {
+              if (runIdRef.current === myRun) {
+                const approval: PendingApproval = {
+                  id: ev.id,
+                  turn_id: String(ev.turn_id || activeTurnIdRef.current || ""),
+                  session_id: String(ev.session_id || sid || ""),
+                  tool: String(ev.tool || "tool"),
+                  risk: String(ev.risk || "write"),
+                  args_preview: String(ev.args_preview || "{}"),
+                  created: Date.now() / 1000,
+                  expires: Date.now() / 1000 + Number(ev.timeout_s || 120),
+                };
+                setPendingApprovals((prev) =>
+                  prev.some((item) => item.id === approval.id) ? prev : [...prev, approval],
+                );
+                patchAssistant((cur) => ({
+                  ...cur,
+                  statusNote: ru ? `Ожидание подтверждения: ${approval.tool}` : `Waiting for approval: ${approval.tool}`,
+                }));
+              }
+            } else if (kind === "approval_resolved" && typeof ev.id === "string") {
+              if (runIdRef.current === myRun) {
+                setPendingApprovals((prev) => prev.filter((item) => item.id !== ev.id));
+                patchAssistant((cur) => ({ ...cur, statusNote: undefined }));
+              }
             } else if (kind === "cancelled") {
+              if (runIdRef.current === myRun) setPendingApprovals([]);
               patchAssistant((cur) => ({ ...cur, statusNote: undefined }));
             } else if (kind === "orchestrator") {
               patchAssistant((cur) => ({ ...cur, orchestrator: String(ev.orchestrator || "") }));
@@ -881,8 +919,10 @@ export function AppShell() {
             } else if (kind === "note") {
               patchAssistant((cur) => ({ ...cur, statusNote: String(ev.text || "") }));
             } else if (kind === "error") {
+              if (runIdRef.current === myRun) setPendingApprovals([]);
               patchAssistant((cur) => ({ ...cur, error: String(ev.text || "Error"), statusNote: undefined }));
             } else if (kind === "done") {
+              if (runIdRef.current === myRun) setPendingApprovals([]);
               const u = ev.usage as UiChatMessage["usage"] | undefined;
               if (u?.prompt_tokens && runIdRef.current === myRun) setPromptTokens(Number(u.prompt_tokens));
               setLiveStream((prev) => ({
@@ -931,6 +971,7 @@ export function AppShell() {
     } finally {
       if (runIdRef.current === myRun) {
         setIsRunning(false);
+        setPendingApprovals([]);
         abortRef.current = null;
         activeTurnIdRef.current = "";
         setLiveStream((prev) => ({ ...prev, active: false }));
@@ -1958,6 +1999,16 @@ export function AppShell() {
           void refreshProjects();
           prefs.setPref("activeProjectId", proj.id);
           setExpandedProjects((prev) => ({ ...prev, [proj.id]: true }));
+        }}
+      />
+
+      <ApprovalDialog
+        approvals={pendingApprovals}
+        lang={prefs.lang}
+        onResolved={(aid) => setPendingApprovals((prev) => prev.filter((item) => item.id !== aid))}
+        onCancelTurn={() => {
+          setPendingApprovals([]);
+          void cancelActiveRun();
         }}
       />
     </div>
