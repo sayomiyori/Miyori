@@ -347,7 +347,7 @@ export const BG_GRADIENTS: { id: BgGradientId; labelRu: string; labelEn: string;
     id: "midnight-grid",
     labelRu: "Студийная сетка",
     labelEn: "Studio Grid",
-    css: "radial-gradient(circle at 50% 0%, rgba(167,139,250,0.13), transparent 55%)",
+    css: "radial-gradient(circle at 50% 0%, rgba(56,189,248,0.12), transparent 55%)",
   },
 ];
 

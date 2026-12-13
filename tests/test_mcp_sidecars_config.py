@@ -14,7 +14,11 @@ PROFILES_PATH = HERE / "config/miyori/profiles.json"
 SIDECARS = (
     HERE / "config/mcp/miyori_mcp/comfy_srv.py",
     HERE / "config/mcp/miyori_mcp/media_srv.py",
+    HERE / "config/mcp/miyori_mcp/docs_srv.py",
+    HERE / "config/mcp/miyori_mcp/shell_srv.py",
+    HERE / "config/mcp/miyori_mcp/onec_srv.py",
 )
+DEFAULT_PROFILES_PATH = HERE / "models/profiles.json"
 
 
 def _env_lookup(env_block: object) -> dict[str, str]:
@@ -115,3 +119,16 @@ def test_mcp_servers_and_profiles_gpu2_router_and_sc117() -> None:
     assert gpu2["gpus"] == [2]
     assert int(gpu2["port"]) == 8180
     assert gpu2["health_path"] == "/health"
+
+
+def test_default_models_profiles_respect_gpu_isolation_and_512k_policy() -> None:
+    cfg = json.loads(DEFAULT_PROFILES_PATH.read_text(encoding="utf-8"))
+    profs = cfg["profiles"]
+    assert profs
+    for pid, prof in profs.items():
+        gpus = prof.get("gpus") or []
+        assert 1 not in gpus, f"{pid} must never touch isolated GPU 1"
+        if prof.get("backend") != "external":
+            assert int(prof.get("n_ctx", 0)) >= 524288, f"{pid} n_ctx below 512K"
+            ctx = prof.get("context") or {}
+            assert int(ctx.get("max", 0)) >= 524288, f"{pid} context.max below 512K"

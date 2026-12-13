@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import json
 import random
+import re
 import time
 import uuid
 from pathlib import Path
@@ -83,7 +84,16 @@ def _detect_mode(client: httpx.Client) -> str:
 
 
 def _load_workflow(name: str) -> dict[str, Any]:
-    path = WORKFLOW_DIR / name
+    clean = (name or "").strip()
+    if not clean:
+        raise ValueError("workflow name is empty")
+    wf_root = WORKFLOW_DIR.resolve()
+    candidate = Path(clean)
+    if candidate.is_absolute():
+        raise PermissionError(f"workflow path must be relative to {wf_root}: {clean}")
+    path = (wf_root / candidate).resolve()
+    if wf_root not in path.parents or path.suffix.lower() != ".json":
+        raise PermissionError(f"workflow path outside {wf_root}: {clean}")
     if not path.is_file():
         raise FileNotFoundError(f"workflow not found: {path}")
     return json.loads(path.read_text(encoding="utf-8"))
@@ -103,9 +113,9 @@ def _fill(node: Any, tokens: dict[str, Any]) -> Any:
 def _pick_workflow(kind: str, workflow: str) -> str:
     if workflow:
         return workflow
-    default = env("COMFY_IMAGE_WORKFLOW", "qwen_image.json")
+    default = env("COMFY_IMAGE_WORKFLOW", "template_image.json")
     if kind == "video":
-        default = env("COMFY_VIDEO_WORKFLOW", "wan_video.json")
+        default = env("COMFY_VIDEO_WORKFLOW", "template_video.json")
     return default
 
 
@@ -180,16 +190,29 @@ def _save_output(filename: str, blob: bytes) -> Path:
     return target
 
 
-def _mirror_workspace_media(filename: str, blob: bytes) -> str:
-    """Copy generated output into WORKSPACE/media/ when mounted for web preview."""
+_USER_MEDIA_SUBDIR_RE = re.compile(r"^users/[A-Za-z0-9._-]+/media$")
+
+
+def _mirror_workspace_media(filename: str, blob: bytes, output_subdir: str = "") -> str:
+    """Copy generated output into WORKSPACE/media/ (or users/<owner>/media) when mounted."""
     ws = DEFAULT_WORKSPACE
     if not ws.is_dir():
         return ""
-    media_dir = ws / "media"
+    clean_sub = (output_subdir or "").strip().strip("/")
+    if clean_sub:
+        if not _USER_MEDIA_SUBDIR_RE.fullmatch(clean_sub):
+            raise ValueError("invalid output_subdir")
+        rel_dir = clean_sub
+    else:
+        rel_dir = "media"
+    ws_root = ws.resolve()
+    media_dir = (ws_root / rel_dir).resolve()
+    if ws_root not in media_dir.parents:
+        raise ValueError("output_subdir escapes workspace")
     media_dir.mkdir(parents=True, exist_ok=True)
     clean_name = Path(filename).name
     (media_dir / clean_name).write_bytes(blob)
-    return f"media/{clean_name}"
+    return f"{rel_dir}/{clean_name}"
 
 
 def _resolve_media_input(raw: str) -> Path:
@@ -424,6 +447,7 @@ def gen_video(
     model: str = "",
     workflow: str = "",
     image_path: str = "",
+    output_subdir: str = "",
 ) -> str:
     """Generate a short video on GPU 2 and return saved output paths.
 
@@ -494,7 +518,7 @@ def gen_video(
                     for item in files[:4]:
                         blob, filename = _fetch(item, client=client)
                         target = _save_output(filename, blob)
-                        ws_path = _mirror_workspace_media(target.name, blob)
+                        ws_path = _mirror_workspace_media(target.name, blob, output_subdir)
                         saved.append(
                             {
                                 "file": str(target),
@@ -518,7 +542,7 @@ def gen_video(
                 job_id = str(body.get("id") or uuid.uuid4().hex[:8])
                 filename = f"{chosen.replace('.', '_')}_{job_id}.mp4"
                 target = _save_output(filename, blob)
-                ws_path = _mirror_workspace_media(target.name, blob)
+                ws_path = _mirror_workspace_media(target.name, blob, output_subdir)
                 saved.append(
                     {
                         "file": str(target),
@@ -553,7 +577,7 @@ def gen_video(
         for item in files[:4]:
             blob, filename = _fetch(item)
             target = _save_output(filename, blob)
-            ws_path = _mirror_workspace_media(target.name, blob)
+            ws_path = _mirror_workspace_media(target.name, blob, output_subdir)
             saved_direct.append(
                 {
                     "file": str(target),

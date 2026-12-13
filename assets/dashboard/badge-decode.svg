@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="340" height="148" viewBox="0 0 340 148" role="img" aria-label="644.6 tok/s — Single-GPU 512K decode">
   <title>Single-GPU 512K decode</title>
-  <desc>644.6 tok/s · seppia v0.6.4 · DFlash2 + seal2 · 752 tok/s short warm · 477.5 B-tree</desc>
+  <desc>644.6 tok/s · seppia v0.6.4 · DFlash2 + seal2 · 647.0 tok/s SC117 · 752 tok/s short</desc>
   <style>
     .s { font-family: 'IBM Plex Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; }
     .m { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; }
@@ -14,5 +14,5 @@
   <text x="34" y="64" class="m" font-size="36" font-weight="700" letter-spacing="-1" fill="#F0F6FF">644.6<tspan class="m" font-size="14" font-weight="500" letter-spacing="0" dx="7" fill="#38BDF8">tok/s</tspan></text>
   <text x="34" y="92" class="s" font-size="13.5" font-weight="600" fill="#E2EEFF">Single-GPU 512K decode</text>
   <text x="34" y="114" class="m" font-size="10.5" fill="#93B4D8">seppia v0.6.4 · DFlash2 + seal2</text>
-  <text x="34" y="131" class="m" font-size="9.8" fill="#6082AE">752 tok/s short warm · 477.5 B-tree</text>
+  <text x="34" y="131" class="m" font-size="9.8" fill="#6082AE">647.0 tok/s SC117 · 752 tok/s short</text>
 </svg>

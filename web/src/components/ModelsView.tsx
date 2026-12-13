@@ -20,6 +20,7 @@ import { usePrefsStore } from "@/store/prefs";
 interface ModelsViewProps {
   models: ModelCard[];
   gpus: GpuInfo[];
+  isAdmin?: boolean;
   onRefresh: () => Promise<void>;
   onOpenApiSettings: () => void;
   onOpenTelemetry?: () => void;
@@ -35,7 +36,7 @@ function fitBadge(vramNeed: number | null, gpu: GpuInfo | undefined, ru: boolean
   return { label: ru ? "не хватит VRAM" : "too-large", cls: "text-[var(--danger)] border-[var(--danger)]/40" };
 }
 
-export function ModelsView({ models, gpus, onRefresh, onOpenApiSettings, onOpenTelemetry }: ModelsViewProps) {
+export function ModelsView({ models, gpus, isAdmin = false, onRefresh, onOpenApiSettings, onOpenTelemetry }: ModelsViewProps) {
   const lang = usePrefsStore((s) => s.lang);
   const ru = lang !== "en";
 
@@ -63,7 +64,7 @@ export function ModelsView({ models, gpus, onRefresh, onOpenApiSettings, onOpenT
               <code className="rounded bg-[var(--surface-2)] px-1 py-0.5 font-mono text-xs">GPU 1</code>{" "}
               {ru ? "сайт (не трогаем)" : "site AI (untouched)"} ·{" "}
               <code className="rounded bg-[var(--surface-2)] px-1 py-0.5 font-mono text-xs">GPU 2</code>{" "}
-              ComfyUI.
+              Media Router (:8180).
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -206,7 +207,7 @@ export function ModelsView({ models, gpus, onRefresh, onOpenApiSettings, onOpenT
                   {m.note && <p className="mt-2 truncate text-xs text-[var(--text-2)]">{m.note}</p>}
                 </div>
 
-                {!isApi && m.backend !== "external" && (
+                {isAdmin && !isApi && m.backend !== "external" && (
                   <div className="mt-3 flex justify-end border-t border-[var(--border)] pt-3">
                     <button
                       type="button"

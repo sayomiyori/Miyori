@@ -5,12 +5,45 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "miyori"
 version = "0.1.0"
-description = "Self-hosted multi-model agent workspace: agent daemon, model switchboard, GPU hub"
+description = "Self-hosted AI agent workspace for local GPUs: 512K/1M context on 1x RTX 3090, Host-RAM Vision, Streamable-HTTP MCP, GPU media router, FTS5 vault & Next.js Studio PWA"
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
 authors = [{ name = "Sayomi" }]
 requires-python = ">=3.11"
+keywords = [
+    "ai-agent",
+    "agentic-ai",
+    "mcp",
+    "model-context-protocol",
+    "streamable-http",
+    "local-llm",
+    "self-hosted",
+    "qwen",
+    "rtx-3090",
+    "fastapi",
+    "nextjs",
+    "vision-language-model",
+    "comfyui",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Web Environment",
+    "Framework :: FastAPI",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+[project.urls]
+Homepage = "https://github.com/sayomiyori/Miyori"
+Repository = "https://github.com/sayomiyori/Miyori"
+Documentation = "https://github.com/sayomiyori/Miyori#documentation"
+Issues = "https://github.com/sayomiyori/Miyori/issues"
 dependencies = [
     "fastapi>=0.110",
     "uvicorn[standard]>=0.27",

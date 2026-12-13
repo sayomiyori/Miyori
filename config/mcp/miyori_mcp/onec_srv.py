@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import re
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 from mcp.server.fastmcp import FastMCP
@@ -20,7 +21,7 @@ from .common import clip, env, env_flag, env_int, fail, ok
 
 mcp = FastMCP(
     "miyori-onec",
-    host="0.0.0.0",
+    host=env("MCP_HOST", "0.0.0.0"),
     port=env_int("ONEC_PORT", 9103),
     stateless_http=True,
 )
@@ -142,6 +143,25 @@ def onec_query(
         return fail(f"{type(exc).__name__}: {exc}", entity=entity)
 
 
+_GUID_KEY_RE = re.compile(
+    r"^guid'[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}'$"
+)
+
+
+def _odata_key_suffix(key: str) -> str:
+    raw_key = (key or "").strip()
+    if not raw_key:
+        raise ValueError("key is required")
+    if raw_key.startswith("guid'"):
+        if not _GUID_KEY_RE.fullmatch(raw_key):
+            raise ValueError(f"invalid OData GUID key: {raw_key!r}")
+        return f"({raw_key})"
+    if any(ch in raw_key for ch in ("/", "\\", "?", "#", "\r", "\n", "\x00")):
+        raise ValueError(f"invalid characters in OData key: {raw_key!r}")
+    escaped = quote(raw_key.replace("'", "''"), safe="-_.'")
+    return f"('{escaped}')"
+
+
 @mcp.tool()
 def onec_get(entity: str, key: str) -> str:
     """Read one record by its 1C key.
@@ -155,7 +175,7 @@ def onec_get(entity: str, key: str) -> str:
         raw_key = (key or "").strip()
         if not raw_key:
             return fail("key is required")
-        suffix = f"({raw_key})" if raw_key.startswith("guid'") else f"('{raw_key}')"
+        suffix = _odata_key_suffix(raw_key)
         with _client() as client:
             response = client.get(f"/{name}{suffix}", params={"$format": "json"})
             if response.status_code == 404:
@@ -212,7 +232,7 @@ def onec_update(entity: str, key: str, patch: str) -> str:
         body = json.loads(patch)
         if not isinstance(body, dict):
             return fail("patch must be a JSON object")
-        suffix = f"({raw_key})" if raw_key.startswith("guid'") else f"('{raw_key}')"
+        suffix = _odata_key_suffix(raw_key)
         with _client() as client:
             response = client.patch(
                 f"/{name}{suffix}", json=body, headers={"Content-Type": "application/json"}

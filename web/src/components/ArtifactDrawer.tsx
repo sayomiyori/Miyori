@@ -51,6 +51,7 @@ export function ArtifactDrawer({
   const [previewUser, setPreviewUser] = useState("");
   const [wsRoot, setWsRoot] = useState("");
   const [loadingFiles, setLoadingFiles] = useState(false);
+  const [filesError, setFilesError] = useState("");
 
   const [selectedPath, setSelectedPath] = useState("");
   const [fileContent, setFileContent] = useState("");
@@ -58,8 +59,16 @@ export function ArtifactDrawer({
   const [viewTab, setViewTab] = useState<"preview" | "code">("code");
   const [copied, setCopied] = useState(false);
 
+  useEffect(() => {
+    setSelectedPath("");
+    setFileContent("");
+    setDirty(false);
+    setFilesError("");
+  }, [pid]);
+
   const refreshFiles = useCallback(async () => {
     setLoadingFiles(true);
+    setFilesError("");
     try {
       const res = await api.listProjectFiles(pid || undefined);
       setFiles(res.files || []);
@@ -73,8 +82,9 @@ export function ArtifactDrawer({
       } else if (res.files?.length && !selectedPath) {
         setSelectedPath(res.files[0].path);
       }
-    } catch {
+    } catch (err) {
       setFiles([]);
+      setFilesError(err instanceof Error ? err.message : String(err));
     } finally {
       setLoadingFiles(false);
     }
@@ -124,11 +134,12 @@ export function ArtifactDrawer({
     if (!previewToken) return "";
     const target = selectedIsHtml ? selectedPath : entryHtml;
     if (!target) return "";
+    const encodedTarget = target.split("/").map(encodeURIComponent).join("/");
     if (pid) {
-      return `/agent/api/projects/${encodeURIComponent(pid)}/preview/${encodeURIComponent(previewToken)}/${target}`;
+      return `/agent/api/projects/${encodeURIComponent(pid)}/preview/${encodeURIComponent(previewToken)}/${encodedTarget}`;
     }
     if (previewUser) {
-      return `/agent/api/workspace/preview/${encodeURIComponent(previewUser)}/${encodeURIComponent(previewToken)}/${target}`;
+      return `/agent/api/workspace/preview/${encodeURIComponent(previewUser)}/${encodeURIComponent(previewToken)}/${encodedTarget}`;
     }
     return "";
   })();
@@ -244,7 +255,12 @@ export function ArtifactDrawer({
             </div>
           </div>
 
-          {files.length === 0 ? (
+          {filesError ? (
+            <div className="m-4 rounded-xl border border-[var(--danger)]/40 bg-[var(--accent-soft)] p-4 text-xs text-[var(--danger)]">
+              <div className="font-semibold">{ru ? "Не удалось загрузить файлы проекта" : "Failed to load project files"}</div>
+              <div className="mt-1 font-mono break-all">{filesError}</div>
+            </div>
+          ) : files.length === 0 ? (
             <div className="flex flex-1 flex-col items-center justify-center p-6 text-center text-sm text-[var(--muted)]">
               <FileCode2 className="mb-2 h-8 w-8 opacity-50" />
               <p>{ru ? "В рабочей папке проекта пока нет файлов." : "No project files yet in this workspace."}</p>
@@ -340,13 +356,14 @@ export function ArtifactDrawer({
                   />
                 ) : (
                   <textarea
+                    aria-label={ru ? "Редактор кода файла" : "File source editor"}
                     value={fileContent}
                     onChange={(e) => {
                       setFileContent(e.target.value);
                       setDirty(true);
                     }}
                     spellCheck={false}
-                    className="h-full w-full resize-none bg-[var(--surface)] p-3 font-mono text-xs leading-relaxed text-[var(--text)] focus:outline-none"
+                    className="h-full w-full resize-none bg-[var(--surface)] p-3 font-mono text-xs leading-relaxed text-[var(--text)] focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--accent)]"
                   />
                 )}
               </div>

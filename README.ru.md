@@ -16,7 +16,7 @@
   <img src="https://img.shields.io/badge/Engine-seppia%20v0.6.4%20(644.6%20t%2Fs)-1D4ED8?style=flat-square&labelColor=0B152B" alt="Движок seppia v0.6.4" />
   <img src="https://img.shields.io/badge/Context-512K%20Default%20%7C%201M%20seal2-2563EB?style=flat-square&labelColor=0B152B" alt="Контекст 512K по умолчанию / 1M opt-in" />
   <img src="https://img.shields.io/badge/MCP-stdio%20%2B%20Streamable--HTTP-0284C7?style=flat-square&labelColor=0B152B" alt="MCP stdio и Streamable-HTTP" />
-  <img src="https://img.shields.io/badge/Tests-155%20Win%20%7C%20157%20Linux-0EA5E9?style=flat-square&labelColor=0B152B" alt="155 Win / 157 Linux тестов пройдено" />
+  <img src="https://img.shields.io/badge/Tests-204%20Win%20%7C%20206%20Linux-0EA5E9?style=flat-square&labelColor=0B152B" alt="204 Win / 206 Linux тестов пройдено" />
   <img src="https://img.shields.io/badge/License-Apache--2.0-1E40AF?style=flat-square&labelColor=0B152B" alt="Лицензия Apache-2.0" />
 </p>
 
@@ -29,7 +29,7 @@
 <p>
   <a href="assets/dashboard/badge-mcp.svg"><img src="assets/dashboard/badge-mcp.svg" alt="0.46 мс Streamable-HTTP MCP с TCP_NODELAY и 0.044 мс stdio" width="260" /></a>
   <a href="assets/dashboard/badge-browser.svg"><img src="assets/dashboard/badge-browser.svg" alt="~940 токенов схемы браузера Obscura --slim" width="260" /></a>
-  <a href="assets/dashboard/badge-tests.svg"><img src="assets/dashboard/badge-tests.svg" alt="155 Win / 157 Linux кроссплатформенных тестов пройдено" width="260" /></a>
+  <a href="assets/dashboard/badge-tests.svg"><img src="assets/dashboard/badge-tests.svg" alt="204 Win / 206 Linux кроссплатформенных тестов пройдено" width="260" /></a>
 </p>
 
 <p>
@@ -77,7 +77,7 @@ flowchart LR
     Agent -->|"Streamable-HTTP<br/>127.0.0.1:9101..9105"| Fleet["FastMCP сайдкары<br/>Docs · Comfy · 1C · Media · Shell"]
     Agent -->|"stdio / будущий 1С"| StdioMCP["stdio MCP серверы<br/>1С · Локальные тулы"]
 
-    Agent -.->|"ComfyUI API"| GPU2["GPU 2: ComfyUI :8188<br/>Генерация медиа"]
+    Agent -.->|"Media Router API"| GPU2["GPU 2: Media Router :8180<br/>Flux2 · Minimax · Pulse2x · ComfyUI :8199"]
     SiteAI["GPU 1: ИИ-помощник сайта<br/>НЕ ТРОГАЕТСЯ И НЕ ДЕКЛАРИРУЕТСЯ"]:::isolated
 
     class Client,GW edge;
@@ -130,9 +130,9 @@ flowchart LR
 
 | Карта | Владелец | Движок / роль | Стратегия памяти | Правило изоляции |
 | :--- | :--- | :--- | :--- | :--- |
-| **GPU 0** | **Мозг агента Miyori** | `seppia v0.6.4 cu134` (`qwen4-35b-a3b`, 512K / 1M opt-in) | Веса + `DFlash2` + `kv=seal2` в VRAM; `--embed-host` и `--vision` (`int8`) в **Pinned Host RAM (`+0 MiB` постоянной VRAM)** | Выделенная карта агента; профили 512K и 1M делят GPU 0 взаимным вытеснением |
+| **GPU 0** | **Мозг агента Miyori** | `seppia v0.6.4 cu134` (`qwen4-35b-a3b`, 512K / 1M opt-in) | Веса + `DFlash2` + `kv=seal2` в VRAM; `--embed-host` и `--vision` (`BF16`, `861 MiB`) в **Pinned Host RAM (`+0 MiB` постоянной VRAM)** | Выделенная карта агента; профили 512K и 1M делят GPU 0 взаимным вытеснением |
 | **GPU 1** | **ИИ-помощник сайта** | Внешний продакшн-сервис | Управляется полностью вне Miyori | **НИКОГДА не объявляется, не опрашивается и не вытесняется** |
-| **GPU 2** | **Контент-генератор** | `ComfyUI` (`:8188`, `health_path: /system_stats`) | Объявлен как `external` с `{default: 0, max: 0}` | Виден в `/hub/` для мониторинга; не вытесняется как LLM |
+| **GPU 2** | **Контент-генератор** | Единый `media_router` (`:8180`, `health_path: /health`, оркестрирует `Flux2-Klein`, `MiniMax-H3`, `Pulse2x` и `ComfyUI :8199`) | Объявлен как `external` с `{default: 0, max: 0}` | Виден в `/hub/` и Studio Create; не вытесняется как LLM |
 
 ---
 
@@ -140,13 +140,13 @@ flowchart LR
 
 | Модуль | Назначение |
 | :--- | :--- |
-| [`agent/`](agent/) | FastAPI-цикл агента: изоляция сессий/проектов по аккаунтам (`PBKDF2` + HttpOnly cookie), режимы прав доступа (`auto`/`no_shell`/`safe_read`), локальные и удалённые SSH-проекты, файлы проекта / живое sandbox-превью / `.zip`, хранилище контекста SQLite FTS5 BM25 (`ctx_index.py`, по идее [`mksglu/context-mode`](https://github.com/mksglu/context-mode)), живая телеметрия JSON + Prometheus `/metrics` (`telemetry.py`), мульти-API оркестратор (`OpenAI`/`Anthropic`/`Gemini`), явное 2-уровневое сжатие, менеджер навыков `SKILL.md` и MCP (`stdio` + `Streamable-HTTP`) |
-| [`web/`](web/) | Мобильный PWA-интерфейс **Miyori Studio** (Next.js 15 + `@assistant-ui/react` + Tailwind v4): центр настроек из 10 разделов + **Студия Rudex** (6 готовых пресетов), интерактивные графики **Recharts** и диаграммы **Mermaid**, виджет телеметрии **Seppia HUD** (слева или свободно перетаскиваемый) + отдельная страница `/?view=telemetry`, временный чат (инкогнито), озвучка TTS/STT и оптимизированная мобильная панель ввода |
+| [`agent/`](agent/) | FastAPI-цикл агента: долговечные ходы `turns` и кооперативная отмена (`T-2.1`/`T-2.2`), подтверждение вызовов тулов (`permission_mode="ask"`, `T-3.1`), строгий RBAC, изоляция сессий/проектов/медиафайлов (`PBKDF2` + HttpOnly cookie), `AuthRateLimiter`, локальные и SSH-проекты, `/build` превью + `.zip`, хранилище SQLite FTS5 BM25 (`ctx_index.py`, по идее [`mksglu/context-mode`](https://github.com/mksglu/context-mode)), телеметрия JSON + Prometheus `/metrics`, мульти-API оркестратор, 2-уровневое сжатие, `SKILL.md` CRUD, MCP (`stdio` + `Streamable-HTTP`) с `health_probe()`, circuit breaker и журналом вызовов (`T-3.2`) |
+| [`web/`](web/) | Мобильный PWA **Miyori Studio** (Next.js 15 + `@assistant-ui/react` + Tailwind v4, дизайн-токены в [DESIGN.md](DESIGN.md)): 10 разделов настроек (включая здоровье MCP: `Probe`/`Reset`/`Call log`), **Студия Rudex**, генератор **GPU 2 Media Router** (`image`/`video`/`upscale`), диалог подтверждений **ApprovalDialog**, графики **Recharts** и диаграммы **Mermaid**, виджет телеметрии **Seppia HUD** + `/?view=telemetry`, временный чат, TTS/STT и мобильный композитор |
 | [`models/`](models/) | Кроссплатформенный свитчборд (`seppia`, `vllm`, `llama.cpp`, `external`): пиннинг GPU, проверка портов и путей, строгий бюджет `512K`, безопасный `stop()` по времени старта PID |
-| [`hub/`](hub/) | Панель моделей и GPU, история замеров скорости в SQLite, автотесты моделей |
-| [`gateway/`](gateway/) | Единая точка входа (`:8775`) с префиксами `/hub`, `/agent`, `/`, изоляцией `Connection: close` и пробросом WebSocket |
+| [`hub/`](hub/) | Панель моделей и GPU, версионированная история замеров в SQLite, автотесты моделей |
+| [`gateway/`](gateway/) | Единая точка входа (`:8775`) с префиксами `/hub`, `/agent`, `/`, изоляцией `Connection: close`, пробросом `X-Forwarded-For` и WebSocket |
 | [`traceproxy/`](traceproxy/) | Опциональный прокси замеров, добавляющий реальные `tok/s`, TTFT, prefill и счётчики токенов |
-| [`bin/`](bin/) | CLI `miyori-model.py` (`check`, `list`, `start`, `stop`, `autostart`, `test`) и генератор `sync-mcp.sh` |
+| [`bin/`](bin/) | CLI `miyori-model.py` (`check`, `list`, `start`, `stop`, `autostart`, `test`), `miyori-bench.py` (`raw`/`agent`/`mcp`/`all` CLI-замеры, `T-4.2`) и `sync-mcp.sh` |
 | [`config/mcp/`](config/mcp/) | Docker Compose стек на `127.0.0.1` для `Obscura --slim` (`:9100`, схема ~940 токенов) и сайдкаров FastMCP |
 
 **Встроенные инструменты агента:** `shell`, `read_file`, `write_file`, `edit_file`, `list_dir`, `grep`, `http_fetch` (с SSRF-проверкой IP и редиректов), `web_search`, `model_list`, `gpu_status`, `skill_list`, `skill_read`, `ctx_search`, `ctx_index`, `ctx_stats` (локальное SQLite FTS5 BM25 хранилище по идее [`mksglu/context-mode`](https://github.com/mksglu/context-mode)), а также любые MCP-инструменты `mcp__<server>__<tool>` (картинки `type: "image"` от MCP автоматически сохраняются в `workspace/media/`, не засоряя историю base64-строками).
@@ -196,7 +196,9 @@ python gateway/gateway.py                      # 127.0.0.1:8775 -> :8080 / :9444
 
 ## <a id="безопасность"></a><img src="assets/icons/shield.svg" width="22" align="absmiddle" /> Модель безопасности
 
-- **Защита от CSRF и проверка `Origin` (`agent/security.py`):** все изменяющие запросы (`POST` / `DELETE`) при Basic-аутентификации обязаны передавать `X-Miyori-Request: 1` и совпадающий `Origin`.
+- **Защита от CSRF, проверка `Origin` и Rate Limiting (`agent/security.py`):** все изменяющие запросы (`POST` / `DELETE`) при Basic-аутентификации обязаны передавать `X-Miyori-Request: 1` и совпадающий `Origin`; `AuthRateLimiter` защищает login, Basic, Bearer и Prometheus от перебора с поддержкой доверенного `X-Forwarded-For`.
+- **RBAC участников и изоляция медиа/ФС (`agent/app.py`, `agent/mcp.py`, `comfy_srv.py`):** участники ограничены собственной песочницей и галереей `users/<user>/media/` без доступа к глобальным навыкам, провайдерам, свитчборду и SSH-проектам.
+- **Интерактивное подтверждение вызовов (`permission_mode="ask"`, `T-3.1`):** опасные вызовы (`shell`, записи, MCP) требуют явного подтверждения в UI с маскировкой секретов.
 - **SSRF-пиннинг (`http_fetch`):** резолвинг DNS запрещает loopback, приватные, link-local, зарезервированные и multicast адреса, перепроверяет каждый редирект и привязывает сокет к проверенному IP с сохранением SNI.
 - **Проверка идентичности PID (`models/registry.py`):** `stop()` запоминает время старта процесса и не трогает повторно использованный PID; на Windows используется `taskkill` + `FILETIME` (без `os.kill(pid, 0)`).
 - **Изоляция Docker-портов (`config/mcp/docker-compose.yml`):** все порты привязаны строго к `127.0.0.1`, чтобы NAT-цепочки Docker не обходили `ufw`.
@@ -211,7 +213,7 @@ python gateway/gateway.py                      # 127.0.0.1:8775 -> :8080 / :9444
 
 - **Архитектура и решения:** [ARCHITECTURE.md](ARCHITECTURE.md) · [DECISIONS.md](DECISIONS.md) · [ADR-0010 (Утверждённый стек и источник истины)](docs/decisions/ADR-0010-settled-stack-and-source-of-truth.md) · [ADR-0009](docs/decisions/ADR-0009-streamable-http-mcp-and-single-gpu-vision.md) · [ADR-0002 (512K)](docs/decisions/ADR-0002-context-512k.md)
 - **Состояние и план работ:** [CURRENT-STATE.md](CURRENT-STATE.md) · [TASK-QUEUE.md](TASK-QUEUE.md) · [ROADMAP.md](ROADMAP.md) · [PROJECT-MAP.md](PROJECT-MAP.md)
-- **Разработка и эксплуатация:** [DEVELOPMENT.md](DEVELOPMENT.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md) · [docs/00-STACK.md](docs/00-STACK.md) · [docs/07-RIG.md](docs/07-RIG.md) · [docs/08-PWA-UI-SPEC.md](docs/08-PWA-UI-SPEC.md)
+- **Разработка и эксплуатация:** [DEVELOPMENT.md](DEVELOPMENT.md) · [DESIGN.md](DESIGN.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md) · [docs/00-STACK.md](docs/00-STACK.md) · [docs/07-RIG.md](docs/07-RIG.md) · [docs/08-PWA-UI-SPEC.md](docs/08-PWA-UI-SPEC.md)
 - **Слой стенда (`Rig Overlay`):** `config/`, `experiments/`, `docs/00-STACK.md`, `docs/05-THINKING.md`, `docs/06-ONEC-RELAY.md` и `docs/07-RIG.md` подключают `seppia` (`GPU 0`), `ComfyUI` (`GPU 2`), сайдкары `Obscura --slim` / FastMCP и будущую интеграцию с `1С:Предприятие` без лишних прокси на прямом пути инференса.
 
 </details>

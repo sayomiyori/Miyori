@@ -4,15 +4,17 @@ Runs behind a LAN bind or a reverse proxy with HTTP Basic auth.
 """
 from __future__ import annotations
 
-import base64
+from contextlib import closing
 import hmac
 import json
 import os
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, Request
@@ -33,41 +35,39 @@ except ImportError:  # running as a script, outside the package
     import model_tests  # type: ignore[no-redef]
 
 try:
-    from agent.security import check_csrf
+    from agent.security import auth_limiter, check_csrf
 except ImportError:  # running as a script from hub/, not as a module
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from agent.security import check_csrf  # type: ignore[no-redef]
+    from agent.security import auth_limiter, check_csrf  # type: ignore[no-redef]
 
 ROOT = Path(os.environ.get("MIYORI_ROOT", Path.home() / "miyori"))
 HUB = Path(os.environ.get("MIYORI_HUB_DIR", ROOT / "hub"))
-WORKSPACE = Path(os.environ.get("MIYORI_WORKSPACE", ROOT / "workspace"))
 DB = Path(os.environ.get("MIYORI_BENCH_DB", HUB / "bench.sqlite"))
 USER = os.environ.get("MIYORI_USER", "miyori")
 PASS = os.environ.get("MIYORI_PASS", "")
+HUB_SCHEMA_VERSION = 1
+_DB_LOCK = threading.Lock()
+_INITIALIZED_DBS: set[str] = set()
 
 # Targets are declared, never discovered: a board that benchmarks whatever it
 # finds will happily hammer a production model. The list comes from
-# MIYORI_HUB_TARGETS (JSON file or inline JSON), with a two-model fallback.
+# MIYORI_HUB_TARGETS (JSON file or inline JSON), with a single local default.
 DEFAULT_TARGETS = [
     {
-        "id": "local",
-        "title": "Local model",
-        "kind": "llama.cpp",
-        "base": "http://127.0.0.1:8081",
-        "model": "local-model",
-        "note": "primary chat model",
-        "bench": True,
-    },
-    {
-        "id": "ollama",
-        "title": "ollama",
-        "kind": "ollama",
-        "base": "http://127.0.0.1:11434",
-        "model": "qwen3:0.6b",
-        "note": "small local models, embeddings",
+        "id": "seppia",
+        "title": "Seppia GPU 0",
+        "kind": "seppia",
+        "base": os.environ.get("MIYORI_MODEL_BASE", "http://127.0.0.1:8003"),
+        "model": os.environ.get("MIYORI_MODEL_NAME", "qwen4-35b-a3b"),
+        "note": "primary chat & agent engine",
         "bench": True,
     },
 ]
+
+
+def _is_local_url(url: str) -> bool:
+    host = (urlsplit(url).hostname or "").lower()
+    return host in ("127.0.0.1", "localhost", "::1") or host.startswith(("192.168.", "10."))
 
 
 def _load_targets() -> list[dict]:
@@ -106,32 +106,63 @@ def auth(request: Request, cred: HTTPBasicCredentials | None = Depends(security)
         raise HTTPException(503, "hub password not configured")
     if cred is None:
         raise HTTPException(401, "auth required", headers={"WWW-Authenticate": "Basic"})
+    auth_limiter.check(request, cred.username)
     ok_user = hmac.compare_digest(cred.username.encode(), USER.encode())
     ok_pass = hmac.compare_digest(cred.password.encode(), PASS.encode())
     if not (ok_user and ok_pass):
+        auth_limiter.record_failure(request, cred.username)
         raise HTTPException(401, "bad credentials", headers={"WWW-Authenticate": "Basic"})
+    auth_limiter.record_success(request, cred.username)
     check_csrf(request)
     return cred.username
 
 
 def db() -> sqlite3.Connection:
-    HUB.mkdir(parents=True, exist_ok=True)
+    DB.parent.mkdir(parents=True, exist_ok=True)
+    db_key = str(DB.resolve())
     con = sqlite3.connect(DB, timeout=10)
-    con.execute(
-        """CREATE TABLE IF NOT EXISTS runs(
-            ts REAL, target TEXT, model TEXT, prompt_tps REAL, gen_tps REAL,
-            ttft_ms REAL, gen_tokens INTEGER, ok INTEGER, err TEXT)"""
-    )
-    con.execute(
-        """CREATE TABLE IF NOT EXISTS tests(
-            ts REAL, model TEXT, test TEXT, ok INTEGER, wall_s REAL,
-            ttft_ms REAL, gen_tps REAL, detail TEXT, answer TEXT)"""
-    )
-    con.commit()
-    return con
+    try:
+        con.execute("PRAGMA busy_timeout=10000")
+        need_init = db_key not in _INITIALIZED_DBS
+        if not need_init:
+            ver = int(con.execute("PRAGMA user_version").fetchone()[0] or 0)
+            need_init = ver < HUB_SCHEMA_VERSION
+        if need_init:
+            with _DB_LOCK:
+                con.execute("PRAGMA journal_mode=WAL")
+                con.execute(
+                    """CREATE TABLE IF NOT EXISTS runs(
+                        ts REAL, target TEXT, model TEXT, prompt_tps REAL, gen_tps REAL,
+                        ttft_ms REAL, gen_tokens INTEGER, ok INTEGER, err TEXT)"""
+                )
+                con.execute(
+                    """CREATE TABLE IF NOT EXISTS tests(
+                        ts REAL, model TEXT, test TEXT, ok INTEGER, wall_s REAL,
+                        ttft_ms REAL, gen_tps REAL, detail TEXT, answer TEXT)"""
+                )
+                con.execute("CREATE INDEX IF NOT EXISTS runs_target_ts ON runs(target, ts DESC)")
+                con.execute("CREATE INDEX IF NOT EXISTS tests_model_ts ON tests(model, ts DESC)")
+                con.execute(f"PRAGMA user_version = {HUB_SCHEMA_VERSION}")
+                con.commit()
+                _INITIALIZED_DBS.add(db_key)
+        return con
+    except Exception:
+        con.close()
+        raise
 
 
 def gpu() -> list[dict]:
+    if registry is not None:
+        return [
+            {
+                "index": str(g["index"]),
+                "name": g["name"],
+                "used": str(g["used_mib"]),
+                "total": str(g["total_mib"]),
+                "util": str(g["util"]),
+            }
+            for g in registry.gpus()
+        ]
     try:
         out = subprocess.run(
             ["nvidia-smi", "--query-gpu=index,name,memory.used,memory.total,utilization.gpu",
@@ -148,22 +179,10 @@ def gpu() -> list[dict]:
     return rows
 
 
-def workspace_stats() -> dict:
-    idx = WORKSPACE / "index.sqlite"
-    if not idx.exists():
-        return {}
-    try:
-        con = sqlite3.connect(f"file:{idx}?mode=ro", uri=True, timeout=5)
-        out = {}
-        for table in ("projects", "sessions", "skills", "mcp_servers"):
-            try:
-                out[table] = con.execute(f"select count(*) from {table}").fetchone()[0]
-            except sqlite3.Error:
-                out[table] = 0
-        con.close()
-        return out
-    except sqlite3.Error:
-        return {}
+def _target_headers(target: dict) -> dict[str, str]:
+    token_env = target.get("api_key_env")
+    token = os.environ.get(token_env, "") if token_env else ""
+    return {"Authorization": f"Bearer {token}"} if token else {}
 
 
 async def probe(target: dict) -> dict:
@@ -171,18 +190,16 @@ async def probe(target: dict) -> dict:
             "kind": target.get("kind", "custom"), "model": target.get("model", ""),
             "note": target.get("note", ""), "online": False, "models": [],
             "bench": bool(target.get("bench"))}
-    # Per-target credential, never a hard-coded branch for one known target.
-    token_env = target.get("api_key_env")
-    token = os.environ.get(token_env, "") if token_env else ""
-    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    headers = _target_headers(target)
+    base = str(target["base"]).rstrip("/")
     try:
-        async with httpx.AsyncClient(timeout=6) as cli:
-            r = await cli.get(f"{target['base']}/v1/models", headers=headers)
+        async with httpx.AsyncClient(timeout=4, trust_env=not _is_local_url(base)) as cli:
+            r = await cli.get(f"{base}/v1/models", headers=headers)
             if r.status_code == 200:
                 info["online"] = True
                 info["models"] = [m.get("id") or m.get("name") for m in r.json().get("data", [])]
             if target["kind"] == "llama.cpp":
-                p = await cli.get(f"{target['base']}/props")
+                p = await cli.get(f"{base}/props", headers=headers)
                 if p.status_code == 200:
                     props = p.json()
                     gen = props.get("default_generation_settings", {})
@@ -191,12 +208,11 @@ async def probe(target: dict) -> dict:
                     info["slots"] = props.get("total_slots")
     except (httpx.HTTPError, ValueError):
         pass
-    con = db()
-    row = con.execute(
-        "select ts, prompt_tps, gen_tps, ttft_ms, gen_tokens, ok from runs "
-        "where target=? and ok=1 order by ts desc limit 1", (target["id"],)
-    ).fetchone()
-    con.close()
+    with closing(db()) as con:
+        row = con.execute(
+            "select ts, prompt_tps, gen_tps, ttft_ms, gen_tokens, ok from runs "
+            "where target=? and ok=1 order by ts desc limit 1", (target["id"],)
+        ).fetchone()
     if row:
         info["last"] = {"ts": row[0], "prompt_tps": row[1], "gen_tps": row[2],
                         "ttft_ms": row[3], "gen_tokens": row[4]}
@@ -211,6 +227,8 @@ async def bench(target: dict) -> dict:
         "temperature": 0.0,
         "stream": True,
     }
+    headers = _target_headers(target)
+    base = str(target["base"]).rstrip("/")
     started = time.perf_counter()
     ttft = None
     chunks = 0
@@ -218,9 +236,12 @@ async def bench(target: dict) -> dict:
     prompt_tps = None
     err = ""
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(10, read=240)) as cli:
-            async with cli.stream("POST", f"{target['base']}/v1/chat/completions",
-                                  json=payload) as resp:
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(10, read=240),
+            trust_env=not _is_local_url(base),
+        ) as cli:
+            async with cli.stream("POST", f"{base}/v1/chat/completions",
+                                  json=payload, headers=headers) as resp:
                 if resp.status_code != 200:
                     body = (await resp.aread())[:200].decode("utf-8", "replace")
                     raise RuntimeError(f"HTTP {resp.status_code}: {body}")
@@ -251,26 +272,24 @@ async def bench(target: dict) -> dict:
     gen_tps = round(chunks / elapsed, 2) if chunks and elapsed > 0 else None
     if ttft and elapsed > (ttft / 1000):
         gen_tps = round(chunks / (elapsed - ttft / 1000), 2)
-    con = db()
-    con.execute(
-        "insert into runs values(?,?,?,?,?,?,?,?,?)",
-        (time.time(), target["id"], target["model"], prompt_tps, gen_tps,
-         ttft, chunks, 0 if err else 1, err or None),
-    )
-    con.commit()
-    con.close()
+    with closing(db()) as con:
+        con.execute(
+            "insert into runs values(?,?,?,?,?,?,?,?,?)",
+            (time.time(), target["id"], target["model"], prompt_tps, gen_tps,
+             ttft, chunks, 0 if err else 1, err or None),
+        )
+        con.commit()
     return {"target": target["id"], "ok": not err, "error": err, "prompt_tps": prompt_tps,
             "gen_tps": gen_tps, "ttft_ms": round(ttft, 1) if ttft else None,
             "gen_tokens": chunks, "chars": text, "wall_s": round(elapsed, 2)}
 
 
 def history(target_id: str, limit: int = 12) -> list[dict]:
-    con = db()
-    rows = con.execute(
-        "select ts, prompt_tps, gen_tps, ttft_ms, gen_tokens, ok from runs "
-        "where target=? order by ts desc limit ?", (target_id, limit)
-    ).fetchall()
-    con.close()
+    with closing(db()) as con:
+        rows = con.execute(
+            "select ts, prompt_tps, gen_tps, ttft_ms, gen_tokens, ok from runs "
+            "where target=? order by ts desc limit ?", (target_id, limit)
+        ).fetchall()
     return [{"ts": r[0], "prompt_tps": r[1], "gen_tps": r[2],
              "ttft_ms": r[3], "gen_tokens": r[4], "ok": bool(r[5])} for r in rows]
 
@@ -284,7 +303,7 @@ async def healthz() -> dict:
 async def api_state(_: str = Depends(auth)) -> JSONResponse:
     cards = [await probe(t) for t in TARGETS]
     return JSONResponse({"cards": cards, "gpu": gpu(), "links": LINKS,
-                         "workspace": workspace_stats(), "ts": time.time()})
+                         "workspace": {}, "ts": time.time()})
 
 
 @app.post("/api/bench/{target_id}")
@@ -306,12 +325,11 @@ async def api_bench_all(_: str = Depends(auth)) -> JSONResponse:
 
 def test_runs(model: str) -> dict:
     """Last result per test, so the panel survives a reload."""
-    con = db()
-    rows = con.execute(
-        "select ts, test, ok, wall_s, ttft_ms, gen_tps, detail, answer from tests "
-        "where model=? order by ts desc", (model,)
-    ).fetchall()
-    con.close()
+    with closing(db()) as con:
+        rows = con.execute(
+            "select ts, test, ok, wall_s, ttft_ms, gen_tps, detail, answer from tests "
+            "where model=? order by ts desc", (model,)
+        ).fetchall()
     last: dict[str, dict] = {}
     for ts, name, ok, wall, ttft, gts, detail, answer in rows:
         last.setdefault(name, {"ts": ts, "ok": bool(ok), "wall_s": wall,
@@ -321,16 +339,15 @@ def test_runs(model: str) -> dict:
 
 
 def store_tests(model: str, results: list[dict]) -> None:
-    con = db()
-    con.executemany(
-        "insert into tests values(?,?,?,?,?,?,?,?,?)",
-        [(time.time(), model, r.get("id"), 1 if r.get("ok") else 0,
-          r.get("wall_s"), r.get("ttft_ms"), r.get("gen_tps"),
-          (r.get("detail") or "")[:500], (r.get("answer") or "")[:1200])
-         for r in results],
-    )
-    con.commit()
-    con.close()
+    with closing(db()) as con:
+        con.executemany(
+            "insert into tests values(?,?,?,?,?,?,?,?,?)",
+            [(time.time(), model, r.get("id"), 1 if r.get("ok") else 0,
+              r.get("wall_s"), r.get("ttft_ms"), r.get("gen_tps"),
+              (r.get("detail") or "")[:500], (r.get("answer") or "")[:1200])
+             for r in results],
+        )
+        con.commit()
 
 
 class TestsIn(BaseModel):
@@ -389,21 +406,16 @@ def embed_state(payload: str) -> str:
 
 @app.get("/")
 async def index(_: str = Depends(auth)) -> HTMLResponse:
-    cards = [await probe(t) for t in TARGETS]
     hist = {t["id"]: history(t["id"]) for t in TARGETS}
-    stats = workspace_stats()
-    payload = json.dumps({"cards": cards, "gpu": gpu(), "links": LINKS,
-                          "workspace": stats, "hist": hist}, ensure_ascii=False)
+    payload = json.dumps({"cards": [], "gpu": gpu(), "links": LINKS,
+                          "workspace": {}, "hist": hist}, ensure_ascii=False)
     return HTMLResponse(PAGE.replace("__STATE__", embed_state(payload)))
 
 
 @app.get("/app.css")
 async def css() -> HTMLResponse:
     path = Path(__file__).with_name("style.css")
-    try:
-        body = path.read_text(encoding="utf-8")
-    except OSError:
-        body = STYLE
+    body = path.read_text(encoding="utf-8") if path.is_file() else ""
     return HTMLResponse(body, media_type="text/css")
 
 
@@ -717,7 +729,7 @@ const fmt = (v, d=1) => (v===null||v===undefined) ? '—' : Number(v).toFixed(d)
 cards();
 
 let T = null, testBusy = false;
-const TEST_DEFAULT = 'qwen4-35b';
+const TEST_DEFAULT = 'qwen4-35b-a3b';
 
 function syncTestModels(){
   const el = $('testmodel'); if (!el || !M) return;
@@ -829,157 +841,4 @@ $('bench').onclick = async (e) => {
 loadModels();
 setInterval(loadModels, 30000);
 </script></body></html>
-"""
-
-STYLE = """
-:root{
-  --bg:#f6f4f2;--pnl:#ffffff;--pnl2:#faf8f7;--line:#e7e0dc;--line2:#d9cfc9;
-  --tx:#191b20;--dm:#6f7480;--ac:#d0342c;--ac2:#a3211b;--ok:#177245;
-  --warn:#b7791f;--no:#c0392b;--mono:ui-monospace,"JetBrains Mono",Consolas,monospace;
-}
-*{box-sizing:border-box}
-html,body{height:100%}
-body{margin:0;background:var(--bg);color:var(--tx);
-  font:15px/1.55 -apple-system,"Segoe UI",Roboto,sans-serif;-webkit-font-smoothing:antialiased}
-header{position:sticky;top:0;z-index:5;padding:14px 28px;border-bottom:1px solid var(--line);
-  background:#fff;display:flex;flex-wrap:wrap;gap:14px;align-items:baseline}
-.brand{font-size:19px;font-weight:700;display:flex;align-items:center;gap:10px}
-.logo{background:var(--ac);color:#fff;border-radius:8px;padding:2px 9px;font-size:14px;letter-spacing:1px}
-.brand b{color:var(--ac)}
-.sub{color:var(--dm);font-size:12.5px}
-nav{margin-left:auto;display:flex;gap:6px}
-nav a{color:var(--dm);text-decoration:none;font-size:13px;padding:5px 12px;border-radius:8px;border:1px solid var(--line)}
-nav a:hover{color:var(--ac);border-color:var(--ac)}
-main{padding:18px 36px 48px}
-.panel{background:var(--pnl);border:1px solid var(--line);border-radius:14px;padding:18px 20px;margin-bottom:16px;
-  box-shadow:0 1px 2px rgba(20,20,20,.04)}
-.panel h2{font-size:11.5px;text-transform:uppercase;letter-spacing:1.1px;color:var(--dm);margin:0;font-weight:700}
-.phead{display:flex;gap:14px;align-items:center;flex-wrap:wrap;margin-bottom:14px}
-.phead .tools{margin-left:auto;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
-.row{display:flex;gap:14px;align-items:center;flex-wrap:wrap}
-button{background:#fff;color:var(--tx);border:1px solid var(--line2);padding:8px 15px;border-radius:9px;
-  cursor:pointer;font-size:13px;transition:border-color .15s,background .15s,color .15s}
-button:hover{border-color:var(--ac);color:var(--ac)}
-button:disabled{opacity:.5;cursor:default}
-button.primary{background:var(--ac);border-color:var(--ac);color:#fff}
-button.primary:hover{background:var(--ac2);color:#fff}
-button.primary2{background:#fff;border-color:var(--ac);color:var(--ac)}
-button.primary2:hover{background:#fdf0ef}
-button.danger:hover{background:#fdf0ef;color:var(--no);border-color:var(--no)}
-.chip{font-size:11.5px;border:1px solid var(--line2);border-radius:20px;padding:2px 10px;
-  color:var(--dm);font-family:var(--mono)}
-.chip.ok{color:var(--ok);border-color:#bfe0cf;background:#f2faf6}
-.chip.warn{color:var(--warn);border-color:#ead9b9;background:#fdf8ee}
-.chip.off{color:var(--no);border-color:#eec8c4;background:#fdf1f0}
-.chip.dim{opacity:.7}
-.pin{font-size:11.5px;border:1px solid var(--line2);border-radius:20px;padding:2px 10px;color:var(--dm)}
-.pin.on{color:var(--ac);border-color:#eec8c4;background:#fdf1f0}
-.dim{color:var(--dm);font-size:12.5px}
-.bad{color:var(--no);font-weight:600}
-#mmsg,#checkmsg{font-size:12.5px}
-#mmsg.bad,#checkmsg.bad{color:var(--no)}
-.gpus{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:12px;margin-bottom:16px}
-.gpucard{background:var(--pnl2);border:1px solid var(--line);border-radius:12px;padding:12px 14px;font-size:12.5px}
-.gttl{display:flex;gap:8px;align-items:center;margin-bottom:7px}
-.gttl b{font-size:13px}
-.bar{height:6px;background:#efe9e6;border-radius:4px;margin:6px 0;overflow:hidden}
-.bar i{display:block;height:100%;background:linear-gradient(90deg,var(--ac),var(--ac2))}
-.ginfo{color:var(--dm);font-family:var(--mono);font-size:11.5px}
-.gpins{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
-.roles{display:flex;flex-direction:column;gap:8px;margin-bottom:18px;padding:12px;
-  background:var(--pnl2);border:1px solid var(--line);border-radius:12px}
-.rrow{display:flex;gap:10px;align-items:center;flex-wrap:wrap;font-size:12.5px}
-.rrow b{color:var(--ac);font-family:var(--mono);min-width:86px}
-.rrow select{background:#fff;color:var(--tx);border:1px solid var(--line2);border-radius:8px;
-  padding:6px 10px;font-size:12.5px;flex:1;min-width:220px;max-width:560px}
-.rrow input{background:#fff;border:1px solid var(--line2);border-radius:8px;padding:6px 10px;font-size:12.5px}
-.mgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(360px,1fr));gap:14px}
-.mcard{position:relative;background:var(--pnl2);border:1px solid var(--line);border-radius:14px;
-  padding:14px 16px;display:flex;flex-direction:column;gap:9px;overflow:hidden}
-.mcard::before{content:"";position:absolute;inset:0 auto 0 0;width:3px;background:var(--line2)}
-.mcard.on::before{background:var(--ok)}
-.mcard.load::before{background:var(--warn)}
-.mcard.off::before{background:var(--no)}
-.mtop{display:flex;gap:10px;align-items:center;justify-content:space-between}
-.mttl .mid{font-family:var(--mono);font-size:11.5px;color:var(--dm);margin-top:3px;word-break:break-all}
-input,textarea,select{font-family:inherit;color:var(--tx);background:#fff;border:1px solid var(--line2);
-  border-radius:8px;padding:6px 10px;font-size:13px}
-input:focus,textarea:focus,select:focus{outline:none;border-color:var(--ac);box-shadow:0 0 0 3px rgba(208,52,44,.09)}
-.f-label{font-weight:650;font-size:14.5px;flex:1;min-width:0}
-.frow{display:flex;gap:8px;align-items:flex-start;flex-wrap:wrap}
-.flab{font-size:11.5px;color:var(--dm);text-transform:uppercase;letter-spacing:.6px;padding-top:8px;min-width:52px}
-.fgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:8px}
-.fgrid label,.wide{display:flex;flex-direction:column;gap:4px;font-size:11.5px;color:var(--dm)}
-.wide input,.wide textarea{width:100%}
-.chkbox{display:flex;gap:8px;align-items:center;font-size:12.5px;color:var(--tx);padding-top:4px}
-.chkbox input{accent-color:var(--ac)}
-.hint{font-size:11.5px;color:var(--dm);line-height:1.45}
-.gbox{display:inline-flex;gap:6px;align-items:center;font-size:12.5px;color:var(--tx);
-  border:1px solid var(--line2);border-radius:8px;padding:5px 10px;cursor:pointer}
-.gbox input{accent-color:var(--ac);margin:0}
-.chk{display:flex;gap:8px;align-items:center;font-size:12.5px;color:var(--tx)}
-.chk input{accent-color:var(--ac)}
-.mroles{display:flex;gap:6px;flex-wrap:wrap}
-.mbtns{display:flex;gap:8px;flex-wrap:wrap;margin-top:2px}
-.addrow{display:flex;gap:12px;align-items:center;margin-top:14px;flex-wrap:wrap}
-.card{position:relative;background:var(--pnl);border:1px solid var(--line);border-radius:14px;
-  padding:15px 16px 14px;display:flex;flex-direction:column;gap:4px;overflow:hidden}
-.card::before{content:"";position:absolute;inset:0 auto 0 0;width:3px;background:var(--no)}
-.card.on{border-color:#d9e8e0}
-.card.on::before{background:var(--ok)}
-.card.off{opacity:.7}
-.card:hover{border-color:var(--line2)}
-.ttl{font-weight:650;font-size:15.5px;display:flex;align-items:center;gap:8px}
-.dot{width:7px;height:7px;border-radius:50%;background:var(--no);flex:none}
-.card.on .dot{background:var(--ok);box-shadow:0 0 0 3px rgba(23,114,69,.12)}
-.kind{font-size:11.5px;color:var(--dm);text-transform:uppercase;letter-spacing:.6px}
-.model{font-family:var(--mono);font-size:12.5px;color:#5d4a48;word-break:break-all}
-.note{font-size:12.5px;color:var(--dm);min-height:19px}
-.metrics{display:flex;gap:14px;margin-top:8px;font-family:var(--mono)}
-.metrics div{display:flex;flex-direction:column;gap:1px}
-.metrics b{font-size:15px;font-weight:600}
-.metrics span{font-size:10.5px;color:var(--dm);text-transform:uppercase;letter-spacing:.5px}
-.go{align-self:flex-start;margin-top:10px;font-size:12px;color:var(--ac);border:1px solid var(--line2);
-  padding:4px 12px;border-radius:8px;cursor:pointer;text-decoration:none;user-select:none}
-.go:hover{border-color:var(--ac);background:#fdf0ef}
-#benchmsg{font-size:13px;color:var(--dm)}
-.hist{display:flex;flex-direction:column;gap:9px;margin-top:16px}
-.hrow{display:grid;grid-template-columns:110px 1fr 96px;gap:12px;align-items:end;font-size:12px}
-.hname{color:var(--dm);font-family:var(--mono);padding-bottom:3px}
-.hlen{text-align:right;font-family:var(--mono)}
-.bars{display:flex;gap:4px;align-items:flex-end;height:50px}
-.bars i{display:block;width:12px;border-radius:3px 3px 0 0;background:linear-gradient(180deg,var(--ac),var(--ac2));opacity:.85}
-.bars i.bad{background:linear-gradient(180deg,var(--no),#7a2b22)}
-.gpu{display:flex;gap:14px;flex-wrap:wrap}
-.gpu .gpucard{min-width:240px;flex:1}
-.ws{margin-top:14px;display:flex;gap:8px;flex-wrap:wrap}
-.links{display:flex;gap:12px;flex-wrap:wrap}
-.link{display:flex;flex-direction:column;gap:3px;background:var(--pnl2);border:1px solid var(--line);
-  border-radius:11px;padding:11px 15px;text-decoration:none;color:var(--tx);min-width:210px;flex:1;
-  transition:border-color .15s,transform .15s}
-.link:hover{border-color:var(--ac);transform:translateY(-1px)}
-.link b{font-size:13.5px}
-.link span{font-size:12px;color:var(--dm)}
-.tsum{margin:0 0 12px;display:flex;gap:10px;align-items:center;flex-wrap:wrap;font-size:13px}
-.tgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:12px}
-.tcard{position:relative;background:var(--pnl2);border:1px solid var(--line);border-radius:12px;
-  padding:12px 14px;display:flex;flex-direction:column;gap:7px;overflow:hidden}
-.tcard::before{content:"";position:absolute;inset:0 auto 0 0;width:3px;background:var(--line2)}
-.tcard.ok::before{background:var(--ok)}
-.tcard.bad::before{background:var(--no)}
-.trow{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
-.trow b{font-size:13.5px}
-.tdesc{font-size:12px;color:var(--dm);line-height:1.4}
-.tmeta{font-family:var(--mono);font-size:11.5px;color:var(--dm)}
-.tans{margin:0;background:#fff;border:1px solid var(--line);border-radius:8px;padding:8px 10px;
-  font:11.5px/1.45 var(--mono);color:var(--tx);max-height:120px;overflow:auto;
-  white-space:pre-wrap;word-break:break-word}
-.tdetail{font-size:12px;color:var(--no)}
-.tcard button{align-self:flex-start}
-footer{padding:4px 28px 30px;color:#9aa0a8;font-size:11.5px;font-family:var(--mono);letter-spacing:.3px}
-@media (max-width:720px){
-  main,header{padding-left:14px;padding-right:14px}
-  .mgrid{grid-template-columns:1fr}
-  .hrow{grid-template-columns:78px 1fr 72px}
-}
 """

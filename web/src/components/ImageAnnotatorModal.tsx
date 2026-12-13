@@ -28,6 +28,18 @@ export function ImageAnnotatorModal({ open, src, lang, onClose, onSave }: ImageA
   });
 
   useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, onClose]);
+
+  useEffect(() => {
     if (!open || !src) return;
     const img = new Image();
     img.crossOrigin = "anonymous";
@@ -178,6 +190,7 @@ export function ImageAnnotatorModal({ open, src, lang, onClose, onSave }: ImageA
                 <button
                   key={c}
                   type="button"
+                  aria-label={`Stroke color ${c}`}
                   onClick={() => setColor(c)}
                   className={`h-5 w-5 cursor-pointer rounded-full border ${
                     color === c ? "ring-2 ring-[var(--accent)] ring-offset-1" : "border-[var(--border-strong)]"
@@ -208,6 +221,7 @@ export function ImageAnnotatorModal({ open, src, lang, onClose, onSave }: ImageA
             </button>
             <button
               type="button"
+              aria-label={ru ? "Закрыть редактор" : "Close annotator"}
               onClick={onClose}
               className="cursor-pointer rounded-lg p-1.5 text-[var(--muted)] hover:text-[var(--text)]"
             >

@@ -665,7 +665,16 @@ async def mcp_status(probe: bool = False) -> dict[str, Any]:
         snaps = list(await asyncio.gather(*(_probe_one(srv) for srv in _mcp_servers)))
     else:
         snaps = [srv.snapshot() for srv in _mcp_servers]
-    return {"servers": snaps, "errors": list(init_info.get("errors") or [])}
+    healthy_names = {
+        str(s.get("name") or "")
+        for s in snaps
+        if s.get("initialized") and (not probe or s.get("last_probe_ok") is not False)
+    }
+    if healthy_names:
+        _mcp_init_errors[:] = [
+            e for e in _mcp_init_errors if e.split(":", 1)[0].strip() not in healthy_names
+        ]
+    return {"servers": snaps, "errors": list(_mcp_init_errors)}
 
 
 async def mcp_reset(name: str) -> dict[str, Any] | None:
@@ -1010,7 +1019,12 @@ async def compact_session(session_id: str, model: str | None = None, mode: str =
     summary = "[Manual /compact checkpoint]\n" + (parsed_summary or "(empty summary)")
     sess = store.get_session(session_id) or {}
     scope = (sess.get("project_id") or "").strip() or "global"
-    saved_mems = [m for f in candidates if (m := store.add_memory_if_new(f, scope=scope)) is not None]
+    sess_owner = str(sess.get("owner") or "")
+    sess_allow_leg = (not sess_owner) or (sess_owner == os.environ.get("MIYORI_USER", "miyori"))
+    saved_mems = [
+        m for f in candidates
+        if (m := store.add_memory_if_new(f, scope=scope, owner=sess_owner, allow_legacy=sess_allow_leg)) is not None
+    ]
     after_tokens = estimate_tokens([{"role": "assistant", "content": summary}, *tail])
     store.save_compaction_snapshot(session_id, mode, "summary", before_tokens, after_tokens, summary, older)
     counts = store.replace_with_summary(
@@ -1026,7 +1040,8 @@ async def compact_session(session_id: str, model: str | None = None, mode: str =
 
 async def _auto_compress_if_needed(session_id: str, messages: list[dict], emit: Emit,
                                     model_name: str, base: str, token: str,
-                                    project_id: str, stateful: bool) -> list[dict]:
+                                    project_id: str, stateful: bool,
+                                    *, owner: str = "", allow_legacy: bool = False) -> list[dict]:
     """Two-tier non-silent auto-compression above threshold; never alters index-0 system prompt."""
     if not AUTO_COMPACT_ENABLED or model_registry is None or len(messages) < 3:
         return messages
@@ -1072,7 +1087,7 @@ async def _auto_compress_if_needed(session_id: str, messages: list[dict], emit: 
     saved_mems: list[dict[str, Any]] = []
     if stateful and opts.get("auto_extract_memory", True):
         for fact in candidates:
-            m = store.add_memory_if_new(fact, scope=scope)
+            m = store.add_memory_if_new(fact, scope=scope, owner=owner, allow_legacy=allow_legacy)
             if m is not None:
                 saved_mems.append(m)
 
@@ -1431,7 +1446,8 @@ async def _run_turn_inner(
                 store.update_turn(tid, steps=steps_box[0])
             if auto_compact and protocol == "local":
                 messages = await _auto_compress_if_needed(
-                    session_id, messages, emit, model_name, base, token, eff_project_id, stateful
+                    session_id, messages, emit, model_name, base, token, eff_project_id, stateful,
+                    owner=eff_owner or "", allow_legacy=allow_legacy,
                 )
             budget, budget_error = _context_budget(
                 active_id if api_ctx_max is not None else model_name,

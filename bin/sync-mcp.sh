@@ -26,18 +26,20 @@ PY="${PY:-$(command -v python3)}"
 export PATH="$ROOT/tools/node/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
 
 "$PY" - "$SRC" "$DST" "$WS" <<'PYEOF'
-import json, shutil, sys
+import json, os, shutil, sys
 src, dst, ws = sys.argv[1], sys.argv[2], sys.argv[3]
 try:
-    servers = (json.load(open(src, encoding="utf-8")).get("servers") or {})
+    with open(src, encoding="utf-8") as fh:
+        servers = (json.load(fh).get("servers") or {})
 except (OSError, ValueError):
     servers = {}
 
 out = {"servers": {}}
 skipped = []
 for name, spec in servers.items():
-    if spec.get("disabled"):
-        skipped.append(f"{name}: {spec.get('reason') or 'disabled'}")
+    if not isinstance(spec, dict) or spec.get("disabled"):
+        reason = spec.get("reason") if isinstance(spec, dict) else "invalid"
+        skipped.append(f"{name}: {reason or 'disabled'}")
         continue
     url = spec.get("url")
     if url:
@@ -54,21 +56,23 @@ for name, spec in servers.items():
     if shutil.which(cmd) is None:
         skipped.append(f"{name}: no binary {cmd}")
         continue
-    out["servers"][name] = {"command": cmd, "args": spec.get("args") or [],
-                            "env": spec.get("env") or {}}
+    raw_args = [ws if str(a) == "/workspace" else str(a) for a in (spec.get("args") or [])]
+    entry = {"command": cmd, "args": raw_args, "env": spec.get("env") or {}}
+    for key in ("timeout_ms", "cwd"):
+        if spec.get(key):
+            entry[key] = spec[key]
+    out["servers"][name] = entry
 
-# Local defaults that work without any external service.
-defs = {
-    "filesystem": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", ws]},
-    "memory": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-memory"]},
-}
-if shutil.which("npx"):
-    for name, spec in defs.items():
-        out["servers"].setdefault(name, spec)
-else:
-    skipped.append("filesystem/memory: no npx (node)")
-
-json.dump(out, open(dst, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+os.makedirs(os.path.dirname(dst) or ".", exist_ok=True)
+tmp = f"{dst}.{os.getpid()}.tmp"
+try:
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(out, fh, ensure_ascii=False, indent=2)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, dst)
+finally:
+    if os.path.exists(tmp):
+        os.unlink(tmp)
 print("mcp enabled:", ", ".join(out["servers"]) or "none")
 for item in skipped:
     print("  -", item)

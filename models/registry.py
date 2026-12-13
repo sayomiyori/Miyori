@@ -25,9 +25,11 @@ import re
 import shutil
 import signal
 import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import Any, Iterator
+from urllib.parse import urlsplit
 
 ROOT = Path(os.environ.get("MIYORI_ROOT", Path.home() / "miyori"))
 MODELS_DIR = Path(os.environ.get("MIYORI_MODELS_DIR", ROOT / "models"))
@@ -70,11 +72,13 @@ def _read_json(path: Path, fallback: dict) -> dict:
 
 def _write_json(path: Path, data: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp = path.parent / f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
     try:
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         os.replace(tmp, path)
     except OSError as exc:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
         raise RegistryError(f"cannot write {path}: {exc}") from exc
 
 
@@ -258,17 +262,19 @@ def _state() -> dict:
     return data
 
 
-def _proc_state(pid: int, proc_root: str = "/proc") -> str | None:
-    """Process state letter from procfs: 'Z' is a zombie, None when unreadable."""
+def _proc_stat_tail(pid: int, proc_root: str = "/proc") -> str | None:
+    """Substring of /proc/<pid>/stat after the closing ')' of comm."""
     try:
         raw = Path(f"{proc_root}/{int(pid)}/stat").read_text(encoding="utf-8", errors="replace")
-    except (OSError, ValueError):
+        return raw[raw.rindex(")") + 2:]
+    except (OSError, ValueError, IndexError):
         return None
-    # the comm field may contain spaces and parentheses: state follows the last ')'
-    try:
-        return raw[raw.rindex(")") + 2]
-    except (ValueError, IndexError):
-        return None
+
+
+def _proc_state(pid: int, proc_root: str = "/proc") -> str | None:
+    """Process state letter from procfs: 'Z' is a zombie, None when unreadable."""
+    tail = _proc_stat_tail(pid, proc_root)
+    return tail[0] if tail else None
 
 
 def _reap(pid: int) -> None:
@@ -283,13 +289,11 @@ def _reap(pid: int) -> None:
 
 def _proc_starttime(pid: int, proc_root: str = "/proc") -> int | None:
     """Field 22 of /proc/<pid>/stat: start time in clock ticks since boot."""
-    try:
-        raw = Path(f"{proc_root}/{int(pid)}/stat").read_text(encoding="utf-8", errors="replace")
-    except (OSError, ValueError):
+    tail = _proc_stat_tail(pid, proc_root)
+    if not tail:
         return None
     try:
-        fields = raw[raw.rindex(")") + 2:].split()
-        return int(fields[19])  # state is field 3, starttime is field 22
+        return int(tail.split()[19])  # state is field 3, starttime is field 22
     except (ValueError, IndexError):
         return None
 
@@ -408,8 +412,11 @@ def _prune(data: dict) -> dict:
 
 def running() -> dict[str, dict]:
     with _lock():
-        data = _prune(_state())
-        _write_json(STATE, data)
+        raw_state = _state()
+        before = set(raw_state["running"])
+        data = _prune(raw_state)
+        if set(data["running"]) != before:
+            _write_json(STATE, data)
     return dict(data["running"])
 
 
@@ -462,15 +469,18 @@ def _vram_check(prof: dict) -> dict:
 # ---------------------------------------------------------------- process
 
 def _http_ok(url: str, token: str = "", timeout: float = 3.0) -> bool:
-    """Health probe without dependencies: stdlib only, same call the board makes."""
+    """Health probe without dependencies: stdlib only, bypassing system proxy on local hosts."""
     import urllib.error
     import urllib.request
 
     req = urllib.request.Request(url)
     if token:
         req.add_header("Authorization", f"Bearer {token}")
+    host = (urlsplit(url).hostname or "").lower()
+    is_local = host in ("127.0.0.1", "localhost", "::1") or host.startswith(("192.168.", "10."))
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({})) if is_local else urllib.request.build_opener()
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with opener.open(req, timeout=timeout) as resp:
             return 200 <= int(getattr(resp, "status", 0) or 0) < 400
     except (urllib.error.URLError, OSError, ValueError):
         return False
@@ -663,7 +673,9 @@ def launch(model: str, evict: bool | None = None, wait: bool = True) -> dict:
             clash = int(oprof.get("port") or -1) == port or \
                 want_gpus & {int(g) for g in oprof.get("gpus") or []}
             if clash:
-                stop(other)
+                ev_res = stop(other)
+                if not ev_res.get("ok"):
+                    raise RegistryError(ev_res.get("error") or f"failed to evict {other}")
                 evicted.append(other)
         if evicted:
             time.sleep(2.0)
@@ -706,7 +718,9 @@ def launch(model: str, evict: bool | None = None, wait: bool = True) -> dict:
         return {"ok": True, "model": model, "base": base_for(model), "port": port,
                 "gpus": gpu_ids, "pid": proc.pid, "evicted": evicted, "loading": True}
 
-    deadline = time.time() + int(cat["policy"].get("boot_timeout") or BOOT_TIMEOUT)
+    raw_bt = cat["policy"].get("boot_timeout")
+    budget = max(0.05, float(BOOT_TIMEOUT if raw_bt is None else raw_bt))
+    deadline = time.time() + budget
     while time.time() < deadline:
         if proc.poll() is not None:
             tail = _tail(log)
@@ -717,7 +731,9 @@ def launch(model: str, evict: bool | None = None, wait: bool = True) -> dict:
             return {"ok": True, "model": model, "base": base_for(model), "port": port,
                     "gpus": gpu_ids, "pid": proc.pid, "evicted": evicted}
         time.sleep(1.5)
-    raise RegistryError(f"{model}: not up after {deadline - time.time():.0f}s, log {log}")
+    _terminate(proc.pid)
+    _forget(model)
+    raise RegistryError(f"{model}: not up after {budget:g}s, log {log}:\n{_tail(log)}")
 
 
 def _forget(model: str) -> None:
@@ -798,18 +814,22 @@ def stop(model: str) -> dict:
         _forget(model)
         return {"ok": False, "model": model, "stopped": False,
                 "error": "refusing to stop: the recorded pid no longer belongs to this model"}
-    _terminate(pid)
+    if not _terminate(pid):
+        return {"ok": False, "model": model, "stopped": False, "pid": pid,
+                "error": f"process {pid} did not exit within timeout"}
     _forget(model)
     return {"ok": True, "model": model, "stopped": True, "pid": pid}
 
 
 def restart(model: str) -> dict:
     """Stop and start again: applies edited profile fields to the live process."""
-    stop(model)
+    res = stop(model)
+    if not res.get("ok"):
+        raise RegistryError(res.get("error") or f"failed to stop {model}")
     return launch(model)
 
 
-def switch(role: str, model: str, start: bool = True, detach: bool = False) -> dict:
+def switch(role: str, model: str, start: bool = True) -> dict:
     """Bind a role to a model and, by default, start it on its cards."""
     if not role or not model:
         raise RegistryError("role and model are required")
@@ -820,9 +840,6 @@ def switch(role: str, model: str, start: bool = True, detach: bool = False) -> d
     out: dict[str, Any] = {"ok": True, "role": role, "model": model, "base": base_for(model),
                            "gpus": prof["gpus"], "port": prof.get("port")}
     if not start:
-        return out
-    if detach:
-        out["started"] = "detached"
         return out
     out.update(launch(model))
     out["role"] = role

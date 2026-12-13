@@ -49,17 +49,19 @@ export const MermaidBlock = React.memo(function MermaidBlock({
       return;
     }
     let cancelled = false;
+    let renderId = "";
     (async () => {
       try {
         const mermaid = (await import("mermaid")).default;
         mermaid.initialize({
           startOnLoad: false,
           securityLevel: "strict",
+          suppressErrorRendering: true,
           theme: darkMode ? "dark" : "neutral",
           fontFamily: "IBM Plex Sans, Inter, sans-serif",
         });
-        const id = `miyori_mmd_${mermaidSeq++}`;
-        const out = await mermaid.render(id, trimmed);
+        renderId = `miyori_mmd_${mermaidSeq++}`;
+        const out = await mermaid.render(renderId, trimmed);
         if (!cancelled && out?.svg) {
           if (MERMAID_SVG_CACHE.size > 40) MERMAID_SVG_CACHE.clear();
           MERMAID_SVG_CACHE.set(cacheKey, out.svg);
@@ -67,6 +69,10 @@ export const MermaidBlock = React.memo(function MermaidBlock({
           setError("");
         }
       } catch (e) {
+        if (renderId && typeof document !== "undefined") {
+          document.getElementById(`d${renderId}`)?.remove();
+          document.getElementById(renderId)?.remove();
+        }
         if (!cancelled) {
           setError(e instanceof Error ? e.message : "Mermaid syntax error");
         }

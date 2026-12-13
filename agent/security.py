@@ -21,9 +21,13 @@ destination, and it must be set explicitly by the operator.
 """
 from __future__ import annotations
 
+from collections import deque
 import ipaddress
+import math
 import os
 import socket
+import threading
+import time
 from typing import Any
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
@@ -67,6 +71,105 @@ def check_csrf(request: Request) -> None:
     if origin and origin.rstrip("/") not in allowed_origins() \
             and not _same_host(origin, request.headers.get("host")):
         raise HTTPException(403, "origin not allowed")
+
+
+# ---------------------------------------------------------------- auth rate limit
+
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost", "local", "testclient"})
+
+
+def _client_ip(request: Request) -> str:
+    client = getattr(request, "client", None)
+    host = (getattr(client, "host", "") if client else "" or "local").strip().lower()
+    # Trust X-Forwarded-For only when the direct peer is loopback (gateway / Next proxy),
+    # which strips and overwrites untrusted forwarding headers at the edge.
+    if host in ("127.0.0.1", "::1", "localhost"):
+        xff = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+        if xff:
+            try:
+                return str(ipaddress.ip_address(xff)).lower()
+            except ValueError:
+                pass
+    return host or "local"
+
+
+class AuthRateLimiter:
+    """Bounded sliding-window failed-authentication limiter (zero external deps)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._buckets: dict[str, deque[float]] = {}
+
+    def _limits(self) -> tuple[int, float]:
+        max_fail = max(1, int(os.environ.get("MIYORI_AUTH_MAX_FAILURES", "8")))
+        window_s = max(1.0, float(os.environ.get("MIYORI_AUTH_WINDOW_S", "60")))
+        return max_fail, window_s
+
+    @staticmethod
+    def _ip_cap(ip: str, uname: str, max_fail: int) -> int:
+        # Shared loopback tunnels multiplex multiple users; keep per-username buckets strict
+        # while giving the shared loopback IP bucket headroom when a username is supplied.
+        if uname and ip in _LOOPBACK_HOSTS:
+            return max_fail * 8
+        return max_fail * 2
+
+    def _prune_key(self, key: str, cutoff: float) -> deque[float] | None:
+        q = self._buckets.get(key)
+        if not q:
+            return None
+        while q and q[0] <= cutoff:
+            q.popleft()
+        if not q:
+            self._buckets.pop(key, None)
+            return None
+        return q
+
+    def check(self, request: Request, username: str = "") -> None:
+        max_fail, window_s = self._limits()
+        now = time.monotonic()
+        cutoff = now - window_s
+        ip = _client_ip(request)
+        uname = (username or "").strip().lower()[:48]
+        ip_cap = self._ip_cap(ip, uname, max_fail)
+        with self._lock:
+            for key, cap in ((f"u:{ip}:{uname}", max_fail), (f"ip:{ip}", ip_cap)):
+                q = self._prune_key(key, cutoff)
+                if q and len(q) >= cap:
+                    retry = max(1, int(math.ceil(window_s - (now - q[0]))))
+                    raise HTTPException(
+                        429,
+                        f"too many failed authentication attempts; retry in {retry}s",
+                        headers={"Retry-After": str(retry)},
+                    )
+
+    def record_failure(self, request: Request, username: str = "") -> None:
+        _, window_s = self._limits()
+        now = time.monotonic()
+        cutoff = now - window_s
+        ip = _client_ip(request)
+        uname = (username or "").strip().lower()[:48]
+        with self._lock:
+            if len(self._buckets) > 2048:
+                for k in list(self._buckets.keys()):
+                    self._prune_key(k, cutoff)
+            for key in (f"u:{ip}:{uname}", f"ip:{ip}"):
+                q = self._buckets.setdefault(key, deque())
+                while q and q[0] <= cutoff:
+                    q.popleft()
+                q.append(now)
+
+    def record_success(self, request: Request, username: str = "") -> None:
+        ip = _client_ip(request)
+        uname = (username or "").strip().lower()[:48]
+        with self._lock:
+            self._buckets.pop(f"u:{ip}:{uname}", None)
+
+    def reset(self) -> None:
+        with self._lock:
+            self._buckets.clear()
+
+
+auth_limiter = AuthRateLimiter()
 
 
 # ---------------------------------------------------------------- destinations
@@ -183,19 +286,44 @@ def guarded_get(url: str, max_bytes: int = 512_000, timeout: float = 30.0,
             hop_headers["Host"] = _host_header(host, port, parts.scheme)
             extensions = {"sni_hostname": host} if parts.scheme == "https" else {}
             try:
-                response = client.get(target, headers=hop_headers, extensions=extensions)
+                if hasattr(client, "stream"):
+                    with client.stream("GET", target, headers=hop_headers, extensions=extensions) as response:
+                        if response.is_redirect and response.headers.get("location"):
+                            current = urljoin(current, response.headers["location"])
+                            continue
+                        chunks: list[bytes] = []
+                        collected = 0
+                        for chunk in response.iter_bytes():
+                            if not chunk:
+                                continue
+                            take = chunk[: max(0, max_bytes - collected)]
+                            if take:
+                                chunks.append(take)
+                                collected += len(take)
+                            if collected >= max_bytes:
+                                break
+                        body = b"".join(chunks)
+                        encoding = response.encoding or "utf-8"
+                        status_code = response.status_code
+                        resp_url = str(response.url)
+                        ctype = response.headers.get("content-type", "")
+                else:
+                    response = client.get(target, headers=hop_headers, extensions=extensions)
+                    if response.is_redirect and response.headers.get("location"):
+                        current = urljoin(current, response.headers["location"])
+                        continue
+                    body = (response.content or b"")[:max_bytes]
+                    encoding = response.encoding or "utf-8"
+                    status_code = response.status_code
+                    resp_url = str(response.url)
+                    ctype = response.headers.get("content-type", "")
             except httpx.HTTPError as exc:
                 return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
-            if response.is_redirect and response.headers.get("location"):
-                current = urljoin(current, response.headers["location"])
-                continue
-            body = response.content[:max_bytes]
-            encoding = response.encoding or "utf-8"
-            return {"ok": response.status_code < 400, "status": response.status_code,
-                    "url": str(response.url), "text": body.decode(encoding, "replace"),
+            return {"ok": status_code < 400, "status": status_code,
+                    "url": resp_url, "text": body.decode(encoding, "replace"),
                     "final_url": current,
-                    "content_type": response.headers.get("content-type", "")}
+                    "content_type": ctype}
         return {"ok": False, "error": f"more than {MAX_REDIRECTS} redirects"}
 
 

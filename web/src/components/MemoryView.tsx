@@ -65,6 +65,7 @@ export function MemoryView({ memories, projects, onRefresh }: MemoryViewProps) {
 
         <div className="miyori-card flex flex-col gap-3 border border-[var(--border)] bg-[var(--surface)] p-4 sm:flex-row">
           <input
+            aria-label={ru ? "Факт или правило памяти" : "Memory fact or rule"}
             value={content}
             onChange={(e) => setContent(e.target.value)}
             placeholder={
@@ -72,9 +73,10 @@ export function MemoryView({ memories, projects, onRefresh }: MemoryViewProps) {
                 ? "Факт или правило (например: Не менять боевую базу 1С без подтверждения)"
                 : "Fact or rule to remember (e.g. Never execute writes on 1C production DB)"
             }
-            className="flex-1 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2 text-sm text-[var(--text)] focus:border-[var(--accent)] focus:outline-none"
+            className="flex-1 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2 text-sm text-[var(--text)] focus:border-[var(--accent)] focus-visible:ring-2 focus-visible:ring-[var(--accent)] focus:outline-none"
           />
           <select
+            aria-label={ru ? "Область памяти" : "Memory scope"}
             value={scope}
             onChange={(e) => setScope(e.target.value)}
             className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2 text-sm text-[var(--text)]"

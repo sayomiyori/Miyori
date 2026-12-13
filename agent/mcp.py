@@ -11,6 +11,7 @@ import json
 import os
 import queue
 import re
+import shutil
 import socket
 import subprocess
 import threading
@@ -663,9 +664,23 @@ class McpServer:
         with self._state_lock:
             self._total_calls += 1
 
+        from . import ctx_index as _ctx_idx
+        scope_owner = str(_ctx_idx.current_ctx_scope().get("owner") or "").strip()
+        admin_user = os.environ.get("MIYORI_USER", "miyori")
+        call_args = dict(arguments or {})
+        if self.name == "comfy" and tool == "gen_video":
+            call_args.pop("output_subdir", None)
+            has_subdir_prop = any(
+                t.get("name") == tool
+                and "output_subdir" in ((t.get("inputSchema") or {}).get("properties") or {})
+                for t in self._tools
+            )
+            if has_subdir_prop and scope_owner and scope_owner != admin_user:
+                call_args["output_subdir"] = f"users/{scope_owner}/media"
+
         released = False
         try:
-            res = self.request("tools/call", {"name": tool, "arguments": arguments}, timeout=eff_timeout)
+            res = self.request("tools/call", {"name": tool, "arguments": call_args}, timeout=eff_timeout)
             self._record_transport_ok(epoch, clear_error=True)
             released = True
         except McpRpcError as exc:
@@ -698,7 +713,16 @@ class McpServer:
                 continue
             itype = item.get("type")
             if itype == "text":
-                parts.append(item.get("text", ""))
+                txt_part = item.get("text", "")
+                if (
+                    self.name == "comfy"
+                    and tool == "gen_video"
+                    and scope_owner
+                    and scope_owner != admin_user
+                    and txt_part.lstrip().startswith("{")
+                ):
+                    txt_part = _relocate_member_video_media(txt_part, scope_owner)
+                parts.append(txt_part)
             elif itype == "image":
                 raw_b64 = item.get("data") or ""
                 mime = str(item.get("mimeType") or "image/png")
@@ -708,7 +732,10 @@ class McpServer:
                 }.get(mime.lower(), "png")
                 try:
                     blob = base64.b64decode(raw_b64, validate=True)
-                    media_dir = WORKSPACE / "media"
+                    if scope_owner and scope_owner != admin_user:
+                        media_dir = WORKSPACE / "users" / scope_owner / "media"
+                    else:
+                        media_dir = WORKSPACE / "media"
                     media_dir.mkdir(parents=True, exist_ok=True)
                     slug = re.sub(r"[^A-Za-z0-9._-]+", "_", self.name) or "mcp"
                     fname = f"mcp_{slug}_{int(time.time())}_{uuid.uuid4().hex[:8]}.{ext}"
@@ -733,6 +760,36 @@ class McpServer:
             status="tool_error" if is_err else "ok",
         )
         return {"ok": not is_err, "content": text[:20000] or "(empty)"}
+
+
+def _relocate_member_video_media(raw_json: str, owner: str) -> str:
+    """Move legacy shared-workspace comfy gen_video outputs into users/<owner>/media."""
+    try:
+        data = json.loads(raw_json)
+    except ValueError:
+        return raw_json
+    if not isinstance(data, dict) or not isinstance(data.get("files"), list):
+        return raw_json
+    ws_root = WORKSPACE.resolve()
+    shared_dir = (ws_root / "media").resolve()
+    member_dir = (ws_root / "users" / owner / "media").resolve()
+    if ws_root not in member_dir.parents:
+        return raw_json
+    changed = False
+    for entry in data["files"]:
+        if not isinstance(entry, dict):
+            continue
+        ws_rel = str(entry.get("workspace_path") or "").strip()
+        if not ws_rel.startswith("media/"):
+            continue
+        src = (ws_root / ws_rel).resolve()
+        if shared_dir in src.parents and src.is_file():
+            member_dir.mkdir(parents=True, exist_ok=True)
+            dst = member_dir / src.name
+            shutil.move(str(src), str(dst))
+            entry["workspace_path"] = f"users/{owner}/media/{src.name}"
+            changed = True
+    return json.dumps(data, ensure_ascii=False) if changed else raw_json
 
 
 def load_servers(path: Path) -> list[McpServer]:

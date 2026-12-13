@@ -155,7 +155,7 @@ export function ChartBlock({
   if (!spec && streaming) {
     return (
       <div className="my-2.5 flex items-center gap-2.5 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-4 py-5 text-xs text-[var(--muted)]">
-        <BarChart3 className="h-4 w-4 animate-pulse text-[var(--accent)]" />
+        <BarChart3 className="h-4 w-4 animate-pulse motion-reduce:animate-none text-[var(--accent)]" />
         <span>{ru ? "Построение интерактивного графика…" : "Building interactive chart…"}</span>
       </div>
     );

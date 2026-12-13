@@ -2,47 +2,40 @@
 
 Living handoff, not an archive. Overwritten at the end of each session.
 
-Updated: **2026-12-13**, Windows bench (`D:\Programming\Miyori`, `sayomiyori/Miyori` branch `main`) + live verification on `hardpro-llm`.
+Updated: **2026-12-14**, Windows bench (`D:\Programming\Miyori`, `sayomiyori/Miyori` branch `main`).
 
-## Done in this session (`T-2.1`, `T-2.2`, `T-3.1`, `T-3.2`, `T-4.2`, Studio `:8180`)
+## Done in this session (Overnight Audit, Hardening, UI/UX & SEO)
 
-- **`T-2.1` & `T-2.2` (`328f211`) — Durable turn state & clean cancellation:**
-  - Added SQLite `turns` table, immutable terminal states (`completed`/`failed`/`cancelled`/`interrupted`), startup crash recovery (`recover_interrupted_turns`), and graceful lifespan shutdown (`await cancel_all_active_turns()`).
-  - Added cooperative active-turn registry (`register_turn`, `cancel_turn`, `cancel_session_turns`), `anyio.CancelScope(shield=True)` ASGI disconnect handling in `/api/chat` and `/v1/chat/completions`, synthetic `tool` error messages for cancelled mid-batch tool calls, `/api/turns*`, and PWA `AbortController` + cancel propagation (`tests/test_turns_durable_cancel.py`).
-- **`T-3.1` (`e14ee6a`) — Interactive per-tool approval system:**
-  - Added `permission_mode="ask"`, `classify_tool_risk`, secret-redacted `args_preview`, `/api/approvals` + `/api/approvals/{id}` with tenant isolation and `409` duplicate guard, fail-closed timeout/deny/cancel handling, `ApprovalDialog.tsx`, `"ask"` card in `SettingsDialog.tsx`, and `"Ask Mode"` badge in `ChatView.tsx` (`tests/test_tool_approvals.py`).
-- **`T-3.2` (`0aba1a9`) — MCP health probes, transport circuit breaker & redacted call logs:**
-  - Upgraded `agent/mcp.py` with per-`rid` stdio demultiplexing, transport-only circuit breaker (`closed`/`open`/`half_open` with epoch guard), non-destructive `health_probe()`, and a 200-entry secret-redacted ring log.
-  - Added `/api/mcp/status?probe=...`, admin-only `/api/mcp/logs`, admin-only+CSRF `/api/mcp/{name}/reset`, and `mcp_health` inside `/api/tools` (`tests/test_mcp_registry_health.py`), verified live across all 5 HTTP MCP containers (`browser-fast`, `docs`, `comfy`, `onec`, `shell`).
-- **`T-4.2` & `CreateStudioView.tsx` (Slice 4) — Benchmark CLI & GPU 2 Media Router UI:**
-  - Added `bin/miyori-bench.py` (`--mode raw|agent|mcp|all`, `--runs`, `--warmup`, median + p95 JSON/Markdown reports, `--baseline` + `--fail-regression-pct` exit code `2`) + `tests/test_bench_cli.py`.
-  - Upgraded `CreateStudioView.tsx` for `GPU 2 · Media Router :8180` (`image`/`video`/`upscale`, `ROUTER_MODELS` presets `flux2-klein`/`z-image-turbo`/`minimax-h3`/`minimax-h3-fast`/`wan2.2-a14b`/`wan2.2-5b`/`pulse2x`..`artegra-v6`, video `frames`, upscale `2x`/`4x`, gallery quick-upscale action, plus `api_media_generate` media-path normalization and FastMCP error promotion).
-  - Updated `TASK-QUEUE.md`, `ROADMAP.md`, `CURRENT-STATE.md`, `PROJECT-MAP.md`, and `HANDOFF.md`.
+- **Backend, Sidecar & Platform Hardening:**
+  - `config/mcp/miyori_mcp/*`: `MCP_HOST` binding, `shell=False` argv metacharacter gate (`shell_srv.py`), workflow/OData key traversal sanitization (`comfy_srv.py`, `onec_srv.py`), `doc_write` extension check + HTML escaping (`docs_srv.py`), and `output_subdir` validation for tenant-safe `gen_video` mirroring.
+  - `agent/security.py`, `agent/app.py`, `agent/core.py`, `agent/mcp.py`, `agent/ctx_index.py`, `agent/tools.py`, `agent/providers.py`: added sliding-window `AuthRateLimiter` with sanitized loopback `X-Forwarded-For` support; enforced admin RBAC on global skills, providers, orchestrator, model mutations (`POST /api/models/context/*/fits` exact-path exemption), and remote SSH projects; isolated member filesystem paths, compaction memories, inline MCP images, and `gen_video` artifacts under `users/<owner>/`; re-hydrated persisted user images in `/api/chat`; hardened `api_media_file` extensions + `nosniff`.
+  - `models/registry.py`, `gateway/gateway.py`, `hub/app.py`, `hub/model_tests.py`, `traceproxy/`, `bin/`: atomic temp writes, local proxy bypass, child cleanup on launch timeout, non-hanging HTTP `gateway` drain + `X-Forwarded-For` rewriting, `HUB_SCHEMA_VERSION = 1` (`PRAGMA user_version`), strict `404`/`502` in `traceproxy`, and CLI exit-code/flag fixes.
+- **Frontend UI/UX, `T-3.2` MCP Health UI & `DESIGN.md`:**
+  - Wired `T-3.2` MCP Health (`Probe`, admin `Reset`, redacted `Call log`) in `SettingsDialog.tsx`; fixed infinite `GET /api/providers` loop in `SettingsDialog.tsx`; aligned frontend RBAC gating in `AppShell.tsx`, `SettingsDialog.tsx`, and `ModelsView.tsx`; updated `agent/ui.html` (turn cancel, `compacted` banner, inline approval actions).
+  - Authored `DESIGN.md` and ran `unslop-anything` accessibility/polish pass (`0` noticeable findings across `web/src` and `agent/ui.html`).
+- **Adversarial Review & Critic + SEO:**
+  - Ran `Adversarial Reviewer` + `Adversarial Critic`; resolved all 7 findings (`F-1`..`F-7`) and 3 missed tenant/UI issues with new regression tests in `tests/test_mcp_sidecars_security.py`, `tests/test_platform_services_audit.py`, and `tests/test_agent_hardening_and_rbacs.py`.
+  - Updated `assets/hero-banner.svg`, `assets/dashboard/badge-{tests,vision,decode}.svg`, `pyproject.toml`, documentation, and GitHub repo metadata (`sayomiyori/Miyori` description + 20 discovery topics).
 
 ## Verified
 
 ```
-Windows (D:\Programming\Miyori, Python 3.14.0, 2026-12-13):
-.\.venv\Scripts\python.exe -m pytest -q                                -> 182 passed, 4 skipped
-.\.venv\Scripts\python.exe -m compileall -q agent gateway models hub traceproxy bin -> exit 0
+Windows (D:\Programming\Miyori, Python 3.14.0, 2026-12-14):
+.\.venv\Scripts\python.exe -m pytest -q                                -> 204 passed, 4 skipped
+.\.venv\Scripts\python.exe -m compileall -q agent gateway models hub traceproxy bin config/mcp/miyori_mcp -> exit 0
 cd web && npx tsc --noEmit --incremental false                         -> exit 0
-
-Linux (hardpro-llm, ~/miyori-repo/.venv, Python 3.12.3, 2026-12-13):
-- At 328f211 (Slice 1): 171 passed, 2 skipped; next build OK; /healthz=200, :8080=200, /api/turns=200
-- At e14ee6a (Slice 2): 177 passed, 2 skipped; next build OK; /healthz=200, :8080=200, /api/approvals=200
-- At 0aba1a9 (Slice 3): 182 passed, 2 skipped; /healthz=200, /api/mcp/status?probe=1=200 (5/5 closed, probe_ok=True), /api/mcp/logs=200
+node .../unslop-anything/scripts/detect.js web\src                     -> 0 noticeable (11 minor)
 ```
 
 ## Not verified
 
 - Physical box reboot recovery (`T-1.2` tail, deferred to maintenance window).
-- Live interactive browser click-through of `ApprovalDialog.tsx` and the updated `CreateStudioView.tsx` UI (typechecked & compiled cleanly; backend endpoints & `next build` verified live).
-- Maintainer host ops (`O-1`..`O-3`), Temporal (`Phase 2` multi-worker), ToolHive (`Phase 3`), OTel/Grafana/Langfuse (`T-4.1`), review lane live endpoint (`T-3.6`), and `T-5.1` device agents.
+- Maintainer host ops (`O-1`..`O-3`), Temporal (`Phase 2`), ToolHive (`Phase 3`), OTel/Grafana/Langfuse (`T-4.1`), review lane live endpoint (`T-3.6`), and `T-5.1` device agents.
 
 ## Next step
 
-1. **`T-3.6`** (configure live `qwen4-review` provider endpoint/key in `providers.json` on `hardpro-llm`) or **`T-4.1`** (OTel/structured turn logs + Grafana/Langfuse dashboards) + maintainer ops **`O-1..O-3`**.
+1. **`T-3.6`** (configure live `qwen4-review` endpoint in `providers.json` on `hardpro-llm`) or **`T-4.1`** (OTel/structured turn logs + Grafana/Langfuse) + maintainer ops **`O-1..O-3`**.
 
 ## Two machines
 
-One branch `main`, `pull.rebase` and `rebase.autoStash` on, break work by area (the rig owns measurements and systemd runtime state, the bench owns code, docs, and config), never leave one machine with uncommitted edits while working on the other. Full rules: `DEVELOPMENT.md` ("Two machines").
+One branch `main`, `pull.rebase` and `rebase.autoStash` on; see `DEVELOPMENT.md` ("Two machines").

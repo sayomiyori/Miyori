@@ -47,6 +47,7 @@ export function ApprovalDialog({ approvals, lang, onResolved, onCancelTurn }: Ap
   if (!item) return null;
 
   const remainingS = Math.max(0, Math.ceil(item.expires - nowS));
+  const isExpired = remainingS <= 0;
   const isDangerous = item.risk === "dangerous";
 
   const handleDecision = async (decision: "approve" | "deny") => {
@@ -124,8 +125,14 @@ export function ApprovalDialog({ approvals, lang, onResolved, onCancelTurn }: Ap
                 +{approvals.length - 1}
               </span>
             )}
-            <span className="rounded-full border border-[var(--border)] bg-[var(--surface-2)] px-2 py-0.5 text-[var(--text-2)]">
-              {remainingS}s
+            <span
+              className={`rounded-full border px-2 py-0.5 tabular-nums ${
+                isExpired
+                  ? "border-[var(--danger)]/40 bg-[var(--accent-soft)] text-[var(--danger)]"
+                  : "border-[var(--border)] bg-[var(--surface-2)] text-[var(--text-2)]"
+              }`}
+            >
+              {isExpired ? (ru ? "истёк" : "expired") : `${remainingS}s`}
             </span>
           </div>
         </div>
@@ -195,7 +202,7 @@ export function ApprovalDialog({ approvals, lang, onResolved, onCancelTurn }: Ap
             <button
               ref={approveBtnRef}
               type="button"
-              disabled={submitting}
+              disabled={submitting || isExpired}
               onClick={() => void handleDecision("approve")}
               className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-[var(--accent)] px-4 py-2 text-xs font-semibold text-white hover:opacity-90 disabled:opacity-50"
             >

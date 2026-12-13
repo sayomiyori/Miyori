@@ -14,6 +14,8 @@ import type {
   SessionSummary,
   SkillEntry,
   TelemetrySnapshot,
+  McpCallLogEntry,
+  McpServerSnapshot,
   ToolsCatalogResponse,
   WorkspaceFilesResult,
 } from "./types";
@@ -251,9 +253,22 @@ export const api = {
       body: JSON.stringify(body),
     }),
 
-  // Telemetry, Tools, Skills & Data Controls
+  // Telemetry, Tools, MCP Health, Skills & Data Controls
   getTelemetry: () => reqJson<TelemetrySnapshot>("/agent/api/telemetry"),
   getTools: () => reqJson<ToolsCatalogResponse>("/agent/api/tools"),
+  getMcpStatus: (probe = false) =>
+    reqJson<{ servers: McpServerSnapshot[]; summary?: Record<string, unknown> }>(
+      `/agent/api/mcp/status${probe ? "?probe=1" : ""}`,
+    ),
+  resetMcpServer: (name: string) =>
+    reqJson<{ ok: boolean; server: McpServerSnapshot }>(
+      `/agent/api/mcp/${encodeURIComponent(name)}/reset`,
+      { method: "POST" },
+    ),
+  getMcpLogs: (server = "", limit = 40) =>
+    reqJson<{ logs: McpCallLogEntry[] }>(
+      `/agent/api/mcp/logs?limit=${limit}${server ? `&server=${encodeURIComponent(server)}` : ""}`,
+    ),
   getSkills: () => reqJson<{ skills: SkillEntry[] }>("/agent/api/skills"),
   saveSkill: (body: { name: string; description: string; body: string }) =>
     reqJson<{ skill: SkillEntry }>("/agent/api/skills", { method: "POST", body: JSON.stringify(body) }),

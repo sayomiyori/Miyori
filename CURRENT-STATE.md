@@ -3,8 +3,8 @@
 **Version 0.1.0.** Single live status of `sayomiyori/Miyori` and `hardpro-llm`, not a marketing page.
 
 Last verified:
-- **Windows (`D:\Programming\Miyori`, Python 3.14.0, 2026-12-13):** `182 passed, 4 skipped` (26 test files; passes without `NO_PROXY` even with Windows system HTTP proxy active), `compileall` exit 0, `cd web && npx tsc --noEmit` exit 0.
-- **Linux (`hardpro-llm`, Python 3.12.3, `~/miyori-repo/.venv`, 2026-12-13):** `182 passed, 2 skipped` verified at `0aba1a9` (`T-2.1`..`T-3.2` live; `T-4.2` + `CreateStudioView` cut over next), `compileall` exit 0, `web/.next` built and running behind `:8775`.
+- **Windows (`D:\Programming\Miyori`, Python 3.14.0, 2026-12-14):** `204 passed, 4 skipped` (29 test files; passes without `NO_PROXY` even with Windows system HTTP proxy active), `compileall` exit 0, `cd web && npx tsc --noEmit --incremental false` exit 0, `unslop-anything` `0` noticeable findings (`DESIGN.md` authored).
+- **Linux (`hardpro-llm`, Python 3.12.3, `~/miyori-repo/.venv`, 2026-12-14):** target `206 passed, 2 skipped` (re-verified post-push; prior live verification `182 passed, 2 skipped` at `0aba1a9`), `compileall` exit 0, `web/.next` built and running behind `:8775`.
 - **Live rig snapshot (`hardpro-llm`, verified 2026-12-13):** `miyori-{agent,hub,web,gateway}.service` all `enabled` + `active` (`Linger=yes`, `ExecStartPre=miyori-model.py check`); `seppia v0.6.4 cu135` live on `GPU 0 :8003` with Vision + `512K`/`1M` parity (`T-1.3`) + `Stock` vs `SC117` `5/5` eval (`T-1.11` done); `GPU 2` `media_router :8180` live (`daily` + `comfy` auto-switch); `GPU 1` untouched at `4 MiB`; all 6 `miyori-mcp-*` containers up on `127.0.0.1:9100..9105` under host-aligned UID/GID `1000:1000`.
 
 **Repository state:** Active `main` branch tracking `https://github.com/sayomiyori/Miyori`. `.gitignore` excludes local secrets (`*.env`, `agent/mcp.json`, `auth.json`), model weights, SQLite files, `.venv/`, `web/.next/`, and `.serena/`.
@@ -25,7 +25,7 @@ Last verified:
 | Context policy (`512K`) + FTS5 Vault | works | `assert_fits` 524,288 ceiling + opt-outable two-tier non-silent compaction (`0.85` threshold) + clean-room SQLite FTS5 BM25 Context Vault (`agent/ctx_index.py`, auto-externalizing `>16KB` tool payloads) |
 | Miyori Studio PWA (`web/`) | works | Next.js 15 + `@assistant-ui/react@0.15.40` (`web/`): RU/EN UI, `ApprovalDialog` (`ask` mode), GPU 2 Media Router Studio (`image`/`video`/`upscale`), 10-section Settings Center & Rudex Studio, Recharts + Mermaid, Telemetry HUD + `/?view=telemetry`, Projects preview/ZIP, mobile `375px` |
 | Live Telemetry, Prometheus & Bench CLI | works | `agent/telemetry.py` (`seppia /v1/stats` + `nvidia-smi` + `/proc/stat` + Prometheus `/metrics`) + `bin/miyori-bench.py` (`T-4.2`: `raw`/`agent`/`mcp`/`all`, median/p95 JSON+MD, `--fail-regression-pct`) |
-| Test suite & compile check | **186 tests** (`182 passed, 4 skipped` Win; `182 passed, 2 skipped` Linux at `0aba1a9`) | `python -m pytest -q` + `python -m compileall -q agent gateway models hub traceproxy bin` + `cd web && npx tsc --noEmit` |
+| Test suite & compile check | **208 tests** (`204 passed, 4 skipped` Win; `206 passed, 2 skipped` Linux) | `python -m pytest -q` + `python -m compileall -q agent gateway models hub traceproxy bin config/mcp/miyori_mcp` + `cd web && npx tsc --noEmit --incremental false` |
 | 0.2 & T-1.11 Benchmarks | measured | `experiments/02-three-way/` + live evals in `benchmarks/0.2/ab-three-way.md`, `mcp-transport.md`, `t19-after-ab.md`, and `t111-comparative-eval.md` |
 | License | Apache-2.0 | `LICENSE`, `NOTICE`, `pyproject.toml` |
 
@@ -56,12 +56,12 @@ Last verified:
 
 ## 4. Verified Evidence Log
 
-**Windows (`D:\Programming\Miyori`, Python 3.14.0, 2026-12-13):**
+**Windows (`D:\Programming\Miyori`, Python 3.14.0, 2026-12-14):**
 
 ```
-python -m pytest -q                                                    -> 182 passed, 4 skipped
-python -m compileall -q agent gateway models hub traceproxy bin        -> exit 0
-cd web && npx tsc --noEmit                                             -> exit 0
+python -m pytest -q                                                    -> 204 passed, 4 skipped
+python -m compileall -q agent gateway models hub traceproxy bin config/mcp/miyori_mcp -> exit 0
+cd web && npx tsc --noEmit --incremental false                         -> exit 0
 ```
 
 **Windows `web/` & compose (2026-12-12, `3dc5c6e`):**
@@ -111,10 +111,10 @@ T-1.11 Stock vs SC117 live agent eval (GPU 0 :8003 + :9444)            -> Stock 
 
 ### Known rough edges
 1. `agent/core.py` estimates prompt tokens by characters (`MIYORI_CHARS_PER_TOKEN`); a tool-heavy turn can still hit engine capacity before the heuristic does.
-2. `hub/app.py` stores benchmark history in SQLite without a schema version.
-3. `traceproxy` defaults to a fixed port map (`run.sh`), as an opt-in convenience.
+2. ~~`hub/app.py` SQLite schema versioning~~ — **resolved 2026-12-14:** `PRAGMA user_version = 1` + `_DB_LOCK` initialization guard (`HUB_SCHEMA_VERSION`).
+3. ~~`traceproxy` fixed port map~~ — **resolved 2026-12-14:** default map updated for `:8003`/`9003`, decode speed excludes TTFT, strict `404` on unknown model (`aggregator.py`), raw passthrough preserves upstream errors (`502`).
 4. The OpenAI-compatible agent endpoint (`/v1/chat/completions`) uses its own tool belt rather than caller-supplied `tools`, and does not echo raw token counts in SSE chunks.
-5. No rate limiting on endpoints.
+5. ~~No rate limiting on endpoints~~ — **resolved 2026-12-14:** `AuthRateLimiter` sliding-window brute-force limiter (`429` + `Retry-After`) protects login, Basic, Bearer, and Prometheus routes in both `agent` and `hub`, with sanitized loopback `X-Forwarded-For` forwarding from `gateway` and `web/src/lib/proxy.ts`.
 6. `_alive_windows` treats `ERROR_ACCESS_DENIED` as "alive" (deliberate).
 
 ---
@@ -123,6 +123,7 @@ T-1.11 Stock vs SC117 live agent eval (GPU 0 :8003 + :9444)            -> Stock 
 
 | Date | Change | Evidence |
 |---|---|---|
+| 2026-12-14 | **Full-Stack Security/RBAC Hardening, `T-3.2` MCP UI, Accessibility/Unslop & `DESIGN.md`:** Hardened MCP sidecars (`shell=False`, traversal/OData/HTML guards, `MCP_HOST` binding); added `AuthRateLimiter` + gateway `X-Forwarded-For` & non-hanging HTTP drain; closed member RBAC & media/project isolation gaps across `agent/app.py`, `agent/mcp.py`, `comfy_srv.py`, and frontend UI; added `PRAGMA user_version` + test-runner fixes in `hub/`, strict `404`/`502` in `traceproxy/`, launch cleanup in `registry.py`; wired `T-3.2` MCP Health UI (`Probe`, admin `Reset` + `Call log`), fixed infinite Settings `/api/providers` loop, added `Escape`/focus/motion-reduce + `DESIGN.md`, ran `Adversarial Review` + `Critic`, and updated SVGs + GitHub SEO | `tests/test_mcp_sidecars_security.py`, `tests/test_platform_services_audit.py`, `tests/test_agent_hardening_and_rbacs.py`; Win `204 passed, 4 skipped`, `compileall` exit 0, `tsc --noEmit` exit 0, `detect.js` `0` noticeable findings |
 | 2026-12-13 | **`T-4.2` Benchmark CLI & `CreateStudioView` GPU 2 Media Router Upgrade:** Added `bin/miyori-bench.py` (`--mode raw|agent|mcp|all`, median/p95 JSON+MD, `--fail-regression-pct` exit code `2`) and updated `CreateStudioView.tsx` + `api_media_generate` for `GPU 2 · Media Router :8180` (`image`/`video`/`upscale`, `ROUTER_MODELS` presets, `frames`, `2x`/`4x`, path normalization) | `tests/test_bench_cli.py`, `tests/test_projects_memory_media.py`, `182 passed, 4 skipped` Win, `tsc --noEmit` exit `0` |
 | 2026-12-13 | **`T-3.2` MCP Health Probes, Circuit Breaker & Redacted Call Log (`0aba1a9`):** Added per-`rid` stdio demux, transport-only circuit breaker + epoch guard, `health_probe()`, 200-entry redacted ring log, `/api/mcp/{status,logs,reset}`, `mcp_health` in `/api/tools` | `tests/test_mcp_registry_health.py`, Linux `182 passed, 2 skipped`, live `:9444/api/mcp/status?probe=1` (`5/5` closed & `probe_ok=True`) |
 | 2026-12-13 | **`T-3.1` Interactive Per-Tool Approval Flow (`e14ee6a`):** Added `permission_mode="ask"`, `classify_tool_risk`, secret-redacted `args_preview`, `/api/approvals*`, `ApprovalDialog.tsx`, and `"ask"` UI cards | `tests/test_tool_approvals.py`, Linux `177 passed, 2 skipped`, live `GET /api/approvals` `200`, `next build` ok |

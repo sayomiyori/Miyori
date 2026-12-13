@@ -16,10 +16,16 @@ import re
 import time
 from dataclasses import dataclass
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
 import httpx
 
 SYSTEM = "You are a local assistant. Answer briefly and to the point."
+
+
+def _is_local_url(url: str) -> bool:
+    host = (urlsplit(url).hostname or "").lower()
+    return host in ("127.0.0.1", "localhost", "::1") or host.startswith(("192.168.", "10."))
 
 
 # ---------------------------------------------------------------- validators
@@ -108,13 +114,15 @@ def _ctx_messages(code: str = "ORCHID-7731", words: int = 1200) -> list[dict]:
         phrase = phrases[len(body) % len(phrases)]
         body.append(phrase)
         total += len(phrase.split())
+    insert_at = max(1, len(body) // 3)
+    body.insert(insert_at, f"The verification code for this audit snapshot is {code}.")
     filler = " ".join(body)
     return [
         {"role": "system", "content": SYSTEM},
         {"role": "user", "content": (
             f"Below is reference text.\n\n{filler}\n\n"
-            f"The code {code} is hidden in a line of the reference text. "
-            "Return only that code, no explanation."
+            "A verification code (format WORD-NNNN) is embedded in one sentence of the "
+            "reference text above. Return only that code, no explanation."
         )},
     ]
 
@@ -138,7 +146,7 @@ class Test:
     id: str
     title: str
     note: str
-    messages: list[dict]
+    messages: list[dict] | Callable[[], list[dict]]
     check: Callable[[str, list[dict]], tuple[bool, str]]
     max_tokens: int = 160
     tools: list[dict] | None = None
@@ -166,11 +174,11 @@ TESTS: list[Test] = [
          [{"role": "user", "content": "What is the weather in Kazan? Call the "
            "get_weather tool with the right city."}], check_tool, 120, tools=WEATHER_TOOL),
     Test("ctx", "Long context", "Code from a line after ~1 200 words.",
-         _ctx_messages(), check_ctx, 32, heavy=True),
+         lambda: _ctx_messages(), check_ctx, 32, heavy=True),
     Test("ctx128", "Context ~70K tokens", "Needle after ~45 000 words - 128K window check.",
-         _ctx_messages(words=45000), check_ctx, 32, heavy=True),
+         lambda: _ctx_messages(words=45000), check_ctx, 32, heavy=True),
     Test("ctx256", "Context ~245K tokens", "Needle after ~140 000 words - 320K window check.",
-         _ctx_messages(words=140000), check_ctx, 32, heavy=True),
+         lambda: _ctx_messages(words=140000), check_ctx, 32, heavy=True),
 ]
 
 
@@ -199,7 +207,10 @@ async def _post(base: str, body: dict, token: str, timeout: float) -> dict:
     calls: dict[int, dict] = {}
     chunks = 0
     timings: dict[str, Any] = {}
-    async with httpx.AsyncClient(timeout=httpx.Timeout(10.0, read=timeout)) as cli:
+    async with httpx.AsyncClient(
+        timeout=httpx.Timeout(10.0, read=timeout),
+        trust_env=not _is_local_url(url),
+    ) as cli:
         async with cli.stream("POST", url, json=body, headers=headers) as resp:
             if resp.status_code != 200:
                 raw = (await resp.aread())[:400].decode("utf-8", "replace")
@@ -265,9 +276,10 @@ def _failed(test: Test, exc: Exception, wall: float) -> dict:
 
 async def _run_one(base: str, model: str, test: Test, token: str,
                    timeout: float) -> dict:
+    msgs = test.messages() if callable(test.messages) else test.messages
     body: dict[str, Any] = {
         "model": model,
-        "messages": test.messages,
+        "messages": msgs,
         "max_tokens": test.max_tokens,
         "temperature": 0.0,
         "stream": True,

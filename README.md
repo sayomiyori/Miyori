@@ -16,7 +16,7 @@
   <img src="https://img.shields.io/badge/Engine-seppia%20v0.6.4%20(644.6%20t%2Fs)-1D4ED8?style=flat-square&labelColor=0B152B" alt="Engine seppia v0.6.4" />
   <img src="https://img.shields.io/badge/Context-512K%20Default%20%7C%201M%20seal2-2563EB?style=flat-square&labelColor=0B152B" alt="Context 512K default / 1M opt-in" />
   <img src="https://img.shields.io/badge/MCP-stdio%20%2B%20Streamable--HTTP-0284C7?style=flat-square&labelColor=0B152B" alt="MCP stdio and Streamable-HTTP" />
-  <img src="https://img.shields.io/badge/Tests-155%20Win%20%7C%20157%20Linux-0EA5E9?style=flat-square&labelColor=0B152B" alt="155 Win / 157 Linux tests pass" />
+  <img src="https://img.shields.io/badge/Tests-204%20Win%20%7C%20206%20Linux-0EA5E9?style=flat-square&labelColor=0B152B" alt="204 Win / 206 Linux tests pass" />
   <img src="https://img.shields.io/badge/License-Apache--2.0-1E40AF?style=flat-square&labelColor=0B152B" alt="Apache-2.0 License" />
 </p>
 
@@ -29,7 +29,7 @@
 <p>
   <a href="assets/dashboard/badge-mcp.svg"><img src="assets/dashboard/badge-mcp.svg" alt="0.46 ms Streamable-HTTP MCP with TCP_NODELAY vs 0.044 ms stdio" width="260" /></a>
   <a href="assets/dashboard/badge-browser.svg"><img src="assets/dashboard/badge-browser.svg" alt="~940 tokens schema for Obscura --slim browser" width="260" /></a>
-  <a href="assets/dashboard/badge-tests.svg"><img src="assets/dashboard/badge-tests.svg" alt="155 Win / 157 Linux cross-platform tests verified" width="260" /></a>
+  <a href="assets/dashboard/badge-tests.svg"><img src="assets/dashboard/badge-tests.svg" alt="204 Win / 206 Linux cross-platform tests verified" width="260" /></a>
 </p>
 
 <p>
@@ -77,7 +77,7 @@ flowchart LR
     Agent -->|"Streamable-HTTP<br/>127.0.0.1:9101..9105"| Fleet["FastMCP Sidecars<br/>Docs · Comfy · 1C · Media · Shell"]
     Agent -->|"stdio / future 1C"| StdioMCP["stdio MCP Servers<br/>1C · Local Tools"]
 
-    Agent -.->|"ComfyUI API"| GPU2["GPU 2: ComfyUI :8188<br/>External Media Gen"]
+    Agent -.->|"Media Router API"| GPU2["GPU 2: Media Router :8180<br/>Flux2 · Minimax · Pulse2x · ComfyUI :8199"]
     SiteAI["GPU 1: Website AI Assistant<br/>UNTOUCHED & UNDECLARED"]:::isolated
 
     class Client,GW edge;
@@ -130,9 +130,9 @@ On `3× RTX 3090` (`hardpro-llm`), Miyori enforces strict card isolation via `CU
 
 | Card | Owner | Engine / Role | Memory Strategy | Isolation Rule |
 | :--- | :--- | :--- | :--- | :--- |
-| **GPU 0** | **Miyori Agent Brain** | `seppia v0.6.4 cu134` (`qwen4-35b-a3b`, 512K default / 1M opt-in) | Weights + `DFlash2` + `kv=seal2` in VRAM; `--embed-host` & `--vision` (`int8`) in **Pinned Host RAM (`+0 MiB` permanent VRAM)** | Exclusive agent card; `512K` & `1M` profiles share GPU 0 cleanly |
+| **GPU 0** | **Miyori Agent Brain** | `seppia v0.6.4 cu134` (`qwen4-35b-a3b`, 512K default / 1M opt-in) | Weights + `DFlash2` + `kv=seal2` in VRAM; `--embed-host` & `--vision` (`BF16`, `861 MiB`) in **Pinned Host RAM (`+0 MiB` permanent VRAM)** | Exclusive agent card; `512K` & `1M` profiles share GPU 0 cleanly |
 | **GPU 1** | **Website AI Assistant** | External production service | Managed outside Miyori | **NEVER declared, touched, queried, or evicted by Miyori** |
-| **GPU 2** | **Content Generator** | `ComfyUI` (`:8188`, `health_path: /system_stats`) | Declared `external` with `{default: 0, max: 0}` non-LLM context | Exposed on `/hub/` for visibility; never evicted as an LLM |
+| **GPU 2** | **Content Generator** | Unified `media_router` (`:8180`, `health_path: /health`, orchestrating `Flux2-Klein`, `MiniMax-H3`, `Pulse2x`, and `ComfyUI :8199`) | Declared `external` with `{default: 0, max: 0}` non-LLM context | Exposed on `/hub/` & Studio Create view; never evicted as an LLM |
 
 ---
 
@@ -140,13 +140,13 @@ On `3× RTX 3090` (`hardpro-llm`), Miyori enforces strict card isolation via `CU
 
 | Component | Purpose |
 | :--- | :--- |
-| [`agent/`](agent/) | FastAPI loop: streaming tool calls, per-user cookie auth & SQLite ownership isolation, execution permission modes (`auto`/`no_shell`/`safe_read`), local + remote SSH projects, autonomous project files/preview/ZIP routes, SQLite FTS5 BM25 Context Vault (`ctx_index.py`, inspired by [`mksglu/context-mode`](https://github.com/mksglu/context-mode)), live telemetry JSON + Prometheus `/metrics` (`telemetry.py`), external API orchestrator (`openai` / `anthropic` / `gemini` / `openrouter`), two-tier auto-compaction, `SKILL.md` CRUD manager, `stdio` + `Streamable-HTTP` MCP client |
-| [`web/`](web/) | **Miyori Studio** mobile-first PWA (Next.js 15 + `@assistant-ui/react` + Tailwind v4): 10-section Settings Center & **Rudex Studio** (+6 starter presets), interactive **Recharts** & **Mermaid** charts/diagrams, docked & draggable **Seppia Telemetry HUD** + standalone `/?view=telemetry` monitor, Temporary Incognito Chat, TTS/STT voice controls, local/remote projects & `/build` live HTML preview + `.zip` export |
+| [`agent/`](agent/) | FastAPI loop: durable SQLite `turns` & cooperative cancellation (`T-2.1`/`T-2.2`), interactive per-tool approvals (`permission_mode="ask"`, `T-3.1`), streaming tool calls, per-user cookie auth & strict tenant/media isolation, brute-force `AuthRateLimiter`, local + remote SSH projects, autonomous project files/preview/ZIP routes, SQLite FTS5 BM25 Context Vault (`ctx_index.py`, inspired by [`mksglu/context-mode`](https://github.com/mksglu/context-mode)), live telemetry + Prometheus `/metrics`, external API orchestrator, two-tier auto-compaction, `SKILL.md` CRUD, `stdio` + `Streamable-HTTP` MCP client with circuit breaker, `health_probe()`, and redacted call log (`T-3.2`) |
+| [`web/`](web/) | **Miyori Studio** mobile-first PWA (Next.js 15 + `@assistant-ui/react` + Tailwind v4, tokens in [DESIGN.md](DESIGN.md)): 10-section Settings Center (including MCP Health `Probe`/`Reset`/`Call log`), **Rudex Studio** (+6 presets), **GPU 2 Media Router Studio** (`image`/`video`/`upscale`), **ApprovalDialog** (`ask` mode), interactive **Recharts** & **Mermaid** charts/diagrams, docked & draggable **Seppia Telemetry HUD** + standalone `/?view=telemetry`, Incognito Chat, TTS/STT, local/remote projects & `/build` HTML preview + `.zip` export |
 | [`models/`](models/) | Cross-platform switchboard (`seppia`, `vllm`, `llama.cpp`, `external`): GPU pinning, port conflict checks, `512K` context budget enforcement, process-identity-safe `stop()` |
-| [`hub/`](hub/) | Live model board, GPU telemetry cards, benchmark history in SQLite, automated model test panel |
-| [`gateway/`](gateway/) | Single TCP entry point (`:8775`) routing `/hub`, `/agent`, and `/` with `Connection: close` isolation and WebSocket pass-through |
+| [`hub/`](hub/) | Live model board, GPU telemetry cards, schema-versioned SQLite benchmark history, automated model test panel |
+| [`gateway/`](gateway/) | Single TCP entry point (`:8775`) routing `/hub`, `/agent`, and `/` with `Connection: close` isolation, sanitized `X-Forwarded-For` propagation, and WebSocket pass-through |
 | [`traceproxy/`](traceproxy/) | Optional SSE tap reporting real `tok/s`, TTFT, prefill, and token counts |
-| [`bin/`](bin/) | `miyori-model.py` (`check`, `list`, `start`, `stop`, `autostart`, `test`) and `sync-mcp.sh` generator |
+| [`bin/`](bin/) | `miyori-model.py` (`check`, `list`, `start`, `stop`, `autostart`, `test`), `miyori-bench.py` (`raw`/`agent`/`mcp`/`all` median+p95 CLI, `T-4.2`), and `sync-mcp.sh` |
 | [`config/mcp/`](config/mcp/) | Loopback-bound (`127.0.0.1`) Docker Compose stack for `Obscura --slim` (`:9100`, ~940 tok schema) and FastMCP fleet |
 
 **Built-in agent tools:** `shell`, `read_file`, `write_file`, `edit_file`, `list_dir`, `grep`, `http_fetch` (with SSRF destination pinning), `web_search`, `model_list`, `gpu_status`, `skill_list`, `skill_read`, `ctx_search`, `ctx_index`, `ctx_stats` (lossless local SQLite FTS5 BM25 vault inspired by [`mksglu/context-mode`](https://github.com/mksglu/context-mode)), plus any MCP tool exposed as `mcp__<server>__<tool>` (with binary `type: "image"` MCP payloads saved automatically to `workspace/media/` instead of bloating prompt history).
@@ -196,7 +196,9 @@ python gateway/gateway.py                      # 127.0.0.1:8775 -> :8080 / :9444
 
 ## <a id="security-model"></a><img src="assets/icons/shield.svg" width="22" align="absmiddle" /> Security Model
 
-- **CSRF & Origin Guard (`agent/security.py`):** every Basic-authenticated state-changing request (`POST` / `DELETE`) requires `X-Miyori-Request: 1` and validates `Origin` against the host / `MIYORI_ALLOWED_ORIGINS`.
+- **CSRF, Origin & Auth Rate Limit (`agent/security.py`):** every Basic-authenticated state-changing request (`POST` / `DELETE`) requires `X-Miyori-Request: 1` and validates `Origin`; sliding-window `AuthRateLimiter` protects login, Basic, Bearer, and Prometheus endpoints with sanitized loopback `X-Forwarded-For` attribution.
+- **Member RBAC & Per-Tenant Media/Workspace Isolation (`agent/app.py`, `agent/mcp.py`, `comfy_srv.py`):** non-admin members are blocked from global skills/providers/orchestrator/switchboard/remote-SSH controls and restricted to sandboxed directories and private `users/<user>/media/` galleries.
+- **Interactive Tool Approvals (`permission_mode="ask"`, `T-3.1`):** high-risk calls (`shell`, destructive ops, MCP tools) pause for explicit Allow/Deny decisions with secret-redacted argument previews.
 - **SSRF Pinning (`http_fetch`):** DNS resolution refuses loopback, private, link-local, reserved, and multicast targets, re-checks every redirect, and pins the validated socket IP while preserving TLS SNI.
 - **Process Identity Guard (`models/registry.py`):** `stop()` records process start time and refuses to signal a reused PID; Windows uses `taskkill` + `FILETIME` (never `os.kill(pid, 0)`).
 - **Loopback Container Binding (`config/mcp/docker-compose.yml`):** every Docker sidecar port binds strictly to `127.0.0.1` so Docker's `PREROUTING` NAT rules never bypass host `ufw` firewalls.
@@ -211,7 +213,7 @@ python gateway/gateway.py                      # 127.0.0.1:8775 -> :8080 / :9444
 
 - **Architecture & Decisions:** [ARCHITECTURE.md](ARCHITECTURE.md) · [DECISIONS.md](DECISIONS.md) · [ADR-0010 (Settled Stack & Source of Truth)](docs/decisions/ADR-0010-settled-stack-and-source-of-truth.md) · [ADR-0009 (Single-GPU Vision & Streamable-HTTP MCP)](docs/decisions/ADR-0009-streamable-http-mcp-and-single-gpu-vision.md) · [ADR-0002 (512K Context)](docs/decisions/ADR-0002-context-512k.md)
 - **State & Roadmap:** [CURRENT-STATE.md](CURRENT-STATE.md) · [TASK-QUEUE.md](TASK-QUEUE.md) · [ROADMAP.md](ROADMAP.md) · [PROJECT-MAP.md](PROJECT-MAP.md)
-- **Engineering & Operations:** [DEVELOPMENT.md](DEVELOPMENT.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md) · [docs/00-STACK.md](docs/00-STACK.md) · [docs/07-RIG.md](docs/07-RIG.md) · [docs/08-PWA-UI-SPEC.md](docs/08-PWA-UI-SPEC.md)
+- **Engineering & Operations:** [DEVELOPMENT.md](DEVELOPMENT.md) · [DESIGN.md](DESIGN.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md) · [docs/00-STACK.md](docs/00-STACK.md) · [docs/07-RIG.md](docs/07-RIG.md) · [docs/08-PWA-UI-SPEC.md](docs/08-PWA-UI-SPEC.md)
 - **Rig Overlay:** `config/`, `experiments/`, `docs/00-STACK.md`, `docs/05-THINKING.md`, `docs/06-ONEC-RELAY.md`, and `docs/07-RIG.md` wire `seppia` (`GPU 0`), `ComfyUI` (`GPU 2`), `Obscura --slim` + FastMCP sidecars, and upcoming `1C:Enterprise` MCP integration cleanly into the gateway without adding proxies on the inference path.
 
 </details>

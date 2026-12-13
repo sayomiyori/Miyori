@@ -7,6 +7,7 @@ const PASSTHROUGH_HEADERS = [
   "content-type",
   "accept",
   "cookie",
+  "x-forwarded-for",
 ];
 
 function checkOriginMatchesHost(req: Request): boolean {
@@ -81,6 +82,8 @@ export async function proxyToUpstream(
     "content-disposition",
     "content-security-policy",
     "x-content-type-options",
+    "x-accel-buffering",
+    "retry-after",
   ]) {
     const val = upstream.headers.get(name);
     if (val) outHeaders.set(name, val);

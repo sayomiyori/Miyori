@@ -13,6 +13,7 @@ WebSocket upgrades are passed through untouched, headers included.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import signal
 import sys
@@ -22,6 +23,7 @@ LISTEN_PORT = int(os.environ.get("MIYORI_GW_PORT", "8775"))
 HUB = ("127.0.0.1", int(os.environ.get("MIYORI_GW_HUB_PORT", "9443")))
 AGENT = ("127.0.0.1", int(os.environ.get("MIYORI_GW_AGENT_PORT", "9444")))
 FRONTEND = ("127.0.0.1", int(os.environ.get("MIYORI_GW_FRONTEND_PORT", "8080")))
+HEADER_TIMEOUT = float(os.environ.get("MIYORI_GW_HEADER_TIMEOUT", "30"))
 ROUTES = (("/hub", HUB), ("/agent", AGENT))
 
 
@@ -35,11 +37,25 @@ def route(path: str) -> tuple[tuple[str, int], str]:
     return FRONTEND, path
 
 
-def rewrite(header: bytes) -> tuple[bytes, tuple[str, int]] | None:
+def _is_websocket_upgrade(raw_headers: bytes) -> bool:
+    for line in raw_headers.split(b"\r\n"):
+        if b":" not in line:
+            continue
+        name, _, val = line.partition(b":")
+        if name.strip().lower() == b"upgrade":
+            tokens = {t.strip().lower() for t in val.split(b",")}
+            if b"websocket" in tokens:
+                return True
+    return False
+
+
+def rewrite(header: bytes, client_ip: str = "") -> tuple[bytes, tuple[str, int]] | None:
     try:
         first, _, rest = header.partition(b"\r\n")
         method, target, version = first.decode("latin-1").split(" ", 2)
     except ValueError:
+        return None
+    if not version.upper().startswith("HTTP/"):
         return None
     if not target.startswith("/"):
         target = "/" + target.split("://", 1)[-1].partition("/")[2]
@@ -48,13 +64,21 @@ def rewrite(header: bytes) -> tuple[bytes, tuple[str, int]] | None:
     if sep:
         new_path += "?" + query
     lines = [f"{method} {new_path} {version}".encode("latin-1")]
+    clean_ip = (client_ip or "").strip()
 
     # A WebSocket handshake must keep its Connection/Upgrade pair: uvicorn
     # answers 400 if the pair is broken. Pass the request through and let the
     # byte pump do the rest.
-    low = header.lower()
-    if b"upgrade: websocket" in low:
-        lines += [line for line in rest.split(b"\r\n") if line]
+    if _is_websocket_upgrade(rest):
+        for line in rest.split(b"\r\n"):
+            if not line:
+                continue
+            name = line.split(b":", 1)[0].strip().lower()
+            if clean_ip and name in (b"x-forwarded-for", b"x-real-ip"):
+                continue
+            lines.append(line)
+        if clean_ip:
+            lines.append(f"X-Forwarded-For: {clean_ip}".encode("latin-1"))
         return b"\r\n".join(lines) + b"\r\n\r\n", backend
 
     for line in rest.split(b"\r\n"):
@@ -63,9 +87,20 @@ def rewrite(header: bytes) -> tuple[bytes, tuple[str, int]] | None:
         name = line.split(b":", 1)[0].strip().lower()
         if name in (b"connection", b"keep-alive", b"proxy-connection"):
             continue
+        if clean_ip and name in (b"x-forwarded-for", b"x-real-ip"):
+            continue
         lines.append(line)
+    if clean_ip:
+        lines.append(f"X-Forwarded-For: {clean_ip}".encode("latin-1"))
     lines.append(b"Connection: close")
     return b"\r\n".join(lines) + b"\r\n\r\n", backend
+
+
+async def _close_writer(w: asyncio.StreamWriter) -> None:
+    with contextlib.suppress(OSError, RuntimeError):
+        w.close()
+    with contextlib.suppress(OSError, RuntimeError, ConnectionError):
+        await w.wait_closed()
 
 
 async def pump(src: asyncio.StreamReader, dst: asyncio.StreamWriter) -> None:
@@ -73,50 +108,78 @@ async def pump(src: asyncio.StreamReader, dst: asyncio.StreamWriter) -> None:
         while True:
             chunk = await src.read(65536)
             if not chunk:
+                if dst.can_write_eof():
+                    with contextlib.suppress(OSError, RuntimeError):
+                        dst.write_eof()
                 break
             dst.write(chunk)
             await dst.drain()
     except (ConnectionError, asyncio.CancelledError, OSError):
         pass
-    finally:
-        try:
-            dst.close()
-        except OSError:
-            pass
 
 
 async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
     try:
-        header = await reader.readuntil(b"\r\n\r\n")
-    except (asyncio.IncompleteReadError, asyncio.LimitOverrunError, ConnectionError):
-        writer.close()
+        header = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=HEADER_TIMEOUT)
+    except (
+        asyncio.IncompleteReadError,
+        asyncio.LimitOverrunError,
+        asyncio.TimeoutError,
+        ConnectionError,
+        OSError,
+    ):
+        await _close_writer(writer)
         return
 
-    prepared = rewrite(header)
+    peer = writer.get_extra_info("peername")
+    peer_ip = peer[0] if isinstance(peer, tuple) and peer else ""
+    prepared = rewrite(header, client_ip=peer_ip)
     if prepared is None:
-        writer.write(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
-        await writer.drain()
-        writer.close()
+        with contextlib.suppress(OSError):
+            writer.write(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+            await writer.drain()
+        await _close_writer(writer)
         return
     new_header, backend = prepared
+    is_ws = _is_websocket_upgrade(header.partition(b"\r\n")[2])
 
     try:
         up_reader, up_writer = await asyncio.wait_for(asyncio.open_connection(*backend), timeout=10)
     except (OSError, asyncio.TimeoutError):
         body = b"backend not running"
-        writer.write(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: " +
-                     str(len(body)).encode() + b"\r\n\r\n" + body)
-        await writer.drain()
-        writer.close()
+        with contextlib.suppress(OSError):
+            writer.write(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: " +
+                         str(len(body)).encode() + b"\r\n\r\n" + body)
+            await writer.drain()
+        await _close_writer(writer)
         return
 
-    up_writer.write(new_header)
-    await up_writer.drain()
-    await asyncio.gather(pump(reader, up_writer), pump(up_reader, writer))
+    t_req: asyncio.Task[None] | None = None
+    t_res: asyncio.Task[None] | None = None
     try:
-        writer.close()
-    except OSError:
-        pass
+        up_writer.write(new_header)
+        await up_writer.drain()
+        t_req = asyncio.create_task(pump(reader, up_writer))
+        t_res = asyncio.create_task(pump(up_reader, writer))
+        if is_ws:
+            _, pending = await asyncio.wait({t_req, t_res}, return_when=asyncio.FIRST_COMPLETED)
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+        else:
+            # Connection: close ends when upstream finishes the HTTP response;
+            # cancel a lingering client upload pump instead of blocking forever.
+            await t_res
+            if not t_req.done():
+                t_req.cancel()
+                await asyncio.gather(t_req, return_exceptions=True)
+    finally:
+        for task in (t_req, t_res):
+            if task and not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        await _close_writer(up_writer)
+        await _close_writer(writer)
 
 
 async def main() -> None:

@@ -12,6 +12,7 @@ from contextlib import closing
 import contextvars
 import re
 import sqlite3
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -42,28 +43,38 @@ def current_ctx_scope() -> dict[str, Any]:
     return dict(_CTX_SCOPE.get() or {})
 
 
+_INIT_LOCK = threading.Lock()
+_INITIALIZED_DBS: set[str] = set()
+
+
 def _con() -> sqlite3.Connection:
     db_path = Path(store.DB)
     db_path.parent.mkdir(parents=True, exist_ok=True)
+    resolved = str(db_path.resolve())
     con = sqlite3.connect(db_path, timeout=15)
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA journal_mode=WAL")
-    con.execute("""CREATE TABLE IF NOT EXISTS ctx_sources(
-        id TEXT PRIMARY KEY,
-        session_id TEXT NOT NULL DEFAULT '',
-        owner TEXT NOT NULL DEFAULT '',
-        label TEXT NOT NULL DEFAULT '',
-        raw_bytes INTEGER NOT NULL DEFAULT 0,
-        context_bytes INTEGER NOT NULL DEFAULT 0,
-        chunk_count INTEGER NOT NULL DEFAULT 0,
-        created REAL NOT NULL)""")
-    con.execute("CREATE INDEX IF NOT EXISTS ctx_src_sess ON ctx_sources(session_id, owner)")
-    con.execute(
-        "CREATE VIRTUAL TABLE IF NOT EXISTS ctx_fts USING fts5("
-        "source_id UNINDEXED, chunk_idx UNINDEXED, session_id UNINDEXED, owner UNINDEXED, "
-        "label, body, tokenize='unicode61')"
-    )
-    con.commit()
+    con.execute("PRAGMA busy_timeout=15000")
+    if resolved not in _INITIALIZED_DBS:
+        with _INIT_LOCK:
+            if resolved not in _INITIALIZED_DBS:
+                con.execute("""CREATE TABLE IF NOT EXISTS ctx_sources(
+                    id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL DEFAULT '',
+                    owner TEXT NOT NULL DEFAULT '',
+                    label TEXT NOT NULL DEFAULT '',
+                    raw_bytes INTEGER NOT NULL DEFAULT 0,
+                    context_bytes INTEGER NOT NULL DEFAULT 0,
+                    chunk_count INTEGER NOT NULL DEFAULT 0,
+                    created REAL NOT NULL)""")
+                con.execute("CREATE INDEX IF NOT EXISTS ctx_src_sess ON ctx_sources(session_id, owner)")
+                con.execute(
+                    "CREATE VIRTUAL TABLE IF NOT EXISTS ctx_fts USING fts5("
+                    "source_id UNINDEXED, chunk_idx UNINDEXED, session_id UNINDEXED, owner UNINDEXED, "
+                    "label, body, tokenize='unicode61')"
+                )
+                con.commit()
+                _INITIALIZED_DBS.add(resolved)
     return con
 
 

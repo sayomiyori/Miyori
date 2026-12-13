@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useId, useMemo, useRef } from "react";
+import React, { useEffect, useId, useMemo, useRef } from "react";
 import {
   Activity,
   ChevronDown,
@@ -64,7 +64,10 @@ function MiniBar({ label, valText, pct, tone = "accent" }: {
         <span className="tabular-nums text-[var(--text-2)]">{valText}</span>
       </div>
       <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--surface-2)]">
-        <div className={`h-full rounded-full transition-all duration-300 ${color}`} style={{ width: `${clamped}%` }} />
+        <div
+          className={`h-full rounded-full transition-[width] duration-300 motion-reduce:transition-none ${color}`}
+          style={{ width: `${clamped}%` }}
+        />
       </div>
     </div>
   );
@@ -87,6 +90,22 @@ export function TelemetryHud({
   const ru = lang !== "en";
   const gradId = useId().replace(/[:]/g, "_");
   const dragRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
+
+  useEffect(() => {
+    if (mode !== "floating" || typeof window === "undefined") return;
+    const clampPos = () => {
+      const maxX = Math.max(16, window.innerWidth - 280);
+      const maxY = Math.max(16, window.innerHeight - 120);
+      const nx = Math.max(8, Math.min(maxX, pos.x));
+      const ny = Math.max(8, Math.min(maxY, pos.y));
+      if (nx !== pos.x || ny !== pos.y) {
+        onChangePos({ x: nx, y: ny });
+      }
+    };
+    clampPos();
+    window.addEventListener("resize", clampPos);
+    return () => window.removeEventListener("resize", clampPos);
+  }, [mode, pos.x, pos.y, onChangePos]);
 
   const eng = snapshot?.engine;
   const lr = eng?.last_request;
@@ -151,7 +170,7 @@ export function TelemetryHud({
   };
 
   const statusTone = liveStream.active || (eng?.queue?.running || 0) > 0
-    ? "bg-amber-400 animate-pulse"
+    ? "bg-amber-400"
     : eng?.online
       ? "bg-[var(--ok)]"
       : "bg-[var(--muted)]";

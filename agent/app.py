@@ -30,7 +30,7 @@ from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel, Field
 
 from . import core, ctx_index as ctx_index_mod, mcp as mcp_mod, providers as providers_mod, status_report, store, telemetry as telemetry_mod
-from .security import check_csrf
+from .security import auth_limiter, check_csrf
 
 try:
     from models import api as models_api
@@ -90,10 +90,13 @@ def auth_info(request: Request, cred: HTTPBasicCredentials | None = Depends(secu
             check_csrf(request)
             return store.get_user_public(uname, admin_user=USER)
     if cred is not None:
+        auth_limiter.check(request, cred.username)
         user_obj = store.verify_user_credentials(cred.username, cred.password, admin_user=USER, admin_pass=PASS)
         if user_obj is not None:
+            auth_limiter.record_success(request, cred.username)
             check_csrf(request)
             return user_obj
+        auth_limiter.record_failure(request, cred.username)
     raise _unauthorized(request)
 
 
@@ -101,8 +104,12 @@ def auth(info: dict[str, Any] = Depends(auth_info)) -> str:
     return str(info["username"])
 
 
+def _is_admin(info: dict[str, Any]) -> bool:
+    return info.get("role") == "admin" or info.get("username") == USER
+
+
 def _require_admin(info: dict[str, Any]) -> None:
-    if info.get("role") != "admin" and info.get("username") != USER:
+    if not _is_admin(info):
         raise HTTPException(403, "admin permission required")
 
 
@@ -257,9 +264,12 @@ def auth_openai(request: Request) -> str:
     """Bearer for API clients, Basic for the browser and curl users."""
     header = request.headers.get("authorization", "")
     if header.lower().startswith("bearer "):
+        auth_limiter.check(request, "bearer")
         token = header[7:].strip()
         if PASS and hmac.compare_digest(token.encode(), PASS.encode()):
+            auth_limiter.record_success(request, "bearer")
             return "api"
+        auth_limiter.record_failure(request, "bearer")
         raise HTTPException(401, "bad token")
     basic = request.headers.get("authorization", "")
     if basic.lower().startswith("basic "):
@@ -267,11 +277,16 @@ def auth_openai(request: Request) -> str:
             raw = base64.b64decode(basic[6:]).decode("utf-8", "replace")
             user, _, password = raw.partition(":")
         except (ValueError, TypeError):
+            auth_limiter.check(request, "basic")
+            auth_limiter.record_failure(request, "basic")
             raise HTTPException(401, "bad basic") from None
+        auth_limiter.check(request, user)
         verified = store.verify_user_credentials(user, password, admin_user=USER, admin_pass=PASS)
         if verified is not None:
+            auth_limiter.record_success(request, user)
             check_csrf(request)
             return str(verified["username"])
+        auth_limiter.record_failure(request, user)
     raise HTTPException(401, "auth required", headers={"WWW-Authenticate": "Basic"})
 
 
@@ -326,9 +341,12 @@ async def api_login(body: LoginIn, request: Request, response: Response) -> JSON
     if not PASS:
         raise HTTPException(503, "password is not configured")
     check_csrf(request)
+    auth_limiter.check(request, body.username)
     user_obj = store.verify_user_credentials(body.username, body.password, admin_user=USER, admin_pass=PASS)
     if user_obj is None:
+        auth_limiter.record_failure(request, body.username)
         raise HTTPException(401, "invalid username or password")
+    auth_limiter.record_success(request, body.username)
     tok = store.issue_auth_token(str(user_obj["username"]))
     resp = JSONResponse({"ok": True, "user": user_obj})
     resp.set_cookie(
@@ -701,7 +719,8 @@ async def api_skills_list(_: str = Depends(auth)) -> JSONResponse:
 
 
 @app.post("/api/skills")
-async def api_skills_save(body: SkillIn, _: str = Depends(auth)) -> JSONResponse:
+async def api_skills_save(body: SkillIn, info: dict[str, Any] = Depends(auth_info)) -> JSONResponse:
+    _require_admin(info)
     try:
         saved = core.skills_mod.save_skill(body.name, body.description, body.body)
     except ValueError as exc:
@@ -711,7 +730,8 @@ async def api_skills_save(body: SkillIn, _: str = Depends(auth)) -> JSONResponse
 
 
 @app.delete("/api/skills/{name}")
-async def api_skills_delete(name: str, _: str = Depends(auth)) -> JSONResponse:
+async def api_skills_delete(name: str, info: dict[str, Any] = Depends(auth_info)) -> JSONResponse:
+    _require_admin(info)
     if not core.skills_mod.delete_skill(name):
         raise HTTPException(404, "skill not found")
     core.tools.register_skills(core.skills_mod)
@@ -734,14 +754,20 @@ def _auth_telemetry_prom(request: Request, cred: HTTPBasicCredentials | None = D
             return uname
     header = request.headers.get("authorization", "")
     if header.lower().startswith("bearer "):
+        auth_limiter.check(request, "bearer")
         raw_tok = header[7:].strip()
         if hmac.compare_digest(raw_tok.encode(), PASS.encode()):
+            auth_limiter.record_success(request, "bearer")
             return USER
+        auth_limiter.record_failure(request, "bearer")
         raise HTTPException(401, "bad token")
     if cred is not None:
+        auth_limiter.check(request, cred.username)
         user_obj = store.verify_user_credentials(cred.username, cred.password, admin_user=USER, admin_pass=PASS)
         if user_obj is not None:
+            auth_limiter.record_success(request, cred.username)
             return str(user_obj["username"])
+        auth_limiter.record_failure(request, cred.username)
     raise _unauthorized(request)
 
 
@@ -864,21 +890,63 @@ async def api_msgs(sid: str, user: str = Depends(auth)) -> JSONResponse:
 
 # ---------------------------------------------------------------- projects & filesystem
 
+def _member_allowed_roots(user: str) -> list[Path]:
+    p_root = (core.WORKSPACE / "projects" / user).resolve()
+    u_root = (core.WORKSPACE / "users" / user).resolve()
+    p_root.mkdir(parents=True, exist_ok=True)
+    return [p_root, u_root]
+
+
+def _enforce_member_fs_scope(
+    info: dict[str, Any],
+    kind: str,
+    raw_path: str,
+    *,
+    default_if_empty: bool = False,
+) -> str:
+    if _is_admin(info):
+        return raw_path
+    if kind == "remote":
+        raise HTTPException(403, "remote SSH projects require admin permission")
+    roots = _member_allowed_roots(str(info["username"]))
+    clean = (raw_path or "").strip()
+    if not clean:
+        return str(roots[0]) if default_if_empty else ""
+    target = Path(clean).expanduser().resolve()
+    if not any(target == r or r in target.parents for r in roots):
+        raise HTTPException(403, "workspace path outside member sandbox")
+    return str(target)
+
+
 @app.get("/api/fs/dirs")
-async def api_fs_dirs(path: str = "", kind: str = "local", ssh_host: str = "", _: str = Depends(auth)) -> JSONResponse:
+async def api_fs_dirs(
+    path: str = "",
+    kind: str = "local",
+    ssh_host: str = "",
+    info: dict[str, Any] = Depends(auth_info),
+) -> JSONResponse:
+    eff_kind = "remote" if kind == "remote" else "local"
+    eff_path = _enforce_member_fs_scope(info, eff_kind, path, default_if_empty=True)
     try:
-        res = await asyncio.to_thread(core.tools.browse_dirs, path, kind, ssh_host)
+        res = await asyncio.to_thread(core.tools.browse_dirs, eff_path, eff_kind, ssh_host)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     if not res.get("ok"):
         raise HTTPException(400, str(res.get("error") or "browse failed"))
+    if not _is_admin(info) and res.get("parent"):
+        roots = _member_allowed_roots(str(info["username"]))
+        p_res = Path(str(res["parent"])).resolve()
+        if not any(p_res == r or r in p_res.parents for r in roots):
+            res["parent"] = ""
     return JSONResponse(res)
 
 
 @app.post("/api/fs/mkdir")
-async def api_fs_mkdir(body: MkdirIn, _: str = Depends(auth)) -> JSONResponse:
+async def api_fs_mkdir(body: MkdirIn, info: dict[str, Any] = Depends(auth_info)) -> JSONResponse:
+    eff_kind = "remote" if body.kind == "remote" else "local"
+    eff_path = _enforce_member_fs_scope(info, eff_kind, body.path)
     try:
-        res = await asyncio.to_thread(core.tools.make_project_dir, body.path, body.kind, body.ssh_host)
+        res = await asyncio.to_thread(core.tools.make_project_dir, eff_path, eff_kind, body.ssh_host)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     except RuntimeError as exc:
@@ -892,10 +960,11 @@ async def api_projects(user: str = Depends(auth)) -> JSONResponse:
 
 
 @app.post("/api/projects")
-async def api_create_project(body: ProjectIn, user: str = Depends(auth)) -> JSONResponse:
+async def api_create_project(body: ProjectIn, info: dict[str, Any] = Depends(auth_info)) -> JSONResponse:
+    user = str(info["username"])
     kind = "remote" if body.kind == "remote" else "local"
     ssh_host = body.ssh_host.strip()
-    wpath = body.workspace_path.strip()
+    wpath = _enforce_member_fs_scope(info, kind, body.workspace_path.strip())
 
     if kind == "remote":
         try:
@@ -938,7 +1007,18 @@ async def api_create_project(body: ProjectIn, user: str = Depends(auth)) -> JSON
 
 
 @app.patch("/api/projects/{pid}")
-async def api_update_project(pid: str, body: ProjectPatch, user: str = Depends(auth)) -> JSONResponse:
+async def api_update_project(pid: str, body: ProjectPatch, info: dict[str, Any] = Depends(auth_info)) -> JSONResponse:
+    user = str(info["username"])
+    existing = store.get_project(pid, owner=user, allow_legacy=_allow_legacy(user))
+    if not existing:
+        raise HTTPException(404, "project not found")
+    eff_kind = ("remote" if body.kind == "remote" else "local") if body.kind is not None else str(existing.get("kind") or "local")
+    workspace_path = body.workspace_path
+    if not _is_admin(info):
+        if eff_kind == "remote" or body.ssh_host:
+            raise HTTPException(403, "remote SSH projects require admin permission")
+        if workspace_path is not None and workspace_path.strip():
+            workspace_path = str(_enforce_member_fs_scope(info, "local", workspace_path))
     if body.ssh_host:
         try:
             core.tools.validate_ssh_host(body.ssh_host)
@@ -951,7 +1031,7 @@ async def api_update_project(pid: str, body: ProjectPatch, user: str = Depends(a
         instructions=body.instructions,
         tone=body.tone,
         kind=body.kind,
-        workspace_path=body.workspace_path,
+        workspace_path=workspace_path,
         ssh_host=body.ssh_host,
         owner=user,
         allow_legacy=_allow_legacy(user),
@@ -1183,7 +1263,8 @@ async def api_providers(_: str = Depends(auth)) -> JSONResponse:
 
 
 @app.post("/api/providers")
-async def api_save_provider(body: ProviderIn, _: str = Depends(auth)) -> JSONResponse:
+async def api_save_provider(body: ProviderIn, info: dict[str, Any] = Depends(auth_info)) -> JSONResponse:
+    _require_admin(info)
     try:
         saved = providers_mod.upsert_provider(body.model_dump(exclude_none=True))
     except ValueError as exc:
@@ -1192,14 +1273,16 @@ async def api_save_provider(body: ProviderIn, _: str = Depends(auth)) -> JSONRes
 
 
 @app.delete("/api/providers/{pid}")
-async def api_delete_provider(pid: str, _: str = Depends(auth)) -> JSONResponse:
+async def api_delete_provider(pid: str, info: dict[str, Any] = Depends(auth_info)) -> JSONResponse:
+    _require_admin(info)
     if not providers_mod.delete_provider(pid):
         raise HTTPException(404, "provider not found")
     return JSONResponse({"ok": True})
 
 
 @app.post("/api/providers/{pid}/test")
-async def api_test_provider(pid: str, _: str = Depends(auth)) -> JSONResponse:
+async def api_test_provider(pid: str, info: dict[str, Any] = Depends(auth_info)) -> JSONResponse:
+    _require_admin(info)
     try:
         res = await providers_mod.test_provider_connection(pid)
     except RuntimeError as exc:
@@ -1208,7 +1291,8 @@ async def api_test_provider(pid: str, _: str = Depends(auth)) -> JSONResponse:
 
 
 @app.post("/api/providers/orchestrator")
-async def api_set_orchestrator(body: OrchestratorIn, _: str = Depends(auth)) -> JSONResponse:
+async def api_set_orchestrator(body: OrchestratorIn, info: dict[str, Any] = Depends(auth_info)) -> JSONResponse:
+    _require_admin(info)
     try:
         res = providers_mod.set_orchestrator(body.model, body.enabled)
     except RuntimeError as exc:
@@ -1217,6 +1301,9 @@ async def api_set_orchestrator(body: OrchestratorIn, _: str = Depends(auth)) -> 
 
 
 # ---------------------------------------------------------------- media & chat
+
+_ALLOWED_MEDIA_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".mp4", ".webm")
+
 
 @app.get("/api/media")
 async def api_media_list(user: str = Depends(auth)) -> JSONResponse:
@@ -1227,7 +1314,7 @@ async def api_media_list(user: str = Depends(auth)) -> JSONResponse:
             if not p.is_file():
                 continue
             ext = p.suffix.lower()
-            if ext not in (".png", ".jpg", ".jpeg", ".webp", ".gif", ".mp4", ".webm"):
+            if ext not in _ALLOWED_MEDIA_EXTS:
                 continue
             st = p.stat()
             items.append({
@@ -1244,9 +1331,9 @@ async def api_media_list(user: str = Depends(auth)) -> JSONResponse:
 async def api_media_file(name: str, user: str = Depends(auth)) -> FileResponse:
     media_dir = _user_media_dir(user)
     target = (media_dir / name).resolve()
-    if media_dir not in target.parents or not target.is_file():
+    if media_dir not in target.parents or not target.is_file() or target.suffix.lower() not in _ALLOWED_MEDIA_EXTS:
         raise HTTPException(404, "media file not found")
-    return FileResponse(target)
+    return FileResponse(target, headers={"X-Content-Type-Options": "nosniff"})
 
 
 def _normalize_mcp_media_result(res: dict[str, Any]) -> dict[str, Any]:
@@ -1264,7 +1351,7 @@ def _normalize_mcp_media_result(res: dict[str, Any]) -> dict[str, Any]:
     return res
 
 
-def _resolve_media_path_for_mcp(raw: str, user: str) -> str:
+def _resolve_media_path_for_mcp(raw: str, user: str, *, is_admin: bool = True) -> str:
     clean = (raw or "").strip()
     if not clean:
         return ""
@@ -1285,20 +1372,35 @@ def _resolve_media_path_for_mcp(raw: str, user: str) -> str:
                 return target.relative_to(ws_root).as_posix()
             except ValueError:
                 return str(target)
+    if not is_admin:
+        raise HTTPException(403, "member media source must belong to your media gallery")
     return clean
 
 
+async def _call_tool_scoped(user: str, tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
+    def _run() -> dict[str, Any]:
+        tok = ctx_index_mod.set_ctx_scope(owner=user, allow_legacy=_allow_legacy(user))
+        try:
+            return core.tools.call(tool_name, args)
+        finally:
+            ctx_index_mod.reset_ctx_scope(tok)
+
+    return await asyncio.to_thread(_run)
+
+
 @app.post("/api/media/generate")
-async def api_media_generate(body: MediaGenIn, user: str = Depends(auth)) -> JSONResponse:
+async def api_media_generate(body: MediaGenIn, info: dict[str, Any] = Depends(auth_info)) -> JSONResponse:
+    user = str(info["username"])
+    admin = _is_admin(info)
     if body.mode == "upscale":
         src = (body.source_image or body.prompt).strip()
         if not src:
             raise HTTPException(400, "empty upscale source")
-        resolved_src = _resolve_media_path_for_mcp(src, user)
+        resolved_src = _resolve_media_path_for_mcp(src, user, is_admin=admin)
         await core.init_mcp()
         if "mcp__comfy__upscale_image" in core.tools.REGISTRY:
-            res = await asyncio.to_thread(
-                core.tools.call,
+            res = await _call_tool_scoped(
+                user,
                 "mcp__comfy__upscale_image",
                 {"path": resolved_src, "model": body.model, "scale": body.scale},
             )
@@ -1327,8 +1429,8 @@ async def api_media_generate(body: MediaGenIn, user: str = Depends(auth)) -> JSO
         if body.mode == "video":
             args["frames"] = body.frames
         if body.source_image:
-            args["image_path"] = _resolve_media_path_for_mcp(body.source_image, user)
-        res = await asyncio.to_thread(core.tools.call, tool_name, args)
+            args["image_path"] = _resolve_media_path_for_mcp(body.source_image, user, is_admin=admin)
+        res = await _call_tool_scoped(user, tool_name, args)
         norm = _normalize_mcp_media_result(res)
         return JSONResponse(norm, status_code=200 if norm.get("ok", True) else 502)
     raise HTTPException(
@@ -1451,6 +1553,29 @@ async def _cleanup_turn_task(task: asyncio.Task[Any], cancel_ev: asyncio.Event) 
                 pass
 
 
+def _hydrate_chat_image_url(raw: str, user: str) -> str:
+    """Resolve persisted media references back into data URIs for upstream vision inference."""
+    clean = (raw or "").strip()
+    for prefix in ("/agent/api/media/file/", "api/media/file/"):
+        if clean.startswith(prefix):
+            fname = clean[len(prefix):].split("?", 1)[0].strip("/")
+            media_dir = _user_media_dir(user)
+            target = (media_dir / fname).resolve()
+            if media_dir not in target.parents or not target.is_file():
+                raise HTTPException(404, "media file not found")
+            ext = target.suffix.lower()
+            mime = {
+                ".png": "image/png",
+                ".jpg": "image/jpeg",
+                ".jpeg": "image/jpeg",
+                ".webp": "image/webp",
+                ".gif": "image/gif",
+            }.get(ext) or (mimetypes.guess_type(target.name)[0] or "image/png")
+            b64 = base64.b64encode(target.read_bytes()).decode("ascii")
+            return f"data:{mime};base64,{b64}"
+    return clean
+
+
 @app.post("/api/chat")
 async def api_chat(request: Request, body: ChatIn, user: str = Depends(auth)) -> StreamingResponse:
     pid = (body.project_id or "").strip()
@@ -1482,7 +1607,7 @@ async def api_chat(request: Request, body: ChatIn, user: str = Depends(auth)) ->
     if raw_images:
         parts: list[dict] = [{"type": "text", "text": body.text or "Describe attached image."}]
         for img in raw_images:
-            parts.append({"type": "image_url", "image_url": {"url": img}})
+            parts.append({"type": "image_url", "image_url": {"url": _hydrate_chat_image_url(img, user)}})
         user_content = parts
     queue: asyncio.Queue[dict | None] = asyncio.Queue()
 
@@ -1579,6 +1704,16 @@ async def api_chat(request: Request, body: ChatIn, user: str = Depends(auth)) ->
 
 
 if models_api is not None:
+    _MODEL_FITS_PATH_RE = re.compile(r"^/api/models/context/[^/]+/fits$")
+
+    def _auth_models(request: Request, info: dict[str, Any] = Depends(auth_info)) -> str:
+        method = request.method.upper()
+        if method not in ("GET", "HEAD", "OPTIONS") and not (
+            method == "POST" and _MODEL_FITS_PATH_RE.fullmatch(request.url.path)
+        ):
+            _require_admin(info)
+        return str(info["username"])
+
     @app.get("/api/models")
     async def api_models_merged(_: str = Depends(auth)) -> JSONResponse:
         status = await models_api.api_models()
@@ -1587,4 +1722,4 @@ if models_api is not None:
         merged["orchestrator"] = providers_mod.get_orchestrator()
         return JSONResponse(merged)
 
-    app.include_router(models_api.router, dependencies=[Depends(auth)])
+    app.include_router(models_api.router, dependencies=[Depends(_auth_models)])

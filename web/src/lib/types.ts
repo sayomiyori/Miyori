@@ -313,6 +313,40 @@ export interface ToolDescriptor {
   source: string;
 }
 
+export interface McpServerSnapshot {
+  name: string;
+  transport: string;
+  endpoint: string;
+  initialized: boolean;
+  tools_count: number;
+  circuit_state: "closed" | "open" | "half_open" | string;
+  consecutive_failures: number;
+  cb_threshold: number;
+  cb_cooldown_s: number;
+  retry_after_s: number;
+  total_calls: number;
+  total_errors: number;
+  last_error: string;
+  last_ok_ts: number | null;
+  last_err_ts: number | null;
+  last_probe_ts: number | null;
+  last_probe_ok: boolean | null;
+  last_probe_ms: number | null;
+  probe_ok?: boolean;
+  probe_error?: string;
+}
+
+export interface McpCallLogEntry {
+  ts: number;
+  server: string;
+  tool: string;
+  ok: boolean;
+  status: string;
+  latency_ms: number;
+  error: string;
+  args: unknown;
+}
+
 export interface ToolsCatalogResponse {
   tools: ToolDescriptor[];
   mcp: {
@@ -321,6 +355,7 @@ export interface ToolsCatalogResponse {
     errors: string[];
     configured: string[];
   };
+  mcp_health?: McpServerSnapshot[];
 }
 
 export interface SkillEntry {

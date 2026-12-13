@@ -174,15 +174,18 @@ def _discover_mcp_target(explicit: str, extra_auth: str = "") -> tuple[str, dict
             missing_var = False
             for k, v in (spec.get("headers") or {}).items():
                 expanded, miss = _expand_vars(str(v), env_map)
+                clean = expanded.strip()
                 if miss:
                     missing_var = True
-                srv_hdrs[str(k)] = expanded
+                if clean and clean.lower() != "bearer":
+                    srv_hdrs[str(k)] = clean
             if spec.get("auth"):
                 expanded_auth, miss = _expand_vars(str(spec["auth"]), env_map)
+                clean_auth = expanded_auth.strip()
                 if miss:
                     missing_var = True
-                if expanded_auth and not any(k.lower() == "authorization" for k in srv_hdrs):
-                    srv_hdrs["Authorization"] = expanded_auth
+                if clean_auth and clean_auth.lower() != "bearer" and not any(k.lower() == "authorization" for k in srv_hdrs):
+                    srv_hdrs["Authorization"] = clean_auth
             srv_hdrs.update(hdrs)
             if not missing_var:
                 return url, srv_hdrs
@@ -450,7 +453,33 @@ def render_markdown(report: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _load_default_env() -> None:
+    """Load MIYORI_ENV_FILE or standard miyori.env defaults so CLI works outside systemd."""
+    candidates = [
+        os.environ.get("MIYORI_ENV_FILE"),
+        ROOT / "config" / "miyori" / "miyori.env",
+        ROOT / "config" / "miyori.env",
+    ]
+    for item in candidates:
+        if not item:
+            continue
+        p = Path(item)
+        if not p.is_file():
+            continue
+        try:
+            lines = p.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            clean = line.strip()
+            if not clean or clean.startswith("#") or "=" not in clean:
+                continue
+            k, _, v = clean.partition("=")
+            os.environ.setdefault(k.strip(), os.path.expandvars(v.strip().strip('"').strip("'")))
+
+
 def run_benchmark(argv: list[str] | None = None) -> int:
+    _load_default_env()
     parser = argparse.ArgumentParser(description="Miyori median/p95 benchmark CLI (T-4.2)")
     parser.add_argument("--mode", choices=["raw", "agent", "mcp", "all"], default="raw")
     parser.add_argument("--runs", type=int, default=3)

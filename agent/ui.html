@@ -54,6 +54,7 @@ select,button,input,textarea{
   font:inherit;color:var(--tx);background:var(--pnl);
   border:1px solid var(--line2);border-radius:10px;padding:6px 11px;
 }
+:focus-visible{outline:2px solid var(--ac);outline-offset:2px}
 button{cursor:pointer;font-size:13.5px}
 button:hover{border-color:var(--ac);color:var(--ac)}
 button:disabled{opacity:.45;cursor:default}
@@ -116,7 +117,7 @@ details.toolband summary{cursor:pointer;font-family:var(--mono);font-size:12px;c
 }
 textarea{
   flex:1;resize:none;min-height:44px;max-height:160px;border:none;padding:4px 6px;
-  background:transparent;outline:none;
+  background:transparent;
 }
 .actions{display:flex;gap:6px;align-items:center}
 .row{display:flex;gap:8px;align-items:center;font-size:13px;color:var(--dm)}
@@ -163,7 +164,7 @@ textarea{
     <div id="feed">
       <div class="empty-hero" id="empty-hero">
         <h1>How can Miyori help today?</h1>
-        <p>512K strict context · single-GPU seppia · Streamable-HTTP MCP · isolated GPU 2 media</p>
+        <p>512K strict context with single-GPU seppia, Streamable-HTTP MCP, and GPU 2 media router</p>
       </div>
     </div>
     <div class="beacon-wrap">
@@ -171,7 +172,7 @@ textarea{
     </div>
     <div class="composer-dock">
       <div class="ta">
-        <textarea id="text" placeholder="Message Miyori agent (Ctrl+Enter to send)…"></textarea>
+        <textarea id="text" aria-label="Message Miyori agent" placeholder="Message Miyori agent (Ctrl+Enter to send)…"></textarea>
         <div class="actions">
           <button id="stop" type="button" disabled>stop</button>
           <button id="send" class="primary" type="button">send</button>
@@ -190,7 +191,7 @@ const ctxEl = document.getElementById('ctxmeter');
 const jumpBtn = document.getElementById('jump');
 const themeBtn = document.getElementById('theme');
 
-let sid = null, ctrl = null, stickyScroll = true, working = false;
+let sid = null, activeTurnId = '', ctrl = null, stickyScroll = true, working = false;
 let currentBand = null, currentBandCount = 0;
 
 function applyTheme(t){
@@ -212,7 +213,7 @@ function showEmptyHero(){
   const d = document.createElement('div');
   d.className = 'empty-hero';
   d.id = 'empty-hero';
-  d.innerHTML = '<h1>How can Miyori help today?</h1><p>512K strict context · single-GPU seppia · Streamable-HTTP MCP · isolated GPU 2 media</p>';
+  d.innerHTML = '<h1>How can Miyori help today?</h1><p>512K strict context with single-GPU seppia, Streamable-HTTP MCP, and GPU 2 media router</p>';
   feed.appendChild(d);
 }
 
@@ -424,6 +425,7 @@ async function send(){
   working = true;
   add('user','you', text);
   scrollToBottom(true);
+  activeTurnId = '';
   document.getElementById('send').disabled = true;
   document.getElementById('stop').disabled = false;
   stateEl.textContent = 'working';
@@ -435,6 +437,11 @@ async function send(){
       headers:{'Content-Type':'application/json', 'X-Miyori-Request':'1'},
       body: JSON.stringify({text, session_id: sid, model: document.getElementById('model').value})
     });
+    if (!r.ok) {
+      let msg = 'HTTP ' + r.status;
+      try { const errD = await r.json(); if (errD && errD.detail) msg = errD.detail; } catch(e){}
+      throw new Error(msg);
+    }
     const reader = r.body.getReader();
     const dec = new TextDecoder();
     let buf = '';
@@ -449,7 +456,41 @@ async function send(){
         if (!line) continue;
         let ev; try { ev = JSON.parse(line.slice(5).trim()); } catch(e){ continue; }
         if (ev.type === 'session'){ sid = ev.id; refreshSessions(); }
+        else if (ev.type === 'turn' && ev.id){ activeTurnId = ev.id; }
         else if (ev.type === 'status') stateEl.textContent = ev.text;
+        else if (ev.type === 'compacted'){
+          updateContextMeter(ev.after_tokens || 0);
+          add('status', 'compacted (' + (ev.tier || 'auto') + ')', (ev.before_tokens||0) + ' -> ' + (ev.after_tokens||0) + ' tok');
+        }
+        else if (ev.type === 'approval_required' && ev.id){
+          const aprCard = add('status', 'approval required (' + (ev.risk||'write') + '): ' + (ev.tool||'tool'), ev.args_preview || '{}');
+          aprCard.setAttribute('data-approval-id', ev.id);
+          const row = document.createElement('div');
+          row.className = 'actions';
+          row.style.marginTop = '8px';
+          ['approve', 'deny'].forEach(decChoice => {
+            const b = document.createElement('button');
+            b.type = 'button';
+            b.className = decChoice === 'approve' ? 'primary' : '';
+            b.textContent = decChoice;
+            b.onclick = async () => {
+              row.querySelectorAll('button').forEach(x => { x.disabled = true; });
+              await fetch('api/approvals/' + encodeURIComponent(ev.id), {
+                method:'POST',
+                headers:{'Content-Type':'application/json', 'X-Miyori-Request':'1'},
+                body: JSON.stringify({decision: decChoice})
+              });
+            };
+            row.appendChild(b);
+          });
+          aprCard.appendChild(row);
+        }
+        else if (ev.type === 'approval_resolved' && ev.id){
+          const aprCard = feed.querySelector('[data-approval-id="' + ev.id + '"]');
+          if (aprCard) aprCard.querySelectorAll('button').forEach(x => { x.disabled = true; });
+          stateEl.textContent = 'approval: ' + (ev.decision || 'resolved');
+        }
+        else if (ev.type === 'cancelled') add('status', 'cancelled', 'turn cancelled');
         else if (ev.type === 'reasoning') addThink(ev.text);
         else if (ev.type === 'assistant'){
           currentBand = null;
@@ -485,6 +526,7 @@ async function send(){
     if (e.name !== 'AbortError') add('err','failure', String(e));
   } finally {
     working = false;
+    activeTurnId = '';
     document.getElementById('send').disabled = false;
     document.getElementById('stop').disabled = true;
     ctrl = null;
@@ -498,7 +540,14 @@ const stopBtn = document.getElementById('stop');
 sendBtn.addEventListener('pointerdown', e=>e.preventDefault());
 stopBtn.addEventListener('pointerdown', e=>e.preventDefault());
 sendBtn.onclick = send;
-stopBtn.onclick = ()=>{ if (ctrl) ctrl.abort(); };
+stopBtn.onclick = ()=>{
+  if (activeTurnId) {
+    fetch('api/turns/' + encodeURIComponent(activeTurnId) + '/cancel', {
+      method:'POST', headers:{'X-Miyori-Request':'1'}
+    }).catch(()=>{});
+  }
+  if (ctrl) ctrl.abort();
+};
 
 document.getElementById('toggle-sessions').onclick = (e)=>{ e.stopPropagation(); sidebarEl.classList.toggle('open'); };
 document.querySelector('main').addEventListener('click', ()=>{

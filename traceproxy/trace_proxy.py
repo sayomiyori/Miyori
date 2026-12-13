@@ -8,14 +8,16 @@ One process = one port = one upstream:
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import time
 from typing import Any, AsyncIterator
+from urllib.parse import urlsplit
 
 import httpx
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 UPSTREAM = os.environ.get("MIYORI_TP_UPSTREAM", "http://127.0.0.1:8081").rstrip("/")
 LABEL = os.environ.get("MIYORI_TP_LABEL", "")
@@ -23,6 +25,22 @@ TAIL = os.environ.get("MIYORI_TP_TAIL", "1") not in ("0", "false", "no", "")
 TIMEOUT = httpx.Timeout(connect=10, read=1800, write=60, pool=10)
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+
+
+def _is_local_url(url: str) -> bool:
+    try:
+        host = (urlsplit(url).hostname or "").strip().lower()
+    except ValueError:
+        return False
+    if not host:
+        return False
+    if host in ("localhost", "127.0.0.1", "::1") or host.endswith(".local"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+        return ip.is_loopback or ip.is_private
+    except ValueError:
+        return False
 
 
 def _fmt(value: Any, digits: int = 1) -> str:
@@ -35,17 +53,20 @@ def _fmt(value: Any, digits: int = 1) -> str:
 
 
 def _tail(model: str, elapsed: float, ttft: float | None, tokens: int,
-          usage: dict | None, timings: dict | None, finish: str | None) -> str:
-    speed = (tokens / elapsed) if tokens and elapsed > 0 else None
-    head = ["⚙ **trace**", f"`{LABEL or model}`", f"**{_fmt(elapsed, 2)} s**"]
+          usage: dict | None, timings: dict | None, finish: str | None,
+          label_override: str = "") -> str:
+    usage = usage or {}
+    eff_tokens = int(usage.get("completion_tokens") or tokens or 0)
+    decode_s = (elapsed - ttft) if (ttft is not None and (elapsed - ttft) > 0.005) else elapsed
+    speed = (eff_tokens / decode_s) if (eff_tokens and decode_s > 0) else None
+    head = ["⚙ **trace**", f"`{label_override or LABEL or model}`", f"**{_fmt(elapsed, 2)} s**"]
     if speed:
         head.append(f"**{_fmt(speed)} tok/s**")
-    if tokens:
-        head.append(f"{tokens} tok")
-    if ttft:
+    if eff_tokens:
+        head.append(f"{eff_tokens} tok")
+    if ttft is not None:
         head.append(f"TTFT {_fmt(ttft * 1000, 0)} ms")
     parts: list[str] = []
-    usage = usage or {}
     if usage.get("prompt_tokens") or usage.get("completion_tokens"):
         parts += [f"prompt {usage.get('prompt_tokens', '—')}",
                   f"completion {usage.get('completion_tokens', '—')}",
@@ -79,9 +100,13 @@ async def models(request: Request) -> JSONResponse:
     if auth:
         headers["Authorization"] = auth
     try:
-        async with httpx.AsyncClient(timeout=15) as cli:
+        async with httpx.AsyncClient(timeout=15, trust_env=not _is_local_url(UPSTREAM)) as cli:
             r = await cli.get(f"{UPSTREAM}/v1/models", headers=headers)
-            return JSONResponse(r.json(), status_code=r.status_code)
+            try:
+                payload = r.json()
+            except ValueError:
+                payload = {"detail": r.text[:400] or f"upstream HTTP {r.status_code}"}
+            return JSONResponse(payload, status_code=r.status_code)
     except httpx.HTTPError as exc:
         return JSONResponse({"detail": str(exc)}, status_code=502)
 
@@ -103,13 +128,22 @@ async def chat(request: Request) -> Any:
         headers["Authorization"] = auth
 
     if not stream:
-        async with httpx.AsyncClient(timeout=TIMEOUT) as cli:
-            resp = await cli.post(f"{UPSTREAM}/v1/chat/completions", content=raw, headers=headers)
+        try:
+            async with httpx.AsyncClient(timeout=TIMEOUT, trust_env=not _is_local_url(UPSTREAM)) as cli:
+                resp = await cli.post(f"{UPSTREAM}/v1/chat/completions", content=raw, headers=headers)
+        except httpx.HTTPError as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=502)
         elapsed = time.perf_counter() - started
         if resp.status_code != 200:
-            return JSONResponse(resp.json() if resp.content else {"detail": "upstream error"},
-                                status_code=resp.status_code)
-        data = resp.json()
+            try:
+                err_body = resp.json() if resp.content else {"detail": "upstream error"}
+            except ValueError:
+                err_body = {"detail": resp.text[:400] or "upstream error"}
+            return JSONResponse(err_body, status_code=resp.status_code)
+        try:
+            data = resp.json()
+        except ValueError:
+            return JSONResponse({"detail": "invalid upstream JSON"}, status_code=502)
         if TAIL:
             usage = data.get("usage") or {}
             timings = data.get("timings") or {}
@@ -129,56 +163,60 @@ async def chat(request: Request) -> Any:
         timings: dict = {}
         finish: str | None = None
         tail_sent = False
-        async with httpx.AsyncClient(timeout=TIMEOUT) as cli:
-            async with cli.stream("POST", f"{UPSTREAM}/v1/chat/completions",
-                                  content=raw, headers=headers) as resp:
-                if resp.status_code != 200:
-                    payload = (await resp.aread())[:400].decode("utf-8", "replace")
-                    yield _sse({"error": {"message": payload}}).encode()
-                    yield b"data: [DONE]\n\n"
-                    return
-                async for line in resp.aiter_lines():
-                    if not line:
-                        continue
-                    if not line.startswith("data:"):
-                        continue
-                    data = line[5:].strip()
-                    if data == "[DONE]":
-                        if TAIL and not tail_sent:
-                            tail_sent = True
-                            elapsed = time.perf_counter() - started
-                            yield _sse({"choices": [{"index": 0,
-                                                     "delta": {"content": _tail(
-                                                         model, elapsed, ttft, tokens,
-                                                         usage, timings, finish)},
-                                                     "finish_reason": None}]}).encode()
+        try:
+            async with httpx.AsyncClient(timeout=TIMEOUT, trust_env=not _is_local_url(UPSTREAM)) as cli:
+                async with cli.stream("POST", f"{UPSTREAM}/v1/chat/completions",
+                                      content=raw, headers=headers) as resp:
+                    if resp.status_code != 200:
+                        payload = (await resp.aread())[:400].decode("utf-8", "replace")
+                        yield _sse({"error": {"message": payload}}).encode()
                         yield b"data: [DONE]\n\n"
-                        break
-                    try:
-                        obj = json.loads(data)
-                    except ValueError:
+                        return
+                    async for line in resp.aiter_lines():
+                        if not line:
+                            continue
+                        if not line.startswith("data:"):
+                            continue
+                        data = line[5:].strip()
+                        if data == "[DONE]":
+                            if TAIL and not tail_sent:
+                                tail_sent = True
+                                elapsed = time.perf_counter() - started
+                                yield _sse({"choices": [{"index": 0,
+                                                         "delta": {"content": _tail(
+                                                             model, elapsed, ttft, tokens,
+                                                             usage, timings, finish)},
+                                                         "finish_reason": None}]}).encode()
+                            yield b"data: [DONE]\n\n"
+                            break
+                        try:
+                            obj = json.loads(data)
+                        except ValueError:
+                            yield ("data: " + data + "\n\n").encode()
+                            continue
+                        if obj.get("usage"):
+                            usage = obj["usage"]
+                        if obj.get("timings"):
+                            timings = obj["timings"]
+                        for ch in obj.get("choices", []):
+                            delta = ch.get("delta") or {}
+                            piece = (delta.get("content") or "") + (delta.get("reasoning_content") or "")
+                            if piece:
+                                tokens += 1
+                                if ttft is None:
+                                    ttft = time.perf_counter() - started
+                            if ch.get("finish_reason"):
+                                finish = ch["finish_reason"]
                         yield ("data: " + data + "\n\n").encode()
-                        continue
-                    if obj.get("usage"):
-                        usage = obj["usage"]
-                    if obj.get("timings"):
-                        timings = obj["timings"]
-                    for ch in obj.get("choices", []):
-                        delta = ch.get("delta") or {}
-                        piece = (delta.get("content") or "") + (delta.get("reasoning_content") or "")
-                        if piece:
-                            tokens += 1
-                            if ttft is None:
-                                ttft = time.perf_counter() - started
-                        if ch.get("finish_reason"):
-                            finish = ch["finish_reason"]
-                    yield ("data: " + data + "\n\n").encode()
-        if not tail_sent and TAIL:
-            yield _sse({"choices": [{"index": 0,
-                                     "delta": {"content": _tail(
-                                         model, time.perf_counter() - started, ttft, tokens,
-                                         usage, timings, finish)},
-                                     "finish_reason": None}]}).encode()
+            if not tail_sent and TAIL:
+                yield _sse({"choices": [{"index": 0,
+                                         "delta": {"content": _tail(
+                                             model, time.perf_counter() - started, ttft, tokens,
+                                             usage, timings, finish)},
+                                         "finish_reason": None}]}).encode()
+        except httpx.HTTPError as exc:
+            yield _sse({"error": {"message": str(exc)}}).encode()
+            yield b"data: [DONE]\n\n"
 
     return StreamingResponse(relay(), media_type="text/event-stream",
                              headers={"Cache-Control": "no-store"})
@@ -189,9 +227,18 @@ async def passthrough(path: str, request: Request) -> Any:
     url = f"{UPSTREAM}/{path}"
     headers = {k: v for k, v in request.headers.items()
                if k.lower() not in ("host", "content-length", "connection")}
-    async with httpx.AsyncClient(timeout=TIMEOUT) as cli:
-        resp = await cli.request(request.method, url, content=await request.body(),
-                                 headers=headers, params=request.query_params)
-    return JSONResponse(resp.json() if resp.headers.get("content-type", "").startswith("application/json")
-                        else {"ok": resp.status_code},
-                        status_code=resp.status_code)
+    raw = await request.body()
+    try:
+        async with httpx.AsyncClient(timeout=TIMEOUT, trust_env=not _is_local_url(UPSTREAM)) as cli:
+            resp = await cli.request(request.method, url, content=raw,
+                                     headers=headers, params=request.query_params)
+    except httpx.HTTPError as exc:
+        return JSONResponse({"detail": str(exc)}, status_code=502)
+    ctype = resp.headers.get("content-type", "")
+    if ctype.startswith("application/json"):
+        try:
+            return JSONResponse(resp.json(), status_code=resp.status_code)
+        except ValueError:
+            pass
+    return Response(content=resp.content, status_code=resp.status_code,
+                    media_type=ctype or None)

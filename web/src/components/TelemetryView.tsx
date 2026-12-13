@@ -95,11 +95,12 @@ export function TelemetryView({
 
   const copyPromConfig = () => {
     const origin = typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1:8775";
+    const scheme = origin.startsWith("https") ? "https" : "http";
     const snippet = [
       "scrape_configs:",
       "  - job_name: 'miyori-telemetry'",
       "    metrics_path: '/agent/api/telemetry/prometheus'",
-      "    scheme: 'https'",
+      `    scheme: '${scheme}'`,
       `    static_configs: [{ targets: ['${origin.replace(/^https?:\/\//, "")}'] }]`,
       "    authorization:",
       "      credentials: '<MIYORI_PASS>'",
@@ -188,7 +189,7 @@ export function TelemetryView({
             <div className="mt-1 font-mono text-[11px] text-[var(--muted)]">
               {eng?.drafter?.kind && eng.drafter.kind !== "none"
                 ? `${eng.drafter.kind} · ${lr?.spec_tokens_per_round ? lr.spec_tokens_per_round.toFixed(2) + " tok/step" : "active"}`
-                : eng?.backend || "llamacpp"}
+                : eng?.backend || "seppia"}
             </div>
           </div>
 
@@ -368,11 +369,13 @@ export function TelemetryView({
                 <span className="text-[var(--muted)]">{ru ? "Точность" : "Precision"}</span>
                 <span className="truncate">{eng?.precision || "—"}</span>
               </div>
-              <div className="flex justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-[var(--muted)]">{ru ? "Очередь движка" : "Engine Queue"}</span>
-                <span>
-                  {eng?.queue?.running || 0} run · {eng?.queue?.waiting || 0} wait · vision: {eng?.has_vision ? "yes" : "no"}
-                </span>
+                <div className="flex items-center gap-2 tabular-nums">
+                  <span>{eng?.queue?.running || 0} run</span>
+                  <span>{eng?.queue?.waiting || 0} wait</span>
+                  <span>vision {eng?.has_vision ? "on" : "off"}</span>
+                </div>
               </div>
             </div>
 

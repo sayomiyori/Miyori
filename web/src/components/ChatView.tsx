@@ -147,6 +147,14 @@ function MiyoriAssistantMessage({
   const [memOpen, setMemOpen] = useState(false);
   const [speaking, setSpeaking] = useState(false);
 
+  useEffect(() => {
+    return () => {
+      if (typeof window !== "undefined" && "speechSynthesis" in window) {
+        window.speechSynthesis.cancel();
+      }
+    };
+  }, []);
+
   const toggleSpeak = () => {
     if (typeof window === "undefined" || !("speechSynthesis" in window)) {
       toast.error(ru ? "Озвучивание не поддерживается браузером" : "TTS unsupported");
@@ -306,7 +314,7 @@ function MiyoriAssistantMessage({
 
       {isStreaming && !msg.text && !msg.error && (
         <div className="flex items-center gap-2 px-1 font-mono text-xs text-[var(--muted)]">
-          <span className="inline-block h-2 w-2 animate-pulse rounded-full bg-[var(--accent)]" />
+          <span className="inline-block h-2 w-2 animate-pulse motion-reduce:animate-none rounded-full bg-[var(--accent)]" />
           <span>{msg.statusNote || t.workingStatus}</span>
         </div>
       )}
@@ -459,19 +467,25 @@ export function ChatView(props: ChatViewProps) {
   const [listening, setListening] = useState(false);
   const recognitionRef = useRef<{ stop: () => void } | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
+  const draftRef = useRef("");
 
   const draftStorageKey = `miyori-draft:${sessionKey || "new"}`;
 
   useEffect(() => {
     try {
-      setDraft(localStorage.getItem(draftStorageKey) || "");
+      const saved = localStorage.getItem(draftStorageKey) || "";
+      draftRef.current = saved;
+      setDraft(saved);
     } catch {
+      draftRef.current = "";
       setDraft("");
     }
   }, [draftStorageKey]);
 
   const updateDraft = (val: string) => {
+    draftRef.current = val;
     setDraft(val);
     try {
       if (val) localStorage.setItem(draftStorageKey, val);
@@ -623,7 +637,8 @@ export function ChatView(props: ChatViewProps) {
         if (sttAutoSend && !isRunning) {
           void triggerSend(said);
         } else {
-          updateDraft((draft ? `${draft} ` : "") + said);
+          const cur = draftRef.current;
+          updateDraft((cur ? `${cur} ` : "") + said);
         }
       }
     };
@@ -729,6 +744,7 @@ export function ChatView(props: ChatViewProps) {
                           onClick={() => {
                             updateDraft(cleanText);
                             onEditResend(cleanText);
+                            requestAnimationFrame(() => textareaRef.current?.focus());
                           }}
                           className="inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-[var(--muted)] hover:text-[var(--text)]"
                         >
@@ -917,7 +933,7 @@ export function ChatView(props: ChatViewProps) {
                     aria-label={ru ? "Модель" : "Model profile"}
                     value={selectedModel}
                     onChange={(e) => onSelectModel(e.target.value)}
-                    className="h-7 min-w-0 max-w-full flex-1 cursor-pointer truncate rounded-lg bg-[var(--surface-2)] px-2 text-xs font-medium text-[var(--text)] focus:outline-none sm:max-w-[260px]"
+                    className="h-7 min-w-0 max-w-full flex-1 cursor-pointer truncate rounded-lg bg-[var(--surface-2)] px-2 text-xs font-medium text-[var(--text)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] sm:max-w-[260px]"
                   >
                     {models.length === 0 ? (
                       <option value="">qwen4-35b-a3b</option>
@@ -981,6 +997,8 @@ export function ChatView(props: ChatViewProps) {
               </div>
 
               <textarea
+                ref={textareaRef}
+                aria-label={ru ? "Сообщение для Miyori" : "Message for Miyori"}
                 value={draft}
                 onChange={(e) => updateDraft(e.target.value)}
                 onKeyDown={(e) => {
@@ -1005,7 +1023,7 @@ export function ChatView(props: ChatViewProps) {
                       : "Message Miyori… (Ctrl+Enter to send, / for commands)"
                     : String(t.composerPlaceholder)
                 }
-                className="max-h-40 min-h-[44px] w-full resize-none bg-transparent px-1.5 py-1 text-[16px] leading-snug text-[var(--text)] placeholder:text-[var(--muted)] focus:outline-none sm:text-[15px]"
+                className="max-h-40 min-h-[44px] w-full resize-none rounded-lg bg-transparent px-1.5 py-1 text-[16px] leading-snug text-[var(--text)] placeholder:text-[var(--muted)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] sm:text-[15px]"
               />
 
               {/* Single-row responsive bottom action bar */}
@@ -1064,7 +1082,7 @@ export function ChatView(props: ChatViewProps) {
                       aria-label={String(t.effortLabel)}
                       value={effort}
                       onChange={(e) => onChangeEffort(e.target.value as EffortLevel)}
-                      className="cursor-pointer bg-transparent text-xs text-[var(--text)] focus:outline-none"
+                      className="cursor-pointer rounded bg-transparent text-xs text-[var(--text)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
                     >
                       {(["low", "medium", "high", "max"] as EffortLevel[]).map((lv) => (
                         <option key={lv} value={lv} className="bg-[var(--surface)] text-[var(--text)]">

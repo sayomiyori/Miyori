@@ -420,6 +420,18 @@ def web_search(query: str, max_results: int = 8) -> dict:
     return {"ok": bool(hits), "query": query, "results": hits}
 
 
+def _http_client(httpx_mod: Any, timeout: float, base: str) -> Any:
+    try:
+        from . import providers as _prov_mod
+        trust = not _prov_mod._is_local_url(base)
+    except ImportError:
+        trust = False
+    try:
+        return httpx_mod.Client(timeout=timeout, trust_env=trust)
+    except TypeError:
+        return httpx_mod.Client(timeout=timeout)
+
+
 def model_list() -> dict:
     import httpx
 
@@ -443,12 +455,17 @@ def model_list() -> dict:
             out[name] = {"base": base, "gpus": gpus, "online": known}
             continue
         try:
-            with httpx.Client(timeout=6) as cli:
+            with _http_client(httpx, 6, base) as cli:
                 r = cli.get(f"{base}/v1/models")
                 out[name] = [m.get("id") for m in r.json().get("data", [])]
         except (httpx.HTTPError, ValueError):
             out[name] = None
     return {"ok": True, "backends": out}
+
+
+def _safe_int(val: str) -> int:
+    clean = (val or "").strip()
+    return int(clean) if clean.lstrip("-").isdigit() else 0
 
 
 def gpu_status() -> dict:
@@ -464,8 +481,8 @@ def gpu_status() -> dict:
     for line in out.splitlines():
         p = [x.strip() for x in line.split(",")]
         if len(p) == 6:
-            rows.append({"index": int(p[0]), "name": p[1], "used_mib": int(p[2]),
-                         "total_mib": int(p[3]), "util": int(p[4]), "temp": int(p[5])})
+            rows.append({"index": _safe_int(p[0]), "name": p[1], "used_mib": _safe_int(p[2]),
+                         "total_mib": _safe_int(p[3]), "util": _safe_int(p[4]), "temp": _safe_int(p[5])})
     return {"ok": True, "gpus": rows}
 
 
@@ -596,7 +613,7 @@ def ctx_index_tool(path_or_text: str, label: str = "") -> dict:
         rf = read_file(raw, offset=0, limit=20000)
         if rf.get("ok") and isinstance(rf.get("content"), str):
             raw = rf["content"]
-            eff_label = eff_label or raw[:0] or Path(raw if False else path_or_text).name
+            eff_label = eff_label or Path(path_or_text).name
         else:
             p = _resolve(raw)
             if p.is_file():
@@ -671,7 +688,7 @@ def register_models(models_module) -> None:
         if token:
             headers["authorization"] = f"Bearer {token}"
         try:
-            with httpx.Client(timeout=600) as client:
+            with _http_client(httpx, 600, base) as client:
                 resp = client.post(f"{base.rstrip('/')}/v1/chat/completions",
                                    json=body, headers=headers)
             if resp.status_code >= 400:

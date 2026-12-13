@@ -9,6 +9,7 @@ import type { FsDirEntry, ProjectItem, UiLang } from "@/lib/types";
 interface ProjectCreateModalProps {
   open: boolean;
   lang: UiLang;
+  userRole?: string;
   initialKind?: "local" | "remote";
   editingProject?: ProjectItem | null;
   onClose: () => void;
@@ -18,13 +19,15 @@ interface ProjectCreateModalProps {
 export function ProjectCreateModal({
   open,
   lang,
+  userRole = "admin",
   initialKind = "local",
   editingProject,
   onClose,
   onSaved,
 }: ProjectCreateModalProps) {
   const ru = lang !== "en";
-  const [kind, setKind] = useState<"local" | "remote">(initialKind);
+  const canRemote = userRole === "admin";
+  const [kind, setKind] = useState<"local" | "remote">(canRemote ? initialKind : "local");
   const [name, setName] = useState("");
   const [sshHost, setSshHost] = useState("hardpro-llm");
   const [workspacePath, setWorkspacePath] = useState("");
@@ -40,13 +43,13 @@ export function ProjectCreateModal({
   useEffect(() => {
     if (!open) return;
     if (editingProject) {
-      setKind(editingProject.kind === "remote" ? "remote" : "local");
+      setKind(canRemote && editingProject.kind === "remote" ? "remote" : "local");
       setName(editingProject.name || "");
       setSshHost(editingProject.ssh_host || "hardpro-llm");
       setWorkspacePath(editingProject.workspace_path || "");
       setInstructions(editingProject.instructions || "");
     } else {
-      setKind(initialKind);
+      setKind(canRemote ? initialKind : "local");
       setName("");
       setSshHost("hardpro-llm");
       setWorkspacePath("");
@@ -54,7 +57,19 @@ export function ProjectCreateModal({
     }
     setShowBrowser(false);
     setNewFolderName("");
-  }, [open, initialKind, editingProject]);
+  }, [open, initialKind, editingProject, canRemote]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, onClose]);
 
   if (!open) return null;
 
@@ -177,51 +192,55 @@ export function ProjectCreateModal({
           </button>
           <button
             type="button"
+            disabled={!canRemote}
             onClick={() => {
+              if (!canRemote) return;
               setKind("remote");
               setShowBrowser(false);
             }}
-            className={`flex cursor-pointer items-center justify-center gap-2 rounded-lg py-2 text-xs font-medium transition-colors ${
+            className={`flex cursor-pointer items-center justify-center gap-2 rounded-lg py-2 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
               kind === "remote"
                 ? "bg-[var(--surface)] text-[var(--text)] shadow-xs border border-[var(--border)]"
                 : "text-[var(--muted)] hover:text-[var(--text)]"
             }`}
           >
             <Cloud className="h-3.5 w-3.5" />
-            <span>{ru ? "Удалённый" : "Remote SSH"}</span>
+            <span>{ru ? "Удалённый (админ)" : "Remote SSH (admin)"}</span>
           </button>
         </div>
 
         <div className="mt-4 space-y-3 text-sm">
           <div>
-            <label className="mb-1 block text-xs font-medium text-[var(--text-2)]">
+            <label htmlFor="proj-name-input" className="mb-1 block text-xs font-medium text-[var(--text-2)]">
               {ru ? "Название проекта" : "Project name"}
             </label>
             <input
+              id="proj-name-input"
               value={name}
               onChange={(e) => setName(e.target.value)}
               placeholder={ru ? "Например: Сайт компании или Бот 1С" : "e.g. Company Web App or 1C Helper"}
-              className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2 text-sm text-[var(--text)] focus:border-[var(--accent)] focus:outline-none"
+              className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2 text-sm text-[var(--text)] focus:border-[var(--accent)] focus-visible:ring-2 focus-visible:ring-[var(--accent)] focus:outline-none"
             />
           </div>
 
           {kind === "remote" && (
             <div>
-              <label className="mb-1 block text-xs font-medium text-[var(--text-2)]">
+              <label htmlFor="proj-ssh-input" className="mb-1 block text-xs font-medium text-[var(--text-2)]">
                 {ru ? "SSH-хост (алиас из ~/.ssh/config или user@host)" : "SSH host alias or user@host"}
               </label>
               <input
+                id="proj-ssh-input"
                 value={sshHost}
                 onChange={(e) => setSshHost(e.target.value)}
                 placeholder="hardpro-llm"
-                className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2 font-mono text-xs text-[var(--text)] focus:border-[var(--accent)] focus:outline-none"
+                className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2 font-mono text-xs text-[var(--text)] focus:border-[var(--accent)] focus-visible:ring-2 focus-visible:ring-[var(--accent)] focus:outline-none"
               />
             </div>
           )}
 
           <div>
             <div className="mb-1 flex items-center justify-between">
-              <label className="text-xs font-medium text-[var(--text-2)]">
+              <label htmlFor="proj-ws-input" className="text-xs font-medium text-[var(--text-2)]">
                 {ru ? "Выбрать папку или папки" : "Select workspace folder"}
               </label>
               <span className="text-[11px] text-[var(--muted)]">
@@ -237,6 +256,7 @@ export function ProjectCreateModal({
 
             <div className="flex gap-2">
               <input
+                id="proj-ws-input"
                 value={workspacePath}
                 onChange={(e) => setWorkspacePath(e.target.value)}
                 placeholder={
@@ -246,7 +266,7 @@ export function ProjectCreateModal({
                       ? "Автоматически (или укажите/выберите папку)"
                       : "Auto-allocated or browse folder"
                 }
-                className="min-w-0 flex-1 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2 font-mono text-xs text-[var(--text)] focus:border-[var(--accent)] focus:outline-none"
+                className="min-w-0 flex-1 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2 font-mono text-xs text-[var(--text)] focus:border-[var(--accent)] focus-visible:ring-2 focus-visible:ring-[var(--accent)] focus:outline-none"
               />
               <button
                 type="button"
@@ -320,10 +340,11 @@ export function ProjectCreateModal({
 
               <div className="mt-2 flex gap-1.5 border-t border-[var(--border)] pt-2">
                 <input
+                  aria-label={ru ? "Имя новой папки" : "New folder name"}
                   value={newFolderName}
                   onChange={(e) => setNewFolderName(e.target.value)}
                   placeholder={ru ? "Имя новой папки..." : "New folder name..."}
-                  className="min-w-0 flex-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1 text-xs focus:border-[var(--accent)] focus:outline-none"
+                  className="min-w-0 flex-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1 text-xs focus:border-[var(--accent)] focus-visible:ring-2 focus-visible:ring-[var(--accent)] focus:outline-none"
                 />
                 <button
                   type="button"
@@ -351,10 +372,11 @@ export function ProjectCreateModal({
           )}
 
           <div>
-            <label className="mb-1 block text-xs font-medium text-[var(--text-2)]">
+            <label htmlFor="proj-instructions-input" className="mb-1 block text-xs font-medium text-[var(--text-2)]">
               {ru ? "Правила и стек проекта (необязательно)" : "Project instructions / stack rules (optional)"}
             </label>
             <textarea
+              id="proj-instructions-input"
               rows={2}
               value={instructions}
               onChange={(e) => setInstructions(e.target.value)}
@@ -363,7 +385,7 @@ export function ProjectCreateModal({
                   ? "Например: Собирай готовые .html/.js файлы в папке проекта, проверяй тесты pytest..."
                   : "e.g. Build working files inside project workspace, run pytest after edits..."
               }
-              className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-2.5 text-xs text-[var(--text)] focus:border-[var(--accent)] focus:outline-none"
+              className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-2.5 text-xs text-[var(--text)] focus:border-[var(--accent)] focus-visible:ring-2 focus-visible:ring-[var(--accent)] focus:outline-none"
             />
           </div>
         </div>

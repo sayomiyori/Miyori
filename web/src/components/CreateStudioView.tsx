@@ -28,7 +28,7 @@ export function CreateStudioView({
   const [prompt, setPrompt] = useState("");
   const [negative, setNegative] = useState("blurry, low quality, distorted");
   const [ratio, setRatio] = useState<"1:1" | "16:9" | "9:16" | "4:3">("1:1");
-  const [steps, setSteps] = useState(20);
+  const [stepsRaw, setStepsRaw] = useState("20");
   const [seed, setSeed] = useState(-1);
   const [sourceImage, setSourceImage] = useState("");
   const [running, setRunning] = useState(false);
@@ -91,12 +91,20 @@ export function CreateStudioView({
     return Math.max(9, Math.min(121, n));
   };
 
+  const clampSteps = (raw: string): number => {
+    const n = Number.parseInt(raw, 10);
+    if (Number.isNaN(n)) return 20;
+    return Math.max(1, Math.min(60, n));
+  };
+
   const canRun = mode === "upscale" ? Boolean(sourceImage.trim()) : Boolean(prompt.trim());
 
   const submit = async () => {
     if (!canRun) return;
     const effFrames = clampFrames(framesRaw);
+    const effSteps = clampSteps(stepsRaw);
     setFramesRaw(String(effFrames));
+    setStepsRaw(String(effSteps));
     setRunning(true);
     setLastOutput("");
     try {
@@ -106,7 +114,7 @@ export function CreateStudioView({
         negative_prompt: mode === "upscale" ? "" : negative.trim(),
         width: dims.w,
         height: dims.h,
-        steps,
+        steps: effSteps,
         seed,
         source_image: mode === "upscale" ? sourceImage : "",
         model: modelPreset || undefined,
@@ -218,33 +226,36 @@ export function CreateStudioView({
             {mode !== "upscale" && (
               <>
                 <div>
-                  <label className="mb-1 block text-xs font-medium text-[var(--text-2)]">
+                  <label htmlFor="studio-prompt" className="mb-1 block text-xs font-medium text-[var(--text-2)]">
                     {ru ? "Промпт" : "Prompt"}
                   </label>
                   <textarea
+                    id="studio-prompt"
                     rows={4}
                     value={prompt}
                     onChange={(e) => setPrompt(e.target.value)}
                     placeholder={ru ? "Предметная съёмка в студии, мягкий свет..." : "Studio product shot, clean lighting..."}
-                    className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--surface-2)] p-2.5 text-sm text-[var(--text)] placeholder:text-[var(--muted)] focus:border-[var(--accent)] focus:outline-none"
+                    className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--surface-2)] p-2.5 text-sm text-[var(--text)] placeholder:text-[var(--muted)] focus:border-[var(--accent)] focus-visible:ring-2 focus-visible:ring-[var(--accent)] focus:outline-none"
                   />
                 </div>
 
                 <div>
-                  <label className="mb-1 block text-xs font-medium text-[var(--text-2)]">
+                  <label htmlFor="studio-neg" className="mb-1 block text-xs font-medium text-[var(--text-2)]">
                     {ru ? "Исключить (негативный промпт)" : "Negative Prompt"}
                   </label>
                   <input
+                    id="studio-neg"
                     value={negative}
                     onChange={(e) => setNegative(e.target.value)}
-                    className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-1.5 text-xs text-[var(--text)] focus:border-[var(--accent)] focus:outline-none"
+                    className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-1.5 text-xs text-[var(--text)] focus:border-[var(--accent)] focus-visible:ring-2 focus-visible:ring-[var(--accent)] focus:outline-none"
                   />
                 </div>
 
                 <div className="grid grid-cols-3 gap-2">
                   <div>
-                    <label className="mb-1 block text-[11px] text-[var(--muted)]">{ru ? "Формат" : "Aspect"}</label>
+                    <label htmlFor="studio-ratio" className="mb-1 block text-[11px] text-[var(--muted)]">{ru ? "Формат" : "Aspect"}</label>
                     <select
+                      id="studio-ratio"
                       value={ratio}
                       onChange={(e) => setRatio(e.target.value as "1:1" | "16:9" | "9:16" | "4:3")}
                       className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 py-1.5 text-xs text-[var(--text)]"
@@ -256,23 +267,26 @@ export function CreateStudioView({
                     </select>
                   </div>
                   <div>
-                    <label className="mb-1 block text-[11px] text-[var(--muted)]">{ru ? "Шаги" : "Steps"}</label>
+                    <label htmlFor="studio-steps" className="mb-1 block text-[11px] text-[var(--muted)]">{ru ? "Шаги" : "Steps"}</label>
                     <input
+                      id="studio-steps"
                       type="number"
                       min={1}
                       max={60}
-                      value={steps}
-                      onChange={(e) => setSteps(Number(e.target.value) || 20)}
-                      className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 py-1.5 font-mono text-xs text-[var(--text)]"
+                      value={stepsRaw}
+                      onChange={(e) => setStepsRaw(e.target.value)}
+                      onBlur={() => setStepsRaw(String(clampSteps(stepsRaw)))}
+                      className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 py-1.5 font-mono text-xs tabular-nums text-[var(--text)]"
                     />
                   </div>
                   <div>
-                    <label className="mb-1 block text-[11px] text-[var(--muted)]">Seed</label>
+                    <label htmlFor="studio-seed" className="mb-1 block text-[11px] text-[var(--muted)]">Seed</label>
                     <input
+                      id="studio-seed"
                       type="number"
                       value={seed}
                       onChange={(e) => setSeed(Number(e.target.value))}
-                      className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 py-1.5 font-mono text-xs text-[var(--text)]"
+                      className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 py-1.5 font-mono text-xs tabular-nums text-[var(--text)]"
                     />
                   </div>
                 </div>
@@ -335,12 +349,16 @@ export function CreateStudioView({
               </button>
               <button
                 type="button"
-                disabled={!prompt.trim()}
+                disabled={mode === "upscale" ? !sourceImage.trim() : !prompt.trim()}
                 onClick={() =>
                   onSendPromptToChat(
-                    ru
-                      ? `Доработай и запусти генерацию через ComfyUI по описанию: ${prompt}`
-                      : `Refine and run this media workflow prompt via ComfyUI: ${prompt}`,
+                    mode === "upscale"
+                      ? ru
+                        ? `Выполни апскейл изображения (${scale}x${modelPreset ? `, модель ${modelPreset}` : ""}) через mcp__comfy__upscale_image для: ${sourceImage.startsWith("data:") ? "загруженного в студии изображения (используй текущий путь или сгенерируй сперва файл)" : sourceImage}`
+                        : `Upscale image (${scale}x${modelPreset ? `, model ${modelPreset}` : ""}) via mcp__comfy__upscale_image for path: ${sourceImage.startsWith("data:") ? "uploaded studio image" : sourceImage}`
+                      : ru
+                        ? `Доработай и запусти генерацию (${mode}) на GPU 2 через mcp__comfy по описанию: ${prompt}`
+                        : `Refine and run this ${mode} job on GPU 2 via mcp__comfy: ${prompt}`,
                   )
                 }
                 className="cursor-pointer rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 text-xs font-medium text-[var(--text-2)] hover:border-[var(--accent)] disabled:opacity-45"

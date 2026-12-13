@@ -17,13 +17,14 @@ import {
   Loader2,
   Palette,
   Plus,
+  RefreshCw,
   RotateCcw,
   Search,
   Shield,
   SlidersHorizontal,
-  Sparkles,
   Trash2,
   Upload,
+  UserCog,
   UserPlus,
   Users,
   Volume2,
@@ -45,6 +46,8 @@ import type {
   BgGradientId,
   CtxVaultStats,
   FontChoice,
+  McpCallLogEntry,
+  McpServerSnapshot,
   ModelCard,
   PermissionMode,
   ProviderItem,
@@ -117,11 +120,17 @@ export function SettingsDialog({
   const [toolsList, setToolsList] = useState<ToolDescriptor[]>([]);
   const [mcpServers, setMcpServers] = useState<string[]>([]);
   const [mcpConfigured, setMcpConfigured] = useState<string[]>([]);
+  const [mcpHealth, setMcpHealth] = useState<McpServerSnapshot[]>([]);
+  const [mcpLogs, setMcpLogs] = useState<McpCallLogEntry[]>([]);
+  const [mcpLogsOpen, setMcpLogsOpen] = useState(false);
+  const [mcpProbing, setMcpProbing] = useState(false);
+  const [mcpResetting, setMcpResetting] = useState("");
   const [skills, setSkills] = useState<SkillEntry[]>([]);
   const [skillName, setSkillName] = useState("");
   const [skillDesc, setSkillDesc] = useState("");
   const [skillBody, setSkillBody] = useState("");
   const [expandedSkill, setExpandedSkill] = useState("");
+  const isAdmin = user?.role === "admin";
 
   // Context Vault & Data controls
   const [ctxStats, setCtxStats] = useState<CtxVaultStats | null>(null);
@@ -153,14 +162,19 @@ export function SettingsDialog({
       const res = await api.getProviders();
       setProviders(res.providers || []);
       setPresets(res.presets || {});
-      prefs.patchPrefs({
-        orchestratorModel: res.orchestrator_model || prefs.orchestratorModel,
-        useOrchestrator: Boolean(res.orchestrator_enabled),
-      });
+      const st = usePrefsStore.getState();
+      const nextModel = res.orchestrator_model || st.orchestratorModel;
+      const nextEnabled = Boolean(res.orchestrator_enabled);
+      if (nextModel !== st.orchestratorModel || nextEnabled !== st.useOrchestrator) {
+        st.patchPrefs({
+          orchestratorModel: nextModel,
+          useOrchestrator: nextEnabled,
+        });
+      }
     } catch {
       // ignore if unauthorized
     }
-  }, [prefs]);
+  }, []);
 
   const loadToolsAndSkills = useCallback(async () => {
     try {
@@ -168,12 +182,48 @@ export function SettingsDialog({
       setToolsList(tr.tools || []);
       setMcpServers(tr.mcp?.servers || []);
       setMcpConfigured(tr.mcp?.configured || []);
+      setMcpHealth(tr.mcp_health || []);
       setSkills(sr.skills || []);
       setCtxStats(cr);
     } catch {
       // ignore offline races
     }
   }, []);
+
+  const refreshMcpStatus = async (probe = false) => {
+    setMcpProbing(true);
+    try {
+      const res = await api.getMcpStatus(probe);
+      setMcpHealth(res.servers || []);
+      if (probe) toast.success(ru ? "Проверка MCP выполнена" : "MCP health probe complete");
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : String(e));
+    } finally {
+      setMcpProbing(false);
+    }
+  };
+
+  const handleResetMcp = async (name: string) => {
+    setMcpResetting(name);
+    try {
+      await api.resetMcpServer(name);
+      await refreshMcpStatus(false);
+      toast.success(ru ? `Circuit breaker для ${name} сброшен` : `Circuit reset for ${name}`);
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : String(e));
+    } finally {
+      setMcpResetting("");
+    }
+  };
+
+  const loadMcpLogs = async (server = "") => {
+    try {
+      const res = await api.getMcpLogs(server, 40);
+      setMcpLogs(res.logs || []);
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : String(e));
+    }
+  };
 
   const loadUsers = useCallback(async () => {
     if (user?.role !== "admin") return;
@@ -199,6 +249,18 @@ export function SettingsDialog({
       window.speechSynthesis.onvoiceschanged = updateVoices;
     }
   }, [open, loadProviders, loadToolsAndSkills, loadUsers]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, onClose]);
 
   if (!open) return null;
 
@@ -281,6 +343,7 @@ export function SettingsDialog({
   };
 
   const handleToggleOrchestrator = async (enabled: boolean, modelOverride?: string) => {
+    if (!isAdmin) return;
     const targetModel = (modelOverride !== undefined ? modelOverride : prefs.orchestratorModel).trim();
     try {
       const res = await api.setOrchestrator(targetModel, enabled && Boolean(targetModel));
@@ -410,7 +473,7 @@ export function SettingsDialog({
       group: ru ? "Чат и Поведение" : "Chat & Behavior",
       items: [
         { id: "general", label: ru ? "Общие и Ввод" : "General & HUD", icon: SlidersHorizontal, keywords: "enter ctrl автопрокрутка think звук hud график мониторинг" },
-        { id: "demeanor", label: ru ? "Персонализация и Память" : "Personalization & Memory", icon: Sparkles, keywords: "тон манера о вас память инструкции" },
+        { id: "demeanor", label: ru ? "Персонализация и Память" : "Personalization & Memory", icon: UserCog, keywords: "тон манера о вас память инструкции" },
         { id: "voice", label: ru ? "Голос и Озвучка" : "Voice & Speech", icon: Volume2, keywords: "голос микрофон tts озвучка речь" },
       ],
     },
@@ -460,10 +523,11 @@ export function SettingsDialog({
             <div className="relative">
               <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-[var(--muted)]" />
               <input
+                aria-label={ru ? "Поиск настроек" : "Search settings"}
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
                 placeholder={ru ? "Поиск настроек..." : "Search settings..."}
-                className="h-7 w-36 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] pl-8 pr-2 text-xs text-[var(--text)] focus:border-[var(--accent)] focus:outline-none sm:w-56"
+                className="h-7 w-36 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] pl-8 pr-2 text-xs text-[var(--text)] focus:border-[var(--accent)] focus-visible:ring-2 focus-visible:ring-[var(--accent)] focus:outline-none sm:w-56"
               />
             </div>
             <button
@@ -507,7 +571,7 @@ export function SettingsDialog({
             <div className="space-y-4">
               {NAV_GROUPS.map((grp) => (
                 <div key={grp.group}>
-                  <div className="mb-1 px-2 text-[10px] font-semibold uppercase tracking-wider text-[var(--muted)]">
+                  <div className="mb-1 px-2 text-[11px] font-medium text-[var(--muted)]">
                     {grp.group}
                   </div>
                   <div className="space-y-0.5">
@@ -543,7 +607,7 @@ export function SettingsDialog({
             {tab === "general" && (
               <div className="space-y-5">
                 <div className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-4 space-y-3">
-                  <div className="text-xs font-semibold uppercase tracking-wide text-[var(--muted)]">
+                  <div className="text-xs font-medium text-[var(--muted)]">
                     {ru ? "Клавиатура и лента чата" : "Composer & Thread Behavior"}
                   </div>
 
@@ -557,8 +621,8 @@ export function SettingsDialog({
                           : "border-[var(--border)] bg-[var(--surface)] text-[var(--text-2)]"
                       }`}
                     >
-                      <div className="font-semibold">Enter — {ru ? "отправить сообщение" : "Send message"}</div>
-                      <div className="mt-0.5 text-[11px] opacity-80">Shift + Enter — {ru ? "перенос строки" : "New line"}</div>
+                      <div className="font-semibold">Enter: {ru ? "отправить сообщение" : "Send message"}</div>
+                      <div className="mt-0.5 text-[11px] opacity-80">Shift + Enter: {ru ? "перенос строки" : "New line"}</div>
                     </button>
                     <button
                       type="button"
@@ -569,8 +633,8 @@ export function SettingsDialog({
                           : "border-[var(--border)] bg-[var(--surface)] text-[var(--text-2)]"
                       }`}
                     >
-                      <div className="font-semibold">Ctrl + Enter — {ru ? "отправить сообщение" : "Send message"}</div>
-                      <div className="mt-0.5 text-[11px] opacity-80">Enter — {ru ? "перенос строки" : "New line"}</div>
+                      <div className="font-semibold">Ctrl + Enter: {ru ? "отправить сообщение" : "Send message"}</div>
+                      <div className="mt-0.5 text-[11px] opacity-80">Enter: {ru ? "перенос строки" : "New line"}</div>
                     </button>
                   </div>
 
@@ -626,7 +690,7 @@ export function SettingsDialog({
                           : "border-[var(--border)] bg-[var(--surface)] text-[var(--text-2)]"
                       }`}
                     >
-                      <div className="font-semibold">{ru ? "📌 Закреплён в левой панели" : "📌 Docked in Left Sidebar"}</div>
+                      <div className="font-semibold">{ru ? "Закреплён в левой панели" : "Docked in Left Sidebar"}</div>
                       <div className="mt-0.5 text-[11px] opacity-80">{ru ? "Как классическая панель seppia (TPS, KV, GPU, RAM)" : "Classic seppia sidebar telemetry"}</div>
                     </button>
                     <button
@@ -638,17 +702,18 @@ export function SettingsDialog({
                           : "border-[var(--border)] bg-[var(--surface)] text-[var(--text-2)]"
                       }`}
                     >
-                      <div className="font-semibold">{ru ? "🧲 Свободное перемещение (Плавающий)" : "🧲 Free Floating Draggable Widget"}</div>
+                      <div className="font-semibold">{ru ? "Свободное перемещение (Плавающий)" : "Free Floating Draggable Widget"}</div>
                       <div className="mt-0.5 text-[11px] opacity-80">{ru ? "Можно перетаскивать в любую точку экрана и сворачивать" : "Drag anywhere or collapse into compact pill"}</div>
                     </button>
                   </div>
 
                   <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                     <input
+                      aria-label={ru ? "URL Grafana или Beszel" : "Grafana or Beszel URL"}
                       value={prefs.grafanaEmbedUrl}
                       onChange={(e) => prefs.setPref("grafanaEmbedUrl", e.target.value)}
                       placeholder={ru ? "URL Grafana / Beszel (опционально для встраивания)..." : "Optional Grafana / Beszel URL..."}
-                      className="rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs focus:border-[var(--accent)] focus:outline-none"
+                      className="rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs focus:border-[var(--accent)] focus-visible:ring-2 focus-visible:ring-[var(--accent)] focus:outline-none"
                     />
                     {onOpenTelemetryPage && (
                       <button
@@ -672,7 +737,7 @@ export function SettingsDialog({
             {tab === "demeanor" && (
               <div className="space-y-5">
                 <div className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-4 space-y-2">
-                  <label className="block text-xs font-semibold uppercase tracking-wide text-[var(--muted)]">
+                  <label htmlFor="settings-about-user" className="block text-xs font-medium text-[var(--muted)]">
                     {ru ? "О вас, компании и вашей роли (Custom Instructions)" : "About You & Your Role"}
                   </label>
                   <p className="text-[11px] text-[var(--muted)]">
@@ -681,6 +746,7 @@ export function SettingsDialog({
                       : "Miyori keeps this context in system prompt across sessions (role, 1C setup, preferred stack)."}
                   </p>
                   <textarea
+                    id="settings-about-user"
                     rows={3}
                     value={prefs.aboutUser}
                     onChange={(e) => prefs.setPref("aboutUser", e.target.value)}
@@ -689,14 +755,14 @@ export function SettingsDialog({
                         ? "Например: Архитектор 1С и DevOps. Работаю с 1С УТ 11.5, Postgres 16 и Linux сервером hardpro-llm..."
                         : "E.g., Senior Python & 1C architect working with FastAPI and Next.js..."
                     }
-                    className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] p-2.5 text-xs text-[var(--text)] focus:border-[var(--accent)] focus:outline-none"
+                    className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] p-2.5 text-xs text-[var(--text)] focus:border-[var(--accent)] focus-visible:ring-2 focus-visible:ring-[var(--accent)] focus:outline-none"
                   />
                 </div>
 
                 <div>
-                  <label className="mb-2 block text-xs font-semibold uppercase tracking-wide text-[var(--muted)]">
-                    {ru ? "Настроение / Манера общения агента" : "Conversational Demeanor"}
-                  </label>
+                  <div className="mb-2 block text-xs font-medium text-[var(--muted)]">
+                    {ru ? "Настроение и манера общения агента" : "Conversational Demeanor"}
+                  </div>
                   <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
                     {(["balanced", "warm", "concise", "formal", "mentor", "witty", "technical", "business_1c", "creative"] as TonePreset[]).map((toneId) => (
                       <button
@@ -806,15 +872,16 @@ export function SettingsDialog({
                 </div>
 
                 <div>
-                  <label className="mb-1 block text-xs font-medium text-[var(--text-2)]">
+                  <label htmlFor="settings-custom-tone" className="mb-1 block text-xs font-medium text-[var(--text-2)]">
                     {ru ? "Как Miyori должна отвечать (свободные инструкции)" : "Custom Response Instructions"}
                   </label>
                   <textarea
+                    id="settings-custom-tone"
                     rows={3}
                     value={prefs.customTone}
                     onChange={(e) => prefs.setPref("customTone", e.target.value)}
                     placeholder={ru ? "Например: Всегда обращайся на «Вы», сначала пиши вывод и команды, затем детали..." : "How should Miyori format & frame answers..."}
-                    className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-2.5 text-xs text-[var(--text)] focus:border-[var(--accent)] focus:outline-none"
+                    className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-2.5 text-xs text-[var(--text)] focus:border-[var(--accent)] focus-visible:ring-2 focus-visible:ring-[var(--accent)] focus:outline-none"
                   />
                 </div>
 
@@ -970,7 +1037,7 @@ export function SettingsDialog({
               <div className="space-y-5">
                 {/* Permission Modes */}
                 <div className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-4 space-y-2.5">
-                  <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-[var(--muted)]">
+                  <div className="flex items-center gap-1.5 text-xs font-medium text-[var(--muted)]">
                     <Shield className="h-3.5 w-3.5 text-[var(--accent)]" />
                     <span>{ru ? "Режим безопасности и прав агента" : "Agent Execution Permission Mode"}</span>
                   </div>
@@ -983,17 +1050,17 @@ export function SettingsDialog({
                       },
                       {
                         id: "ask",
-                        title: ru ? "🖐 Подтверждать" : "🖐 Ask Before Write/Exec",
+                        title: ru ? "Подтверждать" : "Ask Before Write/Exec",
                         desc: ru ? "Чтение свободно; запись файлов, shell и мутации MCP ждут одобрения." : "Reads allowed; writes, shell & MCP mutations ask first.",
                       },
                       {
                         id: "no_shell",
-                        title: ru ? "🛡 Без терминала" : "🛡 No Shell",
+                        title: ru ? "Без терминала" : "No Shell",
                         desc: ru ? "Разрешено писать файлы проекта, но shell заблокирован." : "Files allowed, shell commands blocked.",
                       },
                       {
                         id: "safe_read",
-                        title: ru ? "🔒 Только чтение" : "🔒 Read-Only Audit",
+                        title: ru ? "Только чтение" : "Read-Only Audit",
                         desc: ru ? "Блокирует write_file, edit_file и shell на уровне бэкенда." : "Blocks writes & shell on backend.",
                       },
                     ] as { id: PermissionMode; title: string; desc: string }[]).map((pm) => (
@@ -1014,12 +1081,90 @@ export function SettingsDialog({
                   </div>
                 </div>
 
-                {/* MCP Servers & Individual Tool Toggles */}
+                {/* MCP Servers Health & Circuit Breakers (T-3.2) */}
                 <div className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-4 space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                    <span className="font-semibold text-[var(--text)]">
-                      {ru ? "Коннекторы MCP и встроенные инструменты" : "MCP Connectors & Tool Toggles"}
-                    </span>
+                    <div>
+                      <div className="font-semibold text-[var(--text)]">
+                        {ru ? "Коннекторы MCP и Circuit Breakers" : "MCP Connectors & Circuit Breakers"}
+                      </div>
+                      <div className="text-[11px] text-[var(--muted)]">
+                        {ru
+                          ? "Живые пробы tools/list, изоляция сбоев и журнал вызовов с редакцией секретов."
+                          : "Live tools/list probes, circuit breaker state, and secret-redacted call history."}
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={mcpProbing}
+                        onClick={() => void refreshMcpStatus(true)}
+                        className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1 text-xs font-medium text-[var(--text)] hover:border-[var(--accent)] disabled:opacity-50"
+                      >
+                        <RefreshCw className={`h-3 w-3 ${mcpProbing ? "animate-spin motion-reduce:animate-none" : ""}`} />
+                        <span>{ru ? "Проверить MCP" : "Probe MCP"}</span>
+                      </button>
+                      {isAdmin && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const next = !mcpLogsOpen;
+                            setMcpLogsOpen(next);
+                            if (next) void loadMcpLogs();
+                          }}
+                          className="cursor-pointer rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1 text-xs font-medium text-[var(--text-2)] hover:border-[var(--accent)]"
+                        >
+                          {mcpLogsOpen ? (ru ? "Скрыть лог" : "Hide log") : ru ? "Журнал MCP" : "Call log"}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {mcpHealth.length > 0 ? (
+                    <div className="space-y-1.5 text-xs">
+                      {mcpHealth.map((srv) => {
+                        const cbColor =
+                          srv.circuit_state === "open"
+                            ? "border-[var(--danger)]/50 text-[var(--danger)]"
+                            : srv.circuit_state === "half_open"
+                              ? "border-[var(--warn)]/50 text-[var(--warn)]"
+                              : "border-[var(--ok)]/40 text-[var(--ok)]";
+                        return (
+                          <div
+                            key={srv.name}
+                            className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2"
+                          >
+                            <div className="min-w-0 flex-1 space-y-0.5">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="font-mono font-semibold text-[var(--text)]">{srv.name}</span>
+                                <span className={`rounded-full border px-1.5 py-0.5 font-mono text-[10px] ${cbColor}`}>
+                                  {srv.circuit_state}
+                                </span>
+                                <span className="font-mono text-[11px] tabular-nums text-[var(--muted)]">
+                                  {srv.transport} | {srv.tools_count} tools
+                                  {srv.last_probe_ms != null ? ` | ${srv.last_probe_ms} ms` : ""}
+                                </span>
+                              </div>
+                              <div className="truncate font-mono text-[11px] tabular-nums text-[var(--muted)]">
+                                {srv.endpoint} | calls: {srv.total_calls} | errors: {srv.total_errors}
+                                {srv.last_error ? ` | ${srv.last_error}` : ""}
+                              </div>
+                            </div>
+                            {isAdmin && (srv.circuit_state !== "closed" || srv.total_errors > 0 || !srv.initialized) && (
+                              <button
+                                type="button"
+                                disabled={mcpResetting === srv.name}
+                                onClick={() => void handleResetMcp(srv.name)}
+                                className="cursor-pointer rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-1 text-[11px] font-medium text-[var(--accent)] hover:border-[var(--accent)] disabled:opacity-50"
+                              >
+                                {ru ? "Сбросить" : "Reset"}
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : (
                     <div className="flex flex-wrap gap-1 font-mono text-[10px]">
                       {(mcpConfigured.length > 0 ? mcpConfigured : mcpServers).map((srv) => {
                         const active = mcpServers.includes(srv);
@@ -1032,34 +1177,66 @@ export function SettingsDialog({
                                 : "border-[var(--border)] text-[var(--muted)]"
                             }`}
                           >
-                            {srv} {active ? "●" : "○"}
+                            {srv} ({active ? "on" : "off"})
                           </span>
                         );
                       })}
                     </div>
-                  </div>
+                  )}
 
-                  <div className="grid max-h-56 grid-cols-1 gap-1.5 overflow-y-auto pr-1 sm:grid-cols-2">
-                    {toolsList.map((tool) => {
-                      const disabled = prefs.disabledTools.includes(tool.name);
-                      return (
-                        <label
-                          key={tool.name}
-                          className="flex cursor-pointer items-center justify-between gap-2 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-xs"
-                        >
-                          <div className="min-w-0">
-                            <div className="truncate font-mono font-medium text-[var(--text)]">{tool.name}</div>
-                            <div className="truncate text-[10px] text-[var(--muted)]">{tool.category} · {tool.source}</div>
+                  {isAdmin && mcpLogsOpen && (
+                    <div className="max-h-44 space-y-1 overflow-y-auto rounded-xl border border-[var(--border)] bg-[var(--surface)] p-2 font-mono text-[11px]">
+                      {mcpLogs.length === 0 ? (
+                        <div className="px-2 py-1 text-[var(--muted)]">
+                          {ru ? "Вызовов MCP пока не зафиксировано." : "No MCP calls recorded yet."}
+                        </div>
+                      ) : (
+                        mcpLogs.map((entry, idx) => (
+                          <div
+                            key={`${entry.ts}-${idx}`}
+                            className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)]/60 py-1 last:border-b-0"
+                          >
+                            <span className={entry.ok ? "text-[var(--text)]" : "text-[var(--danger)]"}>
+                              {entry.server}.{entry.tool} [{entry.status}]
+                            </span>
+                            <span className="tabular-nums text-[var(--muted)]">
+                              {entry.latency_ms} ms
+                            </span>
+                            {entry.error && (
+                              <div className="w-full truncate text-[10px] text-[var(--danger)]">{entry.error}</div>
+                            )}
                           </div>
-                          <input
-                            type="checkbox"
-                            checked={!disabled}
-                            onChange={() => toggleToolEnabled(tool.name)}
-                            className="accent-[var(--accent)]"
-                          />
-                        </label>
-                      );
-                    })}
+                        ))
+                      )}
+                    </div>
+                  )}
+
+                  <div className="border-t border-[var(--border)] pt-2">
+                    <div className="mb-2 text-xs font-semibold text-[var(--text)]">
+                      {ru ? "Встроенные и MCP-инструменты" : "Tool Toggles"}
+                    </div>
+                    <div className="grid max-h-56 grid-cols-1 gap-1.5 overflow-y-auto pr-1 sm:grid-cols-2">
+                      {toolsList.map((tool) => {
+                        const disabled = prefs.disabledTools.includes(tool.name);
+                        return (
+                          <label
+                            key={tool.name}
+                            className="flex cursor-pointer items-center justify-between gap-2 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-xs"
+                          >
+                            <div className="min-w-0">
+                              <div className="truncate font-mono font-medium text-[var(--text)]">{tool.name}</div>
+                              <div className="truncate text-[10px] text-[var(--muted)]">{tool.category} | {tool.source}</div>
+                            </div>
+                            <input
+                              type="checkbox"
+                              checked={!disabled}
+                              onChange={() => toggleToolEnabled(tool.name)}
+                              className="accent-[var(--accent)]"
+                            />
+                          </label>
+                        );
+                      })}
+                    </div>
                   </div>
                 </div>
 
@@ -1083,13 +1260,18 @@ export function SettingsDialog({
                               <span className="font-mono font-semibold text-[var(--accent)]">{sk.name}</span>
                               <span className="ml-2 text-[var(--text-2)]">{sk.description}</span>
                             </button>
-                            {sk.editable && (
+                            {sk.editable && isAdmin && (
                               <button
                                 type="button"
+                                aria-label={ru ? `Удалить навык ${sk.name}` : `Delete skill ${sk.name}`}
                                 onClick={async () => {
-                                  await api.deleteSkill(sk.slug || sk.name);
-                                  toast.success(ru ? `Навык ${sk.name} удалён` : "Skill deleted");
-                                  await loadToolsAndSkills();
+                                  try {
+                                    await api.deleteSkill(sk.slug || sk.name);
+                                    toast.success(ru ? `Навык ${sk.name} удалён` : "Skill deleted");
+                                    await loadToolsAndSkills();
+                                  } catch (e) {
+                                    toast.error(e instanceof Error ? e.message : String(e));
+                                  }
                                 }}
                                 className="cursor-pointer p-1 text-[var(--muted)] hover:text-[var(--danger)]"
                               >
@@ -1107,38 +1289,49 @@ export function SettingsDialog({
                     </div>
                   )}
 
-                  <div className="grid grid-cols-1 gap-2 border-t border-[var(--border)] pt-3 sm:grid-cols-2">
-                    <input
-                      value={skillName}
-                      onChange={(e) => setSkillName(e.target.value)}
-                      placeholder={ru ? "Slug навыка (напр. 1c-audit)" : "Skill slug (e.g. 1c-audit)"}
-                      className="rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 font-mono text-xs"
-                    />
-                    <input
-                      value={skillDesc}
-                      onChange={(e) => setSkillDesc(e.target.value)}
-                      placeholder={ru ? "Краткое описание (когда вызывать)" : "Short description"}
-                      className="rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs"
-                    />
-                    <textarea
-                      rows={3}
-                      value={skillBody}
-                      onChange={(e) => setSkillBody(e.target.value)}
-                      placeholder={ru ? "Инструкция SKILL.md в Markdown..." : "Markdown instructions..."}
-                      className="sm:col-span-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-2.5 text-xs"
-                    />
-                    <div className="sm:col-span-2 flex justify-end">
-                      <button
-                        type="button"
-                        disabled={!skillName.trim() || !skillBody.trim()}
-                        onClick={() => void handleSaveSkill()}
-                        className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-[var(--accent)] px-3.5 py-1.5 text-xs font-medium text-white disabled:opacity-45"
-                      >
-                        <Plus className="h-3.5 w-3.5" />
-                        <span>{ru ? "Добавить навык" : "Create Skill"}</span>
-                      </button>
+                  {isAdmin ? (
+                    <div className="grid grid-cols-1 gap-2 border-t border-[var(--border)] pt-3 sm:grid-cols-2">
+                      <input
+                        aria-label={ru ? "Slug навыка" : "Skill slug"}
+                        value={skillName}
+                        onChange={(e) => setSkillName(e.target.value)}
+                        placeholder={ru ? "Slug навыка (напр. 1c-audit)" : "Skill slug (e.g. 1c-audit)"}
+                        className="rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 font-mono text-xs"
+                      />
+                      <input
+                        aria-label={ru ? "Краткое описание навыка" : "Skill short description"}
+                        value={skillDesc}
+                        onChange={(e) => setSkillDesc(e.target.value)}
+                        placeholder={ru ? "Краткое описание (когда вызывать)" : "Short description"}
+                        className="rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs"
+                      />
+                      <textarea
+                        aria-label={ru ? "Инструкция навыка SKILL.md" : "Skill Markdown instructions"}
+                        rows={3}
+                        value={skillBody}
+                        onChange={(e) => setSkillBody(e.target.value)}
+                        placeholder={ru ? "Инструкция SKILL.md в Markdown..." : "Markdown instructions..."}
+                        className="sm:col-span-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-2.5 text-xs"
+                      />
+                      <div className="sm:col-span-2 flex justify-end">
+                        <button
+                          type="button"
+                          disabled={!skillName.trim() || !skillBody.trim()}
+                          onClick={() => void handleSaveSkill()}
+                          className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-[var(--accent)] px-3.5 py-1.5 text-xs font-medium text-white disabled:opacity-45"
+                        >
+                          <Plus className="h-3.5 w-3.5" />
+                          <span>{ru ? "Добавить навык" : "Create Skill"}</span>
+                        </button>
+                      </div>
                     </div>
-                  </div>
+                  ) : (
+                    <div className="border-t border-[var(--border)] pt-2 text-xs text-[var(--muted)]">
+                      {ru
+                        ? "Глобальные навыки (SKILL.md) добавляет и редактирует администратор."
+                        : "Global workspace skills are managed by admins."}
+                    </div>
+                  )}
                 </div>
               </div>
             )}
@@ -1158,9 +1351,14 @@ export function SettingsDialog({
                           : "When enabled, this API model plans tasks and delegates subtasks to local GPU 0."}
                       </p>
                     </div>
-                    <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium">
+                    <label
+                      className={`flex items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium ${
+                        isAdmin ? "cursor-pointer" : "cursor-not-allowed opacity-60"
+                      }`}
+                    >
                       <input
                         type="checkbox"
+                        disabled={!isAdmin}
                         checked={prefs.useOrchestrator}
                         onChange={(e) => void handleToggleOrchestrator(e.target.checked)}
                         className="accent-[var(--accent)]"
@@ -1172,9 +1370,10 @@ export function SettingsDialog({
                   <div className="mt-3 flex flex-wrap gap-2">
                     <select
                       aria-label={ru ? "Модель-оркестратор" : "Orchestrator model"}
+                      disabled={!isAdmin}
                       value={prefs.orchestratorModel}
                       onChange={(e) => void handleToggleOrchestrator(true, e.target.value)}
-                      className="min-w-0 flex-1 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-xs text-[var(--text)]"
+                      className="min-w-0 flex-1 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-xs text-[var(--text)] disabled:cursor-not-allowed disabled:opacity-60"
                     >
                       <option value="">{ru ? "— Выберите модель-оркестратор —" : "— Select orchestrator model —"}</option>
                       {apiOrAllModels.map((m) => (
@@ -1186,79 +1385,94 @@ export function SettingsDialog({
                   </div>
                 </div>
 
-                <div className="space-y-3 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-4">
-                  <div className="text-xs font-semibold uppercase tracking-wide text-[var(--muted)]">
-                    {ru ? "Подключить нового API-провайдера" : "Connect External API Provider"}
-                  </div>
+                {isAdmin && (
+                  <div className="space-y-3 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-4">
+                    <div className="text-xs font-medium text-[var(--muted)]">
+                      {ru ? "Подключить нового API-провайдера" : "Connect External API Provider"}
+                    </div>
 
-                  <div className="flex flex-wrap gap-1.5">
-                    {(["openai", "anthropic", "gemini", "openrouter", "deepseek", "groq", "xai", "custom"] as const).map(
-                      (k) => (
-                        <button
-                          key={k}
-                          type="button"
-                          onClick={() => applyProviderPreset(k)}
-                          className={`cursor-pointer rounded-lg border px-2.5 py-1 text-xs font-medium ${
-                            provKind === k
-                              ? "border-[var(--accent)] bg-[var(--surface)] text-[var(--accent)]"
-                              : "border-[var(--border)] text-[var(--text-2)]"
-                          }`}
-                        >
-                          {presets[k]?.label || k}
-                        </button>
-                      ),
-                    )}
-                  </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {(["openai", "anthropic", "gemini", "openrouter", "deepseek", "groq", "xai", "custom"] as const).map(
+                        (k) => (
+                          <button
+                            key={k}
+                            type="button"
+                            onClick={() => applyProviderPreset(k)}
+                            className={`cursor-pointer rounded-lg border px-2.5 py-1 text-xs font-medium ${
+                              provKind === k
+                                ? "border-[var(--accent)] bg-[var(--surface)] text-[var(--accent)]"
+                                : "border-[var(--border)] text-[var(--text-2)]"
+                            }`}
+                          >
+                            {presets[k]?.label || k}
+                          </button>
+                        ),
+                      )}
+                    </div>
 
-                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                      <input
+                        aria-label={ru ? "Название API-провайдера" : "Provider label"}
+                        value={provLabel}
+                        onChange={(e) => setProvLabel(e.target.value)}
+                        placeholder={ru ? "Название (например: OpenAI Prod)" : "Label (e.g. OpenAI Prod)"}
+                        className="rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-xs"
+                      />
+                      <select
+                        aria-label={ru ? "Протокол API-провайдера" : "Provider API protocol"}
+                        value={provProtocol}
+                        onChange={(e) => setProvProtocol(e.target.value as "openai" | "anthropic")}
+                        className="rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-xs"
+                      >
+                        <option value="openai">OpenAI-compatible (/v1/chat/completions)</option>
+                        <option value="anthropic">Anthropic Claude (/v1/messages)</option>
+                      </select>
+                      <input
+                        aria-label="Provider Base URL"
+                        value={provBase}
+                        onChange={(e) => setProvBase(e.target.value)}
+                        placeholder="https://api.openai.com/v1"
+                        className="rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2 font-mono text-xs"
+                      />
+                      <input
+                        aria-label={ru ? "API-ключ провайдера" : "Provider API Key"}
+                        type="password"
+                        value={provKey}
+                        onChange={(e) => setProvKey(e.target.value)}
+                        placeholder={ru ? "API-ключ (sk-...)" : "API Key (sk-...)"}
+                        className="rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2 font-mono text-xs"
+                      />
+                    </div>
+
                     <input
-                      value={provLabel}
-                      onChange={(e) => setProvLabel(e.target.value)}
-                      placeholder={ru ? "Название (например: OpenAI Prod)" : "Label (e.g. OpenAI Prod)"}
-                      className="rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-xs"
+                      aria-label={ru ? "Список моделей провайдера" : "Provider models"}
+                      value={provModelsText}
+                      onChange={(e) => setProvModelsText(e.target.value)}
+                      placeholder={ru ? "Модели через запятую (или загрузите кнопкой «Проверить»)" : "Models comma-separated..."}
+                      className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2 font-mono text-xs"
                     />
-                    <select
-                      value={provProtocol}
-                      onChange={(e) => setProvProtocol(e.target.value as "openai" | "anthropic")}
-                      className="rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-xs"
-                    >
-                      <option value="openai">OpenAI-compatible (/v1/chat/completions)</option>
-                      <option value="anthropic">Anthropic Claude (/v1/messages)</option>
-                    </select>
-                    <input
-                      value={provBase}
-                      onChange={(e) => setProvBase(e.target.value)}
-                      placeholder="https://api.openai.com/v1"
-                      className="rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2 font-mono text-xs"
-                    />
-                    <input
-                      type="password"
-                      value={provKey}
-                      onChange={(e) => setProvKey(e.target.value)}
-                      placeholder={ru ? "API-ключ (sk-...)" : "API Key (sk-...)"}
-                      className="rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2 font-mono text-xs"
-                    />
-                  </div>
 
-                  <input
-                    value={provModelsText}
-                    onChange={(e) => setProvModelsText(e.target.value)}
-                    placeholder={ru ? "Модели через запятую (или загрузите кнопкой «Проверить»)" : "Models comma-separated..."}
-                    className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2 font-mono text-xs"
-                  />
-
-                  <div className="flex justify-end">
-                    <button
-                      type="button"
-                      disabled={provBusy || !provBase.trim()}
-                      onClick={() => void handleSaveProvider()}
-                      className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-[var(--accent)] px-4 py-2 text-xs font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-45"
-                    >
-                      {provBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plus className="h-3.5 w-3.5" />}
-                      <span>{ru ? "Сохранить провайдера" : "Save provider"}</span>
-                    </button>
+                    <div className="flex justify-end">
+                      <button
+                        type="button"
+                        disabled={provBusy || !provBase.trim()}
+                        onClick={() => void handleSaveProvider()}
+                        className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-[var(--accent)] px-4 py-2 text-xs font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-45"
+                      >
+                        {provBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plus className="h-3.5 w-3.5" />}
+                        <span>{ru ? "Сохранить провайдера" : "Save provider"}</span>
+                      </button>
+                    </div>
                   </div>
-                </div>
+                )}
+
+                {!isAdmin && (
+                  <div className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-4 py-3 text-xs text-[var(--muted)]">
+                    {ru
+                      ? "Внешние API-ключи и глобальный оркестратор настраиваются администратором."
+                      : "External API keys and global orchestrator routing are managed by admins."}
+                  </div>
+                )}
 
                 <div className="space-y-2">
                   {providers.length === 0 ? (
@@ -1287,25 +1501,27 @@ export function SettingsDialog({
                           </div>
                           <div className="mt-0.5 truncate font-mono text-[11px] text-[var(--muted)]">{p.base}</div>
                         </div>
-                        <div className="flex items-center gap-1.5">
-                          <button
-                            type="button"
-                            disabled={testingPid === p.id}
-                            onClick={() => void handleTestProvider(p.id)}
-                            className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-1.5 font-medium text-[var(--text)] hover:border-[var(--accent)]"
-                          >
-                            {testingPid === p.id && <Loader2 className="h-3 w-3 animate-spin" />}
-                            <span>{ru ? "Проверить" : "Test"}</span>
-                          </button>
-                          <button
-                            type="button"
-                            aria-label="Delete provider"
-                            onClick={() => void handleDeleteProvider(p.id)}
-                            className="cursor-pointer rounded-lg p-1.5 text-[var(--muted)] hover:text-[var(--danger)]"
-                          >
-                            <Trash2 className="h-4 w-4" />
-                          </button>
-                        </div>
+                        {isAdmin && (
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={testingPid === p.id}
+                              onClick={() => void handleTestProvider(p.id)}
+                              className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-1.5 font-medium text-[var(--text)] hover:border-[var(--accent)]"
+                            >
+                              {testingPid === p.id && <Loader2 className="h-3 w-3 animate-spin" />}
+                              <span>{ru ? "Проверить" : "Test"}</span>
+                            </button>
+                            <button
+                              type="button"
+                              aria-label="Delete provider"
+                              onClick={() => void handleDeleteProvider(p.id)}
+                              className="cursor-pointer rounded-lg p-1.5 text-[var(--muted)] hover:text-[var(--danger)]"
+                            >
+                              <Trash2 className="h-4 w-4" />
+                            </button>
+                          </div>
+                        )}
                       </div>
                     ))
                   )}
@@ -1317,7 +1533,7 @@ export function SettingsDialog({
             {tab === "voice" && (
               <div className="space-y-4">
                 <div className="space-y-3 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-4 text-xs">
-                  <div className="text-xs font-semibold uppercase tracking-wide text-[var(--muted)]">
+                  <div className="text-xs font-medium text-[var(--muted)]">
                     {ru ? "Голосовой ввод (STT) и Озвучивание (TTS)" : "Voice Dictation (STT) & Speech Output (TTS)"}
                   </div>
 
@@ -1327,7 +1543,7 @@ export function SettingsDialog({
                   </label>
 
                   <label className="flex cursor-pointer items-center justify-between gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5">
-                    <span>{ru ? "Показывать кнопку озвучки «🔊 Озвучить» под ответами" : "Show Read Aloud button on assistant replies"}</span>
+                    <span>{ru ? "Показывать кнопку озвучки под ответами" : "Show Read Aloud button on assistant replies"}</span>
                     <input type="checkbox" checked={prefs.ttsEnabled} onChange={(e) => prefs.setPref("ttsEnabled", e.target.checked)} className="accent-[var(--accent)]" />
                   </label>
 
@@ -1386,9 +1602,9 @@ export function SettingsDialog({
                 {match("тема", "theme", "color", "claude", "codex", "tokyo", "miyori", "цвет") && (
                   <div>
                     <div className="mb-2 flex items-center justify-between">
-                      <label className="text-xs font-semibold uppercase tracking-wide text-[var(--muted)]">
+                      <span className="text-xs font-medium text-[var(--muted)]">
                         {ru ? "Темы Rudex и Miyori" : "Rudex & Miyori Themes"}
-                      </label>
+                      </span>
                       <button
                         type="button"
                         onClick={() => prefs.setPref("themePreset", "custom")}
@@ -1410,7 +1626,7 @@ export function SettingsDialog({
                             key={th.id}
                             type="button"
                             onClick={() => prefs.setPref("themePreset", th.id)}
-                            className={`flex cursor-pointer flex-col gap-1.5 rounded-xl border p-2 text-left text-xs transition-all ${
+                            className={`flex cursor-pointer flex-col gap-1.5 rounded-xl border p-2 text-left text-xs transition-colors ${
                               active
                                 ? "border-[var(--accent)] ring-1 ring-[var(--accent)]"
                                 : "border-[var(--border)] hover:border-[var(--accent)]"
@@ -1418,7 +1634,7 @@ export function SettingsDialog({
                             style={{ backgroundColor: th.bg, color: th.text }}
                           >
                             <div className="flex items-center justify-between">
-                              <div className="flex items-center gap-1">
+                              <div className="flex items-center gap-1" aria-hidden="true">
                                 <span className="h-3 w-3 rounded-full" style={{ backgroundColor: th.accent }} />
                                 <span className="h-3 w-3 rounded-full border border-white/20" style={{ backgroundColor: th.surface }} />
                               </div>
@@ -1455,9 +1671,9 @@ export function SettingsDialog({
 
                 {match("стиль", "style", "antigravity", "claude", "codex", "opencode") && (
                   <div>
-                    <label className="mb-2 block text-xs font-semibold uppercase tracking-wide text-[var(--muted)]">
+                    <div className="mb-2 block text-xs font-medium text-[var(--muted)]">
                       {ru ? "Стиль интерфейса (UI Layout)" : "UI Layout Style"}
-                    </label>
+                    </div>
                     <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
                       {UI_STYLE_OPTIONS.map((st) => {
                         const active = prefs.uiStyle === st.id;
@@ -1558,10 +1774,11 @@ export function SettingsDialog({
                     <div className="flex flex-wrap items-center justify-between gap-3 sm:col-span-2">
                       <div className="min-w-0 flex-1">
                         <input
+                          aria-label={ru ? "URL обоев фона" : "Background wallpaper URL"}
                           value={prefs.wallpaperUrl}
                           onChange={(e) => prefs.setPref("wallpaperUrl", e.target.value)}
                           placeholder={ru ? "URL обоев фона (необязательно)..." : "Custom background wallpaper URL..."}
-                          className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-xs focus:border-[var(--accent)] focus:outline-none"
+                          className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-xs focus:border-[var(--accent)] focus-visible:ring-2 focus-visible:ring-[var(--accent)] focus:outline-none"
                         />
                       </div>
                       <label className="flex cursor-pointer items-center gap-2 text-xs text-[var(--text)]">
@@ -1659,7 +1876,7 @@ export function SettingsDialog({
                 </div>
 
                 <div>
-                  <div className="mb-2 text-xs font-semibold uppercase tracking-wide text-[var(--muted)]">
+                  <div className="mb-2 text-xs font-medium text-[var(--muted)]">
                     {ru ? "Готовые рабочие профили" : "Starter Profiles"}
                   </div>
                   <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
@@ -1672,6 +1889,7 @@ export function SettingsDialog({
                           <div className="flex items-center justify-between gap-2">
                             <div className="flex items-center gap-2 font-semibold text-[var(--text)]">
                               <span
+                                aria-hidden="true"
                                 className="inline-block h-3 w-3 shrink-0 rounded-full border border-black/15"
                                 style={{ backgroundColor: sp.accentHex }}
                               />
@@ -1711,11 +1929,12 @@ export function SettingsDialog({
 
                 {/* Save Custom Preset */}
                 <div className="space-y-3 border-t border-[var(--border)] pt-4">
-                  <div className="text-xs font-semibold uppercase tracking-wide text-[var(--muted)]">
+                  <div className="text-xs font-medium text-[var(--muted)]">
                     {ru ? "Мои сохранённые профили" : "My Saved Presets"}
                   </div>
                   <div className="flex flex-wrap gap-2">
                     <input
+                      aria-label={ru ? "Название сохранённого профиля" : "Custom preset name"}
                       value={presetName}
                       onChange={(e) => setPresetName(e.target.value)}
                       placeholder={ru ? "Название своего профиля..." : "Custom preset name..."}
@@ -1921,6 +2140,7 @@ export function SettingsDialog({
 
                   <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-3">
                     <input
+                      aria-label={ru ? "Текущий пароль" : "Current password"}
                       type="password"
                       value={curPass}
                       onChange={(e) => setCurPass(e.target.value)}
@@ -1928,6 +2148,7 @@ export function SettingsDialog({
                       className="rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs"
                     />
                     <input
+                      aria-label={ru ? "Новый пароль" : "New password"}
                       type="password"
                       value={nextPass}
                       onChange={(e) => setNextPass(e.target.value)}
@@ -1957,23 +2178,26 @@ export function SettingsDialog({
 
                 {user?.role === "admin" && (
                   <div className="space-y-3 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-4">
-                    <div className="text-xs font-semibold uppercase tracking-wide text-[var(--muted)]">
+                    <div className="text-xs font-medium text-[var(--muted)]">
                       {ru ? "Аккаунты сотрудников (изолированные сессии)" : "Team Accounts (Isolated Sessions)"}
                     </div>
                     <div className="grid grid-cols-1 gap-2 sm:grid-cols-4">
                       <input
+                        aria-label={ru ? "Логин нового сотрудника" : "New user login"}
                         value={newUser}
                         onChange={(e) => setNewUser(e.target.value)}
                         placeholder={ru ? "Логин (напр. ivan)" : "Username (e.g. ivan)"}
                         className="rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-xs"
                       />
                       <input
+                        aria-label={ru ? "Отображаемое имя" : "Display name"}
                         value={newUserDisplay}
                         onChange={(e) => setNewUserDisplay(e.target.value)}
                         placeholder={ru ? "Имя (Иван Петров)" : "Display name"}
                         className="rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-xs"
                       />
                       <input
+                        aria-label={ru ? "Пароль нового сотрудника" : "New user password"}
                         type="password"
                         value={newUserPass}
                         onChange={(e) => setNewUserPass(e.target.value)}
@@ -2049,11 +2273,11 @@ export function SettingsDialog({
                       English (EN)
                     </button>
                   </div>
-                  <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2 font-mono text-[11px] text-[var(--text-2)]">
-                    <div>Ctrl + Alt + P — {ru ? "Открыть Настройки и Студию" : "Open Settings & Studio"}</div>
-                    <div>Ctrl + Alt + L — {ru ? "Переключить язык RU ↔ EN" : "Switch language RU ↔ EN"}</div>
-                    <div>Ctrl + Alt + H — {ru ? "Дзен-режим" : "Zen mode"}</div>
-                    <div>/ — {ru ? "Слэш-команды в чате" : "Slash commands"}</div>
+                  <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2 text-[11px] text-[var(--text-2)]">
+                    <div><kbd className="rounded border border-[var(--border)] bg-[var(--surface)] px-1 font-mono">Ctrl + Alt + P</kbd>: {ru ? "Открыть Настройки и Студию" : "Open Settings & Studio"}</div>
+                    <div><kbd className="rounded border border-[var(--border)] bg-[var(--surface)] px-1 font-mono">Ctrl + Alt + L</kbd>: {ru ? "Переключить язык RU / EN" : "Switch language RU / EN"}</div>
+                    <div><kbd className="rounded border border-[var(--border)] bg-[var(--surface)] px-1 font-mono">Ctrl + Alt + H</kbd>: {ru ? "Дзен-режим" : "Zen mode"}</div>
+                    <div><kbd className="rounded border border-[var(--border)] bg-[var(--surface)] px-1 font-mono">/</kbd>: {ru ? "Слэш-команды в чате" : "Slash commands"}</div>
                   </div>
                 </div>
               </div>

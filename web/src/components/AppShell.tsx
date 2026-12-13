@@ -773,7 +773,17 @@ export function AppShell() {
       });
 
       if (!res.ok || !res.body) {
-        throw new Error(`HTTP ${res.status}`);
+        let detail = `HTTP ${res.status}`;
+        try {
+          const errJson = (await res.json()) as { detail?: string };
+          if (errJson?.detail) detail = String(errJson.detail);
+        } catch {
+          // keep HTTP status string
+        }
+        if (res.status === 404 && detail.toLowerCase().includes("project") && runIdRef.current === myRun) {
+          prefs.setPref("activeProjectId", "");
+        }
+        throw new Error(detail);
       }
 
       const reader = res.body.getReader();
@@ -885,7 +895,7 @@ export function AppShell() {
                     id: `tc_${Date.now()}_${(cur.tools || []).length}`,
                     name: tname,
                     argsText: targs,
-                    pinned: /comfy__gen_/.test(tname),
+                    pinned: /comfy__(gen_|upscale_)/.test(tname),
                   },
                 ],
               }));
@@ -993,7 +1003,7 @@ export function AppShell() {
     const idx = messages.findIndex((m) => m.id === assistantMsgId);
     for (let i = idx - 1; i >= 0; i--) {
       if (messages[i].role === "user") {
-        void handleSendMessage(messages[i].text, []);
+        void handleSendMessage(messages[i].text, messages[i].images || []);
         return;
       }
     }
@@ -1017,14 +1027,22 @@ export function AppShell() {
     else if (cmd === "/export") handleExportMarkdown();
     else if (cmd === "/clear") handleNewThread();
     else if (cmd === "/orchestrate") {
-      if (!prefs.orchestratorModel) {
+      if (user?.role !== "admin") {
+        toast.error(ru ? "Оркестратором управляет администратор" : "Orchestrator routing requires admin role");
+      } else if (!prefs.orchestratorModel) {
         setSettingsTab("providers");
         setSettingsOpen(true);
         toast.info(ru ? "Сначала подключите модель-оркестратор" : "Connect an orchestrator model first");
       } else {
         const next = !prefs.useOrchestrator;
-        prefs.setPref("useOrchestrator", next);
-        void api.setOrchestrator(prefs.orchestratorModel, next);
+        void api
+          .setOrchestrator(prefs.orchestratorModel, next)
+          .then((res) => {
+            prefs.setPref("useOrchestrator", res.enabled);
+          })
+          .catch((e) => {
+            toast.error(e instanceof Error ? e.message : String(e));
+          });
       }
     }
   };
@@ -1110,13 +1128,14 @@ export function AppShell() {
         <div className="flex w-full items-center gap-1">
           <input
             autoFocus
+            aria-label={ru ? "Новое название диалога" : "New thread title"}
             value={editingTitle}
             onChange={(e) => setEditingTitle(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === "Enter") void handleSaveRename(s.id);
               if (e.key === "Escape") setEditingSid("");
             }}
-            className="w-full rounded border border-[var(--accent)] bg-[var(--surface)] px-1.5 py-0.5 text-xs focus:outline-none"
+            className="w-full rounded border border-[var(--accent)] bg-[var(--surface)] px-1.5 py-0.5 text-xs focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
           />
           <button
             type="button"
@@ -1279,19 +1298,21 @@ export function AppShell() {
                 <FolderPlus className="h-3.5 w-3.5 text-[var(--accent)]" />
                 <span>{t.menuNewProject}</span>
               </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setProjectMenuOpen(false);
-                  setEditingProject(null);
-                  setProjectModalKind("remote");
-                  setProjectModalOpen(true);
-                }}
-                className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-[var(--text)] hover:bg-[var(--surface-2)]"
-              >
-                <Terminal className="h-3.5 w-3.5 text-[var(--accent)]" />
-                <span>{t.menuRemoteHost}</span>
-              </button>
+              {user.role === "admin" && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setProjectMenuOpen(false);
+                    setEditingProject(null);
+                    setProjectModalKind("remote");
+                    setProjectModalOpen(true);
+                  }}
+                  className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-[var(--text)] hover:bg-[var(--surface-2)]"
+                >
+                  <Terminal className="h-3.5 w-3.5 text-[var(--accent)]" />
+                  <span>{t.menuRemoteHost}</span>
+                </button>
+              )}
             </div>
           )}
         </div>
@@ -1373,10 +1394,14 @@ export function AppShell() {
                           type="button"
                           title={ru ? "Удалить проект" : "Delete project"}
                           onClick={async () => {
-                            await api.deleteProject(p.id);
-                            if (prefs.activeProjectId === p.id) prefs.setPref("activeProjectId", "");
-                            await refreshProjects();
-                            await refreshSessions();
+                            try {
+                              await api.deleteProject(p.id);
+                              if (prefs.activeProjectId === p.id) prefs.setPref("activeProjectId", "");
+                              await refreshProjects();
+                              await refreshSessions();
+                            } catch (e) {
+                              toast.error(e instanceof Error ? e.message : String(e));
+                            }
                           }}
                           className="cursor-pointer p-1 text-[var(--muted)] hover:text-[var(--danger)]"
                         >
@@ -1406,10 +1431,11 @@ export function AppShell() {
           <div className="relative mb-2">
             <Search className="pointer-events-none absolute left-2 top-2 h-3 w-3 text-[var(--muted)]" />
             <input
+              aria-label={String(t.searchChats)}
               value={chatSearch}
               onChange={(e) => setChatSearch(e.target.value)}
               placeholder={String(t.searchChats)}
-              className="h-7 w-full rounded-lg border border-[var(--border)] bg-[var(--surface-2)] pl-7 pr-2 text-xs text-[var(--text)] placeholder:text-[var(--muted)] focus:border-[var(--accent)] focus:outline-none"
+              className="h-7 w-full rounded-lg border border-[var(--border)] bg-[var(--surface-2)] pl-7 pr-2 text-xs text-[var(--text)] placeholder:text-[var(--muted)] focus:border-[var(--accent)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
             />
           </div>
           <div className="space-y-0.5">
@@ -1534,7 +1560,12 @@ export function AppShell() {
       {/* Mobile drawer */}
       {drawerOpen && !prefs.zenMode && (
         <div className="fixed inset-0 z-40 flex lg:hidden">
-          <div className="fixed inset-0 bg-black/40" onClick={() => setDrawerOpen(false)} />
+          <button
+            type="button"
+            aria-label={String(t.closeNav)}
+            onClick={() => setDrawerOpen(false)}
+            className="fixed inset-0 bg-black/40"
+          />
           <aside className="relative z-50 w-[280px] max-w-[85vw] border-r border-[var(--border)] bg-[var(--surface)] shadow-xl">
             {sidebarContent}
           </aside>
@@ -1558,8 +1589,8 @@ export function AppShell() {
                 {tab === "chat"
                   ? ephemeralChat
                     ? ru
-                      ? "Временный чат 👻"
-                      : "Temporary Chat 👻"
+                      ? "Временный чат"
+                      : "Temporary Chat"
                     : activeSession?.title || t.newThreadTitle
                   : tab === "create"
                     ? ru
@@ -1909,6 +1940,7 @@ export function AppShell() {
               <ModelsView
                 models={models}
                 gpus={gpus}
+                isAdmin={user.role === "admin"}
                 onRefresh={() => refreshModels()}
                 onOpenApiSettings={() => {
                   setSettingsTab("providers");
@@ -1981,6 +2013,10 @@ export function AppShell() {
         telemetrySnapshot={telemetrySnapshot}
         onOpenTelemetryPage={() => setTab("telemetry")}
         onDataChanged={async () => {
+          runIdRef.current += 1;
+          setQueuedFollowUp("");
+          await cancelActiveRun();
+          setIsRunning(false);
           setSid("");
           setMessages([]);
           await refreshSessions();
@@ -1992,6 +2028,7 @@ export function AppShell() {
       <ProjectCreateModal
         open={projectModalOpen}
         lang={prefs.lang}
+        userRole={user.role}
         initialKind={projectModalKind}
         editingProject={editingProject}
         onClose={() => setProjectModalOpen(false)}

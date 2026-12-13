@@ -27,7 +27,7 @@ mcp = FastMCP(
 
 BASE = env("MEDIA_BASE", "http://127.0.0.1:8003/v1").rstrip("/")
 KEY = env("MEDIA_KEY")
-MODEL = env("MEDIA_MODEL", "qwen-vl-media")
+MODEL = env("MEDIA_MODEL", "qwen4-35b-a3b")
 TIMEOUT = env_int("MEDIA_TIMEOUT", 180)
 MAX_FRAMES = env_int("MEDIA_MAX_FRAMES", 12)
 FRAME_WIDTH = env_int("MEDIA_FRAME_MAX_WIDTH", 1024)

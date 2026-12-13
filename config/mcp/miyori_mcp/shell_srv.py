@@ -9,7 +9,6 @@ Remote work goes through explicit SSH_TARGETS. There is no "any host" path.
 
 from __future__ import annotations
 
-import io
 import json
 import os
 import re
@@ -19,11 +18,11 @@ from typing import Any
 
 from mcp.server.fastmcp import FastMCP
 
-from .common import clip, env, env_flag, env_int, fail, ok, resolve_path
+from .common import clip, env, env_int, fail, ok, resolve_path
 
 mcp = FastMCP(
     "miyori-shell",
-    host="0.0.0.0",
+    host=env("MCP_HOST", "0.0.0.0"),
     port=env_int("SHELL_PORT", 9105),
     stateless_http=True,
 )
@@ -42,7 +41,10 @@ def _allow_patterns() -> list[re.Pattern[str]]:
     return [re.compile(line.strip()) for line in raw.splitlines() if line.strip()]
 
 
-def _gate(command: str) -> None:
+_FORBIDDEN_SHELL_META = re.compile(r"[;&|`<>]|\$\(|\$\{")
+
+
+def _gate(command: str) -> list[list[str]]:
     if MODE != "allow":
         raise PermissionError(
             "local shell is disabled (SHELL_MODE != allow); set SHELL_MODE=allow and a "
@@ -51,43 +53,69 @@ def _gate(command: str) -> None:
     patterns = _allow_patterns()
     if not patterns:
         raise PermissionError("SHELL_ALLOW is empty; refusing to run anything")
-    for line in [part for part in command.splitlines() if part.strip()]:
-        if not any(p.match(line.strip()) for p in patterns):
-            raise PermissionError(f"command not in SHELL_ALLOW: {line.strip()[:120]}")
+    if _FORBIDDEN_SHELL_META.search(command or ""):
+        raise PermissionError(
+            "shell chaining, pipes, subshells, and redirection are refused in SHELL_MODE=allow"
+        )
+    parsed_commands: list[list[str]] = []
+    for raw_line in (command or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if not any(p.match(line) for p in patterns):
+            raise PermissionError(f"command not in SHELL_ALLOW: {line[:120]}")
+        argv = shlex.split(line)
+        if not argv:
+            continue
+        parsed_commands.append(argv)
+    if not parsed_commands:
+        raise ValueError("empty command")
+    return parsed_commands
 
 
 @mcp.tool()
 def run(command: str, cwd: str = "", timeout: int = 0) -> str:
-    """Run a shell command inside the sidecar container.
+    """Run an allowlisted command inside the sidecar container without /bin/sh chaining.
 
     Disabled unless the sidecar was started with SHELL_MODE=allow and a SHELL_ALLOW list.
-    There is no shell builtin expansion beyond what /bin/sh does; pipes and redirection work.
 
     Args:
-        command: The command line.
+        command: The command line (no chaining, pipes, subshells, or redirection).
         cwd: Working directory inside the workspace.
         timeout: Seconds; 0 uses SHELL_TIMEOUT.
     """
     try:
-        _gate(command)
+        commands = _gate(command)
         workdir = str(resolve_path(cwd, must_exist=True)) if cwd else str(resolve_path("."))
         limit = timeout or TIMEOUT
-        completed = subprocess.run(
-            ["/bin/sh", "-c", command],
-            cwd=workdir,
-            capture_output=True,
-            text=True,
-            timeout=limit,
-            env={**os.environ, "PAGER": "cat", "GIT_PAGER": "cat"},
-        )
+        run_env = {**os.environ, "PAGER": "cat", "GIT_PAGER": "cat"}
+        stdouts: list[str] = []
+        stderrs: list[str] = []
+        exit_code = 0
+        for argv in commands:
+            completed = subprocess.run(
+                argv,
+                cwd=workdir,
+                capture_output=True,
+                text=True,
+                timeout=limit,
+                env=run_env,
+            )
+            if completed.stdout:
+                stdouts.append(completed.stdout)
+            if completed.stderr:
+                stderrs.append(completed.stderr)
+            exit_code = completed.returncode
+            if exit_code != 0:
+                break
         return clip(
             json.dumps(
                 {
-                    "ok": completed.returncode == 0,
-                    "exit": completed.returncode,
+                    "ok": exit_code == 0,
+                    "exit": exit_code,
                     "cwd": workdir,
-                    "stdout": completed.stdout,
-                    "stderr": completed.stderr,
+                    "stdout": "".join(stdouts),
+                    "stderr": "".join(stderrs),
                 },
                 ensure_ascii=False,
             ),
@@ -168,13 +196,14 @@ def ssh_run(target: str, command: str, timeout: int = 0) -> str:
         elif spec.get("password"):
             connect["password"] = spec["password"]
         client.connect(**connect)
-
-        stdin, stdout, stderr = client.exec_command(command, timeout=timeout or SSH_TIMEOUT)
-        stdin.close()
-        out = stdout.read().decode("utf-8", "replace")
-        err = stderr.read().decode("utf-8", "replace")
-        code = stdout.channel.recv_exit_status()
-        client.close()
+        try:
+            stdin, stdout, stderr = client.exec_command(command, timeout=timeout or SSH_TIMEOUT)
+            stdin.close()
+            out = stdout.read().decode("utf-8", "replace")
+            err = stderr.read().decode("utf-8", "replace")
+            code = stdout.channel.recv_exit_status()
+        finally:
+            client.close()
         return clip(
             json.dumps(
                 {"ok": code == 0, "exit": code, "target": target, "stdout": out, "stderr": err},

@@ -6,7 +6,7 @@ MarkItDown on the way in, and out as markdown unless the user asked for a specif
 
 from __future__ import annotations
 
-import os
+import html
 from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
@@ -15,7 +15,7 @@ from .common import clip, env, env_int, fail, ok, resolve_path
 
 mcp = FastMCP(
     "miyori-docs",
-    host="0.0.0.0",
+    host=env("MCP_HOST", "0.0.0.0"),
     port=env_int("DOCS_PORT", 9101),
     stateless_http=True,
 )
@@ -78,27 +78,44 @@ def doc_write(path: str, content: str, format: str = "md", overwrite: bool = Fal
         overwrite: Must be True to replace an existing file.
     """
     try:
-        target = resolve_path(path)
+        fmt = (format or "md").lower().lstrip(".")
+        ext_map = {
+            "md": (".md", {".md", ".markdown"}),
+            "markdown": (".md", {".md", ".markdown"}),
+            "txt": (".txt", {".txt"}),
+            "text": (".txt", {".txt"}),
+            "html": (".html", {".html", ".htm"}),
+            "htm": (".html", {".html", ".htm"}),
+            "json": (".json", {".json"}),
+            "docx": (".docx", {".docx"}),
+        }
+        if fmt not in ext_map:
+            return fail(f"unsupported format {format!r}")
+        canonical_ext, valid_exts = ext_map[fmt]
+
+        base_target = resolve_path(path)
+        if base_target.exists() and base_target.is_dir():
+            return fail("destination path is a directory", path=str(base_target))
+        target = (
+            base_target
+            if base_target.suffix.lower() in valid_exts
+            else base_target.with_suffix(canonical_ext)
+        )
+        # Re-validate after suffix normalization so root boundaries still hold.
+        target = resolve_path(str(target))
         if target.exists() and not overwrite:
             return fail("file exists; pass overwrite=true to replace", path=str(target))
         target.parent.mkdir(parents=True, exist_ok=True)
-        fmt = (format or "md").lower().lstrip(".")
 
-        if fmt in {"md", "markdown"}:
-            target = target.with_suffix(".md") if target.suffix.lower() not in {".md", ".markdown"} else target
-            target.write_text(content, encoding="utf-8")
-        elif fmt in {"txt", "text"}:
-            target = target.with_suffix(".txt") if target.suffix.lower() != ".txt" else target
+        if fmt in {"md", "markdown", "txt", "text"}:
             target.write_text(content, encoding="utf-8")
         elif fmt in {"html", "htm"}:
-            target = target.with_suffix(".html") if target.suffix.lower() not in {".html", ".htm"} else target
             target.write_text(
                 "<!doctype html><meta charset=\"utf-8\">\n" + content, encoding="utf-8"
             )
         elif fmt == "json":
             import json as _json
 
-            target = target.with_suffix(".json")
             target.write_text(
                 _json.dumps(_json.loads(content), ensure_ascii=False, indent=2),
                 encoding="utf-8",
@@ -126,8 +143,6 @@ def doc_write(path: str, content: str, format: str = "md", overwrite: bool = Fal
                 else:
                     doc.add_paragraph(block)
             doc.save(str(target))
-        else:
-            return fail(f"unsupported format {format!r}")
 
         return ok(path=str(target), bytes=target.stat().st_size, format=fmt)
     except Exception as exc:  # noqa: BLE001
@@ -189,7 +204,7 @@ def doc_convert(source: str, destination: str, overwrite: bool = False) -> str:
         if suffix in {".md", ".txt", ".html"}:
             text = _converter().convert(str(src)).text_content or ""
             if suffix == ".html":
-                text = f"<!doctype html><meta charset=\"utf-8\">\n<pre>{text}</pre>"
+                text = f"<!doctype html><meta charset=\"utf-8\">\n<pre>{html.escape(text)}</pre>"
             dst.parent.mkdir(parents=True, exist_ok=True)
             dst.write_text(text, encoding="utf-8")
         else:

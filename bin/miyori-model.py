@@ -8,6 +8,7 @@
     miyori-model role chat qwen4-long
     miyori-model start qwen4-local
     miyori-model stop vision-vllm
+    miyori-model restart qwen4-local
     miyori-model test qwen4-local
     miyori-model test qwen4-local tool ctx
     miyori-model check
@@ -42,7 +43,21 @@ def _load_env(path: Path) -> None:
         os.environ.setdefault(key.strip(), os.path.expandvars(value.strip().strip('"').strip("'")))
 
 
-_load_env(Path(os.environ.get("MIYORI_ENV_FILE", ROOT / "config" / "miyori.env")))
+def _load_default_env() -> None:
+    candidates = [
+        os.environ.get("MIYORI_ENV_FILE"),
+        ROOT / "config" / "miyori" / "miyori.env",
+        ROOT / "config" / "miyori.env",
+    ]
+    for item in candidates:
+        if not item:
+            continue
+        p = Path(item)
+        if p.is_file():
+            _load_env(p)
+
+
+_load_default_env()
 
 from models import registry  # noqa: E402
 
@@ -75,19 +90,27 @@ def main(argv: list[str]) -> int:
             show(res)
             return 0 if res["ok"] else 1
         if cmd == "switch":
-            role, model = rest[0], rest[1]
+            pos = [x for x in rest if not x.startswith("-")]
+            role, model = pos[0], pos[1]
             start = "--no-start" not in rest
-            show(registry.switch(role, model, start))
-            return 0
+            res = registry.switch(role, model, start)
+            show(res)
+            return 0 if res.get("ok", True) else 1
         if cmd == "role":
             show(registry.set_role(rest[0], rest[1]))
             return 0
         if cmd == "start":
-            show(registry.launch(rest[0]))
-            return 0
+            res = registry.launch(rest[0])
+            show(res)
+            return 0 if res.get("ok", True) else 1
         if cmd == "stop":
-            show(registry.stop(rest[0]))
-            return 0
+            res = registry.stop(rest[0])
+            show(res)
+            return 0 if res.get("ok", True) else 1
+        if cmd == "restart":
+            res = registry.restart(rest[0])
+            show(res)
+            return 0 if res.get("ok", True) else 1
         if cmd == "context":
             show(registry.context_limits(rest[0]))
             return 0
@@ -101,7 +124,7 @@ def main(argv: list[str]) -> int:
                 except registry.RegistryError as exc:
                     out.append({"ok": False, "model": mid, "error": str(exc)})
             show(out)
-            return 0
+            return 0 if all(item.get("ok", True) for item in out) else 1
         if cmd == "test":
             model = rest[0] if rest else next(iter(registry.profiles()), "")
             ids = [x for x in rest[1:] if not x.startswith("-")]
