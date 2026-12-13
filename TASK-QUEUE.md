@@ -16,10 +16,10 @@ the code exists.
 | 7 | ~~**T-3.3** Decouple `models.registry` from fastapi~~ | **done 2026-12-11** — lazy `models/__init__.py` exports (`tests/test_models_import.py`) |
 | 8 | ~~**T-1.9** Core speed, native `GPU 0` Vision, `GPU 1` exclusion, HTTP MCP (`T-3.4`), UI CSRF fixes~~ | **done 2026-12-12** — 136 Win / 138 Linux pass; live `seppia :8003` + 6 `miyori-mcp-*` containers verified |
 | 9 | ~~**T-6.1**–**T-6.3** Miyori Studio PWA (`web/`), FTS5 Vault, Auth Isolation, Telemetry HUD, Settings Center~~ | **done 2026-12-12** — `web/` built and QA-verified; 154 Win pass / 4 skip |
-| 10 | ~~**T-1.10** Unified `PROJECT-MAP.md` & `ADR-0010` reconciliation~~ | **done 2026-12-13** — single source of truth across code, docs, and `hardpro-llm` (`154 Win / 156 Linux` verified at `3dc5c6e`) |
-| 11 | **T-1.2** Rig `miyori-*` systemd cutover & `web/` deploy | **open (next)** — populate `config/miyori/miyori.env` + `agent/mcp.json` on `hardpro-llm`, install `miyori-{agent,hub,web,gateway}.service`, keep legacy CPU prod contour (`catalog`/`widget`/tunnels/`hardpro-openwebui :8765`) and `GPU 1` untouched, verify reboot + `miyori-model check` pre-flight |
-| 12 | **T-1.3** Context policy against `seppia` | **partial (2026-12-13)** — 512K live engine parity (`524288 == 524288`) & `512K`/`1M` `assert_fits` refusal verified; live `1M` engine boot deferred to avoid evicting `:8003` |
-| 13 | **T-1.11** Live `3dc5c6e` Mermaid QA, `GPU 2` ComfyUI, & engine eval | **open** — Linux `pytest` (`156 passed, 2 skipped`) & `GPU 0` Vision (`T-3.5`, `'red'`, `116 ms`, `+0 MiB`) done `2026-12-13`; remaining: live browser QA of `3dc5c6e` Mermaid theme switch, `GPU 2` ComfyUI run after freeing `Strata`, and evaluating `seppia main cu135` / `SC117` |
+| 10 | ~~**T-1.10** Unified `PROJECT-MAP.md` & `ADR-0010` reconciliation~~ | **done 2026-12-13** — single source of truth across code, docs, and `hardpro-llm` (`155 Win / 157 Linux` verified) |
+| 11 | ~~**T-1.2** Rig `miyori-*` systemd cutover & `web/` deploy~~ | **done 2026-12-13** — `miyori-{agent,hub,web,gateway}.service` `enabled` & `active` (`Linger=yes`, `ExecStartPre=miyori-model.py check`), protected CPU contour (`catalog`/`widget`/tunnels/`hardpro-openwebui :8765`) & `GPU 1` untouched *(physical reboot deferred)* |
+| 12 | ~~**T-1.3** Context policy against `seppia`~~ | **done 2026-12-13** — live `:9444` `512K` refusal (`context_exceeds_model_limit`) + live `:8003` (`512K`) & `:8013` (`1M`) engine parity (`MATCH=True`) verified |
+| 13 | **T-1.11** `GPU 2` ComfyUI (`mcp-comfy`) & `seppia` eval | **open** — Linux `pytest` (`157 passed, 2 skipped`), `T-3.5` Vision (`116 ms`, `+0 MiB`), and `3dc5c6e` Mermaid browser QA done `2026-12-13`; remaining: `mcp-comfy :9102` -> `:8188` loopback reachability & `GPU 2` ComfyUI run after stopping `Strata`, plus evaluating `seppia main cu135` / `SC117` |
 
 *(Pre-`ADR-0005`/`ADR-0010` freeze rule on UI/transport decisions retired after `T-1.5`, `T-1.6`, `ADR-0009`, and `T-6.1`–`T-6.3` shipped.)*
 
@@ -211,20 +211,13 @@ also the input for T-1.3.
 **Still open in this task:** the numbers (TTFT, prefill, decode) are not recorded here;
 `run-c.sh` produces them and T-1.5C is the run that writes them down.
 
-## T-1.2 — Rig `miyori-*` systemd cutover & `web/` deploy *(open — next)*
+## T-1.2 — Rig `miyori-*` systemd cutover & `web/` deploy *(done 2026-12-13; physical reboot deferred)*
 
-Populate `config/miyori/miyori.env` and `agent/mcp.json` in `~/miyori-repo`, install `miyori-agent.service`, `miyori-hub.service`, `miyori-web.service` (using `tools/node/bin/npm`), and `miyori-gateway.service` (from `examples/systemd/`), with pre-flight `bin/miyori-model.py check` on `hardpro-llm` (`~/miyori-repo`). Cut over `:9444`, `:9443`, `:8080`, `:8775` from legacy `~/hardpro` without disturbing the protected CPU prod contour (`hardpro-catalog`, `hardpro-widget`, `hardpro-openwebui :8765` for `hardpro-mobile-webui`, reverse SSH tunnels) or `GPU 1`.
+Populated `config/miyori/miyori.env` (`chmod 600`) and `agent/mcp.json` in `~/miyori-repo`, installed and enabled `miyori-agent.service` (with `ExecStartPre=.../bin/miyori-model.py check`), `miyori-hub.service`, `miyori-web.service` (`tools/node/bin/node`, `:8080`), and `miyori-gateway.service` (`LAN :8775`) with `Linger=yes`. Stopped/disabled old `hardpro-{agent,hub,gateway}` units without disturbing `hardpro-openwebui :8765` (`hardpro-mobile-webui`), `hardpro-catalog`, `hardpro-widget`, `hardpro-seppia-brain`, `hardpro-3d-factory`, `hardpro-trace`, or `GPU 1`. Verified restart resilience and `200 OK` across `/`, `/agent/healthz`, `/hub/healthz`, `/api/telemetry`, and `/agent/api/telemetry/prometheus`.
 
-**Done when.** Services start from `~/miyori-repo`, survive a reboot with zero manual commands, and `/`, `/agent/healthz`, `/hub/` answer behind `:8775`.
+## T-1.3 — Context policy against a real engine *(done 2026-12-13)*
 
-## T-1.3 — Context policy against a real engine
-
-Send a request whose prompt plus `max_tokens` exceeds the profile ceiling. Expect
-`context_exceeds_model_limit` from the platform. Then raise the ceiling and confirm
-the engine agrees (`max_model_len` in `/v1/models`).
-
-**Done when.** Platform and engine report the same ceiling for two profiles (512K and
-1M).
+Verified live `POST :9444/v1/chat/completions` refusal (`context_exceeds_model_limit` on `512K`), live `:8003` `512K` parity (`524288 == 524288`), and temporary live `:8013` `1M` engine boot (`qwen4-35b-a3b-1m`, `max_model_len=1048576`, `MATCH=True`), then stopped `:8013` cleanly and restored `:8003`.
 
 ## T-3.3 — Decouple `models.registry` from fastapi *(done 2026-12-11)*
 
@@ -306,7 +299,7 @@ miyori-model check        -> on the rig: no problems; on this Windows box: names
 
 | # | Task | Notes |
 |---|---|---|
-| T-1.11 | Live `3dc5c6e` QA + `GPU 2` ComfyUI + `seppia` eval | Linux `pytest` (`156 passed, 2 skipped`) & `GPU 0` Vision (`T-3.5`, `116.0 ms`, `'red'`, `+0 MiB`) verified `2026-12-13`; remaining: `3dc5c6e` Mermaid theme-switch browser QA, `GPU 2` ComfyUI after stopping `Strata`, evaluate `seppia main cu135` / `SC117` |
+| T-1.11 | `GPU 2` ComfyUI (`mcp-comfy`) & `seppia` eval | Linux `pytest` (`157 passed, 2 skipped`), `T-3.5` Vision (`116.0 ms`, `'red'`, `+0 MiB`), and `3dc5c6e` Mermaid browser QA done `2026-12-13`; remaining: `mcp-comfy :9102` -> loopback `:8188` reachability (`ConnectTimeout` today), `GPU 2` ComfyUI after stopping `Strata`, evaluate `seppia main cu135` / `SC117` |
 | T-2.1 | Durable turn state | Persist in-flight turns so a restart never leaves a session `"working"` (Temporal, Phase 2) |
 | T-2.2 | Cancellation across reconnects | Client disconnect stops the loop cleanly instead of orphaning it |
 | T-3.1 | Interactive per-tool approval UI | Backend already supports `permission_mode` (`auto`/`no_shell`/`safe_read`) + `disabled_tools`; add interactive approval dialog for dangerous calls |

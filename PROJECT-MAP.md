@@ -116,13 +116,13 @@ Miyori/
 
 ## 4. Live Rig vs Target Topology (`hardpro-llm`, verified 2026-12-13)
 
-Host: `hardpro-llm` (`Ubuntu 24.04.5 LTS`, kernel `6.8.0-151-generic`, EPYC 7543, `3× RTX 3090`, bare-metal BAR1 P2P `OK` 6/6 pairs). Checkout `~/miyori-repo` is at `3dc5c6e` (`156 passed, 2 skipped` on Python 3.12.3; `web/.next` built on disk).
+Host: `hardpro-llm` (`Ubuntu 24.04.5 LTS`, kernel `6.8.0-151-generic`, EPYC 7543, `3× RTX 3090`, bare-metal BAR1 P2P `OK` 6/6 pairs). Checkout `~/miyori-repo` is live (`157 passed, 2 skipped` on Python 3.12.3; `web/.next` built & running).
 
 ### GPU Allocation (`ADR-0009`)
 
 | Card | Live Process (2026-12-13) | VRAM Used | Miyori Ownership |
 |---|---|---:|---|
-| **GPU 0** | `/srv/models/seppia134/bin/seppia` (`v0.6.4`) serving `qwen4-35b-a3b` (`UD-IQ4_XS` + `dflash2`, `kv=seal2`, `--embed-host`, `--ctx 524288`, `:8003`; `--vision` defaults to `auto` and serves `mmproj-BF16.gguf` live with `+0 MiB` permanent VRAM) | `20,337 / 24,576 MiB` | **Primary Miyori brain** (`hardpro-seppia-brain.service`; migrates to `miyori-*` in `T-1.2`) |
+| **GPU 0** | `/srv/models/seppia134/bin/seppia` (`v0.6.4`) serving `qwen4-35b-a3b` (`UD-IQ4_XS` + `dflash2`, `kv=seal2`, `--embed-host`, `--ctx 524288`, `:8003`; `--vision` defaults to `auto` and serves `mmproj-BF16.gguf` live with `+0 MiB` permanent VRAM) | `20,225 / 24,576 MiB` | **Primary Miyori brain** (`hardpro-seppia-brain.service`; `T-3.5` Vision & `T-1.3` `512K`/`1M` parity verified) |
 | **GPU 1** | Idle (`4 MiB`) | `4 / 24,576 MiB` | **Untouched & undeclared** by Miyori (reserved for external website assistant / experiments) |
 | **GPU 2** | `Strata` (`unbound-512.json`, `:8095`, orphan `PPID=1`) + `ComfyUI 0.46.0` (`:8188`, `hardpro-3d-factory.service`) | `22,009 / 24,576 MiB` (`21,668` + `256`) | **ComfyUI declared `external` (`:8188`)**; `Strata` holds `21.7 GiB` and must be stopped before heavy ComfyUI generation |
 
@@ -133,10 +133,10 @@ Host: `hardpro-llm` (`Ubuntu 24.04.5 LTS`, kernel `6.8.0-151-generic`, EPYC 7543
 | **8003** | `0.0.0.0` | `seppia v0.6.4` (`512K`, `["text","image"]`) | `200` (`hardpro-seppia-brain.service`) | Live; unit rename/preflight in `T-1.2` |
 | **8188** | `127.0.0.1` | `ComfyUI 3D Factory` | `200` (`hardpro-3d-factory.service`) | Protected external service |
 | **9100–9105** | `127.0.0.1` | Docker MCP fleet (`Obscura :9100`, `docs :9101`, `comfy :9102`, `onec :9103`, `media :9104`, `shell :9105`) | All 6 `Up` (`config/mcp/docker-compose.yml`) | **Cut over to Miyori** |
-| **9444** | `127.0.0.1` | Agent daemon (`uvicorn agent.app:app`) | `200 /healthz` (`hardpro-agent.service` in `~/hardpro`) | **Pending `T-1.2`** -> `miyori-agent.service` |
-| **9443** | `127.0.0.1` | Model Hub (`uvicorn hub.app:app`) | `401` auth required (`hardpro-hub.service` in `~/hardpro`) | **Pending `T-1.2`** -> `miyori-hub.service` |
-| **8775** | LAN IP | Gateway (`gateway/gateway.py`) | Listening (`hardpro-gateway.service` in `~/hardpro`) | **Pending `T-1.2`** -> `miyori-gateway.service` |
-| **8080** | `127.0.0.1` | Miyori Studio PWA (`web/`) | `web/.next` built on disk; not running yet | **Pending `T-1.2`** -> `miyori-web.service` |
+| **9444** | `127.0.0.1` | Agent daemon (`uvicorn agent.app:app`) | `200 /healthz` (`miyori-agent.service` in `~/miyori-repo`) | **Cut over (`T-1.2` done)** |
+| **9443** | `127.0.0.1` | Model Hub (`uvicorn hub.app:app`) | `200 /healthz` (`miyori-hub.service` in `~/miyori-repo`) | **Cut over (`T-1.2` done)** |
+| **8775** | `0.0.0.0` (LAN) | Gateway (`gateway/gateway.py`) | `200` (`miyori-gateway.service` in `~/miyori-repo`) | **Cut over (`T-1.2` done)** |
+| **8080** | `127.0.0.1` | Miyori Studio PWA (`web/`) | `200` (`miyori-web.service` in `~/miyori-repo/web`) | **Cut over (`T-1.2` done)** |
 | **9090** | `127.0.0.1` | Traceproxy aggregator | Listening (`hardpro-trace.service`) | Optional opt-in (`ADR-0003`) |
 | **8765 / 8766 / 8767** | `127.0.0.1` | Legacy Open WebUI (`:8765`, backed by SpaceWeb reverse tunnel `hardpro-mobile-webui`), storefront widget (`:8766`), 1C catalog (`:8767`) + reverse SSH tunnels | Running (`hardpro-*.service`) | **Protected CPU prod / tunnel contour** (`ADR-0006`, `ADR-0010`) |
 | **18935** | `127.0.0.1` | `hardpro-gpustack-pilot` (`v2.3.1`) | `Up` | Separate pilot container |

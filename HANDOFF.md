@@ -7,16 +7,16 @@ Updated: **2026-12-13**, Windows bench (`D:\Programming\Miyori`, `sayomiyori/Miy
 ## Done in this session (`T-1.10`)
 
 - **Local repo sync:** Cloned `sayomiyori/Miyori` at `3dc5c6e` into `D:\Programming\Miyori`; fast-forward pulled `D:\Programming\LLM\qwen4-35b-a3b-lab` from `16cf657` to `8d16012` (Stages 1–25, BAR1 P2P, QEngine + DFlash2, HumanEval 164, `seppia main` cu135, `SC117 UD-IQ4_XS`).
-- **Live rig check (`hardpro-llm`, read-only 2026-12-13):**
-  - `~/miyori-repo` is clean at `3dc5c6e`; `~/miyori-repo/.venv` passed **`156 passed, 2 skipped`** (`10.65s`, Python 3.12.3, `compileall` exit 0) and `web/.next` is built on disk.
-  - `GPU 0` (`20,337 MiB`): `seppia v0.6.4` on `:8003` (`512K`, `["text","image"]`); `--vision` defaults to `auto` and already loads `mmproj-BF16.gguf` — live PNG test returned `'red'` (`HTTP 200`, `116.0 ms`, VRAM unchanged at `20,337 MiB`, **`T-3.5` done**). `GPU 1` (`4 MiB`): idle/untouched (`ADR-0009`). `GPU 2` (`22,009 MiB`): `Strata` `:8095` (`21,668 MiB`) + idle `ComfyUI 0.46.0` `:8188` (`256 MiB`). BAR1 P2P `OK` 6/6 pairs.
-  - `T-1.3` (`512K` live parity `524288 == 524288` + `assert_fits` refusal on `512K`/`1M`), `bin/miyori-model.py check` (`ok: true`), and `docker compose -f config/mcp/docker-compose.yml config -q` (`exit 0`) verified on `hardpro-llm`.
-  - Docker: all 6 `miyori-mcp-*` containers (`:9100..9105`) are `Up` on `127.0.0.1`; `hardpro-gpustack-pilot` is `Up` on `127.0.0.1:18935`.
-  - Cutover status: `config/miyori/miyori.env` and `agent/mcp.json` are not yet populated in `~/miyori-repo`, `0` `miyori-*` systemd units are installed yet, and `web/` (`:8080`) is not started; `agent :9444`, `hub :9443`, `gateway :8775` (-> `hardpro-openwebui :8765`), and `trace :9090` still run from `~/hardpro` alongside the protected CPU production contour (`catalog :8767`, `widget :8766`, reverse SSH tunnels including `hardpro-mobile-webui -> :8765`).
+- **Live rig check & cutover (`hardpro-llm`, 2026-12-13):**
+  - `~/miyori-repo/.venv` passed **`157 passed, 2 skipped`** (`11.94s`, Python 3.12.3, `compileall` exit 0) and `web/.next` is built on disk.
+  - **`T-1.2` done:** `config/miyori/miyori.env` (`chmod 600`) and `agent/mcp.json` (`bin/sync-mcp.sh`) populated in `~/miyori-repo`; `bin/miyori-model.py check` -> `ok: true, problems: []`; all four user systemd units (`miyori-agent` `:9444` with `ExecStartPre=miyori-model.py check`, `miyori-hub` `:9443`, `miyori-web` `:8080`, `miyori-gateway` `0.0.0.0:8775`) are `enabled` (`Linger=yes`) and `active`, survived `systemctl --user restart`, and legacy `hardpro-{agent,hub,gateway}` were stopped/disabled. Protected production services (`hardpro-openwebui :8765`, `hardpro-catalog :8767`, `hardpro-widget :8766`, `hardpro-seppia-brain :8003`, `hardpro-3d-factory :8188`, `hardpro-trace :9090`, reverse SSH tunnels) and `GPU 1` stayed untouched and active.
+  - **`T-3.5` done & `GPU 0..2`:** `GPU 0` (`20,225 MiB` after restore; `20,337 MiB` on initial Vision check): `seppia v0.6.4` on `:8003` (`512K`, `["text","image"]`); `--vision` defaults to `auto` and loads `mmproj-BF16.gguf` — live PNG test returned `'red'` (`HTTP 200`, `116.0 ms`, VRAM unchanged). `GPU 1` (`4 MiB`): idle/untouched (`ADR-0009`). `GPU 2` (`22,009 MiB`): `Strata` `:8095` (`21,668 MiB`) + idle `ComfyUI 0.46.0` `:8188` (`256 MiB`).
+  - **`T-1.3` done:** Verified live `512K` (`:8003`) and `1M` (`qwen4-35b-a3b-1m` on `:8013`, `max_model_len=1048576`) registry parity (`MATCH=True`) and `>512K` refusal (`context_exceeds_model_limit` on ~600K-token live POST to `:9444`), then restored `:8003`.
+  - **`3dc5c6e` Mermaid live browser QA done:** Verified via ephemeral stack (`:18080`) for SVG preservation across `light` -> `dark` (`Разработка кода (Hardcore Dev)`) -> `light` (`Чистый фокус (Минимализм)`) theme preset switches with `0` console errors and `0` post-login HTTP 4xx/5xx responses.
+  - **Docker & MCP:** All 6 `miyori-mcp-*` containers (`:9100..9105`) and `hardpro-gpustack-pilot` (`:18935`) are `Up` on `127.0.0.1`. `mcp-comfy :9102` `initialize`/`tools/list` returns 4 tools (`comfy_status`, `comfy_workflows`, `gen_image`, `gen_video`), while `comfy_status` hits `ConnectTimeout` to `http://host.docker.internal:8188` because `hardpro-3d-factory` binds `127.0.0.1:8188` while `miyori-mcp-comfy` runs on the Docker bridge network (`T-1.11`).
 - **Source-of-truth reconciliation (`ADR-0010`):**
-  - Added [`docs/decisions/ADR-0010-settled-stack-and-source-of-truth.md`](docs/decisions/ADR-0010-settled-stack-and-source-of-truth.md) and [`examples/systemd/miyori-web.service`](examples/systemd/miyori-web.service) (wired into `miyori-gateway.service`).
+  - Added [`docs/decisions/ADR-0010-settled-stack-and-source-of-truth.md`](docs/decisions/ADR-0010-settled-stack-and-source-of-truth.md), updated [`examples/systemd/miyori-agent.service`](examples/systemd/miyori-agent.service) (`ExecStartPre`), and added [`examples/systemd/miyori-web.service`](examples/systemd/miyori-web.service) (wired into `miyori-gateway.service`).
   - Rebuilt `PROJECT-MAP.md` and reconciled `DECISIONS.md`, `CURRENT-STATE.md`, `ARCHITECTURE.md`, `TASK-QUEUE.md`, `ROADMAP.md`, `DEVELOPMENT.md`, `SECURITY.md`, `README.md`, `README.ru.md`, `assets/dashboard/badge-tests.svg`, `docs/08-PWA-UI-SPEC.md`, and `docs/08-STACK-BOM.md`, marking `docs/00-STACK.md`, `01-WIRING.md`, `03-BEFORE-PUSH.md`, and `07-RIG.md` as historical.
-
   - Fixed Windows system HTTP proxy interception on loopback/LAN model & provider URLs in `agent/providers.py` and `agent/core.py` (`trust_env=not _is_local_url(...)`) with regression test in `tests/test_providers_projects_effort.py`.
 
 ## Verified
@@ -26,24 +26,27 @@ Windows (D:\Programming\Miyori, Python 3.14.0, 2026-12-13):
 python -m pytest -q                                                    -> 155 passed, 4 skipped (without NO_PROXY)
 python -m compileall -q agent gateway models hub traceproxy bin        -> exit 0
 
-Linux (hardpro-llm, ~/miyori-repo/.venv, Python 3.12.3 at 3dc5c6e, 2026-12-13):
-python -m pytest -q                                                    -> 156 passed, 2 skipped (10.65s; re-run post-push)
+Linux (hardpro-llm, ~/miyori-repo/.venv, Python 3.12.3, 2026-12-13):
+python -m pytest -q                                                    -> 157 passed, 2 skipped (11.94s)
 python -m compileall -q agent gateway models hub traceproxy bin        -> exit 0
 docker compose -f config/mcp/docker-compose.yml config -q              -> exit 0
 MIYORI_MODELS_FILE=config/miyori/profiles.json bin/miyori-model.py check -> ok: true, problems: []
+systemctl --user is-active miyori-{agent,hub,web,gateway}              -> active / active / active / active
+GET :9444/healthz, :9443/healthz, :8080/, :8775/, :8775/agent/healthz, :8775/hub/healthz, :9444/api/telemetry, :8775/agent/api/telemetry/prometheus -> HTTP 200
 POST :8003/v1/chat/completions (16x16 red PNG)                         -> HTTP 200 in 116.0ms ('red', +0 MiB VRAM)
-T-1.3 (512K live parity + 512K/1M assert_fits refusal)                 -> MATCH=True, RegistryError raised
+T-1.3 (512K :8003 + 1M :8013 parity & 600K live POST refusal)          -> MATCH=True, context_exceeds_model_limit
+3dc5c6e Mermaid live browser QA (light -> dark -> light presets)       -> SVG preserved, 0 console/4xx/5xx errors
 ```
 
 ## Not verified
 
-- Live browser QA of `3dc5c6e` (`web/src/components/MermaidBlock.tsx` theme-switch SVG preservation — only `npm run build` passed on 2026-12-12).
-- `T-1.2` (`miyori-*` systemd units + `web/` `:8080` on `hardpro-llm` after populating `config/miyori/miyori.env` & `agent/mcp.json`, keeping `hardpro-openwebui :8765` undisturbed for SpaceWeb), `T-1.3` live `1M` engine boot (`qwen4-35b-a3b-1m`), `T-1.11` (`3dc5c6e` Mermaid browser QA and `GPU 2` ComfyUI generation after freeing `Strata`), and maintainer host ops (`O-1`..`O-3` credential rotation, `ufw` LAN decision, image digests).
+- Physical box reboot recovery (all 4 `miyori-*` user units verified across `systemctl --user restart` with `Linger=yes`; full host reboot deferred to a maintenance window).
+- `T-1.11` (`mcp-comfy :9102` -> `ComfyUI :8188` host/bridge connectivity fix + `GPU 2` `ComfyUI` generation after freeing `Strata :8095`) and `seppia` eval metrics.
+- Maintainer host ops (`O-1`..`O-3` credential rotation, `ufw` LAN decision, image digests).
 
 ## Next step
 
-1. Review and commit/push reconciled docs from `D:\Programming\Miyori` (explicit approval required).
-2. On `hardpro-llm`, pull `main` in `~/miyori-repo`, populate `config/miyori/miyori.env` and `agent/mcp.json`, execute `T-1.2` (install `miyori-{agent,hub,web,gateway}.service` without disturbing the protected CPU prod contour, `hardpro-openwebui :8765`, or `GPU 1`), then verify `T-1.11` (`3dc5c6e` Mermaid browser QA, `GPU 2` ComfyUI test after stopping `Strata`).
+1. **`T-1.11`:** Fix `mcp-comfy` `:9102` -> `ComfyUI :8188` connectivity (bind/network choice without disrupting `hardpro-3d-factory`) and run live image generation on `GPU 2` after freeing `Strata :8095` during a quiet window, or move to **`T-3.1`** (interactive `ApprovalDialog` UI wiring) / **`T-2.1`** (durable turn state).
 
 ## Two machines
 

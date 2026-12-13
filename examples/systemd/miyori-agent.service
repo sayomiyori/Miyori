@@ -7,6 +7,7 @@ Type=simple
 WorkingDirectory=%h/miyori
 EnvironmentFile=%h/miyori/config/miyori.env
 Environment=PATH=%h/miyori/tools/node/bin:/usr/local/bin:/usr/bin:/bin
+ExecStartPre=%h/miyori/.venv/bin/python %h/miyori/bin/miyori-model.py check
 ExecStart=%h/miyori/.venv/bin/python -m uvicorn agent.app:app --host 127.0.0.1 --port 9444 --no-access-log
 Restart=always
 RestartSec=3

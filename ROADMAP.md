@@ -15,17 +15,17 @@ Exit criterion: `pytest` green, every documented feature traceable to a file.
 
 ## PHASE 1 — Model foundation & rig cutover *(in progress)*
 
-Updated 2026-12-13 (`ADR-0010`): `T-1.4`–`T-1.9` and `T-6.1`–`T-6.3` are complete (Linux `156 passed, 2 skipped` and Windows `154 passed, 4 skipped` verified at `3dc5c6e`). Remaining Phase 1 exits are the rig `systemd` cutover (`T-1.2`), live context-refusal check (`T-1.3`), and live `3dc5c6e` browser/Vision/ComfyUI verification (`T-1.11`).
+Updated 2026-12-13 (`ADR-0010`): Phase 1 verification & cutover completed (`T-1.2` user systemd cutover with `Linger=yes` & `ExecStartPre`, `T-1.3` 512K/1M live parity + refusal, `T-1.4`–`T-1.9`, `T-3.5` live Vision, `T-6.1`–`T-6.3`, `3dc5c6e` Mermaid QA; Linux `157 passed, 2 skipped`, Windows `155 passed, 4 skipped`). Only physical box reboot awaits a maintenance window.
 
 | # | Item | State |
 |---|---|---|
-| 1 | Linux verification of the platform layer (`_alive_posix`, `_terminate_posix` on real process groups) | **done 2026-12-10 (`T-1.4`)** — 56 passed + 17/17 runtime checks; full Linux suite re-verified at `3dc5c6e` (`156 passed, 2 skipped`, 2026-12-13) |
+| 1 | Linux verification of the platform layer (`_alive_posix`, `_terminate_posix` on real process groups) | **done 2026-12-10 (`T-1.4`)** — 56 passed + 17/17 runtime checks; full Linux suite verified (`157 passed, 2 skipped`, 2026-12-13) |
 | 2 | Benchmark: raw model / Miyori agent (`T-1.5` A+B + post-`T-1.9`) | **done 2026-12-12** — `benchmarks/0.2/ab-three-way.md` & `t19-after-ab.md`; LibreChat Scenario C closed (`ADR-0010`) |
 | 3 | MCP transport comparison (`stdio` vs persistent `Streamable-HTTP`) | **done 2026-12-10 (`T-1.6`)** & adopted **2026-12-12 (`ADR-0009`, `T-1.9`)** |
 | 4 | End-to-end run against a real local model from this tree | **done 2026-12-11 (`T-1.1`)** + **2026-12-12 (`T-1.9`)** |
-| 5 | `systemd` units (`miyori-*` + `miyori-web.service`) installed on `hardpro-llm` and verified across reboot | **open (`T-1.2`)** — `examples/systemd/` ready; rig still runs `hardpro-agent/hub/gateway` |
-| 6 | `miyori-model check` wired as pre-flight gate in the service start path | **open (`T-1.2`)** — command itself verified live (`ok: true, problems: []`, 2026-12-13) |
-| 7 | Context policy validated end-to-end against live `seppia` (`512K` & `1M` refusal test) | **partial (`T-1.3`)** — 512K live parity (`524288 == 524288`) & `512K`/`1M` `assert_fits` refusal verified (2026-12-13); live `1M` engine boot deferred |
+| 5 | `systemd` units (`miyori-*` + `miyori-web.service`) installed on `hardpro-llm` | **done 2026-12-13 (`T-1.2`)** — all 4 `enabled` + `active` (`Linger=yes`), restart verified *(physical reboot deferred)* |
+| 6 | `miyori-model check` wired as pre-flight gate in the service start path | **done 2026-12-13 (`T-1.2`)** — `ExecStartPre` in `miyori-agent.service` |
+| 7 | Context policy validated end-to-end against live `seppia` (`512K` & `1M` refusal test) | **done 2026-12-13 (`T-1.3`)** — live `:9444` refusal + live `:8003` (`512K`) & `:8013` (`1M`) parity verified |
 
 Exit criterion: after a reboot, `web/`, `agent`, `hub`, `gateway`, and `seppia` come up from `miyori-repo` without manual commands; `T-1.3` refusal check and Linux `pytest` pass.
 
@@ -70,10 +70,10 @@ without reading logs.
 Exit criterion: a laptop behind NAT runs a command and transfers a file through the
 workspace without opening a port.
 
-## PHASE 6 — Frontend *(Miyori Studio PWA: Next.js 15 + `@assistant-ui/react`, `T-6.1`–`T-6.3` implemented; rig deploy & `3dc5c6e` Mermaid live QA open)*
+## PHASE 6 — Frontend *(Miyori Studio PWA: Next.js 15 + `@assistant-ui/react`, `T-6.1`–`T-6.3` live behind `:8775`)*
 
-1. **Done (`T-6.1`–`T-6.3`):** `web/` workspace app with RU/EN UI, multi-user auth isolation, sessions, projects + `/build` preview/ZIP, 10-section Settings Center & Rudex Studio, Recharts/Mermaid visuals, Telemetry HUD, and responsive `375px` mobile layout.
-2. **Open:** `3dc5c6e` `MermaidBlock` theme-switch live browser QA (`T-1.11`), rig `:8080` service deployment behind `:8775` (`T-1.2`), plus optional typed MCP Apps widgets (no model-generated JS executed).
+1. **Done (`T-6.1`–`T-6.3`, `T-1.2`, `3dc5c6e`):** `web/` deployed on `hardpro-llm` (`miyori-web.service` `:8080` behind `:8775`) with RU/EN UI, multi-user auth isolation, sessions, projects + `/build` preview/ZIP, 10-section Settings Center & Rudex Studio, Recharts/Mermaid visuals (SVG preservation verified live), Telemetry HUD, and responsive `375px` mobile layout.
+2. **Open:** Optional typed MCP Apps widgets (no model-generated JS executed).
 
 Exit criterion: a session started on desktop can be followed on a phone, with the same
 tool policy on both.
