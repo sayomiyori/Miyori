@@ -58,6 +58,7 @@ export async function proxyToUpstream(
     method: req.method,
     headers,
     redirect: "manual",
+    signal: req.signal,
   };
   if (hasBody && req.body) {
     init.body = req.body;

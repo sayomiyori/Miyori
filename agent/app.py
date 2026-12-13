@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+from contextlib import asynccontextmanager
 import hashlib
 import hmac
 import inspect
@@ -22,6 +23,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+import anyio
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
@@ -46,7 +48,22 @@ def default_model() -> str:
     return core.default_model()
 
 
-app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+log = logging.getLogger("miyori.agent")
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    recovered = store.recover_interrupted_turns()
+    if recovered:
+        log.warning("recovered %d stale in-flight turns as interrupted", recovered)
+    try:
+        yield
+    finally:
+        await core.cancel_all_active_turns()
+        core.shutdown_mcp()
+
+
+app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 security = HTTPBasic(auto_error=False)
 
 
@@ -254,7 +271,6 @@ def auth_openai(request: Request) -> str:
 
 
 AGENT_MODEL_ID = os.environ.get("MIYORI_AGENT_MODEL_ID", "miyori-agent")
-log = logging.getLogger("agent")
 TOOL_NOTES = os.environ.get("MIYORI_TOOL_NOTES", "0") not in ("0", "false", "no")
 
 
@@ -465,8 +481,15 @@ async def v1_chat(request: Request) -> StreamingResponse:
         raise HTTPException(400, "no user message")
 
     owner = "" if caller == "api" else caller
+    allow_leg = True if caller == "api" else _allow_legacy(caller)
     req_sid = (request.headers.get("x-miyori-session-id") or str(body.get("session_id") or "")).strip()
-    sid = store.ensure_session(req_sid, default_model(), owner=owner) if req_sid else store.new_session(default_model(), owner=owner)
+    if req_sid:
+        try:
+            sid = store.ensure_session(req_sid, default_model(), owner=owner, allow_legacy=allow_leg)
+        except PermissionError:
+            raise HTTPException(404, "session not found") from None
+    else:
+        sid = store.new_session(default_model(), owner=owner)
     store_text = text if text.strip() else "[image]"
     stream = bool(body.get("stream"))
     queue: asyncio.Queue[dict | None] = asyncio.Queue()
@@ -474,37 +497,64 @@ async def v1_chat(request: Request) -> StreamingResponse:
     async def emit(event: dict) -> None:
         await queue.put(event)
 
+    tid = "turn_" + os.urandom(6).hex()
+    turn_owner = "" if caller == "api" else caller
+    cancel_ev = core.register_turn(tid, sid, owner=turn_owner, allow_legacy=allow_leg)
+
     async def worker() -> None:
         try:
-            extra_kw = (
-                {"owner": owner, "admin_user": USER}
-                if "owner" in inspect.signature(core.run_turn).parameters
-                else {}
-            )
+            sig_params = inspect.signature(core.run_turn).parameters
+            has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values())
+            extra_kw: dict[str, Any] = {}
+            if "owner" in sig_params or has_varkw:
+                extra_kw["owner"] = owner
+                extra_kw["admin_user"] = USER
+            if "turn_id" in sig_params or has_varkw:
+                extra_kw["turn_id"] = tid
+                extra_kw["cancel_event"] = cancel_ev
             await core.run_turn(
                 sid, store_text, emit, default_model(), history, user_content=last_user_content,
                 **extra_kw,
             )
+        except asyncio.CancelledError:
+            pass
         except Exception as exc:
             log.exception("agent turn failed (v1)")
             await queue.put({"type": "error", "text": f"{type(exc).__name__}: {exc}"})
         finally:
+            core.unregister_turn(tid)
             await queue.put(None)
 
-    asyncio.create_task(worker())
+    task = asyncio.create_task(worker())
+    task.add_done_callback(lambda _t: (core.unregister_turn(tid), queue.put_nowait(None)))
+    core.bind_turn_task(tid, task)
     created = int(time.time())
     cid = "chatcmpl-" + sid
 
+    async def _cleanup_stream_task() -> None:
+        await _cleanup_turn_task(task, cancel_ev)
+
     if not stream:
         final = ""
-        while True:
-            item = await queue.get()
-            if item is None:
-                break
-            if item["type"] in ("assistant", "done"):
-                final = item.get("text") or final
-            elif item["type"] == "error":
-                final = final or f"error: {item.get('text')}"
+        try:
+            while True:
+                try:
+                    item = await asyncio.wait_for(queue.get(), timeout=0.5)
+                except asyncio.TimeoutError:
+                    if await request.is_disconnected():
+                        cancel_ev.set()
+                        break
+                    continue
+                if item is None:
+                    break
+                if item["type"] in ("assistant", "done"):
+                    final = item.get("text") or final
+                elif item["type"] == "cancelled":
+                    break
+                elif item["type"] == "error":
+                    final = final or f"error: {item.get('text')}"
+        finally:
+            await _cleanup_stream_task()
         return JSONResponse({"id": cid, "object": "chat.completion", "created": created,
                              "model": AGENT_MODEL_ID,
                              "choices": [{"index": 0, "finish_reason": "stop",
@@ -517,22 +567,38 @@ async def v1_chat(request: Request) -> StreamingResponse:
                        "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
             return "data: " + json.dumps(payload, ensure_ascii=False) + "\n\n"
 
+        disconnected = False
         yield chunk({"role": "assistant", "content": ""})
-        while True:
-            item = await queue.get()
-            if item is None:
-                break
-            kind = item["type"]
-            if kind == "tool":
-                if TOOL_NOTES:
-                    note = f"\n⚙ {item['name']}: {json.dumps(item['args'], ensure_ascii=False)[:300]}\n"
-                    yield chunk({"content": note})
-            elif kind == "assistant":
-                yield chunk({"content": item["text"]})
-            elif kind == "error":
-                yield chunk({"content": f"\nerror: {item['text']}"})
-        yield chunk({}, "stop")
-        yield "data: [DONE]\n\n"
+        try:
+            while True:
+                try:
+                    item = await asyncio.wait_for(queue.get(), timeout=0.5)
+                except asyncio.TimeoutError:
+                    if await request.is_disconnected():
+                        disconnected = True
+                        break
+                    continue
+                if item is None:
+                    break
+                kind = item["type"]
+                if kind == "tool":
+                    if TOOL_NOTES:
+                        note = f"\n⚙ {item['name']}: {json.dumps(item['args'], ensure_ascii=False)[:300]}\n"
+                        yield chunk({"content": note})
+                elif kind == "assistant":
+                    yield chunk({"content": item["text"]})
+                elif kind == "cancelled":
+                    break
+                elif kind == "error":
+                    yield chunk({"content": f"\nerror: {item['text']}"})
+        except asyncio.CancelledError:
+            disconnected = True
+            raise
+        finally:
+            await _cleanup_stream_task()
+        if not disconnected:
+            yield chunk({}, "stop")
+            yield "data: [DONE]\n\n"
 
     return StreamingResponse(events(), media_type="text/event-stream",
                              headers={"Cache-Control": "no-store",
@@ -694,7 +760,9 @@ async def api_sessions(project_id: str | None = None, user: str = Depends(auth))
 async def api_drop_all_sessions(confirm: int = 0, user: str = Depends(auth)) -> JSONResponse:
     if confirm != 1:
         raise HTTPException(400, "confirm=1 required")
-    deleted = store.drop_all_sessions(owner=user, allow_legacy=_allow_legacy(user))
+    allow_leg = _allow_legacy(user)
+    core.cancel_owner_turns(owner=user, allow_legacy=allow_leg)
+    deleted = await asyncio.to_thread(store.drop_all_sessions, owner=user, allow_legacy=allow_leg)
     return JSONResponse({"ok": True, "deleted": deleted})
 
 
@@ -750,7 +818,9 @@ async def api_session_ctx_stats(sid: str, user: str = Depends(auth)) -> JSONResp
 
 @app.delete("/api/sessions/{sid}")
 async def api_drop(sid: str, user: str = Depends(auth)) -> JSONResponse:
-    if not store.drop(sid, owner=user, allow_legacy=_allow_legacy(user)):
+    allow_leg = _allow_legacy(user)
+    core.cancel_session_turns(sid, owner=user, allow_legacy=allow_leg)
+    if not await asyncio.to_thread(store.drop, sid, owner=user, allow_legacy=allow_leg):
         raise HTTPException(404, "session not found")
     return JSONResponse({"ok": True})
 
@@ -1236,8 +1306,52 @@ def _persist_user_images(images: list[str], user: str) -> list[str]:
     return saved
 
 
+@app.get("/api/turns")
+async def api_turns_list(
+    session_id: str | None = None,
+    limit: int = 50,
+    user: str = Depends(auth),
+) -> JSONResponse:
+    rows = await asyncio.to_thread(
+        store.list_turns,
+        session_id=session_id,
+        owner=user,
+        allow_legacy=_allow_legacy(user),
+        limit=limit,
+    )
+    return JSONResponse({"turns": rows})
+
+
+@app.get("/api/turns/{turn_id}")
+async def api_turn_get(turn_id: str, user: str = Depends(auth)) -> JSONResponse:
+    row = await asyncio.to_thread(store.get_turn, turn_id, owner=user, allow_legacy=_allow_legacy(user))
+    if row is None:
+        raise HTTPException(404, "turn not found")
+    return JSONResponse({"turn": row})
+
+
+@app.post("/api/turns/{turn_id}/cancel")
+async def api_turn_cancel(turn_id: str, user: str = Depends(auth)) -> JSONResponse:
+    res = core.cancel_turn(turn_id, owner=user, allow_legacy=_allow_legacy(user))
+    if res is None:
+        raise HTTPException(404, "turn not found")
+    return JSONResponse(res)
+
+
+async def _cleanup_turn_task(task: asyncio.Task[Any], cancel_ev: asyncio.Event) -> None:
+    """Cooperatively cancel an in-flight turn task on stream exit or client disconnect."""
+    cancel_ev.set()
+    if not task.done():
+        task.cancel()
+        with anyio.CancelScope(shield=True):
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=2.0)
+            except (asyncio.TimeoutError, asyncio.CancelledError, Exception):
+                pass
+
+
 @app.post("/api/chat")
-async def api_chat(body: ChatIn, user: str = Depends(auth)) -> StreamingResponse:
+async def api_chat(request: Request, body: ChatIn, user: str = Depends(auth)) -> StreamingResponse:
     pid = (body.project_id or "").strip()
     if pid and not store.get_project(pid, owner=user, allow_legacy=_allow_legacy(user)):
         raise HTTPException(404, "project not found")
@@ -1274,8 +1388,17 @@ async def api_chat(body: ChatIn, user: str = Depends(auth)) -> StreamingResponse
     async def emit(event: dict) -> None:
         await queue.put(event)
 
+    tid = "turn_" + os.urandom(6).hex()
+    cancel_ev = core.register_turn(tid, sid, owner=user, allow_legacy=_allow_legacy(user))
+
     async def worker() -> None:
         try:
+            sig_params = inspect.signature(core.run_turn).parameters
+            has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values())
+            extra_kw: dict[str, Any] = {}
+            if "turn_id" in sig_params or has_varkw:
+                extra_kw["turn_id"] = tid
+                extra_kw["cancel_event"] = cancel_ev
             await core.run_turn(
                 sid,
                 body.text or "[image]",
@@ -1311,27 +1434,43 @@ async def api_chat(body: ChatIn, user: str = Depends(auth)) -> StreamingResponse
                 permission_mode=body.permission_mode,
                 disabled_tools=body.disabled_tools,
                 ephemeral=is_ephemeral,
+                **extra_kw,
             )
+        except asyncio.CancelledError:
+            pass
         except Exception as exc:  # the daemon must stay up
             log.exception("agent turn failed (native)")
             await queue.put({"type": "error", "text": f"{type(exc).__name__}: {exc}"})
         finally:
+            core.unregister_turn(tid)
             await queue.put(None)
 
     task = asyncio.create_task(worker())
+    task.add_done_callback(lambda _t: (core.unregister_turn(tid), queue.put_nowait(None)))
+    core.bind_turn_task(tid, task)
 
     async def events():
+        disconnected = False
         yield "data: " + json.dumps({"type": "session", "id": sid}, ensure_ascii=False) + "\n\n"
         try:
             while True:
-                item = await queue.get()
+                try:
+                    item = await asyncio.wait_for(queue.get(), timeout=0.5)
+                except asyncio.TimeoutError:
+                    if await request.is_disconnected():
+                        disconnected = True
+                        break
+                    continue
                 if item is None:
                     break
                 yield "data: " + json.dumps(item, ensure_ascii=False) + "\n\n"
+        except asyncio.CancelledError:
+            disconnected = True
+            raise
         finally:
-            if not task.done():
-                task.cancel()
-        yield "data: " + json.dumps({"type": "eof"}) + "\n\n"
+            await _cleanup_turn_task(task, cancel_ev)
+        if not disconnected:
+            yield "data: " + json.dumps({"type": "eof"}) + "\n\n"
 
     return StreamingResponse(events(), media_type="text/event-stream",
                              headers={"Cache-Control": "no-store",

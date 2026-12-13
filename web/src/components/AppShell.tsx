@@ -239,8 +239,26 @@ export function AppShell() {
   const [editingTitle, setEditingTitle] = useState<string>("");
 
   const abortRef = useRef<AbortController | null>(null);
+  const activeTurnIdRef = useRef<string>("");
   const runIdRef = useRef(0);
   const hydratedRef = useRef(false);
+
+  const cancelActiveRun = useCallback(async () => {
+    const tid = activeTurnIdRef.current;
+    activeTurnIdRef.current = "";
+    setQueuedFollowUp("");
+    abortRef.current?.abort();
+    if (tid) {
+      try {
+        await Promise.race([
+          api.cancelTurn(tid),
+          new Promise((resolve) => setTimeout(resolve, 1500)),
+        ]);
+      } catch {
+        // ignore cancel network error
+      }
+    }
+  }, []);
 
   useEffect(() => {
     setMounted(true);
@@ -480,7 +498,8 @@ export function AppShell() {
 
   const handleLogout = async () => {
     runIdRef.current += 1;
-    abortRef.current?.abort();
+    setQueuedFollowUp("");
+    await cancelActiveRun();
     setIsRunning(false);
     try {
       await api.logout();
@@ -533,7 +552,8 @@ export function AppShell() {
 
   const handleNewThread = (forProjectId?: string) => {
     runIdRef.current += 1;
-    abortRef.current?.abort();
+    setQueuedFollowUp("");
+    void cancelActiveRun();
     setIsRunning(false);
     setSid("");
     setMessages([]);
@@ -547,7 +567,8 @@ export function AppShell() {
 
   const handleOpenSession = async (session: SessionSummary) => {
     const openRun = ++runIdRef.current;
-    abortRef.current?.abort();
+    setQueuedFollowUp("");
+    void cancelActiveRun();
     setIsRunning(false);
     setTab("chat");
     setDrawerOpen(false);
@@ -572,6 +593,12 @@ export function AppShell() {
   };
 
   const handleDeleteSession = async (sessionId: string) => {
+    if (sid === sessionId) {
+      runIdRef.current += 1;
+      setQueuedFollowUp("");
+      await cancelActiveRun();
+      setIsRunning(false);
+    }
     try {
       await api.deleteSession(sessionId);
       if (sid === sessionId) {
@@ -761,6 +788,10 @@ export function AppShell() {
             const kind = String(ev.type || "");
             if (kind === "session" && typeof ev.id === "string") {
               if (runIdRef.current === myRun && !isEphem) setSid(ev.id);
+            } else if (kind === "turn" && typeof ev.id === "string") {
+              if (runIdRef.current === myRun) activeTurnIdRef.current = ev.id;
+            } else if (kind === "cancelled") {
+              patchAssistant((cur) => ({ ...cur, statusNote: undefined }));
             } else if (kind === "orchestrator") {
               patchAssistant((cur) => ({ ...cur, orchestrator: String(ev.orchestrator || "") }));
             } else if (kind === "memory_report") {
@@ -880,14 +911,28 @@ export function AppShell() {
         }
       }
     } catch (err) {
-      if ((err as Error)?.name !== "AbortError" && runIdRef.current === myRun) {
-        const msg = err instanceof Error ? err.message : "Request failed";
-        patchAssistant((cur) => ({ ...cur, error: cur.error || msg, statusNote: undefined }));
+      if (runIdRef.current === myRun) {
+        if ((err as Error)?.name === "AbortError") {
+          patchAssistant((cur) =>
+            cur.text || (cur.tools && cur.tools.length)
+              ? { ...cur, statusNote: undefined }
+              : {
+                  ...cur,
+                  statusNote: undefined,
+                  error: cur.error || (ru ? "Генерация отменена" : "Generation cancelled"),
+                },
+          );
+          if (!isEphem) void refreshSessions();
+        } else {
+          const msg = err instanceof Error ? err.message : "Request failed";
+          patchAssistant((cur) => ({ ...cur, error: cur.error || msg, statusNote: undefined }));
+        }
       }
     } finally {
       if (runIdRef.current === myRun) {
         setIsRunning(false);
         abortRef.current = null;
+        activeTurnIdRef.current = "";
         setLiveStream((prev) => ({ ...prev, active: false }));
       }
     }
@@ -996,6 +1041,10 @@ export function AppShell() {
           telemetrySnapshot={telemetrySnapshot}
           onOpenTelemetryPage={() => setTab("telemetry")}
           onDataChanged={async () => {
+            runIdRef.current += 1;
+            setQueuedFollowUp("");
+            await cancelActiveRun();
+            setIsRunning(false);
             setSid("");
             setMessages([]);
             await refreshSessions();
@@ -1535,6 +1584,10 @@ export function AppShell() {
                     const next = !ephemeralChat;
                     setEphemeralChat(next);
                     if (next) {
+                      runIdRef.current += 1;
+                      setQueuedFollowUp("");
+                      void cancelActiveRun();
+                      setIsRunning(false);
                       setSid("");
                       setMessages([]);
                       setPromptTokens(0);
@@ -1774,7 +1827,7 @@ export function AppShell() {
                 queuedFollowUp={queuedFollowUp}
                 onQueueFollowUp={setQueuedFollowUp}
                 onSendMessage={handleSendMessage}
-                onCancelRun={() => abortRef.current?.abort()}
+                onCancelRun={() => void cancelActiveRun()}
                 onRegenerate={handleRegenerate}
                 onEditResend={() => {}}
                 onPinMemory={handlePinMemory}

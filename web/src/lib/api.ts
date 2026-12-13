@@ -90,6 +90,11 @@ export const api = {
     }),
   deleteSession: (sid: string) =>
     reqJson<{ ok: boolean }>(`/agent/api/sessions/${encodeURIComponent(sid)}`, { method: "DELETE" }),
+  cancelTurn: (turnId: string) =>
+    reqJson<{ ok: boolean; turn_id: string; status: string }>(
+      `/agent/api/turns/${encodeURIComponent(turnId)}/cancel`,
+      { method: "POST" },
+    ),
   getMessages: (sid: string) =>
     reqJson<{ messages: { role: string; content: string; extra: Record<string, unknown>; created: number }[] }>(
       `/agent/api/sessions/${encodeURIComponent(sid)}/messages`,

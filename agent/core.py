@@ -13,6 +13,7 @@ import json
 import os
 import re
 import time
+import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Awaitable, Callable
@@ -59,6 +60,133 @@ def json_safe(value: Any) -> Any:
 
 _mcp_servers: list[mcp_mod.McpServer] = []
 _mcp_ready = False
+_active_turns: dict[str, dict[str, Any]] = {}
+
+
+def _owner_matches(entry_owner: str, owner: str | None, allow_legacy: bool) -> bool:
+    if owner is None:
+        return True
+    return entry_owner == owner or (allow_legacy and entry_owner == "")
+
+
+def register_turn(
+    turn_id: str,
+    session_id: str,
+    owner: str = "",
+    allow_legacy: bool = False,
+    cancel_event: asyncio.Event | None = None,
+) -> asyncio.Event:
+    ev = cancel_event or asyncio.Event()
+    _active_turns[turn_id] = {
+        "cancel_event": ev,
+        "task": None,
+        "session_id": session_id,
+        "owner": owner,
+        "allow_legacy": allow_legacy,
+        "shutdown": False,
+        "task_cancelled": False,
+    }
+    return ev
+
+
+def bind_turn_task(turn_id: str, task: asyncio.Task[Any]) -> None:
+    entry = _active_turns.get(turn_id)
+    if entry is None:
+        return
+    entry["task"] = task
+    if entry["cancel_event"].is_set() and not task.done() and not entry.get("task_cancelled"):
+        entry["task_cancelled"] = True
+        task.cancel()
+
+
+def unregister_turn(turn_id: str) -> None:
+    _active_turns.pop(turn_id, None)
+
+
+def _cancel_active_entry(entry: dict[str, Any], *, shutdown: bool = False) -> None:
+    if shutdown:
+        entry["shutdown"] = True
+    entry["cancel_event"].set()
+    task = entry.get("task")
+    if task is not None and not task.done() and not entry.get("task_cancelled"):
+        entry["task_cancelled"] = True
+        task.cancel()
+
+
+def cancel_turn(turn_id: str, owner: str | None = None, allow_legacy: bool = False) -> dict[str, Any] | None:
+    entry = _active_turns.get(turn_id)
+    was_active = False
+    if entry is not None:
+        if not _owner_matches(str(entry.get("owner") or ""), owner, allow_legacy):
+            return None
+        _cancel_active_entry(entry, shutdown=False)
+        was_active = True
+
+    db_row = store.get_turn(turn_id, owner=owner, allow_legacy=allow_legacy)
+    if entry is None and db_row is None:
+        return None
+
+    status = "cancelled"
+    if db_row is not None:
+        if db_row["status"] == "working":
+            updated = store.update_turn(
+                turn_id, status="cancelled", error="cancelled by client", finished=time.time()
+            )
+            status = (updated or {}).get("status", "cancelled")
+        else:
+            status = str(db_row["status"])
+    return {"ok": True, "turn_id": turn_id, "status": status, "was_active": was_active}
+
+
+def _cancel_matching_turns(
+    *,
+    owner: str | None = None,
+    allow_legacy: bool = False,
+    session_id: str | None = None,
+    error: str = "cancelled by client",
+) -> int:
+    count = 0
+    for tid, entry in list(_active_turns.items()):
+        if session_id is not None and entry.get("session_id") != session_id:
+            continue
+        if not _owner_matches(str(entry.get("owner") or ""), owner, allow_legacy):
+            continue
+        _cancel_active_entry(entry, shutdown=False)
+        store.update_turn(tid, status="cancelled", error=error, finished=time.time())
+        count += 1
+    return count
+
+
+def cancel_session_turns(session_id: str, owner: str | None = None, allow_legacy: bool = False) -> int:
+    """Cancel all active turns belonging to `session_id` and mark working rows cancelled."""
+    return _cancel_matching_turns(
+        owner=owner, allow_legacy=allow_legacy, session_id=session_id, error="session deleted"
+    )
+
+
+def cancel_owner_turns(owner: str | None = None, allow_legacy: bool = False) -> int:
+    """Cancel all active turns visible to `owner` (used when clearing all sessions)."""
+    return _cancel_matching_turns(
+        owner=owner, allow_legacy=allow_legacy, session_id=None, error="session deleted"
+    )
+
+
+async def cancel_all_active_turns(timeout: float = 3.0) -> int:
+    """Cooperatively interrupt all active turns on agent shutdown and await completion."""
+    count = 0
+    tasks: list[asyncio.Task[Any]] = []
+    for tid, entry in list(_active_turns.items()):
+        _cancel_active_entry(entry, shutdown=True)
+        task = entry.get("task")
+        if task is not None and not task.done():
+            tasks.append(task)
+        await asyncio.to_thread(
+            store.update_turn, tid, status="interrupted", error="agent shutting down", finished=time.time()
+        )
+        count += 1
+    if tasks:
+        await asyncio.wait(tasks, timeout=timeout)
+    return count
 
 
 def default_model() -> str:
@@ -291,11 +419,15 @@ async def _chat_stream(messages: list[dict], schema: list[dict],
     eff_effort = opts.get("effort") if effort is None else effort
     eff_protocol = protocol or opts.get("protocol") or "local"
     eff_max_tokens = MAX_TOKENS if max_tokens is None else int(max_tokens)
+    cancel_ev: asyncio.Event | None = opts.get("cancel_event")
+    if cancel_ev is not None and cancel_ev.is_set():
+        raise asyncio.CancelledError()
 
     if eff_protocol == "anthropic":
         return await providers_mod.stream_anthropic(
             messages, schema, base, name, token, eff_max_tokens,
             thinking=bool(eff_thinking), effort=str(eff_effort or "medium"),
+            cancel_event=cancel_ev,
         )
 
     opt_temp = opts.get("temperature")
@@ -341,6 +473,8 @@ async def _chat_stream(messages: list[dict], schema: list[dict],
                     raise RuntimeError("model HTTP 503 (модель на сервере сейчас занята или перезапускается)")
                 raise RuntimeError(f"model HTTP {resp.status_code}: {raw}")
             async for line in resp.aiter_lines():
+                if cancel_ev is not None and cancel_ev.is_set():
+                    raise asyncio.CancelledError()
                 if not line or not line.startswith("data:"):
                     continue
                 data = line[5:].strip()
@@ -722,20 +856,144 @@ async def run_turn(session_id: str, text: str, emit: Emit, model: str | None = N
                    ctx_externalize_chars: int | None = None,
                    permission_mode: str = "auto",
                    disabled_tools: list[str] | None = None,
-                   ephemeral: bool = False) -> None:
+                   ephemeral: bool = False,
+                   turn_id: str | None = None,
+                   cancel_event: asyncio.Event | None = None) -> None:
     worker_id = (model or "").strip() or default_model()
     orch_cfg = providers_mod.get_orchestrator()
     eff_orch_id = (orchestrator_model or "").strip() or (
         orch_cfg["model"] if (use_orchestrator and orch_cfg["model"]) or orch_cfg["enabled"] else ""
     )
     active_id = eff_orch_id if (eff_orch_id and eff_orch_id != worker_id) else worker_id
-    orchestrating = bool(eff_orch_id and eff_orch_id != worker_id)
 
+    eff_owner: str | None = owner.strip() if owner else None
+    tid = (turn_id or "").strip() or f"turn_{uuid.uuid4().hex[:12]}"
+    active_entry = _active_turns.get(tid)
+    self_registered = False
+    if active_entry is None:
+        eff_cancel = register_turn(tid, session_id, eff_owner or "", False, cancel_event=cancel_event)
+        cur_task = asyncio.current_task()
+        if cur_task is not None:
+            bind_turn_task(tid, cur_task)
+        self_registered = True
+    else:
+        eff_cancel = cancel_event or active_entry["cancel_event"]
+
+    if not ephemeral:
+        await asyncio.to_thread(store.create_turn, tid, session_id, eff_owner or "", active_id)
+
+    steps_box = [0]
+    try:
+        if eff_cancel.is_set():
+            raise asyncio.CancelledError()
+        await emit({"type": "turn", "id": tid, "status": "working"})
+        final_status, final_error = await _run_turn_inner(
+            session_id, text, emit, worker_id=worker_id, active_id=active_id,
+            orchestrating=bool(eff_orch_id and eff_orch_id != worker_id),
+            eff_owner=eff_owner, tid=tid, eff_cancel=eff_cancel, steps_box=steps_box,
+            history=history, user_content=user_content, user_extra=user_extra,
+            project_id=project_id, tone=tone, custom_tone=custom_tone,
+            auto_compact=auto_compact, thinking=thinking, effort=effort,
+            traits=traits, admin_user=admin_user, about_user=about_user,
+            memory_enabled=memory_enabled, auto_extract_memory=auto_extract_memory,
+            temperature=temperature, top_p=top_p, max_steps_override=max_steps_override,
+            cache_prompt=cache_prompt, auto_compact_threshold=auto_compact_threshold,
+            ctx_externalize_chars=ctx_externalize_chars, permission_mode=permission_mode,
+            disabled_tools=disabled_tools, ephemeral=ephemeral,
+        )
+        if not ephemeral:
+            await asyncio.to_thread(
+                store.update_turn,
+                tid,
+                status=final_status,
+                steps=steps_box[0],
+                error=final_error,
+                finished=time.time(),
+            )
+    except asyncio.CancelledError:
+        if not ephemeral:
+            shutting_down = bool((_active_turns.get(tid) or {}).get("shutdown"))
+            cancel_status = "interrupted" if shutting_down else "cancelled"
+            cancel_err = "agent shutting down" if shutting_down else "cancelled by client"
+            try:
+                await asyncio.to_thread(
+                    store.update_turn,
+                    tid,
+                    status=cancel_status,
+                    steps=steps_box[0],
+                    error=cancel_err,
+                    finished=time.time(),
+                )
+            except asyncio.CancelledError:
+                store.update_turn(
+                    tid,
+                    status=cancel_status,
+                    steps=steps_box[0],
+                    error=cancel_err,
+                    finished=time.time(),
+                )
+        try:
+            await emit({"type": "cancelled", "turn_id": tid})
+        except Exception:
+            pass
+        raise
+    except Exception as exc:
+        if not ephemeral:
+            await asyncio.to_thread(
+                store.update_turn,
+                tid,
+                status="failed",
+                steps=steps_box[0],
+                error=f"{type(exc).__name__}: {exc}",
+                finished=time.time(),
+            )
+        raise
+    finally:
+        if self_registered:
+            unregister_turn(tid)
+
+
+async def _run_turn_inner(
+    session_id: str,
+    text: str,
+    emit: Emit,
+    *,
+    worker_id: str,
+    active_id: str,
+    orchestrating: bool,
+    eff_owner: str | None,
+    tid: str,
+    eff_cancel: asyncio.Event,
+    steps_box: list[int],
+    history: list[dict] | None = None,
+    user_content: str | list[dict[str, Any]] | None = None,
+    user_extra: dict[str, Any] | None = None,
+    project_id: str = "",
+    tone: str = "",
+    custom_tone: str = "",
+    auto_compact: bool = True,
+    thinking: bool | None = None,
+    effort: str | None = None,
+    traits: dict[str, str] | None = None,
+    admin_user: str = "",
+    about_user: str = "",
+    memory_enabled: bool = True,
+    auto_extract_memory: bool = True,
+    temperature: float | None = None,
+    top_p: float | None = None,
+    max_steps_override: int | None = None,
+    cache_prompt: bool = True,
+    auto_compact_threshold: float | None = None,
+    ctx_externalize_chars: int | None = None,
+    permission_mode: str = "auto",
+    disabled_tools: list[str] | None = None,
+    ephemeral: bool = False,
+) -> tuple[str, str]:
     try:
         base, model_name, token, protocol, api_ctx_max = endpoint_info(active_id)
     except RuntimeError as exc:
         await emit({"type": "error", "text": str(exc)})
-        return
+        return "failed", str(exc)
 
     if protocol == "local":
         note = await _ensure_model_ready(model_name)
@@ -750,7 +1008,7 @@ async def run_turn(session_id: str, text: str, emit: Emit, model: str | None = N
     except (OSError, mcp_mod.McpError) as exc:
         await emit({"type": "note", "text": f"MCP unavailable: {exc}"})
 
-    eff_owner: str | None = owner.strip() if owner else None
+    eff_owner = eff_owner  # already normalized by caller
     allow_legacy = bool(eff_owner and admin_user and eff_owner == admin_user)
     sess_meta = (
         {}
@@ -849,11 +1107,17 @@ async def run_turn(session_id: str, text: str, emit: Emit, model: str | None = N
         "cache_prompt": cache_prompt,
         "auto_compact_threshold": auto_compact_threshold,
         "auto_extract_memory": auto_extract_memory,
+        "cancel_event": eff_cancel,
     })
     proj_tok = tools.set_project_context(eff_proj_ctx)
     ctx_tok = ctx_index_mod.set_ctx_scope(session_id=session_id, owner=eff_owner or "", allow_legacy=allow_legacy)
     try:
         for step in range(max_steps):
+            if eff_cancel.is_set():
+                raise asyncio.CancelledError()
+            steps_box[0] = step + 1
+            if not ephemeral:
+                store.update_turn(tid, steps=steps_box[0])
             if auto_compact and protocol == "local":
                 messages = await _auto_compress_if_needed(
                     session_id, messages, emit, model_name, base, token, eff_project_id, stateful
@@ -864,15 +1128,16 @@ async def run_turn(session_id: str, text: str, emit: Emit, model: str | None = N
             )
             if budget_error:
                 await emit({"type": "error", "text": budget_error})
-                return
+                return "failed", budget_error
             await emit({"type": "status", "text": f"step {step + 1}: {model_name} thinking"})
             try:
                 content, reasoning, calls, usage = await _chat_stream(
                     messages, schema, base, model_name, token, max_tokens=budget
                 )
             except (httpx.HTTPError, RuntimeError) as exc:
-                await emit({"type": "error", "text": f"{model_name} did not answer: {exc}"})
-                return
+                err_msg = f"{model_name} did not answer: {exc}"
+                await emit({"type": "error", "text": err_msg})
+                return "failed", err_msg
             if reasoning:
                 await emit({"type": "reasoning", "text": reasoning[-4000:]})
             if content:
@@ -891,88 +1156,111 @@ async def run_turn(session_id: str, text: str, emit: Emit, model: str | None = N
                     store.append(session_id, "assistant", content, extra_done)
                 await emit({
                     "type": "done", "text": content, "wall_s": wall_s,
-                    "usage": usage, "tok_s": tok_s,
+                    "usage": usage, "tok_s": tok_s, "turn_id": tid,
                     **({"orchestrator": active_id} if orchestrating else {}),
                 })
-                return
+                return "completed", ""
 
             assistant_msg = {"role": "assistant", "content": content, "tool_calls": calls}
             messages.append(assistant_msg)
             if not ephemeral:
                 store.append(session_id, "assistant", content, {"tool_calls": calls, "usage": usage})
 
-            for call in calls:
-                name = (call.get("function") or {}).get("name", "")
-                raw_args = (call.get("function") or {}).get("arguments") or "{}"
-                try:
-                    args = json.loads(raw_args) if raw_args.strip() else {}
-                    if not isinstance(args, dict):
-                        raise ValueError("arguments are not an object")
-                except ValueError as exc:
-                    args = {}
-                    result = {"ok": False, "error": f"bad tool JSON: {exc}: {raw_args[:200]}"}
-                else:
-                    await emit({"type": "tool", "name": name, "args": args})
-                    blocked_reason = _is_tool_blocked(name, eff_perm, disabled_set)
-                    if blocked_reason:
-                        result = {"ok": False, "error": blocked_reason}
-                    elif name == "delegate_to_local_agent" and orchestrating:
-                        w_base, w_name, w_tok, w_proto, _ = endpoint_info(worker_id)
-                        sub_task = str(args.get("task") or "")
-                        sub_ctx = str(args.get("context") or "")
-                        sub_msgs = [
-                            {"role": "system", "content": f"You are local GPU worker {w_name} helping orchestrator {active_id}. Active workspace: {active_ws}."},
-                            {"role": "user", "content": f"{sub_task}\n\n{sub_ctx}".strip()},
-                        ]
-                        w_tok_guard = _TURN_OPTS.set({"thinking": False, "effort": "medium", "protocol": w_proto})
-                        try:
-                            w_content, _, _, w_usage = await _chat_stream(
-                                sub_msgs, [], w_base, w_name, w_tok, max_tokens=2048
+            responded_idx = -1
+            try:
+                for idx, call in enumerate(calls):
+                    if eff_cancel.is_set():
+                        raise asyncio.CancelledError()
+                    name = (call.get("function") or {}).get("name", "")
+                    raw_args = (call.get("function") or {}).get("arguments") or "{}"
+                    try:
+                        args = json.loads(raw_args) if raw_args.strip() else {}
+                        if not isinstance(args, dict):
+                            raise ValueError("arguments are not an object")
+                    except ValueError as exc:
+                        args = {}
+                        result = {"ok": False, "error": f"bad tool JSON: {exc}: {raw_args[:200]}"}
+                    else:
+                        await emit({"type": "tool", "name": name, "args": args})
+                        blocked_reason = _is_tool_blocked(name, eff_perm, disabled_set)
+                        if blocked_reason:
+                            result = {"ok": False, "error": blocked_reason}
+                        elif name == "delegate_to_local_agent" and orchestrating:
+                            w_base, w_name, w_tok, w_proto, _ = endpoint_info(worker_id)
+                            sub_task = str(args.get("task") or "")
+                            sub_ctx = str(args.get("context") or "")
+                            sub_msgs = [
+                                {"role": "system", "content": f"You are local GPU worker {w_name} helping orchestrator {active_id}. Active workspace: {active_ws}."},
+                                {"role": "user", "content": f"{sub_task}\n\n{sub_ctx}".strip()},
+                            ]
+                            w_tok_guard = _TURN_OPTS.set({
+                                "thinking": False,
+                                "effort": "medium",
+                                "protocol": w_proto,
+                                "cancel_event": eff_cancel,
+                            })
+                            try:
+                                w_content, _, _, w_usage = await _chat_stream(
+                                    sub_msgs, [], w_base, w_name, w_tok, max_tokens=2048
+                                )
+                                result = {"ok": True, "worker": worker_id, "content": w_content, "usage": w_usage}
+                            except (httpx.HTTPError, RuntimeError) as exc:
+                                result = {"ok": False, "worker": worker_id, "error": str(exc)}
+                            finally:
+                                _TURN_OPTS.reset(w_tok_guard)
+                        else:
+                            result = await asyncio.to_thread(tools.call, name, args)
+                    result = json_safe(result)
+                    await emit({"type": "tool_result", "name": name, "result": result})
+                    full_payload = json.dumps(result, ensure_ascii=False)
+                    if (not ephemeral) and len(full_payload) >= CTX_INDEX_MIN_CHARS and name not in ("ctx_search", "ctx_index", "ctx_stats"):
+                        if len(full_payload) > eff_ext_chars:
+                            idx_info = ctx_index_mod.index_text(
+                                full_payload,
+                                label=f"tool:{name}",
+                                session_id=session_id,
+                                owner=eff_owner or "",
+                                context_bytes=12200,
                             )
-                            result = {"ok": True, "worker": worker_id, "content": w_content, "usage": w_usage}
-                        except (httpx.HTTPError, RuntimeError) as exc:
-                            result = {"ok": False, "worker": worker_id, "error": str(exc)}
-                        finally:
-                            _TURN_OPTS.reset(w_tok_guard)
+                            payload = (
+                                full_payload[:10000]
+                                + f"\n\n[Context Vault FTS5: full output ({len(full_payload)} chars, {idx_info['chunks']} chunks) "
+                                f"indexed losslessly as source_id='{idx_info['source_id']}'. "
+                                f"Call ctx_search(query='...', source_id='{idx_info['source_id']}') to inspect omitted middle.]\n\n"
+                                + full_payload[-2000:]
+                            )
+                        else:
+                            ctx_index_mod.index_text(
+                                full_payload,
+                                label=f"tool:{name}",
+                                session_id=session_id,
+                                owner=eff_owner or "",
+                                context_bytes=len(full_payload.encode("utf-8", errors="replace")),
+                            )
+                            payload = full_payload
                     else:
-                        result = await asyncio.to_thread(tools.call, name, args)
-                result = json_safe(result)
-                await emit({"type": "tool_result", "name": name, "result": result})
-                full_payload = json.dumps(result, ensure_ascii=False)
-                if (not ephemeral) and len(full_payload) >= CTX_INDEX_MIN_CHARS and name not in ("ctx_search", "ctx_index", "ctx_stats"):
-                    if len(full_payload) > eff_ext_chars:
-                        idx_info = ctx_index_mod.index_text(
-                            full_payload,
-                            label=f"tool:{name}",
-                            session_id=session_id,
-                            owner=eff_owner or "",
-                            context_bytes=12200,
-                        )
-                        payload = (
-                            full_payload[:10000]
-                            + f"\n\n[Context Vault FTS5: full output ({len(full_payload)} chars, {idx_info['chunks']} chunks) "
-                            f"indexed losslessly as source_id='{idx_info['source_id']}'. "
-                            f"Call ctx_search(query='...', source_id='{idx_info['source_id']}') to inspect omitted middle.]\n\n"
-                            + full_payload[-2000:]
-                        )
-                    else:
-                        ctx_index_mod.index_text(
-                            full_payload,
-                            label=f"tool:{name}",
-                            session_id=session_id,
-                            owner=eff_owner or "",
-                            context_bytes=len(full_payload.encode("utf-8", errors="replace")),
-                        )
-                        payload = full_payload
-                else:
-                    payload = full_payload[:24000]
-                messages.append({"role": "tool", "tool_call_id": call.get("id", ""),
-                                 "name": name, "content": payload})
-                if not ephemeral:
-                    store.append(session_id, "tool", payload,
-                                 {"tool_call_id": call.get("id", ""), "name": name})
+                        payload = full_payload[:24000]
+                    messages.append({"role": "tool", "tool_call_id": call.get("id", ""),
+                                     "name": name, "content": payload})
+                    if not ephemeral:
+                        store.append(session_id, "tool", payload,
+                                     {"tool_call_id": call.get("id", ""), "name": name})
+                    responded_idx = idx
+            except asyncio.CancelledError:
+                synth_payload = json.dumps({"ok": False, "error": "cancelled before completion"}, ensure_ascii=False)
+                for rem in calls[responded_idx + 1:]:
+                    rem_id = rem.get("id", "")
+                    rem_name = (rem.get("function") or {}).get("name", "")
+                    messages.append({"role": "tool", "tool_call_id": rem_id,
+                                     "name": rem_name, "content": synth_payload})
+                    if not ephemeral:
+                        store.append(session_id, "tool", synth_payload,
+                                     {"tool_call_id": rem_id, "name": rem_name})
+                raise
 
-        await emit({"type": "error", "text": f"step limit {max_steps} reached - work is unfinished"})
+        limit_err = f"step limit {max_steps} reached - work is unfinished"
+        await emit({"type": "error", "text": limit_err})
+        return "failed", limit_err
     finally:
         ctx_index_mod.reset_ctx_scope(ctx_tok)
         tools.reset_project_context(proj_tok)

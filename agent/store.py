@@ -9,6 +9,7 @@ import os
 import re
 import secrets
 import sqlite3
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -18,12 +19,11 @@ ROOT = Path(os.environ.get("MIYORI_ROOT", Path.home() / "miyori"))
 DB = Path(os.environ.get("MIYORI_SESSIONS_DB", ROOT / "agent" / "sessions.sqlite"))
 
 _VALID_USER_RE = re.compile(r"^[A-Za-z0-9_.-]{2,48}$")
+_SCHEMA_LOCK = threading.Lock()
+_INITIALIZED_DBS: set[str] = set()
 
 
-def _con() -> sqlite3.Connection:
-    DB.parent.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(DB, timeout=15)
-    con.row_factory = sqlite3.Row
+def _init_schema(con: sqlite3.Connection) -> None:
     con.execute("PRAGMA journal_mode=WAL")
     con.execute("""CREATE TABLE IF NOT EXISTS sessions(
         id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '',
@@ -98,8 +98,43 @@ def _con() -> sqlite3.Connection:
         username TEXT NOT NULL,
         created REAL NOT NULL,
         expires REAL NOT NULL)""")
+    con.execute("""CREATE TABLE IF NOT EXISTS turns(
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        owner TEXT NOT NULL DEFAULT '',
+        model TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'working',
+        steps INTEGER NOT NULL DEFAULT 0,
+        error TEXT NOT NULL DEFAULT '',
+        started REAL NOT NULL,
+        updated REAL NOT NULL,
+        finished REAL)""")
+    con.execute("CREATE INDEX IF NOT EXISTS turns_session ON turns(session_id, started DESC)")
+    con.execute("CREATE INDEX IF NOT EXISTS turns_status ON turns(status)")
     con.commit()
-    return con
+
+
+def _con() -> sqlite3.Connection:
+    DB.parent.mkdir(parents=True, exist_ok=True)
+    db_key = str(DB.resolve())
+    con = sqlite3.connect(DB, timeout=15)
+    try:
+        con.row_factory = sqlite3.Row
+        con.execute("PRAGMA busy_timeout=15000")
+        need_init = db_key not in _INITIALIZED_DBS or not DB.exists()
+        if not need_init:
+            has_turns = con.execute(
+                "select 1 from sqlite_master where type='table' and name='turns'"
+            ).fetchone()
+            need_init = has_turns is None
+        if need_init:
+            with _SCHEMA_LOCK:
+                _init_schema(con)
+                _INITIALIZED_DBS.add(db_key)
+        return con
+    except Exception:
+        con.close()
+        raise
 
 
 def _owner_clause(owner: str | None, allow_legacy: bool = False) -> tuple[str, list[Any]]:
@@ -327,13 +362,23 @@ def new_session(model: str, title: str = "", project_id: str = "", tone: str = "
 
 
 def ensure_session(session_id: str, model: str, title: str = "",
-                   project_id: str = "", tone: str = "balanced", owner: str = "") -> str:
+                   project_id: str = "", tone: str = "balanced", owner: str = "",
+                   allow_legacy: bool = False) -> str:
     now = time.time()
+    eff_owner = owner or ""
     with closing(_con()) as con:
-        con.execute(
-            "insert or ignore into sessions(id, title, model, created, updated, project_id, tone, owner) values(?,?,?,?,?,?,?,?)",
-            (session_id, title, model, now, now, project_id or "", tone or "balanced", owner or ""),
-        )
+        con.execute("BEGIN IMMEDIATE")
+        row = con.execute("select owner from sessions where id=?", (session_id,)).fetchone()
+        if row is not None:
+            existing_owner = str(row["owner"] or "")
+            if existing_owner != eff_owner and not (allow_legacy and existing_owner == ""):
+                con.rollback()
+                raise PermissionError("session owned by another user")
+        else:
+            con.execute(
+                "insert into sessions(id, title, model, created, updated, project_id, tone, owner) values(?,?,?,?,?,?,?,?)",
+                (session_id, title, model, now, now, project_id or "", tone or "balanced", eff_owner),
+            )
         con.commit()
     return session_id
 
@@ -515,8 +560,10 @@ def drop(session_id: str, owner: str | None = None, allow_legacy: bool = False) 
     if owner is not None and not get_session(session_id, owner=owner, allow_legacy=allow_legacy):
         return False
     with closing(_con()) as con:
+        con.execute("BEGIN IMMEDIATE")
         con.execute("delete from messages where session_id=?", (session_id,))
         con.execute("delete from compaction_snapshots where session_id=?", (session_id,))
+        con.execute("delete from turns where session_id=?", (session_id,))
         cur = con.execute("delete from sessions where id=?", (session_id,))
         con.commit()
         return cur.rowcount > 0
@@ -526,13 +573,16 @@ def drop_all_sessions(owner: str, allow_legacy: bool = False) -> int:
     clause, params = _owner_clause(owner, allow_legacy)
     where_sql = f"where {clause}" if clause else ""
     with closing(_con()) as con:
+        con.execute("BEGIN IMMEDIATE")
         rows = con.execute(f"select id from sessions {where_sql}", params).fetchall()
         sids = [r["id"] for r in rows]
         if not sids:
+            con.rollback()
             return 0
         placeholders = ",".join("?" for _ in sids)
         con.execute(f"delete from messages where session_id in ({placeholders})", sids)
         con.execute(f"delete from compaction_snapshots where session_id in ({placeholders})", sids)
+        con.execute(f"delete from turns where session_id in ({placeholders})", sids)
         cur = con.execute(f"delete from sessions where id in ({placeholders})", sids)
         con.commit()
         return max(0, int(cur.rowcount or 0))
@@ -763,3 +813,116 @@ def delete_memory(memory_id: str, owner: str | None = None, allow_legacy: bool =
         con.commit()
         ok = cur.rowcount > 0
     return ok
+
+
+# ---------------------------------------------------------------- durable turns
+
+_TERMINAL_TURN_STATUSES = frozenset({"completed", "failed", "cancelled", "interrupted"})
+
+
+def _turn_dict(row: sqlite3.Row) -> dict[str, Any]:
+    return dict(row)
+
+
+def create_turn(turn_id: str, session_id: str, owner: str = "", model: str = "") -> dict[str, Any]:
+    now = time.time()
+    tid = (turn_id or "").strip() or f"turn_{uuid.uuid4().hex[:12]}"
+    eff_owner = owner or ""
+    with closing(_con()) as con:
+        con.execute("BEGIN IMMEDIATE")
+        con.execute(
+            "insert into turns(id, session_id, owner, model, status, steps, error, started, updated, finished) "
+            "values(?,?,?,?,?,?,?,?,?,?)",
+            (tid, session_id, eff_owner, model or "", "working", 0, "", now, now, None),
+        )
+        con.commit()
+        row = con.execute("select * from turns where id=?", (tid,)).fetchone()
+    return _turn_dict(row)
+
+
+def update_turn(
+    turn_id: str,
+    *,
+    status: str | None = None,
+    steps: int | None = None,
+    error: str | None = None,
+    finished: float | None = None,
+) -> dict[str, Any] | None:
+    now = time.time()
+    with closing(_con()) as con:
+        con.execute("BEGIN IMMEDIATE")
+        cur_row = con.execute("select * from turns where id=?", (turn_id,)).fetchone()
+        if not cur_row:
+            con.rollback()
+            return None
+        # Terminal turn statuses are immutable so late/raced updates cannot overwrite them.
+        if cur_row["status"] in _TERMINAL_TURN_STATUSES:
+            con.rollback()
+            return _turn_dict(cur_row)
+        sets: list[str] = ["updated=?"]
+        vals: list[Any] = [now]
+        if status is not None:
+            sets.append("status=?")
+            vals.append(status)
+        if steps is not None:
+            sets.append("steps=?")
+            vals.append(int(steps))
+        if error is not None:
+            sets.append("error=?")
+            vals.append(str(error)[:2000])
+        if finished is not None:
+            sets.append("finished=?")
+            vals.append(float(finished))
+        vals.append(turn_id)
+        con.execute(f"update turns set {', '.join(sets)} where id=? and status='working'", vals)
+        con.commit()
+        row = con.execute("select * from turns where id=?", (turn_id,)).fetchone()
+    return _turn_dict(row) if row else None
+
+
+def get_turn(turn_id: str, owner: str | None = None, allow_legacy: bool = False) -> dict[str, Any] | None:
+    clause, oparams = _owner_clause(owner, allow_legacy)
+    owner_sql = f"and {clause}" if clause else ""
+    with closing(_con()) as con:
+        row = con.execute(
+            f"select * from turns where id=? {owner_sql}",
+            [turn_id, *oparams],
+        ).fetchone()
+    return _turn_dict(row) if row else None
+
+
+def list_turns(
+    session_id: str | None = None,
+    owner: str | None = None,
+    allow_legacy: bool = False,
+    limit: int = 50,
+) -> list[dict[str, Any]]:
+    eff_limit = max(1, min(int(limit), 200))
+    where: list[str] = []
+    params: list[Any] = []
+    clause, oparams = _owner_clause(owner, allow_legacy)
+    if clause:
+        where.append(clause)
+        params.extend(oparams)
+    if session_id:
+        where.append("session_id=?")
+        params.append(session_id)
+    where_sql = ("where " + " and ".join(where)) if where else ""
+    params.append(eff_limit)
+    with closing(_con()) as con:
+        rows = con.execute(
+            f"select * from turns {where_sql} order by started desc limit ?",
+            params,
+        ).fetchall()
+    return [_turn_dict(r) for r in rows]
+
+
+def recover_interrupted_turns(reason: str = "agent process restarted while turn was in flight") -> int:
+    now = time.time()
+    with closing(_con()) as con:
+        cur = con.execute(
+            "update turns set status='interrupted', error=?, updated=?, finished=? where status='working'",
+            (reason[:2000], now, now),
+        )
+        con.commit()
+        return int(cur.rowcount or 0)

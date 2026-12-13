@@ -5,6 +5,7 @@ Secrets are stored only in an untracked file (`MIYORI_PROVIDERS_FILE` or
 """
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import os
@@ -461,8 +462,11 @@ async def stream_anthropic(
     max_tokens: int,
     thinking: bool = False,
     effort: str = "medium",
+    cancel_event: asyncio.Event | None = None,
 ) -> tuple[str, str, list[dict], dict]:
     """Call Anthropic native /v1/messages SSE stream and return OpenAI-compatible 4-tuple."""
+    if cancel_event is not None and cancel_event.is_set():
+        raise asyncio.CancelledError()
     system_txt, anth_msgs, anth_tools = _to_anthropic_payload(messages, schema)
     url = f"{base.rstrip('/')}/messages" if base.rstrip("/").endswith("/v1") else f"{base.rstrip('/')}/v1/messages"
     body: dict[str, Any] = {
@@ -497,6 +501,8 @@ async def stream_anthropic(
                 raw = (await resp.aread())[:400].decode("utf-8", "replace")
                 raise RuntimeError(f"anthropic HTTP {resp.status_code}: {raw}")
             async for line in resp.aiter_lines():
+                if cancel_event is not None and cancel_event.is_set():
+                    raise asyncio.CancelledError()
                 if not line or not line.startswith("data:"):
                     continue
                 data = line[5:].strip()
