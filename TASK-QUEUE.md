@@ -19,7 +19,7 @@ the code exists.
 | 10 | ~~**T-1.10** Unified `PROJECT-MAP.md` & `ADR-0010` reconciliation~~ | **done 2026-12-13** — single source of truth across code, docs, and `hardpro-llm` (`155 Win / 157 Linux` verified) |
 | 11 | ~~**T-1.2** Rig `miyori-*` systemd cutover & `web/` deploy~~ | **done 2026-12-13** — `miyori-{agent,hub,web,gateway}.service` `enabled` & `active` (`Linger=yes`, `ExecStartPre=miyori-model.py check`), protected CPU contour (`catalog`/`widget`/tunnels/`hardpro-openwebui :8765`) & `GPU 1` untouched *(physical reboot deferred)* |
 | 12 | ~~**T-1.3** Context policy against `seppia`~~ | **done 2026-12-13** — live `:9444` `512K` refusal (`context_exceeds_model_limit`) + live `:8003` (`512K`) & `:8013` (`1M`) engine parity (`MATCH=True`) verified |
-| 13 | **T-1.11** `GPU 2` ComfyUI (`mcp-comfy`) & `seppia` eval | **open** — Linux `pytest` (`157 passed, 2 skipped`), `T-3.5` Vision (`116 ms`, `+0 MiB`), and `3dc5c6e` Mermaid browser QA done `2026-12-13`; remaining: `mcp-comfy :9102` -> `:8188` loopback reachability & `GPU 2` ComfyUI run after stopping `Strata`, plus evaluating `seppia main cu135` / `SC117` |
+| 13 | **T-1.11** `GPU 2` ComfyUI (`mcp-comfy`) & `seppia` eval | **open** — `T-3.5` Vision (`116 ms`), `3dc5c6e` Mermaid QA, and `dcb07a9` MCP host-loopback fix (`mcp-media :9104 -> :8003`, `mcp-comfy :9102 -> :8188`, `/app/workflows:ro`, `COMFY_OUTPUT_DIR=/out`) verified `2026-12-13`; remaining: live `GPU 2` ComfyUI run after freeing `Strata` (`:8095`) + real workflow JSONs, and evaluating `seppia main cu135` / `SC117` |
 
 *(Pre-`ADR-0005`/`ADR-0010` freeze rule on UI/transport decisions retired after `T-1.5`, `T-1.6`, `ADR-0009`, and `T-6.1`–`T-6.3` shipped.)*
 
@@ -299,7 +299,7 @@ miyori-model check        -> on the rig: no problems; on this Windows box: names
 
 | # | Task | Notes |
 |---|---|---|
-| T-1.11 | `GPU 2` ComfyUI (`mcp-comfy`) & `seppia` eval | Linux `pytest` (`157 passed, 2 skipped`), `T-3.5` Vision (`116.0 ms`, `'red'`, `+0 MiB`), and `3dc5c6e` Mermaid browser QA done `2026-12-13`; remaining: `mcp-comfy :9102` -> loopback `:8188` reachability (`ConnectTimeout` today), `GPU 2` ComfyUI after stopping `Strata`, evaluate `seppia main cu135` / `SC117` |
+| T-1.11 | `GPU 2` ComfyUI (`mcp-comfy`) & `seppia` eval | `T-3.5` Vision (`116.0 ms`, `+0 MiB`), `3dc5c6e` Mermaid browser QA, and `dcb07a9` `mcp-media :9104` / `mcp-comfy :9102` loopback connectivity + `/app/workflows:ro` + `COMFY_OUTPUT_DIR=/out` verified `2026-12-13`; remaining: live `GPU 2` ComfyUI generation (`:8199`/`:8188` after freeing `Strata :8095` + exported workflows), evaluate `seppia main cu135` / `SC117` |
 | T-2.1 | Durable turn state | Persist in-flight turns so a restart never leaves a session `"working"` (Temporal, Phase 2) |
 | T-2.2 | Cancellation across reconnects | Client disconnect stops the loop cleanly instead of orphaning it |
 | T-3.1 | Interactive per-tool approval UI | Backend already supports `permission_mode` (`auto`/`no_shell`/`safe_read`) + `disabled_tools`; add interactive approval dialog for dangerous calls |
