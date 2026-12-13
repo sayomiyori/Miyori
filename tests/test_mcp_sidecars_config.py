@@ -1,0 +1,86 @@
+"""Static invariant checks for the MCP sidecar compose topology and host binding."""
+from __future__ import annotations
+
+import ast
+from pathlib import Path
+
+import yaml
+
+HERE = Path(__file__).resolve().parents[1]
+COMPOSE_PATH = HERE / "config/mcp/docker-compose.yml"
+SIDECARS = (
+    HERE / "config/mcp/miyori_mcp/comfy_srv.py",
+    HERE / "config/mcp/miyori_mcp/media_srv.py",
+)
+
+
+def _env_lookup(env_block: object) -> dict[str, str]:
+    if isinstance(env_block, dict):
+        return {str(k): str(v) for k, v in env_block.items()}
+    if isinstance(env_block, list):
+        out: dict[str, str] = {}
+        for item in env_block:
+            if isinstance(item, str) and "=" in item:
+                k, v = item.split("=", 1)
+                out[k] = v
+        return out
+    return {}
+
+
+def test_mcp_compose_loopback_and_host_network_invariants() -> None:
+    data = yaml.safe_load(COMPOSE_PATH.read_text(encoding="utf-8"))
+    services = data["services"]
+
+    for name in ("mcp-comfy", "mcp-media"):
+        svc = services[name]
+        assert svc.get("network_mode") == "host", f"{name} must use host networking"
+        assert "ports" not in svc, f"{name} with host network must not declare ports"
+        env_map = _env_lookup(svc.get("environment"))
+        assert env_map.get("MCP_HOST") == "127.0.0.1", f"{name} must bind loopback via MCP_HOST"
+
+    comfy = services["mcp-comfy"]
+    comfy_env = _env_lookup(comfy.get("environment"))
+    assert comfy_env.get("COMFY_OUTPUT_DIR") == "/out"
+    assert comfy_env.get("COMFY_WORKFLOW_DIR") == "/app/workflows"
+    volumes = comfy.get("volumes") or []
+    assert any(
+        isinstance(v, str) and v.endswith(":/app/workflows:ro") for v in volumes
+    ), f"mcp-comfy must mount workflows read-only at /app/workflows: {volumes}"
+
+    for name, svc in services.items():
+        if name in ("mcp-comfy", "mcp-media"):
+            continue
+        ports = svc.get("ports") or []
+        assert ports, f"{name} must explicitly bind loopback ports"
+        for binding in ports:
+            assert str(binding).startswith("127.0.0.1:"), (
+                f"{name} exposes non-loopback port: {binding}"
+            )
+
+
+def test_mcp_host_network_sidecars_read_mcp_host_env() -> None:
+    for path in SIDECARS:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        fastmcp_calls = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "FastMCP"
+        ]
+        assert len(fastmcp_calls) == 1, f"expected one FastMCP call in {path.name}"
+        host_kw = next(
+            (kw for kw in fastmcp_calls[0].keywords if kw.arg == "host"),
+            None,
+        )
+        assert host_kw is not None, f"FastMCP missing host keyword in {path.name}"
+        assert (
+            isinstance(host_kw.value, ast.Call)
+            and isinstance(host_kw.value.func, ast.Name)
+            and host_kw.value.func.id == "env"
+            and len(host_kw.value.args) >= 2
+            and isinstance(host_kw.value.args[0], ast.Constant)
+            and host_kw.value.args[0].value == "MCP_HOST"
+            and isinstance(host_kw.value.args[1], ast.Constant)
+            and host_kw.value.args[1].value == "0.0.0.0"
+        ), f"FastMCP host must be env('MCP_HOST', '0.0.0.0') in {path.name}"

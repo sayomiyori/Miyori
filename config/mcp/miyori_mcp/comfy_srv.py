@@ -31,12 +31,12 @@ from .common import env, env_int, fail, ok
 
 mcp = FastMCP(
     "miyori-comfy",
-    host="0.0.0.0",
+    host=env("MCP_HOST", "0.0.0.0"),
     port=env_int("COMFY_PORT", 9102),
     stateless_http=True,
 )
 
-COMFY_URL = env("COMFY_URL", "http://host.docker.internal:8188").rstrip("/")
+COMFY_URL = env("COMFY_URL", "http://127.0.0.1:8188").rstrip("/")
 COMFY_TIMEOUT = env_int("COMFY_TIMEOUT", 600)
 WORKFLOW_DIR = Path(env("COMFY_WORKFLOW_DIR", "/app/workflows"))
 OUT_DIR = Path(env("COMFY_OUTPUT_DIR", "/out"))

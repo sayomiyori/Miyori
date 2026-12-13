@@ -33,15 +33,18 @@ services:
     container_name: miyori-mcp-comfy
     restart: unless-stopped
     command: ['python', '-m', 'miyori_mcp.comfy_srv']
-    ports:
-      - '127.0.0.1:9102:9102'
+    # Host network avoids Linux UFW drops on bridge->host-gateway and reaches
+    # ComfyUI bound strictly to 127.0.0.1; MCP_HOST keeps :9102 loopback-only.
+    network_mode: host
     env_file:
       - .env
-    extra_hosts:
-      # ComfyUI usually runs on the host next to GPU-2.
-      - 'host.docker.internal:host-gateway'
+    environment:
+      MCP_HOST: '127.0.0.1'
+      COMFY_OUTPUT_DIR: '/out'
+      COMFY_WORKFLOW_DIR: '/app/workflows'
     volumes:
       - ${COMFY_OUTPUT_DIR:-./data/comfy}:/out
+      - ${COMFY_WORKFLOWS_HOST_DIR:-./workflows}:/app/workflows:ro
 
   mcp-onec:
     build:
@@ -62,12 +65,11 @@ services:
     container_name: miyori-mcp-media
     restart: unless-stopped
     command: ['python', '-m', 'miyori_mcp.media_srv']
-    ports:
-      - '127.0.0.1:9104:9104'
+    network_mode: host
     env_file:
       - .env
-    extra_hosts:
-      - 'host.docker.internal:host-gateway'
+    environment:
+      MCP_HOST: '127.0.0.1'
     volumes:
       - ${MIYORI_WORKSPACE:-./data/workspace}:/workspace:ro
 

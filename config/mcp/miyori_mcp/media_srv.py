@@ -20,12 +20,12 @@ from .common import clip, env, env_int, fail, ok, resolve_path
 
 mcp = FastMCP(
     "miyori-media",
-    host="0.0.0.0",
+    host=env("MCP_HOST", "0.0.0.0"),
     port=env_int("MEDIA_PORT", 9104),
     stateless_http=True,
 )
 
-BASE = env("MEDIA_BASE", "http://host.docker.internal:8775/v1").rstrip("/")
+BASE = env("MEDIA_BASE", "http://127.0.0.1:8003/v1").rstrip("/")
 KEY = env("MEDIA_KEY")
 MODEL = env("MEDIA_MODEL", "qwen-vl-media")
 TIMEOUT = env_int("MEDIA_TIMEOUT", 180)
