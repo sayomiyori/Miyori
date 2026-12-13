@@ -13,9 +13,9 @@ is demonstrated, not when the code exists.
 
 Exit criterion: `pytest` green, every documented feature traceable to a file.
 
-## PHASE 1 — Model foundation & rig cutover *(in progress)*
+## PHASE 1 — Model foundation & rig cutover *(done 2026-12-13, physical box reboot deferred)*
 
-Updated 2026-12-13 (`ADR-0010`): Phase 1 verification & cutover completed (`T-1.2` user systemd cutover with `Linger=yes` & `ExecStartPre`, `T-1.3` 512K/1M live parity + refusal, `T-1.4`–`T-1.9`, `T-3.5` live Vision, `T-6.1`–`T-6.3`, `3dc5c6e` Mermaid QA; Linux `157 passed, 2 skipped`, Windows `155 passed, 4 skipped`). Only physical box reboot awaits a maintenance window.
+Updated 2026-12-13 (`ADR-0010`, `T-1.11`): All Phase 1 cutover, context-policy, MCP media-router, and live `Stock` vs `SC117` verification items completed (`163 passed, 2 skipped` Linux, `161 passed, 4 skipped` Windows). Only a scheduled host power-cycle awaits a maintenance window.
 
 | # | Item | State |
 |---|---|---|

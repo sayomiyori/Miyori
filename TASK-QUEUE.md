@@ -19,7 +19,7 @@ the code exists.
 | 10 | ~~**T-1.10** Unified `PROJECT-MAP.md` & `ADR-0010` reconciliation~~ | **done 2026-12-13** — single source of truth across code, docs, and `hardpro-llm` (`155 Win / 157 Linux` verified) |
 | 11 | ~~**T-1.2** Rig `miyori-*` systemd cutover & `web/` deploy~~ | **done 2026-12-13** — `miyori-{agent,hub,web,gateway}.service` `enabled` & `active` (`Linger=yes`, `ExecStartPre=miyori-model.py check`), protected CPU contour (`catalog`/`widget`/tunnels/`hardpro-openwebui :8765`) & `GPU 1` untouched *(physical reboot deferred)* |
 | 12 | ~~**T-1.3** Context policy against `seppia`~~ | **done 2026-12-13** — live `:9444` `512K` refusal (`context_exceeds_model_limit`) + live `:8003` (`512K`) & `:8013` (`1M`) engine parity (`MATCH=True`) verified |
-| 13 | **T-1.11** `GPU 2` ComfyUI (`mcp-comfy`) & `seppia` eval | **open** — `T-3.5` Vision (`116 ms`), `3dc5c6e` Mermaid QA, and `dcb07a9` MCP host-loopback fix (`mcp-media :9104 -> :8003`, `mcp-comfy :9102 -> :8188`, `/app/workflows:ro`, `COMFY_OUTPUT_DIR=/out`) verified `2026-12-13`; remaining: live `GPU 2` ComfyUI run after freeing `Strata` (`:8095`) + real workflow JSONs, and evaluating `seppia main cu135` / `SC117` |
+| 13 | ~~**T-1.11** `GPU 2` Media Router (`mcp-comfy`) & `seppia` Stock vs `SC117` eval~~ | **done 2026-12-13** — `mcp-comfy :9102` wired to unified `GPU 2` `media_router :8180` + container UID/GID `1000:1000` (`f59008d`, `6ad03b6`), live media eval (`flux2-klein` `2.95 s`, `pulse2x` `0.39 s`, `minimax-h3` `22.08 s`, `z-image-turbo` `7.77 s` warm, `wan2.2-a14b` `47.19 s`, `/api/media/generate` `200`, `daily` restored) + `GPU 0` `Stock` (`628.6 tok/s`, `5/5`) vs `SC117` (`647.0 tok/s`, `5/5`, `benchmarks/0.2/t111-comparative-eval.md`); **Phase 1 complete** |
 
 *(Pre-`ADR-0005`/`ADR-0010` freeze rule on UI/transport decisions retired after `T-1.5`, `T-1.6`, `ADR-0009`, and `T-6.1`–`T-6.3` shipped.)*
 
@@ -299,7 +299,7 @@ miyori-model check        -> on the rig: no problems; on this Windows box: names
 
 | # | Task | Notes |
 |---|---|---|
-| T-1.11 | `GPU 2` ComfyUI (`mcp-comfy`) & `seppia` eval | `T-3.5` Vision (`116.0 ms`, `+0 MiB`), `3dc5c6e` Mermaid browser QA, and `dcb07a9` `mcp-media :9104` / `mcp-comfy :9102` loopback connectivity + `/app/workflows:ro` + `COMFY_OUTPUT_DIR=/out` verified `2026-12-13`; remaining: live `GPU 2` ComfyUI generation (`:8199`/`:8188` after freeing `Strata :8095` + exported workflows), evaluate `seppia main cu135` / `SC117` |
+| T-1.11 | `GPU 2` Media Router (`mcp-comfy`) & `seppia` Stock vs `SC117` eval | **done 2026-12-13** — `benchmarks/0.2/t111-comparative-eval.md` (`flux2-klein`/`pulse2x`/`minimax-h3`/`z-image-turbo`/`wan2.2-a14b` live via `:9102 -> :8180`, `Stock` vs `SC117` `5/5` tool-calling + Vision on `GPU 0`, opt-in `qwen4-35b-a3b-sc117` profile) |
 | T-2.1 | Durable turn state | Persist in-flight turns so a restart never leaves a session `"working"` (Temporal, Phase 2) |
 | T-2.2 | Cancellation across reconnects | Client disconnect stops the loop cleanly instead of orphaning it |
 | T-3.1 | Interactive per-tool approval UI | Backend already supports `permission_mode` (`auto`/`no_shell`/`safe_read`) + `disabled_tools`; add interactive approval dialog for dangerous calls |

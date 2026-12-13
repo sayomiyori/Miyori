@@ -3,9 +3,9 @@
 **Version 0.1.0.** Single live status of `sayomiyori/Miyori` and `hardpro-llm`, not a marketing page.
 
 Last verified:
-- **Windows (`D:\Programming\Miyori`, Python 3.14.0, 2026-12-13):** `157 passed, 4 skipped` (21 test files, 161 tests total; passes without `NO_PROXY` even with Windows system HTTP proxy active), `compileall` exit 0.
-- **Linux (`hardpro-llm`, Python 3.12.3, `~/miyori-repo/.venv`, 2026-12-13):** `159 passed, 2 skipped`, `compileall` exit 0, `web/.next` built and running behind `:8775`.
-- **Live rig snapshot (`hardpro-llm`, verified 2026-12-13):** `miyori-{agent,hub,web,gateway}.service` all `enabled` + `active` (`Linger=yes`, `ExecStartPre=miyori-model.py check`); `seppia v0.6.4` live on `GPU 0 :8003` with Vision (`116 ms`, `+0 MiB`) & `512K`/`1M` parity (`T-1.3` done); `3dc5c6e` Mermaid browser QA PASS; all 6 `miyori-mcp-*` containers up on `127.0.0.1:9100..9105` with `mcp-media :9104 -> :8003` & `mcp-comfy :9102 -> :8188` host-loopback connectivity verified (`dcb07a9`).
+- **Windows (`D:\Programming\Miyori`, Python 3.14.0, 2026-12-13):** `161 passed, 4 skipped` (22 test files, 165 tests total; passes without `NO_PROXY` even with Windows system HTTP proxy active), `compileall` exit 0.
+- **Linux (`hardpro-llm`, Python 3.12.3, `~/miyori-repo/.venv`, 2026-12-13):** `163 passed, 2 skipped`, `compileall` exit 0, `web/.next` built and running behind `:8775`.
+- **Live rig snapshot (`hardpro-llm`, verified 2026-12-13):** `miyori-{agent,hub,web,gateway}.service` all `enabled` + `active` (`Linger=yes`, `ExecStartPre=miyori-model.py check`); `seppia v0.6.4 cu135` live on `GPU 0 :8003` with Vision + `512K`/`1M` parity (`T-1.3`) + `Stock` vs `SC117` `5/5` eval (`T-1.11` done); `GPU 2` `media_router :8180` live (`daily` + `comfy` auto-switch); `GPU 1` untouched at `4 MiB`; all 6 `miyori-mcp-*` containers up on `127.0.0.1:9100..9105` under host-aligned UID/GID `1000:1000`.
 
 **Repository state:** Active `main` branch tracking `https://github.com/sayomiyori/Miyori`. `.gitignore` excludes local secrets (`*.env`, `agent/mcp.json`, `auth.json`), model weights, SQLite files, `.venv/`, `web/.next/`, and `.serena/`.
 
@@ -25,8 +25,8 @@ Last verified:
 | Context policy (`512K`) + FTS5 Vault | works | `assert_fits` 524,288 ceiling + opt-outable two-tier non-silent compaction (`0.85` threshold) + clean-room SQLite FTS5 BM25 Context Vault (`agent/ctx_index.py`, auto-externalizing `>16KB` tool payloads) |
 | Miyori Studio PWA (`web/`) | works | Next.js 15 + `@assistant-ui/react@0.15.40` (`web/`): RU/EN UI, 10-section Settings Center & Rudex Studio (+6 presets), Recharts + Mermaid blocks, Telemetry HUD + `/?view=telemetry`, Projects preview/ZIP, mobile `375px` composer; `agent/ui.html` kept as zero-build fallback |
 | Live Telemetry & Prometheus | works | `agent/telemetry.py`: `seppia /v1/stats` + `nvidia-smi` + `/proc/stat` + `/agent/api/telemetry/prometheus` |
-| Test suite & compile check | **161 tests** (`157 passed, 4 skipped` Win; `159 passed, 2 skipped` Linux) | `python -m pytest -q` (local URLs bypass system proxy via `trust_env=not _is_local_url(...)`) + `python -m compileall -q agent gateway models hub traceproxy bin config/mcp/miyori_mcp` |
-| 0.2 Benchmarks (`T-1.5`, `T-1.6`) | measured | In-repo harness `experiments/02-three-way/`; reports in `benchmarks/0.2/ab-three-way.md`, `mcp-transport.md`, `t19-after-ab.md` (LibreChat Scenario C closed by `ADR-0010`) |
+| Test suite & compile check | **165 tests** (`161 passed, 4 skipped` Win; `163 passed, 2 skipped` Linux) | `python -m pytest -q` (local URLs bypass system proxy via `trust_env=not _is_local_url(...)`) + `python -m compileall -q agent gateway models hub traceproxy bin config/mcp/miyori_mcp` |
+| 0.2 & T-1.11 Benchmarks | measured | `experiments/02-three-way/` + live evals in `benchmarks/0.2/ab-three-way.md`, `mcp-transport.md`, `t19-after-ab.md`, and `t111-comparative-eval.md` |
 | License | Apache-2.0 | `LICENSE`, `NOTICE`, `pyproject.toml` |
 
 ---
@@ -34,10 +34,10 @@ Last verified:
 ## 2. Live `hardpro-llm` Snapshot (verified 2026-12-13)
 
 - **Host:** `hardpro-llm` (`Ubuntu 24.04.5 LTS`, kernel `6.8.0-151-generic`, EPYC 7543, bare-metal BAR1 P2P `OK` 6/6 GPU pairs).
-- **GPU 0 (`20,337 / 24,576 MiB`):** `/srv/models/seppia134/bin/seppia` (`seppia v0.6.4`) via `hardpro-seppia-brain.service`, serving `qwen4-35b-a3b` (`UD-IQ4_XS` + `dflash2`, `kv=seal2`, `--embed-host`, `--ctx 524288`, `0.0.0.0:8003`). `seppia --vision` defaults to `auto`, auto-discovering `mmproj-BF16.gguf` (`861 MiB`): live `POST /v1/chat/completions` with a 16×16 red PNG returned `'red'` (`HTTP 200`, `116.0 ms`) and `GPU 0` VRAM stayed at `20,337 MiB` (`+0 MiB`, `T-3.5` done). `/v1/models` reports `max_model_len: 524288`, `input_modalities: ["text", "image"]`.
+- **GPU 0 (`20,321–20,379 / 24,576 MiB`):** `/srv/models/seppia134/bin/seppia` (`seppia v0.6.4`, CUDA toolkit `13.5`) via `hardpro-seppia-brain.service`, serving Stock `qwen4-35b-a3b` (`UD-IQ4_XS` + `dflash2`, `kv=seal2`, `--embed-host`, `--ctx 524288`, `0.0.0.0:8003`; opt-in `qwen4-35b-a3b-sc117` in `profiles.json`). `seppia --vision` defaults to `auto` (`mmproj-BF16.gguf` `861 MiB` in Host RAM, `+0 MiB` VRAM). Live `T-1.11` comparative eval (`2026-12-13`): `Stock` (`37.3 ms` warm TTFT, `628.6 tok/s`, **`5/5`** agent tool+Vision tasks in `6.16 s`) vs `SC117` (`37.3 ms` warm TTFT, `647.0 tok/s`, **`5/5`** tasks in `6.07 s`).
 - **GPU 1 (`4 / 24,576 MiB`):** Idle; excluded/untouched by Miyori (`ADR-0009`).
-- **GPU 2 (`21,668 / 24,576 MiB` used):** `Strata` (`unbound-512.json`, `:8095`, orphan `PPID=1`, `21,668 MiB`). `hardpro-comfyui.service` (`:8188`) and `hardpro-media-comfyui.service` (`:8199`) are user systemd units on demand; heavy `GPU 2` generation requires freeing `Strata` first.
-- **Docker:** All 6 `miyori-mcp-*` containers bind strictly to `127.0.0.1:9100..9105` (`config/mcp/docker-compose.yml`); `hardpro-gpustack-pilot` (`v2.3.1`) up on `127.0.0.1:18935`. `mcp-comfy :9102` and `mcp-media :9104` use `network_mode: host` with `MCP_HOST=127.0.0.1` so they reach host loopback services past UFW without exposing `:9102`/`:9104` to the LAN: `media_probe` reaches `127.0.0.1:8003` (`HTTP 200`), `analyze_image` returns `'Red'` (`633.1 ms`), `comfy_workflows` reads `/app/workflows:ro`, `COMFY_OUTPUT_DIR=/out` is pinned, and `comfy_status` reaches `127.0.0.1:8188` (`ConnectError` in `26.6 ms` when stopped; `ok: true` against a loopback `:8188` probe).
+- **GPU 2 (`17,060 / 24,576 MiB` used in `daily`):** Unified `media_router` (`hardpro-media-router.service` on `127.0.0.1:8180`, `always_on_healthy: true`) orchestrating `hardpro-media-tela :8181` (`minimax-h3`, `relayvsr`), `hardpro-media-edserver :8182` (`flux2-klein`), `hardpro-media-upscaler :8183` (`pulse2x` resident + on-demand 2D upscalers), and on-demand `hardpro-media-comfyui :8199` (`z-image-turbo`, `wan2.2-a14b`/`5b`, `artegra-v6`). Declared as `comfyui` external (`:8180 /health`) in `config/miyori/profiles.json`.
+- **Docker:** All 6 `miyori-mcp-*` containers bind strictly to `127.0.0.1:9100..9105` (`config/mcp/docker-compose.yml`, Python sidecars aligned to `1000:1000` + `HOME=/tmp` for writable `/out` and `/workspace`); `hardpro-gpustack-pilot` (`v2.3.1`) up on `127.0.0.1:18935`. `mcp-comfy :9102` drives `:8180` with `gen_image`, `gen_video`, `upscale_image`, `comfy_status`, `comfy_workflows`; `mcp-media :9104` verifies images/video via `seppia :8003` (`media_probe` `HTTP 200`, `analyze_image` `633.1 ms`, `analyze_video`).
 - **Systemd cutover (`T-1.2` done 2026-12-13):** `miyori-agent.service` (`:9444`, with `ExecStartPre=miyori-model.py check`), `miyori-hub.service` (`:9443`), `miyori-web.service` (`:8080`), and `miyori-gateway.service` (`LAN :8775`) are all `enabled` and `active` (`Linger=yes`), serving out of `~/miyori-repo` with `config/miyori/miyori.env` (`chmod 600`) and `agent/mcp.json`. Protected legacy units (`hardpro-openwebui :8765` for `hardpro-mobile-webui`, `hardpro-catalog :8767`, `hardpro-widget :8766`, `hardpro-seppia-brain :8003`, `hardpro-3d-factory :8188`, `hardpro-trace :9090`, reverse SSH tunnels) remain active and untouched.
 
 ---
@@ -47,7 +47,6 @@ Last verified:
 | Gap | Status / Why it matters |
 |---|---|
 | Full host reboot test (`T-1.2` tail) | User systemd cutover (`Linger=yes`, all 4 `miyori-*` units `enabled` + `active`, restart verified) is live; physical box reboot deferred to maintenance window |
-| `GPU 2` `ComfyUI` live generation (`T-1.11` tail) | `mcp-comfy :9102` loopback `:8188` reachability, `/app/workflows:ro` mount, and `COMFY_OUTPUT_DIR=/out` are fixed & verified; real `GPU 2` generation awaits freeing `Strata :8095` (`21.7 GiB`), starting `hardpro-media-comfyui.service` (`:8199`) / `hardpro-comfyui.service` (`:8188`), and exporting real workflow JSONs into `config/mcp/workflows/` |
 | Durable task turns & cancellation (`T-2.1`, `T-2.2`) | In-flight turn lives in one HTTP request; process restart leaves turn incomplete (Temporal planned in Phase 2) |
 | Interactive per-tool approval dialog (`T-3.1`) | Backend supports `permission_mode` (`auto`/`no_shell`/`safe_read`) + `disabled_tools`, but interactive per-call approval prompt + MCP health registry (`T-3.2`) are open |
 | Per-device tokens & full audit trail | Multi-user PBKDF2 + `HttpOnly` cookie isolation works (`T-6.2`), while per-device pairing/tokens and immutable audit logging wait for Phase 5 / Phase 10 |
@@ -61,7 +60,7 @@ Last verified:
 **Windows (`D:\Programming\Miyori`, Python 3.14.0, 2026-12-13):**
 
 ```
-python -m pytest -q                                                    -> 157 passed, 4 skipped in 27.05s
+python -m pytest -q                                                    -> 161 passed, 4 skipped
 python -m compileall -q agent gateway models hub traceproxy bin config/mcp/miyori_mcp -> exit 0
 ```
 
@@ -76,7 +75,7 @@ Desktop (1366x860) & Mobile (375x812) Browser QA                       -> PASS (
 **Linux (`hardpro-llm`, Python 3.12.3, `~/miyori-repo/.venv`, 2026-12-13):**
 
 ```
-python -m pytest -q                                                    -> 159 passed, 2 skipped
+python -m pytest -q                                                    -> 163 passed, 2 skipped
 python -m compileall -q agent gateway models hub traceproxy bin config/mcp/miyori_mcp -> exit 0
 docker compose -f config/mcp/docker-compose.yml config -q              -> exit 0
 MIYORI_MODELS_FILE=config/miyori/profiles.json bin/miyori-model.py check -> ok: true, problems: []
@@ -84,7 +83,8 @@ T-1.2 cutover (miyori-{agent,hub,web,gateway}.service)                 -> all 4 
 POST :8003/v1/chat/completions (16x16 red PNG, enable_thinking=false)  -> HTTP 200 in 116.0ms, 'red', GPU 0 VRAM 20225–20337 MiB (+0 MiB)
 T-1.3 (512K live :9444 refusal + live :8003 512K & :8013 1M parity)    -> context_exceeds_model_limit raised; 524288 == 524288 & 1048576 == 1048576 (MATCH=True)
 3dc5c6e MermaidBlock browser QA (light -> Hardcore Dev -> Чистый фокус) -> PASS (SVG preserved, 0 console/post-login HTTP errors)
-mcp-comfy :9102 & mcp-media :9104 (host-loopback fix, dcb07a9)         -> 9100..9105 127.0.0.1-only; media_probe HTTP 200; analyze_image 'Red' (633.1ms); comfy_workflows ok; comfy_status :8188 ok
+mcp-comfy :9102 -> media_router :8180 live eval (f59008d, 6ad03b6)     -> flux2-klein 2.948s, pulse2x 0.386s, minimax-h3 22.079s (H.264+AAC), z-image-turbo 7.767s warm, wan2.2-a14b 47.189s, /api/media/generate HTTP 200, daily restored
+T-1.11 Stock vs SC117 live agent eval (GPU 0 :8003 + :9444)            -> Stock 628.6 tok/s & 5/5 (6159.5ms); SC117 647.0 tok/s & 5/5 (6067.4ms); GPU 1 untouched (4 MiB)
 ```
 
 ### Security remediation (`D16`, 2026-12-11)
@@ -106,7 +106,7 @@ mcp-comfy :9102 & mcp-media :9104 (host-loopback fix, dcb07a9)         -> 9100..
 
 ### Not verified
 - **Physical server reboot (`T-1.2` tail):** `Linger=yes`, `enable --now`, and `systemctl --user restart` passed for all 4 `miyori-*` units; full host power-cycle awaits a maintenance window.
-- **`GPU 2` `ComfyUI` live generation & `seppia` eval (`T-1.11` tail):** `mcp-comfy :9102` loopback connectivity, `/app/workflows:ro`, and `mcp-media :9104` -> `seppia :8003` are verified; real `GPU 2` `ComfyUI` image/video run awaits freeing `Strata :8095` (`21.7 GiB`) and placing real exported workflow JSONs in `config/mcp/workflows/`.
+- **`tela-full` (`minimax-h3-fast` / `seedvr2`) & other on-demand 2D upscalers (`dat2`/`kandinsky-sr`/`artegra-dehalo`):** Router wiring is tested and `daily` + `comfy` (`z-image-turbo`, `wan2.2-a14b`) ran live end-to-end; `tela-full` and creative upscalers were not separately benchmarked via MCP in `T-1.11`.
 - **Container image digests & host ops:** `litellm:main-stable` and `h4ckf0r0day/obscura` remain tag-pinned rather than digest-pinned; legacy host credential rotation (external SSH-MCP & `gpustack` bootstrap) and LAN `ufw` policy (`8003/8095/8013`) are maintainer-owned host checks.
 
 ### Known rough edges
@@ -123,6 +123,7 @@ mcp-comfy :9102 & mcp-media :9104 (host-loopback fix, dcb07a9)         -> 9100..
 
 | Date | Change | Evidence |
 |---|---|---|
+| 2026-12-13 | **`T-1.11` Done — `GPU 2` `media_router` (`:8180`) Integration & Live Comparative Evals (`f59008d`, `6ad03b6`):** Wired `comfy_srv.py` & `/api/media/generate` to unified `:8180` router, aligned container UID/GID (`1000:1000` + `HOME=/tmp`), added opt-in `qwen4-35b-a3b-sc117` profile, and ran live GPU 2 media + GPU 0 Stock vs `SC117` comparative evals | `benchmarks/0.2/t111-comparative-eval.md`; `flux2-klein` `2.95 s`, `pulse2x` `0.39 s`, `minimax-h3` `22.08 s`, `z-image-turbo` `7.77 s` warm, `wan2.2-a14b` `47.19 s`; `Stock` (`628.6 tok/s`, `5/5`) vs `SC117` (`647.0 tok/s`, `5/5`); `pytest` Win + Linux |
 | 2026-12-13 | **`mcp-comfy` & `mcp-media` Host-Loopback Fix (`dcb07a9`):** Switched `mcp-comfy :9102` and `mcp-media :9104` to `network_mode: host` + `MCP_HOST=127.0.0.1`, mounted `config/mcp/workflows:/app/workflows:ro`, pinned container `COMFY_OUTPUT_DIR=/out`, and added `tests/test_mcp_sidecars_config.py` | All `9100..9105` on `127.0.0.1`, `media_probe` HTTP 200, live `analyze_image` `'Red'` (`633.1 ms`), `comfy_workflows` ok, `comfy_status` `:8188` loopback ok, `pytest` Win + Linux |
 | 2026-12-13 | **`T-1.2` Cutover, `T-1.3` 1M Parity & `3dc5c6e` Mermaid QA:** Cut over `:9444/:9443/:8080/:8775` on `hardpro-llm` to `miyori-{agent,hub,web,gateway}.service` (`ExecStartPre=miyori-model.py check`, `Linger=yes`) preserving protected CPU/tunnel services; closed `T-1.3` (`512K` `:9444` refusal + live `:8003`/`512K` & `:8013`/`1M` parity); verified `3dc5c6e` `MermaidBlock` SVG preservation in live browser | Linux `pytest` (`157 passed, 2 skipped`), `systemctl --user`, `/healthz`, `/api/telemetry`, `/prometheus`, live `:8013` `1M`, Browser QA PASS |
 | 2026-12-13 | **Local-URL HTTP Proxy Bypass (`agent/providers.py`, `agent/core.py`):** Bypassed `trust_env` system HTTP proxy for local/LAN provider & model URLs (`trust_env=not _is_local_url(...)`), plus regression test in `tests/test_providers_projects_effort.py` | Windows `pytest -q` without `NO_PROXY` (`155 passed, 4 skipped`), `compileall` exit 0 |

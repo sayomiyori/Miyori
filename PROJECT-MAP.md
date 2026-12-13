@@ -116,22 +116,22 @@ Miyori/
 
 ## 4. Live Rig vs Target Topology (`hardpro-llm`, verified 2026-12-13)
 
-Host: `hardpro-llm` (`Ubuntu 24.04.5 LTS`, kernel `6.8.0-151-generic`, EPYC 7543, `3× RTX 3090`, bare-metal BAR1 P2P `OK` 6/6 pairs). Checkout `~/miyori-repo` is live (`157 passed, 2 skipped` on Python 3.12.3; `web/.next` built & running).
+Host: `hardpro-llm` (`Ubuntu 24.04.5 LTS`, kernel `6.8.0-151-generic`, EPYC 7543, `3× RTX 3090`, bare-metal BAR1 P2P `OK` 6/6 pairs). Checkout `~/miyori-repo` is live (`163 passed, 2 skipped` on Python 3.12.3; `web/.next` built & running).
 
 ### GPU Allocation (`ADR-0009`)
 
 | Card | Live Process (2026-12-13) | VRAM Used | Miyori Ownership |
 |---|---|---:|---|
-| **GPU 0** | `/srv/models/seppia134/bin/seppia` (`v0.6.4`) serving `qwen4-35b-a3b` (`UD-IQ4_XS` + `dflash2`, `kv=seal2`, `--embed-host`, `--ctx 524288`, `:8003`; `--vision` defaults to `auto` and serves `mmproj-BF16.gguf` live with `+0 MiB` permanent VRAM) | `20,225 / 24,576 MiB` | **Primary Miyori brain** (`hardpro-seppia-brain.service`; `T-3.5` Vision & `T-1.3` `512K`/`1M` parity verified) |
+| **GPU 0** | `/srv/models/seppia134/bin/seppia` (`v0.6.4`, CUDA `13.5`) serving Stock `qwen4-35b-a3b` (`UD-IQ4_XS` + `dflash2`, `kv=seal2`, `--embed-host`, `--ctx 524288`, `:8003`; opt-in `qwen4-35b-a3b-sc117` verified `5/5` in `T-1.11`) | `20,321–20,379 / 24,576 MiB` | **Primary Miyori brain** (`hardpro-seppia-brain.service`; `T-3.5`, `T-1.3`, `T-1.11` verified) |
 | **GPU 1** | Idle (`4 MiB`) | `4 / 24,576 MiB` | **Untouched & undeclared** by Miyori (reserved for external website assistant / experiments) |
-| **GPU 2** | `Strata` (`unbound-512.json`, `:8095`, orphan `PPID=1`) + `ComfyUI 0.46.0` (`:8188`, `hardpro-3d-factory.service`) | `22,009 / 24,576 MiB` (`21,668` + `256`) | **ComfyUI declared `external` (`:8188`)**; `Strata` holds `21.7 GiB` and must be stopped before heavy ComfyUI generation |
+| **GPU 2** | Unified `media_router` (`:8180`, `daily` profile): `ed-server` (`:8182`, `flux2-klein`), `tela` (`:8181`, `minimax-h3`/`relayvsr`), `upscaler` (`:8183`, `pulse2x`), plus on-demand `ComfyUI` (`:8199`) | `17,060 / 24,576 MiB` (`daily`) | **Declared `external` (`:8180 /health`)**, driven by `mcp-comfy :9102` (`T-1.11` verified) |
 
 ### Ports & Services Cutover Status
 
 | Port | Bind | Service | Live Status (2026-12-13) | Cutover State |
 |---:|---|---|---|---|
-| **8003** | `0.0.0.0` | `seppia v0.6.4` (`512K`, `["text","image"]`) | `200` (`hardpro-seppia-brain.service`) | Live; unit rename/preflight in `T-1.2` |
-| **8188** | `127.0.0.1` | `ComfyUI 3D Factory` | `200` (`hardpro-3d-factory.service`) | Protected external service |
+| **8003** | `0.0.0.0` | `seppia v0.6.4 cu135` (`512K`, `["text","image"]`) | `200` (`hardpro-seppia-brain.service`) | Live (`Stock` default + `SC117` opt-in) |
+| **8180** | `127.0.0.1` | Unified `GPU 2` `media_router` (`:8181` `tela`, `:8182` `ed-server`, `:8183` `upscaler`, `:8199` `ComfyUI`) | `200 /health` (`hardpro-media-router.service`) | **Wired to `mcp-comfy :9102` (`T-1.11` done)** |
 | **9100–9105** | `127.0.0.1` | Docker MCP fleet (`Obscura :9100`, `docs :9101`, `comfy :9102`, `onec :9103`, `media :9104`, `shell :9105`) | All 6 `Up` (`config/mcp/docker-compose.yml`) | **Cut over to Miyori** |
 | **9444** | `127.0.0.1` | Agent daemon (`uvicorn agent.app:app`) | `200 /healthz` (`miyori-agent.service` in `~/miyori-repo`) | **Cut over (`T-1.2` done)** |
 | **9443** | `127.0.0.1` | Model Hub (`uvicorn hub.app:app`) | `200 /healthz` (`miyori-hub.service` in `~/miyori-repo`) | **Cut over (`T-1.2` done)** |

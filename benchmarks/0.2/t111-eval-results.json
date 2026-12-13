@@ -1,0 +1,208 @@
+{
+  "date": "2026-12-13",
+  "host": "hardpro-llm",
+  "topology": {
+    "gpu0": "RTX 3090 24 GiB — seppia v0.6.4 cu135 (512K seal2, DFlash2, mmproj-BF16 in Host RAM)",
+    "gpu1": "RTX 3090 24 GiB — idle / untouched (4 MiB, ADR-0009)",
+    "gpu2": "RTX 3090 24 GiB — unified media_router (:8180) + daily/comfy backends"
+  },
+  "gpu2_media_eval": {
+    "prompt": "Minimalist studio product shot of a matte black ceramic espresso cup on warm oak table, soft window light, crisp steam wisps",
+    "runs": {
+      "flux2-klein": {
+        "profile": "daily",
+        "port": 8182,
+        "steps": 4,
+        "runs": [
+          {
+            "seed": 42,
+            "latency_s": 2.94,
+            "width": 1024,
+            "height": 1024,
+            "bytes": 1855731
+          },
+          {
+            "seed": 43,
+            "latency_s": 2.956,
+            "width": 1024,
+            "height": 1024,
+            "bytes": 1801436
+          }
+        ],
+        "median_s": 2.948,
+        "gpu2_vram_mib": 18942,
+        "vision_caption": "A black coffee mug sits on a wooden table with steam rising from it, near a window."
+      },
+      "pulse2x": {
+        "profile": "daily",
+        "port": 8183,
+        "scale": 2,
+        "input": "512x512",
+        "output": "1024x1024",
+        "bytes": 825846,
+        "latency_s": 0.386,
+        "gpu2_vram_mib": 18942
+      },
+      "minimax-h3": {
+        "profile": "daily",
+        "port": 8181,
+        "frames": 39,
+        "latency_s": 22.079,
+        "ffprobe": {
+          "duration_s": 1.625,
+          "bytes": 157578,
+          "streams": [
+            {
+              "codec_type": "video",
+              "codec_name": "h264",
+              "width": 832,
+              "height": 480,
+              "nb_frames": "39",
+              "r_frame_rate": "24/1",
+              "sample_rate": null
+            },
+            {
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "width": null,
+              "height": null,
+              "nb_frames": "52",
+              "r_frame_rate": "0/0",
+              "sample_rate": "32000"
+            }
+          ]
+        },
+        "gpu2_vram_mib": 18942,
+        "video_caption": "A black coffee cup resting on a saucer atop a wooden table emits a steady wisp of steam that curls and shifts upward against a neutral background."
+      },
+      "z-image-turbo": {
+        "profile": "comfy",
+        "port": 8199,
+        "steps": 8,
+        "cold_switch_plus_gen_s": 15.028,
+        "warm_s": 7.767,
+        "width": 1024,
+        "height": 1024,
+        "bytes": 876813,
+        "gpu2_vram_mib": 2155,
+        "vision_caption": "A steaming black mug of coffee sits on a wooden table near a window."
+      },
+      "wan2.2-a14b": {
+        "profile": "comfy",
+        "port": 8199,
+        "frames": 49,
+        "latency_s": 47.189,
+        "ffprobe": {
+          "duration_s": 2.042,
+          "bytes": 315845,
+          "streams": [
+            {
+              "codec_type": "video",
+              "codec_name": "h264",
+              "width": 832,
+              "height": 480,
+              "nb_frames": "49",
+              "r_frame_rate": "24/1",
+              "sample_rate": null
+            }
+          ]
+        },
+        "gpu2_vram_mib": 435,
+        "video_caption": "A teal ceramic mug filled with a hot beverage sits on a sunlit wooden table, with wisps of steam rising from its rim."
+      }
+    },
+    "api_media_generate": {
+      "http_status": 200,
+      "ok": true,
+      "has_saved_image": true
+    },
+    "restored_health": {
+      "active_profile": "daily",
+      "always_on_healthy": true
+    }
+  },
+  "gpu0_llm_eval": {
+    "stock_ud_iq4_xs": {
+      "model_id": "qwen4-35b-a3b",
+      "gpu0_vram_mib_idle": 20379,
+      "gpu0_vram_mib_after_tasks": 20329,
+      "gpu1_vram_mib": 4,
+      "gpu2_vram_mib": 17060,
+      "raw_seppia": {
+        "cold": {
+          "ttft_ms": 107.7,
+          "total_ms": 569.1,
+          "prompt_tokens": 59,
+          "completion_tokens": 321,
+          "wall_decode_tps": 695.6,
+          "engine_decode_tps": 694.2
+        },
+        "warm": [
+          { "ttft_ms": 36.4, "total_ms": 571.1, "prompt_tokens": 49, "completion_tokens": 337, "engine_decode_tps": 628.7 },
+          { "ttft_ms": 37.3, "total_ms": 572.5, "prompt_tokens": 49, "completion_tokens": 337, "engine_decode_tps": 628.2 },
+          { "ttft_ms": 38.6, "total_ms": 572.7, "prompt_tokens": 49, "completion_tokens": 337, "engine_decode_tps": 628.6 }
+        ],
+        "warm_ttft_med_ms": 37.3,
+        "warm_decode_med_tps": 628.6
+      },
+      "agent_no_tool": {
+        "cold_total_ms": 1199.8,
+        "warm_totals_ms": [421.9, 174.8, 163.7],
+        "warm_total_med_ms": 174.8
+      },
+      "agent_5tasks": {
+        "passed": 5,
+        "total": 5,
+        "wall_total_ms": 6159.5,
+        "tasks": [
+          { "id": "skill_list", "ok": true, "latency_ms": 1461.1, "tool_calls": ["skill_list"] },
+          { "id": "write_read_nonce", "ok": true, "latency_ms": 1190.0, "tool_calls": ["write_file", "read_file"] },
+          { "id": "write_shell_calc", "ok": true, "latency_ms": 1327.7, "tool_calls": ["write_file", "shell"] },
+          { "id": "model_list_ctx", "ok": true, "latency_ms": 1358.8, "tool_calls": ["model_list", "shell"] },
+          { "id": "vision_blue", "ok": true, "latency_ms": 821.9, "tool_calls": [] }
+        ]
+      }
+    },
+    "sc117_ud_iq4_xs": {
+      "model_id": "qwen4-35b-a3b-sc117",
+      "gpu0_vram_mib_idle": 20225,
+      "gpu0_vram_mib_after_tasks": 20339,
+      "gpu1_vram_mib": 4,
+      "gpu2_vram_mib": 17060,
+      "raw_seppia": {
+        "cold": {
+          "ttft_ms": 319.7,
+          "total_ms": 915.9,
+          "prompt_tokens": 60,
+          "completion_tokens": 344,
+          "wall_decode_tps": 577.0,
+          "engine_decode_tps": 575.8
+        },
+        "warm": [
+          { "ttft_ms": 36.7, "total_ms": 551.7, "prompt_tokens": 49, "completion_tokens": 334, "engine_decode_tps": 647.0 },
+          { "ttft_ms": 37.3, "total_ms": 552.3, "prompt_tokens": 49, "completion_tokens": 334, "engine_decode_tps": 647.1 },
+          { "ttft_ms": 37.9, "total_ms": 553.3, "prompt_tokens": 49, "completion_tokens": 334, "engine_decode_tps": 646.6 }
+        ],
+        "warm_ttft_med_ms": 37.3,
+        "warm_decode_med_tps": 647.0
+      },
+      "agent_no_tool": {
+        "cold_total_ms": 1037.3,
+        "warm_totals_ms": [181.4, 174.6, 134.3],
+        "warm_total_med_ms": 174.6
+      },
+      "agent_5tasks": {
+        "passed": 5,
+        "total": 5,
+        "wall_total_ms": 6067.4,
+        "tasks": [
+          { "id": "skill_list", "ok": true, "latency_ms": 1386.0, "tool_calls": ["skill_list"] },
+          { "id": "write_read_nonce", "ok": true, "latency_ms": 1190.8, "tool_calls": ["write_file", "read_file"] },
+          { "id": "write_shell_calc", "ok": true, "latency_ms": 1316.1, "tool_calls": ["write_file", "shell"] },
+          { "id": "model_list_ctx", "ok": true, "latency_ms": 1341.7, "tool_calls": ["model_list", "shell"] },
+          { "id": "vision_blue", "ok": true, "latency_ms": 832.8, "tool_calls": [] }
+        ]
+      }
+    }
+  }
+}
