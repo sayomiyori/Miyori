@@ -192,9 +192,19 @@ def test_turns_migration_traceparent_propagation_and_regression(monkeypatch, tmp
     monkeypatch.setattr(
         telemetry,
         "_probe_engine",
-        lambda: ({"online": True, "model": "qwen4", "backend": "seppia", "last_request": {"decode_tok_s": 140.0}}, None),
+        lambda: ({"online": True, "model": "qwen4", "backend": "seppia", "last_request": {"decode_tok_s": 68.7, "generated_tokens": 2}}, None),
+    )
+    short_snap = telemetry.collect_telemetry()
+    assert short_snap["regression"]["sample_skipped"] is True
+    assert short_snap["regression"]["alert"] is False
+
+    monkeypatch.setattr(
+        telemetry,
+        "_probe_engine",
+        lambda: ({"online": True, "model": "qwen4", "backend": "seppia", "last_request": {"decode_tok_s": 140.0, "generated_tokens": 64}}, None),
     )
     bad_snap = telemetry.collect_telemetry()
+    assert bad_snap["regression"]["sample_skipped"] is False
     assert bad_snap["regression"]["regression_pct"] == 6.67
     assert bad_snap["regression"]["alert"] is True
     prom = telemetry.format_prometheus(bad_snap)

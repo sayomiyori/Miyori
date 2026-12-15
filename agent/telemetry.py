@@ -330,14 +330,16 @@ def _probe_engine() -> tuple[dict[str, Any], dict[str, Any] | None]:
     return engine, raw_stats
 
 
-def _compute_regression(decode_tok_s: float) -> dict[str, Any]:
+def _compute_regression(decode_tok_s: float, generated_tokens: int | None = None) -> dict[str, Any]:
     raw_base = (os.environ.get("MIYORI_BASELINE_DECODE_TPS") or "").strip()
     try:
         baseline = max(0.0, float(raw_base)) if raw_base else 0.0
     except ValueError:
         baseline = 0.0
     cur = max(0.0, float(decode_tok_s or 0.0))
-    if baseline > 0.0 and cur > 0.0:
+    gen = int(generated_tokens) if generated_tokens is not None else 0
+    sample_skipped = bool(generated_tokens is not None and 0 < gen < 32)
+    if baseline > 0.0 and cur > 0.0 and not sample_skipped:
         reg_pct = round(max(0.0, ((baseline - cur) / baseline) * 100.0), 2)
         alert = reg_pct > 3.0
     else:
@@ -349,6 +351,7 @@ def _compute_regression(decode_tok_s: float) -> dict[str, Any]:
         "regression_pct": reg_pct,
         "threshold_pct": 3.0,
         "alert": alert,
+        "sample_skipped": sample_skipped,
     }
 
 
@@ -369,7 +372,9 @@ def collect_telemetry(owner: str = "", allow_legacy: bool = False) -> dict[str, 
         }]
     system = _read_system_info((raw_stats or {}).get("system") if raw_stats else None)
     ctx_vault = ctx_index_mod.stats(owner=owner or None, allow_legacy=allow_legacy)
-    decode_tps = float((engine.get("last_request") or {}).get("decode_tok_s") or 0.0)
+    lr = engine.get("last_request") or {}
+    decode_tps = float(lr.get("decode_tok_s") or 0.0)
+    gen_tokens = int(lr.get("generated_tokens") or 0)
     return {
         "ts": time.time(),
         "hostname": platform.node(),
@@ -378,7 +383,7 @@ def collect_telemetry(owner: str = "", allow_legacy: bool = False) -> dict[str, 
         "gpus": gpus,
         "system": system,
         "ctx_vault": ctx_vault,
-        "regression": _compute_regression(decode_tps),
+        "regression": _compute_regression(decode_tps, generated_tokens=gen_tokens),
     }
 
 
