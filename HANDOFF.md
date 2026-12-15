@@ -2,30 +2,25 @@
 
 Living handoff, not an archive. Overwritten at the end of each session.
 
-Updated: **2026-12-15**, Windows bench (`D:\Programming\Miyori`, `sayomiyori/Miyori` branch `main`, base verified commit `aa4920b`).
+Updated: **2026-12-15**, Windows bench (`E:\Work\Miyori`, `sayomiyori/Miyori` branch `main`, verified through `33e8301`) + live `hardpro-llm` post-reboot verification.
 
 ## Current Verified State (Where We Stopped)
 
-### Windows Bench (`D:\Programming\Miyori`, Python 3.14.0)
-- `.\.venv\Scripts\python.exe -m pytest -q` -> **`204 passed, 4 skipped`**
+### Windows Bench (`E:\Work\Miyori`, Python 3.14.8)
+- `.\.venv\Scripts\python.exe -m pytest -q` -> **`213 passed, 4 skipped`**
 - `.\.venv\Scripts\python.exe -m compileall -q agent gateway models hub traceproxy bin config/mcp/miyori_mcp` -> **exit `0`**
-- `cd web && npx tsc --noEmit --incremental false` -> **exit `0`**
-- `unslop-anything` `detect.js` -> **`0` noticeable** (`11 minor` in `web/src`, `4 minor` in `agent/ui.html`); `DESIGN.md` shipped
-- GitHub SEO updated (`sayomiyori/Miyori` description + 20 discovery topics), SVG badges & docs synced (`204 Win / 206 Linux`)
+- `cd web && npx tsc --noEmit --incremental false && npm run build` -> **exit `0`**
+- Chromium Browser QA -> **PASS (`0` console errors)** across Settings (`Review` model & MCP Health), `MemoryView`, `CreateStudioView`, and `TelemetryView`
 
-### Live Rig (`hardpro-llm`, Python 3.12.3, `~/miyori-repo/.venv`, checked at `aa4920b`)
-- `pytest -q` -> **`206 passed, 2 skipped`**, `compileall` -> **exit `0`**
-- `config/mcp`: all 5 Python FastMCP containers rebuilt and running (`miyori-mcp-{comfy,docs,media,onec,shell}`), `miyori-mcp-browser` (`Obscura --slim` `:9100`) running (`sha256:75d13c945fd13596575cc26ac256944650834d7dea343a1a0b4f94d2098afe0d`)
-- `web/`: production `next build` completed (`Route /: 425 kB`)
-- `systemd --user`: all 4 units active (`miyori-agent`, `miyori-hub`, `miyori-web`, `miyori-gateway`)
-- Health & model check: `MIYORI_MODELS_FILE=config/miyori/profiles.json bin/miyori-model.py check` (`ok: true`), `:9444/healthz` (`200`), `:9443/healthz` (`200`), `:8180/health` (`200`), `:8080/` (`HTTP 200`), `:8775/agent/healthz` (`HTTP 200`), `:8775/hub/healthz` (`HTTP 200`)
-- `bin/miyori-bench.py --mode all --runs 2 --warmup 1 --no-write`: `raw` (`140.06 tok/s`, `16.32 ms`), `agent` (`79.5 ms`), `mcp` (`0.97 ms` median)
-- **GPU isolation:** `GPU 0` `20,285 MiB` (`seppia :8003`), **`GPU 1` untouched at `4 MiB`**, `GPU 2` `17,060 MiB` (`media_router :8180`)
+### Live Rig (`hardpro-llm`, Python 3.12.3, `~/miyori-repo/.venv`, booted `2026-12-15 11:00:49`)
+- `pytest -q` -> **`215 passed, 2 skipped`**, `compileall` -> **exit `0`**, `web/` built (`npm run build`)
+- `config/mcp`: `miyori-mcp-comfy` rebuilt (`variants: 1..4`) and all 6 `miyori-mcp-*` containers `Up` (`5/5` `probe_ok=True`)
+- Live verifications: OTLP `/v1/traces` + `MIYORI_TURN_LOG` (`0600`) + `MIYORI_BASELINE_DECODE_TPS=440` (`33e8301`), `review_model=qwen4-35b-a3b` + `ask_model("review")`, `GPU 2` `flux2-klein` `variants=2` (`2.28 s`) & `member` `minimax-h3` (`12.57 s`), cross-machine LAN `bin/miyori-device.py` (`Windows <-> rig` `read_file`/`write_file`), `O-1`, `O-2`, and physical reboot auto-recovery (`:8003/:8180/:9444/:9443/:8080/:8775/:18935` all `200`)
+- **GPU isolation:** `GPU 0` `20,225 MiB` (`seppia :8003`), **`GPU 1` untouched at `4 MiB`**, `GPU 2` `17,014 MiB` (`media_router :8180`)
 
 ## Not Verified Yet
 
-1. **Live `mcp-comfy` -> `gen_video` under a `member` user**: verified by unit/integration tests with RPC mocks after container rebuild, not via a live `GPU 2` video run.
-2. **Physical host reboot (`T-1.2` tail)** and maintainer ops (`O-1`, `O-2`).
+1. **SpaceWeb reverse tunnels (`hardpro-mobile-webui`, `hardpro-ai-control-link`, `hardpro-stage-link`)** after the ungraceful power-cycle: still in `activating` auto-restart until stale remote forward sockets on `195.208.123.14` time out (or are cleared on SpaceWeb). (`hardpro-onec-link` is `active`.)
 
 ## Ordered Backlog Blueprint (Continue From Here)
 
@@ -36,10 +31,10 @@ Execute one bounded slice at a time with tests + adversarial checks:
 3. ~~**`T-4.1` Structured Turn Observability, W3C `traceparent` & `>3%` Regression Alert (`Phase 4`):**~~ (**done 2026-12-15**) — `agent/observability.py`, `traceparent` propagation end-to-end, `turns` metrics columns, `MIYORI_TURN_LOG`/`MIYORI_OTLP_ENDPOINT`, `>3%` decode regression metrics + UI alert, and `config/grafana/miyori-observability.json`.
 4. ~~**`T-5.1` Outbound Device Agent (`Phase 5`):**~~ (**done 2026-12-15**) — `agent/devices.py` + `bin/miyori-device.py` over `httpx` long-polling (`POST /api/devices/pair/start`, `POST /api/devices/pair`, `GET /api/devices/poll`, `POST /api/devices/reply/{req_id}`), SHA-256 tokens, strict `--root` sandbox, and `device_exec`.
 5. ~~**`Phase 7` Line/Page Citations & `Phase 10` Multi-Variant Media:**~~ (**done 2026-12-15**) — sibling `ctx_chunk_meta` (`line_start`/`line_end`/`page` citations in `ctx_search`), `memories.category` (`store.py`, `app.py`, `MemoryView.tsx`), and `variants: 1..4` (`seed + i`) in `comfy_srv.py`, `MediaGenIn`, and `CreateStudioView.tsx`.
-6. **Maintainer Host Ops (operator-only on `hardpro-llm`):**
-   - `O-1`: Rotate external SSH-MCP & `gpustack` bootstrap credentials.
-   - `O-2`: Confirm/lock `ufw` rules for `8003`/`8095`/`8013`.
-   - `T-1.2` tail: Physical server reboot verification during a maintenance window.
+6. ~~**Maintainer Host Ops (operator-only on `hardpro-llm`):**~~ (**done 2026-12-15**)
+   - ~~`O-1`~~: SSH password login verified rejected; `hardpro-gpustack-pilot` rotated (`server.env` mode `0600`, old login `401`, new login `200`).
+   - ~~`O-2`~~: `ufw` `8003/8013/8095` on `eno1` restricted to `192.168.88.206` + WireGuard `10.161.47.0/28`.
+   - ~~`T-1.2` tail~~: Physical server reboot (`2026-12-15 11:00:49`) auto-recovery verified across systemd, Docker, GPU 0/1/2, and HTTP/MCP probes.
 
 ## Two Machines
 

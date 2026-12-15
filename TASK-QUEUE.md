@@ -17,7 +17,7 @@ the code exists.
 | 8 | ~~**T-1.9** Core speed, native `GPU 0` Vision, `GPU 1` exclusion, HTTP MCP (`T-3.4`), UI CSRF fixes~~ | **done 2026-12-12** — 136 Win / 138 Linux pass; live `seppia :8003` + 6 `miyori-mcp-*` containers verified |
 | 9 | ~~**T-6.1**–**T-6.3** Miyori Studio PWA (`web/`), FTS5 Vault, Auth Isolation, Telemetry HUD, Settings Center~~ | **done 2026-12-12** — `web/` built and QA-verified; 154 Win pass / 4 skip |
 | 10 | ~~**T-1.10** Unified `PROJECT-MAP.md` & `ADR-0010` reconciliation~~ | **done 2026-12-13** — single source of truth across code, docs, and `hardpro-llm` (`155 Win / 157 Linux` verified) |
-| 11 | ~~**T-1.2** Rig `miyori-*` systemd cutover & `web/` deploy~~ | **done 2026-12-13** — `miyori-{agent,hub,web,gateway}.service` `enabled` & `active` (`Linger=yes`, `ExecStartPre=miyori-model.py check`), protected CPU contour (`catalog`/`widget`/tunnels/`hardpro-openwebui :8765`) & `GPU 1` untouched *(physical reboot deferred)* |
+| 11 | ~~**T-1.2** Rig `miyori-*` systemd cutover & `web/` deploy~~ | **done 2026-12-15** — `miyori-{agent,hub,web,gateway}.service` `enabled` & `active` (`Linger=yes`, `ExecStartPre=miyori-model.py check`), full physical host reboot (`2026-12-15 11:00:49`) auto-recovery verified (`5/5` MCP `probe_ok=True`, `:8003/:8180/:8775/:18935` `200`, `GPU 1` untouched at `4 MiB`) |
 | 12 | ~~**T-1.3** Context policy against `seppia`~~ | **done 2026-12-13** — live `:9444` `512K` refusal (`context_exceeds_model_limit`) + live `:8003` (`512K`) & `:8013` (`1M`) engine parity (`MATCH=True`) verified |
 | 13 | ~~**T-1.11** `GPU 2` Media Router (`mcp-comfy`) & `seppia` Stock vs `SC117` eval~~ | **done 2026-12-13** — `mcp-comfy :9102` wired to unified `GPU 2` `media_router :8180` + container UID/GID `1000:1000` (`f59008d`, `6ad03b6`), live media eval (`flux2-klein` `2.95 s`, `pulse2x` `0.39 s`, `minimax-h3` `22.08 s`, `z-image-turbo` `7.77 s` warm, `wan2.2-a14b` `47.19 s`, `/api/media/generate` `200`, `daily` restored) + `GPU 0` `Stock` (`628.6 tok/s`, `5/5`) vs `SC117` (`647.0 tok/s`, `5/5`, `benchmarks/0.2/t111-comparative-eval.md`); **Phase 1 complete** |
 | 14 | ~~**T-2.1** & **T-2.2** Durable turn state, startup recovery & clean cancellation~~ | **done 2026-12-13** (`328f211`) — SQLite `turns` table, lifespan `interrupted` recovery + `await cancel_all_active_turns()`, synthetic tool-pair responses on mid-batch cancel, `POST /api/turns/{id}/cancel`, `anyio.CancelScope(shield=True)` ASGI disconnect handling, PWA `AbortController` + cancel propagation |
@@ -295,8 +295,8 @@ miyori-model check        -> on the rig: no problems; on this Windows box: names
 
 | # | Item | Scope |
 |---|---|---|
-| O-1 | Legacy credential rotation (`T-1.1h`) | Rotate external SSH-MCP host password (move to SSH key auth) and `gpustack` bootstrap password (`--env-file` mode 600); verify old credentials rejected |
-| O-2 | LAN firewall policy (`T-1.7`) | Decide explicitly whether `ufw` keeps `8003/8095/8013` open to the LAN subnet or restricts them to WireGuard only |
+| O-1 | ~~Legacy credential rotation (`T-1.1h`)~~ | **done 2026-12-15** — verified SSH password auth rejected (`Permission denied (publickey)`); rotated `hardpro-gpustack-pilot` admin password with `--env-file` (`server.env` mode `0600`, old login `401`, new login `200`) |
+| O-2 | ~~LAN firewall policy (`T-1.7`)~~ | **done 2026-12-15** — removed broad `192.168.88.0/24` `ufw` rules for `8003/8013/8095` and narrowed `eno1` access to owner PC (`192.168.88.206`) + WireGuard `10.161.47.0/28` (`:8775` gateway unchanged) |
 | O-3 | Container digest pins | `h4ckf0r0day/obscura` (`mcp-browser`) **pinned 2026-12-15** (`sha256:75d13c945fd13596575cc26ac256944650834d7dea343a1a0b4f94d2098afe0d`); optional `litellm:main-stable` profile remains tag-pinned |
 
 ### Next engineering backlog
