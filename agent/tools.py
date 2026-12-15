@@ -587,6 +587,17 @@ SCHEMA: list[dict[str, Any]] = [
         "name": "ctx_stats",
         "description": "Report bytes and context savings from local SQLite FTS5 indexing.",
         "parameters": {"type": "object", "properties": {}}}},
+    {"type": "function", "function": {
+        "name": "device_exec",
+        "description": "Run a sandboxed action on a paired remote Device Agent over outbound long-poll.",
+        "parameters": {"type": "object", "properties": {
+            "device_id": {"type": "string", "description": "paired device id (e.g. dev_...)"},
+            "action": {"type": "string", "enum": ["list_dir", "read_file", "write_file", "run_shell"]},
+            "path": {"type": "string", "description": "relative path inside device root"},
+            "content": {"type": "string", "description": "file content for write_file"},
+            "command": {"type": "string", "description": "command for run_shell"},
+            "timeout": {"type": "number", "description": "command timeout in seconds"}},
+            "required": ["device_id", "action"]}}},
 ]
 
 def ctx_search(query: str, source_id: str = "", limit: int = 5) -> dict:
@@ -639,6 +650,42 @@ def ctx_stats_tool() -> dict:
     )
 
 
+def device_exec(
+    device_id: str,
+    action: str,
+    path: str = ".",
+    content: str = "",
+    command: str = "",
+    timeout: float = 30.0,
+) -> dict:
+    from . import ctx_index as _ctx_idx
+    from . import devices as _devices_mod
+
+    scope = _ctx_idx.current_ctx_scope()
+    params: dict[str, Any] = {"path": path}
+    if action == "write_file":
+        params["content"] = content
+    elif action == "run_shell":
+        params["command"] = command
+        params["timeout"] = timeout
+    res = _devices_mod.dispatch_sync(
+        device_id,
+        action,
+        params,
+        owner=scope.get("owner") or None,
+        allow_legacy=bool(scope.get("allow_legacy")),
+        timeout=max(5.0, float(timeout or 30.0)),
+    )
+    if res.get("ok") and isinstance(res.get("result"), dict):
+        r = dict(res["result"])
+        if isinstance(r.get("content"), str):
+            r["content"] = _clip(r["content"])
+        if isinstance(r.get("stdout"), str):
+            r["stdout"] = _clip(r["stdout"])
+        res["result"] = r
+    return res
+
+
 REGISTRY: dict[str, Callable[..., dict]] = {
     "shell": shell,
     "read_file": read_file,
@@ -653,6 +700,7 @@ REGISTRY: dict[str, Callable[..., dict]] = {
     "ctx_search": ctx_search,
     "ctx_index": ctx_index_tool,
     "ctx_stats": ctx_stats_tool,
+    "device_exec": device_exec,
 }
 
 

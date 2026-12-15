@@ -21,10 +21,12 @@ def _setup(monkeypatch, tmp_path):
     monkeypatch.setenv("MIYORI_MCP_CONFIG", str(tmp_path / "missing-mcp.json"))
     monkeypatch.setenv("MIYORI_PROVIDERS_FILE", str(tmp_path / "providers.json"))
 
-    from agent import app as agent_app, core, mcp, observability, store, telemetry
+    from agent import app as agent_app, core, mcp, observability, providers, store, telemetry, tools
 
     importlib.reload(observability)
+    importlib.reload(providers)
     importlib.reload(store)
+    importlib.reload(tools)
     importlib.reload(mcp)
     importlib.reload(core)
     importlib.reload(telemetry)
@@ -125,6 +127,8 @@ def test_turns_migration_traceparent_propagation_and_regression(monkeypatch, tmp
     seen_headers: list[dict[str, str]] = []
 
     class LlmHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
         def log_message(self, format, *args):  # noqa: A002
             return
 
@@ -164,6 +168,7 @@ def test_turns_migration_traceparent_propagation_and_regression(monkeypatch, tmp
 
         turns = store.list_turns(limit=5)
         assert len(turns) == 1
+        assert turns[0]["status"] == "completed", turns[0]
         assert turns[0]["trace_id"] == trace_id
         assert turns[0]["wall_ms"] is not None
         assert turns[0]["ttft_ms"] is not None

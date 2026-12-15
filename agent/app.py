@@ -29,7 +29,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Streamin
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel, Field
 
-from . import core, ctx_index as ctx_index_mod, mcp as mcp_mod, observability, providers as providers_mod, status_report, store, telemetry as telemetry_mod
+from . import core, ctx_index as ctx_index_mod, devices as devices_mod, mcp as mcp_mod, observability, providers as providers_mod, status_report, store, telemetry as telemetry_mod
 from .security import auth_limiter, check_csrf
 
 try:
@@ -273,6 +273,25 @@ class OrchestratorIn(BaseModel):
 
 class ReviewModelIn(BaseModel):
     model: str = ""
+
+
+class DevicePairStartIn(BaseModel):
+    name_hint: str = ""
+    ttl_s: int = 600
+
+
+class DevicePairCompleteIn(BaseModel):
+    code: str
+    name: str = ""
+    platform: str = ""
+    root_path: str = ""
+    capabilities: list[str] = Field(default_factory=list)
+
+
+class DeviceReplyIn(BaseModel):
+    ok: bool = True
+    result: Any = None
+    error: str = ""
 
 
 def auth_openai(request: Request) -> str:
@@ -759,6 +778,77 @@ async def api_tools_catalog(_: str = Depends(auth)) -> JSONResponse:
 @app.get("/api/skills")
 async def api_skills_list(_: str = Depends(auth)) -> JSONResponse:
     return JSONResponse({"skills": core.skills_mod.list_detailed()})
+
+
+# ---------------------------------------------------------------- device agents (T-5.1)
+
+def _auth_device(request: Request) -> dict[str, Any]:
+    header = request.headers.get("authorization", "")
+    if not header.lower().startswith("bearer "):
+        auth_limiter.check(request, "device_bearer")
+        auth_limiter.record_failure(request, "device_bearer")
+        raise HTTPException(401, "device token required")
+    tok = header[7:].strip()
+    auth_limiter.check(request, "device_bearer")
+    dev = devices_mod.authenticate_token(tok)
+    if not dev:
+        auth_limiter.record_failure(request, "device_bearer")
+        raise HTTPException(401, "invalid or revoked device token")
+    auth_limiter.record_success(request, "device_bearer")
+    return dev
+
+
+@app.post("/api/devices/pair/start")
+async def api_devices_pair_start(body: DevicePairStartIn, user: str = Depends(auth)) -> JSONResponse:
+    return JSONResponse(devices_mod.create_pairing(user, name_hint=body.name_hint, ttl_s=body.ttl_s))
+
+
+@app.post("/api/devices/pair")
+async def api_devices_pair_complete(request: Request, body: DevicePairCompleteIn) -> JSONResponse:
+    auth_limiter.check(request, "device_pair")
+    try:
+        dev = devices_mod.complete_pairing(
+            body.code,
+            name=body.name,
+            platform=body.platform,
+            root_path=body.root_path,
+            capabilities=body.capabilities,
+        )
+    except ValueError as exc:
+        auth_limiter.record_failure(request, "device_pair")
+        raise HTTPException(400, str(exc)) from exc
+    except PermissionError as exc:
+        auth_limiter.record_failure(request, "device_pair")
+        raise HTTPException(401, str(exc)) from exc
+    auth_limiter.record_success(request, "device_pair")
+    return JSONResponse(dev)
+
+
+@app.get("/api/devices")
+async def api_devices_list(user: str = Depends(auth)) -> JSONResponse:
+    return JSONResponse({"devices": devices_mod.list_devices(owner=user, allow_legacy=_allow_legacy(user))})
+
+
+@app.delete("/api/devices/{device_id}")
+async def api_devices_revoke(device_id: str, user: str = Depends(auth)) -> JSONResponse:
+    if not devices_mod.revoke_device(device_id, owner=user, allow_legacy=_allow_legacy(user)):
+        raise HTTPException(404, "device not found")
+    return JSONResponse({"ok": True})
+
+
+@app.get("/api/devices/poll")
+async def api_devices_poll(request: Request, timeout: float = 25.0) -> JSONResponse:
+    dev = _auth_device(request)
+    cmd = await devices_mod.poll_command(dev["id"], timeout=timeout)
+    return JSONResponse({"command": cmd})
+
+
+@app.post("/api/devices/reply/{req_id}")
+async def api_devices_reply(request: Request, req_id: str, body: DeviceReplyIn) -> JSONResponse:
+    dev = _auth_device(request)
+    if not devices_mod.deliver_reply(dev["id"], req_id, body.model_dump()):
+        raise HTTPException(404, "pending request not found")
+    return JSONResponse({"ok": True})
 
 
 @app.post("/api/skills")

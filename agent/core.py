@@ -101,8 +101,14 @@ def _owner_matches(entry_owner: str, owner: str | None, allow_legacy: bool) -> b
 
 def classify_tool_risk(name: str, args: dict[str, Any] | None = None) -> str:
     """Classify tool call risk into 'read', 'write', or 'dangerous' (fail-safe to 'write')."""
-    _ = args
     low = (name or "").strip().lower()
+    if low == "device_exec":
+        act = str((args or {}).get("action") or "").strip().lower()
+        if act in ("list_dir", "read_file"):
+            return "read"
+        if act == "run_shell":
+            return "dangerous"
+        return "write"
     if low in _READ_BUILTIN_TOOLS:
         return "read"
     if low in ("shell", "model_switch", "model_stop"):

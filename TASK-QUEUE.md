@@ -313,7 +313,7 @@ miyori-model check        -> on the rig: no problems; on this Windows box: names
 | T-3.6 | ~~Review lane through `ask_model` / `agent/providers.py`~~ | **done 2026-12-15** — `ask_model("review"|"api:..."|<profile>)` routes via `providers.py` (`review_model` + `POST /api/providers/review` + Settings selector), enforces `assert_fits` 524K, explicit error if unconfigured; `/v1/chat/completions` `stream_options.include_usage` |
 | T-4.1 | ~~Full Observability (OTel + Grafana + telemetry)~~ | **done 2026-12-15** — W3C `traceparent` across web/proxy/agent/MCP, `turns` trace/TTFT/decode columns, redacted `MIYORI_TURN_LOG` + async `MIYORI_OTLP_ENDPOINT`, `>3%` decode regression alert in Prometheus + `TelemetryView.tsx`, and `config/grafana/miyori-observability.json` |
 | T-4.2 | ~~Benchmark CLI~~ | **done 2026-12-13** — `bin/miyori-bench.py` (`--mode raw|agent|mcp|all`, median + p95 JSON/MD report, `--baseline` + `--fail-regression-pct` exit code `2`) |
-| T-5.1 | Device agent | Outbound pairing, per-device tokens, capability manifest |
+| T-5.1 | ~~Device agent~~ | **done 2026-12-15** — `agent/devices.py` + `bin/miyori-device.py` over outbound HTTP long-polling (`httpx`, zero extra deps), SHA-256 tokens, pairing codes, strict `--root` sandbox, and `device_exec` |
 | T-6.1–T-6.3 | Miyori Studio PWA (`web/`) | **done 2026-12-12** — Next.js 15 + `@assistant-ui/react`, RU/EN, Rudex Studio, Recharts/Mermaid, Telemetry HUD, FTS5 Vault, multi-user auth isolation |
 
 ## Open questions
