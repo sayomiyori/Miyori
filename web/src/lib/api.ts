@@ -232,6 +232,11 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ model, enabled }),
     }),
+  setReviewModel: (model: string) =>
+    reqJson<{ model: string }>("/agent/api/providers/review", {
+      method: "POST",
+      body: JSON.stringify({ model }),
+    }),
 
   // Media GPU 2
   getMedia: () => reqJson<{ items: MediaItem[] }>("/agent/api/media"),

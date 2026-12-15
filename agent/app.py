@@ -260,6 +260,10 @@ class OrchestratorIn(BaseModel):
     enabled: bool = False
 
 
+class ReviewModelIn(BaseModel):
+    model: str = ""
+
+
 def auth_openai(request: Request) -> str:
     """Bearer for API clients, Basic for the browser and curl users."""
     header = request.headers.get("authorization", "")
@@ -515,6 +519,8 @@ async def v1_chat(request: Request) -> StreamingResponse:
         sid = store.new_session(default_model(), owner=owner)
     store_text = text if text.strip() else "[image]"
     stream = bool(body.get("stream"))
+    stream_opts = body.get("stream_options")
+    include_usage = bool(isinstance(stream_opts, dict) and stream_opts.get("include_usage"))
     queue: asyncio.Queue[dict | None] = asyncio.Queue()
 
     async def emit(event: dict) -> None:
@@ -557,8 +563,15 @@ async def v1_chat(request: Request) -> StreamingResponse:
     async def _cleanup_stream_task() -> None:
         await _cleanup_turn_task(task, cancel_ev)
 
+    def _norm_usage(raw_u: dict[str, Any]) -> dict[str, int]:
+        pt = int(raw_u.get("prompt_tokens") or 0)
+        ct = int(raw_u.get("completion_tokens") or 0)
+        tt = int(raw_u.get("total_tokens") or (pt + ct))
+        return {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": tt}
+
     if not stream:
         final = ""
+        final_usage: dict[str, Any] = {}
         try:
             while True:
                 try:
@@ -572,6 +585,8 @@ async def v1_chat(request: Request) -> StreamingResponse:
                     break
                 if item["type"] in ("assistant", "done"):
                     final = item.get("text") or final
+                    if isinstance(item.get("usage"), dict) and item["usage"]:
+                        final_usage = item["usage"]
                 elif item["type"] == "cancelled":
                     break
                 elif item["type"] == "error":
@@ -581,7 +596,8 @@ async def v1_chat(request: Request) -> StreamingResponse:
         return JSONResponse({"id": cid, "object": "chat.completion", "created": created,
                              "model": AGENT_MODEL_ID,
                              "choices": [{"index": 0, "finish_reason": "stop",
-                                          "message": {"role": "assistant", "content": final}}]})
+                                          "message": {"role": "assistant", "content": final}}],
+                             "usage": _norm_usage(final_usage)})
 
     async def events():
         def chunk(delta: dict, finish: str | None = None) -> str:
@@ -591,6 +607,7 @@ async def v1_chat(request: Request) -> StreamingResponse:
             return "data: " + json.dumps(payload, ensure_ascii=False) + "\n\n"
 
         disconnected = False
+        final_usage: dict[str, Any] = {}
         yield chunk({"role": "assistant", "content": ""})
         try:
             while True:
@@ -610,6 +627,11 @@ async def v1_chat(request: Request) -> StreamingResponse:
                         yield chunk({"content": note})
                 elif kind == "assistant":
                     yield chunk({"content": item["text"]})
+                    if isinstance(item.get("usage"), dict) and item["usage"]:
+                        final_usage = item["usage"]
+                elif kind == "done":
+                    if isinstance(item.get("usage"), dict) and item["usage"]:
+                        final_usage = item["usage"]
                 elif kind == "cancelled":
                     break
                 elif kind == "error":
@@ -621,6 +643,16 @@ async def v1_chat(request: Request) -> StreamingResponse:
             await _cleanup_stream_task()
         if not disconnected:
             yield chunk({}, "stop")
+            if include_usage:
+                usage_payload = {
+                    "id": cid,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": AGENT_MODEL_ID,
+                    "choices": [],
+                    "usage": _norm_usage(final_usage),
+                }
+                yield "data: " + json.dumps(usage_payload, ensure_ascii=False) + "\n\n"
             yield "data: [DONE]\n\n"
 
     return StreamingResponse(events(), media_type="text/event-stream",
@@ -1295,6 +1327,16 @@ async def api_set_orchestrator(body: OrchestratorIn, info: dict[str, Any] = Depe
     _require_admin(info)
     try:
         res = providers_mod.set_orchestrator(body.model, body.enabled)
+    except RuntimeError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return JSONResponse(res)
+
+
+@app.post("/api/providers/review")
+async def api_set_review_model(body: ReviewModelIn, info: dict[str, Any] = Depends(auth_info)) -> JSONResponse:
+    _require_admin(info)
+    try:
+        res = providers_mod.set_review_model(body.model)
     except RuntimeError as exc:
         raise HTTPException(400, str(exc)) from exc
     return JSONResponse(res)

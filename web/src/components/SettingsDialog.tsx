@@ -115,6 +115,7 @@ export function SettingsDialog({
   const [provModelsText, setProvModelsText] = useState("gpt-5.4, gpt-5.4-mini");
   const [provBusy, setProvBusy] = useState(false);
   const [testingPid, setTestingPid] = useState("");
+  const [reviewModel, setReviewModel] = useState("");
 
   // Tools, MCP & Skills state
   const [toolsList, setToolsList] = useState<ToolDescriptor[]>([]);
@@ -162,6 +163,7 @@ export function SettingsDialog({
       const res = await api.getProviders();
       setProviders(res.providers || []);
       setPresets(res.presets || {});
+      setReviewModel(res.review_model || "");
       const st = usePrefsStore.getState();
       const nextModel = res.orchestrator_model || st.orchestratorModel;
       const nextEnabled = Boolean(res.orchestrator_enabled);
@@ -359,6 +361,26 @@ export function SettingsDialog({
           : ru
             ? "Оркестратор выключен (прямой путь GPU 0)"
             : "Orchestrator disabled (direct GPU 0 path)",
+      );
+      await onRefreshModels();
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const handleSetReviewModel = async (model: string) => {
+    if (!isAdmin) return;
+    try {
+      const res = await api.setReviewModel(model);
+      setReviewModel(res.model || "");
+      toast.success(
+        res.model
+          ? ru
+            ? `Модель для ревью (ask_model): ${res.model}`
+            : `Review model (ask_model): ${res.model}`
+          : ru
+            ? "Внешняя модель для ревью отключена"
+            : "External review model cleared",
       );
       await onRefreshModels();
     } catch (e) {
@@ -1376,6 +1398,31 @@ export function SettingsDialog({
                       className="min-w-0 flex-1 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-xs text-[var(--text)] disabled:cursor-not-allowed disabled:opacity-60"
                     >
                       <option value="">{ru ? "— Выберите модель-оркестратор —" : "— Select orchestrator model —"}</option>
+                      {apiOrAllModels.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.label} ({m.id})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="mt-3 border-t border-[var(--accent-border)] pt-3">
+                    <div className="text-xs font-medium text-[var(--text)]">
+                      {ru ? "Резервная модель ревью (ask_model · T-3.6)" : "Review lane model (ask_model · T-3.6)"}
+                    </div>
+                    <p className="mt-0.5 text-[11px] text-[var(--text-2)]">
+                      {ru
+                        ? "Используется при вызове `ask_model(model=\"review\")` или `qwen4-review`. Без настройки возвращается явная ошибка."
+                        : "Used when `ask_model(model=\"review\")` or `qwen4-review` is called. Explicit error if unconfigured."}
+                    </p>
+                    <select
+                      aria-label={ru ? "Модель для ревью" : "Review model"}
+                      disabled={!isAdmin}
+                      value={reviewModel}
+                      onChange={(e) => void handleSetReviewModel(e.target.value)}
+                      className="mt-2 w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-xs text-[var(--text)] disabled:cursor-not-allowed disabled:opacity-60"
+                    >
+                      <option value="">{ru ? "— Не выбрана (явная ошибка) —" : "— Unconfigured (explicit error) —"}</option>
                       {apiOrAllModels.map((m) => (
                         <option key={m.id} value={m.id}>
                           {m.label} ({m.id})

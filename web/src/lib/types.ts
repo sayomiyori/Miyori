@@ -192,6 +192,7 @@ export interface ProvidersState {
   providers: ProviderItem[];
   orchestrator_model: string;
   orchestrator_enabled: boolean;
+  review_model?: string;
   presets: Record<string, ProviderPreset>;
 }
 

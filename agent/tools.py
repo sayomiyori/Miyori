@@ -558,12 +558,12 @@ SCHEMA: list[dict[str, Any]] = [
                        "required": ["name"]}}},
     {"type": "function", "function": {
         "name": "ask_model",
-        "description": ("Ask another model profile directly: a review pass on the paid "
-                        "lane, or any profile in the catalog. Use it when a second "
-                        "opinion is worth the tokens; it does not see this conversation."),
+        "description": ("Ask another model profile directly: 'review' (uses the configured review model), "
+                        "an external API model (`api:<provider>/<model>`), or a local catalog profile. "
+                        "Use it when a second opinion is worth the tokens; it does not see this conversation."),
         "parameters": {"type": "object", "properties": {
             "model": {"type": "string",
-                      "description": "profile id from the catalog, e.g. qwen4-review"},
+                      "description": "review, api:<provider>/<model>, or a catalog profile id (e.g. qwen4-review)"},
             "prompt": {"type": "string",
                        "description": "the full question, self-contained"},
             "max_tokens": {"type": "integer"}},
@@ -666,25 +666,78 @@ def register_models(models_module) -> None:
 
     def ask_model(model: str, prompt: str, max_tokens: int = 1024) -> dict:
         import httpx
+        from . import providers as providers_mod
+
+        target = (model or "").strip()
+        if not target:
+            return {"ok": False, "error": "model name is required"}
+
+        if target.lower() in ("review", "qwen4-review"):
+            configured_review = providers_mod.get_review_model()
+            if configured_review:
+                target = configured_review
+            else:
+                profiles_fn = getattr(models_module, "profiles", None)
+                prof = (profiles_fn() or {}).get(target) if callable(profiles_fn) else None
+                if callable(profiles_fn):
+                    ext_missing = (
+                        not prof
+                        or (
+                            prof.get("backend") == "external"
+                            and (not prof.get("base") or (prof.get("token_env") and not models_module.token_for(target)))
+                        )
+                    )
+                    if ext_missing:
+                        return {
+                            "ok": False,
+                            "error": (
+                                f"review model '{target}' is not configured "
+                                "(select a review model in Settings -> API & Orchestrator or set provider credentials)"
+                            ),
+                        }
+
+        if target.startswith("api:"):
+            res = providers_mod.ask_external_sync(target, prompt, max_tokens=max_tokens)
+            if res.get("ok"):
+                res["content"] = _clip(str(res.get("content") or ""))
+            return res
 
         try:
-            base = models_module.base_for(model)
+            base = models_module.base_for(target)
         except Exception as exc:  # noqa: BLE001 - an unknown id is a normal mistake
-            return {"ok": False, "error": f"unknown model: {model} ({exc})"}
+            if target.lower() in ("review", "qwen4-review"):
+                return {
+                    "ok": False,
+                    "error": (
+                        f"review model '{target}' is not configured "
+                        "(select a review model in Settings -> API & Orchestrator or set provider credentials)"
+                    ),
+                }
+            return {"ok": False, "error": f"unknown model: {target} ({exc})"}
+
+        prompt_est = max(1, len(prompt or "") // 3) + 32
+        safe_max = max(64, int(max_tokens))
+        assert_fits_fn = getattr(models_module, "assert_fits", None)
+        if callable(assert_fits_fn):
+            try:
+                safe_max = int(assert_fits_fn(target, prompt_est, safe_max))
+            except Exception as exc:  # noqa: BLE001 - strict 524K context ceiling
+                return {"ok": False, "error": str(exc)}
+
         # A capability the agent owns is started by the agent, not by the operator:
         # a vision or review profile marked autostart comes up on first use.
         try:
-            if not models_module.online(model):
-                prof = models_module.profiles().get(model) or {}
+            if not models_module.online(target):
+                prof = models_module.profiles().get(target) or {}
                 if prof.get("autostart"):
-                    models_module.launch(model)
+                    models_module.launch(target)
         except Exception:  # noqa: BLE001 - launch trouble shows up as the HTTP error below
             pass
-        body = {"model": model, "messages": [{"role": "user", "content": prompt}],
-                "max_tokens": int(max_tokens), "stream": False,
+        body = {"model": target, "messages": [{"role": "user", "content": prompt}],
+                "max_tokens": int(safe_max), "stream": False,
                 "chat_template_kwargs": {"enable_thinking": False}}
         headers = {"content-type": "application/json"}
-        token = models_module.token_for(model)
+        token = models_module.token_for(target)
         if token:
             headers["authorization"] = f"Bearer {token}"
         try:
@@ -695,9 +748,9 @@ def register_models(models_module) -> None:
                 return {"ok": False, "error": f"model HTTP {resp.status_code}: {resp.text[:300]}"}
             data = resp.json()
         except Exception as exc:  # noqa: BLE001 - a dead engine is a tool result, not a crash
-            return {"ok": False, "error": f"{model} did not answer: {type(exc).__name__}: {exc}"}
+            return {"ok": False, "error": f"{target} did not answer: {type(exc).__name__}: {exc}"}
         text = ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
-        return {"ok": True, "model": model, "content": _clip(text.strip()),
+        return {"ok": True, "model": target, "content": _clip(text.strip()),
                 "usage": data.get("usage") or {}}
 
     REGISTRY["ask_model"] = ask_model

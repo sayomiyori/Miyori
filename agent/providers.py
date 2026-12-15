@@ -90,19 +90,21 @@ def _providers_file() -> Path:
 
 def _read_state() -> dict[str, Any]:
     path = _providers_file()
+    empty = {"providers": {}, "orchestrator_model": "", "orchestrator_enabled": False, "review_model": ""}
     if not path.is_file():
-        return {"providers": {}, "orchestrator_model": "", "orchestrator_enabled": False}
+        return empty
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return {"providers": {}, "orchestrator_model": "", "orchestrator_enabled": False}
+        return empty
     if not isinstance(raw, dict):
-        return {"providers": {}, "orchestrator_model": "", "orchestrator_enabled": False}
+        return empty
     provs = raw.get("providers")
     return {
         "providers": provs if isinstance(provs, dict) else {},
         "orchestrator_model": str(raw.get("orchestrator_model") or ""),
         "orchestrator_enabled": bool(raw.get("orchestrator_enabled")),
+        "review_model": str(raw.get("review_model") or ""),
     }
 
 
@@ -152,6 +154,7 @@ def list_providers_public() -> dict[str, Any]:
         "providers": items,
         "orchestrator_model": st["orchestrator_model"],
         "orchestrator_enabled": st["orchestrator_enabled"],
+        "review_model": st["review_model"],
         "presets": PROVIDER_PRESETS,
     }
 
@@ -223,9 +226,12 @@ def delete_provider(provider_id: str) -> bool:
     if provider_id not in st["providers"]:
         return False
     st["providers"].pop(provider_id)
-    if st["orchestrator_model"].startswith(f"api:{provider_id}/"):
+    prefixes = (f"api:{provider_id}/", f"api:{provider_id}:")
+    if st["orchestrator_model"].startswith(prefixes):
         st["orchestrator_model"] = ""
         st["orchestrator_enabled"] = False
+    if st["review_model"].startswith(prefixes):
+        st["review_model"] = ""
     _write_state(st)
     return True
 
@@ -246,11 +252,26 @@ def get_orchestrator() -> dict[str, Any]:
     return {"model": st["orchestrator_model"], "enabled": bool(st["orchestrator_enabled"] and st["orchestrator_model"])}
 
 
+def set_review_model(model: str) -> dict[str, Any]:
+    st = _read_state()
+    clean_model = (model or "").strip()
+    if clean_model.startswith("api:"):
+        resolve_model(clean_model)
+    st["review_model"] = clean_model
+    _write_state(st)
+    return {"model": st["review_model"]}
+
+
+def get_review_model() -> str:
+    return str(_read_state().get("review_model") or "").strip()
+
+
 def resolve_model(model_id: str) -> dict[str, Any] | None:
     if not model_id or not model_id.startswith("api:"):
         return None
     rest = model_id[4:]
-    pid, sep, remote = rest.partition("/")
+    sep_char = "/" if "/" in rest else (":" if ":" in rest else "")
+    pid, sep, remote = rest.partition(sep_char) if sep_char else (rest, "", "")
     if not sep or not pid or not remote:
         raise RuntimeError(f"invalid API model id: {model_id}")
     st = _read_state()
@@ -278,6 +299,7 @@ def _is_local_url(base: str) -> bool:
 def as_model_cards() -> list[dict[str, Any]]:
     st = _read_state()
     orch = st["orchestrator_model"] if st["orchestrator_enabled"] else ""
+    rev = st["review_model"]
     cards: list[dict[str, Any]] = []
     for pid, prov in st["providers"].items():
         if not isinstance(prov, dict) or not prov.get("enabled", True):
@@ -289,6 +311,7 @@ def as_model_cards() -> list[dict[str, Any]]:
             if not rname:
                 continue
             mid = f"api:{pid}/{rname}"
+            roles = [r for r, flag in (("orchestrator", orch == mid), ("review", rev == mid)) if flag]
             cards.append({
                 "id": mid,
                 "label": f"{prov.get('label', pid)} · {rname}",
@@ -300,7 +323,7 @@ def as_model_cards() -> list[dict[str, Any]]:
                 "vram_mib": None,
                 "n_ctx": ctx,
                 "context": {"default": min(ctx, 524288), "max": ctx},
-                "roles": ["orchestrator"] if orch == mid else [],
+                "roles": roles,
                 "note": f"API · {prov.get('base', '')}",
             })
     return cards
@@ -550,3 +573,100 @@ async def stream_anthropic(
     if "prompt_tokens" in usage or "completion_tokens" in usage:
         usage["total_tokens"] = int(usage.get("prompt_tokens", 0)) + int(usage.get("completion_tokens", 0))
     return "".join(content), "".join(reasoning), calls, usage
+
+
+def ask_external_sync(
+    model_id: str,
+    prompt: str,
+    max_tokens: int = 1024,
+    timeout: float = 120.0,
+) -> dict[str, Any]:
+    """Synchronously query a configured external API model (`api:<pid>/<model>`)."""
+    try:
+        info = resolve_model(model_id)
+    except RuntimeError as exc:
+        return {"ok": False, "error": str(exc)}
+    if not info:
+        return {"ok": False, "error": f"invalid API model id: {model_id}"}
+
+    base = str(info.get("base") or "").rstrip("/")
+    protocol = str(info.get("protocol") or "openai")
+    api_key = str(info.get("api_key") or "")
+    remote_model = str(info.get("remote_model") or "")
+    context_max = int(info.get("context_max") or 524288)
+    prompt_text = str(prompt or "")
+    prompt_tokens = max(1, len(prompt_text) // 3) + 32
+    if prompt_tokens >= context_max or (context_max - prompt_tokens) < 64:
+        return {
+            "ok": False,
+            "error": f"context_exceeds_model_limit: prompt ~{prompt_tokens} tokens, model {model_id} allows {context_max}",
+        }
+    safe_max = max(64, min(int(max_tokens), context_max - prompt_tokens))
+
+    try:
+        with httpx.Client(timeout=timeout, trust_env=not _is_local_url(base)) as cli:
+            if protocol == "anthropic":
+                url = f"{base}/messages" if base.endswith("/v1") else f"{base}/v1/messages"
+                headers = {"anthropic-version": "2023-06-01", "content-type": "application/json"}
+                if api_key:
+                    headers["x-api-key"] = api_key
+                resp = cli.post(
+                    url,
+                    headers=headers,
+                    json={
+                        "model": remote_model,
+                        "max_tokens": safe_max,
+                        "messages": [{"role": "user", "content": prompt_text}],
+                        "stream": False,
+                    },
+                )
+                if resp.status_code >= 400:
+                    return {"ok": False, "error": f"anthropic HTTP {resp.status_code}: {resp.text[:300]}"}
+                data = resp.json()
+                blocks = data.get("content") or []
+                text = "\n".join(
+                    str(b.get("text") or "")
+                    for b in blocks
+                    if isinstance(b, dict) and b.get("type") == "text"
+                )
+                raw_usage = data.get("usage") or {}
+                pt = int(raw_usage.get("input_tokens") or 0)
+                ct = int(raw_usage.get("output_tokens") or 0)
+                usage = {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct}
+                return {"ok": True, "model": model_id, "content": text.strip(), "usage": usage}
+
+            url = openai_chat_url(base)
+            headers = {"content-type": "application/json"}
+            if api_key:
+                headers["Authorization"] = f"Bearer {api_key}"
+            resp = cli.post(
+                url,
+                headers=headers,
+                json={
+                    "model": remote_model,
+                    "messages": [{"role": "user", "content": prompt_text}],
+                    "max_tokens": safe_max,
+                    "stream": False,
+                },
+            )
+            if resp.status_code >= 400:
+                return {"ok": False, "error": f"model HTTP {resp.status_code}: {resp.text[:300]}"}
+            data = resp.json()
+            msg = (data.get("choices") or [{}])[0].get("message") or {}
+            raw_content = msg.get("content")
+            if isinstance(raw_content, list):
+                text = "".join(
+                    str(p.get("text") or "")
+                    for p in raw_content
+                    if isinstance(p, dict) and p.get("type") == "text"
+                )
+            else:
+                text = str(raw_content or "")
+            return {
+                "ok": True,
+                "model": model_id,
+                "content": text.strip(),
+                "usage": data.get("usage") or {},
+            }
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"{model_id} did not answer: {type(exc).__name__}: {exc}"}
