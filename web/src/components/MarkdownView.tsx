@@ -3,7 +3,7 @@
 import React, { useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { Check, Code2, Copy, ExternalLink, ImageOff } from "lucide-react";
+import { Check, Code2, Copy, ExternalLink, FileText, ImageOff } from "lucide-react";
 import { closeOpenMarkdown, isAllowedImageSrc } from "@/lib/streaming-markdown";
 import type { ArtifactItem, UiLang } from "@/lib/types";
 import { ChartBlock } from "./ChartBlock";
@@ -15,12 +15,16 @@ function CodeBlock({
   streaming = false,
   lang = "ru",
   onOpenArtifact,
+  onOpenWorkspaceFile,
+  workspaceFilePaths,
 }: {
   className?: string;
   children?: React.ReactNode;
   streaming?: boolean;
   lang?: UiLang;
   onOpenArtifact?: (art: ArtifactItem) => void;
+  onOpenWorkspaceFile?: (path: string) => void;
+  workspaceFilePaths?: string[];
 }) {
   const [copied, setCopied] = useState(false);
   const text = String(children ?? "").replace(/\n$/, "");
@@ -35,6 +39,28 @@ function CodeBlock({
   }
 
   if (!isBlock) {
+    const cleanInline = text.trim().replace(/^\.\//, "");
+    const matchedPath =
+      onOpenWorkspaceFile && workspaceFilePaths?.length
+        ? workspaceFilePaths.find((p) => {
+            const np = p.replace(/^\.\//, "");
+            const base = np.split("/").pop() || np;
+            return cleanInline === np || cleanInline === base;
+          })
+        : undefined;
+    if (matchedPath && onOpenWorkspaceFile) {
+      return (
+        <button
+          type="button"
+          onClick={() => onOpenWorkspaceFile(matchedPath)}
+          title={lang === "en" ? `Open ${matchedPath}` : `Открыть ${matchedPath}`}
+          className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-[var(--accent-border)] bg-[var(--accent-soft)] px-1.5 py-[1px] font-mono text-[0.86em] text-[var(--accent)] underline decoration-dotted underline-offset-2 transition-colors hover:bg-[var(--accent)] hover:text-white"
+        >
+          <FileText className="h-3 w-3 shrink-0" />
+          <span>{children}</span>
+        </button>
+      );
+    }
     return (
       <code className="rounded-md border border-[var(--border)]/80 bg-[var(--surface-2)]/90 px-1.5 py-[1px] font-mono text-[0.86em] text-[var(--accent)]">
         {children}
@@ -89,11 +115,15 @@ export function MarkdownView({
   streaming = false,
   lang = "ru",
   onOpenArtifact,
+  onOpenWorkspaceFile,
+  workspaceFilePaths,
 }: {
   text: string;
   streaming?: boolean;
   lang?: UiLang;
   onOpenArtifact?: (art: ArtifactItem) => void;
+  onOpenWorkspaceFile?: (path: string) => void;
+  workspaceFilePaths?: string[];
 }) {
   const prepared = streaming ? closeOpenMarkdown(text) : text;
   return (
@@ -102,7 +132,14 @@ export function MarkdownView({
         remarkPlugins={[remarkGfm]}
         components={{
           code: ({ className, children }) => (
-            <CodeBlock className={className} streaming={streaming} lang={lang} onOpenArtifact={onOpenArtifact}>
+            <CodeBlock
+              className={className}
+              streaming={streaming}
+              lang={lang}
+              onOpenArtifact={onOpenArtifact}
+              onOpenWorkspaceFile={onOpenWorkspaceFile}
+              workspaceFilePaths={workspaceFilePaths}
+            >
               {children}
             </CodeBlock>
           ),

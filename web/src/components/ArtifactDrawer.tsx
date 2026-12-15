@@ -47,6 +47,8 @@ interface ArtifactDrawerProps {
   artifact: ArtifactItem | null;
   project?: ProjectItem | null;
   refreshSignal?: number;
+  targetPath?: string;
+  targetPathNonce?: number;
   onClose: () => void;
 }
 
@@ -93,6 +95,8 @@ export function ArtifactDrawer({
   artifact,
   project,
   refreshSignal = 0,
+  targetPath = "",
+  targetPathNonce = 0,
   onClose,
 }: ArtifactDrawerProps) {
   const ru = lang !== "en";
@@ -175,6 +179,15 @@ export function ArtifactDrawer({
     setFilesError("");
   }, [pid]);
 
+  useEffect(() => {
+    if (!open || mode !== "files" || !targetPath) return;
+    setSelectedPath(targetPath);
+    setViewTab(detectFileKind(targetPath) !== "code" ? "preview" : "code");
+    if (typeof window !== "undefined" && window.innerWidth < 780) {
+      setListOpen(false);
+    }
+  }, [open, mode, targetPath, targetPathNonce]);
+
   const refreshFiles = useCallback(async () => {
     setLoadingFiles(true);
     setFilesError("");
@@ -185,7 +198,10 @@ export function ArtifactDrawer({
       setPreviewToken(res.preview_token || "");
       setPreviewUser(res.preview_user || "");
       setWsRoot(res.root || "");
-      if (res.entry_html && !selectedPath) {
+      if (targetPath) {
+        setSelectedPath(targetPath);
+        setViewTab(detectFileKind(targetPath) !== "code" ? "preview" : "code");
+      } else if (res.entry_html && !selectedPath) {
         setSelectedPath(res.entry_html);
         setViewTab("preview");
       } else if (res.files?.length && !selectedPath) {
@@ -199,7 +215,7 @@ export function ArtifactDrawer({
     } finally {
       setLoadingFiles(false);
     }
-  }, [pid, selectedPath]);
+  }, [pid, selectedPath, targetPath]);
 
   useEffect(() => {
     if (!open || mode !== "files") return;
@@ -403,7 +419,7 @@ export function ArtifactDrawer({
           </div>
         )}
         {/* Header */}
-        <div className="flex items-center justify-between border-b border-[var(--border)] px-3.5 py-2.5">
+        <div className="flex items-center justify-between border-b border-[var(--border)] px-3.5 pb-2.5 pt-[max(10px,env(safe-area-inset-top))]">
           <div className="flex items-center gap-1 rounded-xl bg-[var(--surface-2)] p-1 text-xs">
             <button
               type="button"

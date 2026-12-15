@@ -5,6 +5,7 @@ import { Globe, Lock, LogIn } from "lucide-react";
 import { dict } from "@/lib/i18n";
 import { usePrefsStore } from "@/store/prefs";
 import { BrandMark, useBrand } from "./BrandProvider";
+import { MorphOrb } from "./HoloProgressBar";
 
 interface LoginViewProps {
   onLogin: (username: string, password: string) => Promise<void>;
@@ -19,10 +20,13 @@ export function LoginView({ onLogin }: LoginViewProps) {
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [focused, setFocused] = useState(false);
+  const [impulseTick, setImpulseTick] = useState(0);
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!username.trim() || !password) return;
+    setImpulseTick((n) => n + 1);
     setBusy(true);
     setError("");
     try {
@@ -35,15 +39,27 @@ export function LoginView({ onLogin }: LoginViewProps) {
   };
 
   return (
-    <div className="flex min-h-[100dvh] w-full flex-col items-center justify-center bg-[var(--bg)] p-4 text-[var(--text)]">
-      <div className="mb-6 flex items-center gap-2.5">
+    <div className="relative flex min-h-[100dvh] w-full flex-col items-center justify-center overflow-hidden bg-[var(--bg)] p-4 text-[var(--text)]">
+      <div className="fixed inset-0 z-0 overflow-hidden">
+        <MorphOrb
+          fullStage
+          centerYRatio={0.48}
+          mode={busy ? "connecting" : error ? "error" : "idle"}
+          variant="hero"
+          interactive
+          greetOnMount
+          reaction={{ impulseTick, attentive: focused || Boolean(username || password) }}
+        />
+      </div>
+
+      <div className="relative z-10 mb-5 flex items-center gap-2.5">
         <BrandMark size="md" />
-        <span className="text-xl font-semibold tracking-tight">{brand.brandName}</span>
+        <span className="text-xl font-semibold tracking-tight drop-shadow-xs">{brand.brandName}</span>
       </div>
 
       <form
         onSubmit={submit}
-        className="miyori-card w-full max-w-sm space-y-4 border border-[var(--border)] bg-[var(--surface)] p-6 shadow-xl"
+        className="miyori-card relative z-10 w-full max-w-sm space-y-4 border border-[var(--border-strong)] bg-[var(--surface)]/82 p-6 shadow-2xl backdrop-blur-xl"
       >
         <div className="flex items-start justify-between gap-2">
           <div>
@@ -73,7 +89,12 @@ export function LoginView({ onLogin }: LoginViewProps) {
               autoFocus
               autoComplete="username"
               value={username}
-              onChange={(e) => setUsername(e.target.value)}
+              onFocus={() => setFocused(true)}
+              onBlur={() => setFocused(false)}
+              onChange={(e) => {
+                setUsername(e.target.value);
+                setImpulseTick((n) => n + 1);
+              }}
               placeholder={brand.brandName !== "Miyori Studio" ? (ru ? "логин" : "username") : "miyori"}
               className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2 text-sm text-[var(--text)] focus:border-[var(--accent)] focus:outline-none"
             />
@@ -88,7 +109,12 @@ export function LoginView({ onLogin }: LoginViewProps) {
               type="password"
               autoComplete="current-password"
               value={password}
-              onChange={(e) => setPassword(e.target.value)}
+              onFocus={() => setFocused(true)}
+              onBlur={() => setFocused(false)}
+              onChange={(e) => {
+                setPassword(e.target.value);
+                setImpulseTick((n) => n + 1);
+              }}
               className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2 text-sm text-[var(--text)] focus:border-[var(--accent)] focus:outline-none"
             />
           </div>

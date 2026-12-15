@@ -62,6 +62,7 @@ import { ArtifactDrawer } from "./ArtifactDrawer";
 import { BrandMark, useBrand } from "./BrandProvider";
 import { ChatView } from "./ChatView";
 import { CreateStudioView } from "./CreateStudioView";
+import { GlobalHoloSidebarCard } from "./GlobalHoloCompanion";
 import { LoginView } from "./LoginView";
 import { MemoryView } from "./MemoryView";
 import { ModelsView } from "./ModelsView";
@@ -221,6 +222,8 @@ export function AppShell() {
   // Canvas & Project Files Drawer
   const [artifactDrawerOpen, setArtifactDrawerOpen] = useState(false);
   const [artifactMode, setArtifactMode] = useState<"files" | "snippet">("files");
+  const [artifactTargetPath, setArtifactTargetPath] = useState("");
+  const [artifactTargetNonce, setArtifactTargetNonce] = useState(0);
   const [activeArtifact, setActiveArtifact] = useState<ArtifactItem | null>(null);
   const [filesRefreshTick, setFilesRefreshTick] = useState(0);
 
@@ -1152,6 +1155,11 @@ export function AppShell() {
 
   const enabledMemoriesCount = memories.filter((m) => m.enabled).length;
   const onlineModelsCount = models.filter((m) => m.online).length;
+  const selectedModelOnline = Boolean(models.find((m) => m.id === selectedModel)?.online);
+  const activeAssistantMsg =
+    messages.length > 0 && messages[messages.length - 1]?.role === "assistant"
+      ? messages[messages.length - 1]
+      : null;
   const hudLiveTps = liveStream.active
     ? liveStream.tps
     : telemetrySnapshot?.engine?.last_request?.decode_tok_s || 0;
@@ -1293,6 +1301,21 @@ export function AppShell() {
           <X className="h-4 w-4" />
         </button>
       </div>
+
+      <GlobalHoloSidebarCard
+        activeMsg={activeAssistantMsg}
+        isRunning={isRunning}
+        lang={prefs.lang}
+        tab={tab}
+        pendingApprovalsCount={pendingApprovals.length}
+        selectedModel={selectedModel}
+        selectedModelOnline={selectedModelOnline}
+        hudLiveTps={hudLiveTps}
+        onOpenPanel={() => {
+          setTab("chat");
+          setDrawerOpen(false);
+        }}
+      />
 
       <div className="p-3">
         <button
@@ -1538,30 +1561,32 @@ export function AppShell() {
         </div>
       </div>
 
-      {/* Docked Seppia-style Telemetry HUD */}
-      {prefs.telemetryHudEnabled && prefs.telemetryHudMode === "docked" && (
-        <TelemetryHud
-          lang={prefs.lang}
-          mode="docked"
-          collapsed={false}
-          pos={prefs.telemetryHudPos}
-          snapshot={telemetrySnapshot}
-          history={telemetryHistory}
-          liveStream={liveStream}
-          selectedModel={selectedModel}
-          models={models}
-          promptTokens={promptTokens}
-          agentMode={prefs.agentMode}
-          orchestratorModel={prefs.orchestratorModel}
-          onToggleMode={() => prefs.patchPrefs({ telemetryHudMode: "floating", telemetryHudCollapsed: false })}
-          onToggleCollapsed={() => {}}
-          onChangePos={(p) => prefs.setPref("telemetryHudPos", p)}
-          onOpenFullPage={() => {
-            setTab("telemetry");
-            setDrawerOpen(false);
-          }}
-          onClose={() => prefs.setPref("telemetryHudEnabled", false)}
-        />
+      {/* Docked Seppia-style Telemetry HUD (also shown on <lg even when desktop is floating) */}
+      {prefs.telemetryHudEnabled && (
+        <div className={prefs.telemetryHudMode === "docked" ? "" : "lg:hidden"}>
+          <TelemetryHud
+            lang={prefs.lang}
+            mode="docked"
+            collapsed={false}
+            pos={prefs.telemetryHudPos}
+            snapshot={telemetrySnapshot}
+            history={telemetryHistory}
+            liveStream={liveStream}
+            selectedModel={selectedModel}
+            models={models}
+            promptTokens={promptTokens}
+            agentMode={prefs.agentMode}
+            orchestratorModel={prefs.orchestratorModel}
+            onToggleMode={() => prefs.patchPrefs({ telemetryHudMode: "floating", telemetryHudCollapsed: false })}
+            onToggleCollapsed={() => {}}
+            onChangePos={(p) => prefs.setPref("telemetryHudPos", p)}
+            onOpenFullPage={() => {
+              setTab("telemetry");
+              setDrawerOpen(false);
+            }}
+            onClose={() => prefs.setPref("telemetryHudEnabled", false)}
+          />
+        </div>
       )}
 
       {/* Account + Theme + Rudex Studio footer */}
@@ -1671,7 +1696,8 @@ export function AppShell() {
       {/* Main workspace */}
       <div className="flex min-w-0 flex-1 flex-col">
         {!prefs.zenMode && (
-          <header className="relative flex h-14 shrink-0 items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--surface)] px-3 sm:px-5">
+          <header className="relative shrink-0 border-b border-[var(--border)] bg-[var(--surface)] pt-[env(safe-area-inset-top)]">
+            <div className="flex h-12 items-center justify-between gap-2 px-2.5 sm:h-14 sm:px-5">
             <div className="flex min-w-0 items-center gap-2">
               <button
                 type="button"
@@ -1720,16 +1746,15 @@ export function AppShell() {
             </div>
 
             <div className="flex shrink-0 items-center gap-1 sm:gap-1.5">
-              {/* 512K strict meter (compact on phones) */}
+              {/* 512K strict meter (desktop/tablet; moved to overflow menu on phones) */}
               <div
                 title={`${promptTokens.toLocaleString()} / ${effectiveMaxCtx.toLocaleString()} tok`}
-                className="flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 py-1 font-mono text-[11px] tabular-nums text-[var(--text-2)] sm:text-xs"
+                className="hidden items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 py-1 font-mono text-[11px] tabular-nums text-[var(--text-2)] sm:flex sm:text-xs"
               >
-                <span className="sm:hidden">{ctxPct}%</span>
-                <span className="hidden sm:inline">
+                <span>
                   {fmtK(promptTokens)} / {fmtK(effectiveMaxCtx)} ({ctxPct}%)
                 </span>
-                <span className="hidden h-1.5 w-10 overflow-hidden rounded-full bg-[var(--border)] sm:block">
+                <span className="h-1.5 w-10 overflow-hidden rounded-full bg-[var(--border)]">
                   <span
                     className={`block h-full ${
                       ctxPct >= 85
@@ -1743,7 +1768,7 @@ export function AppShell() {
                 </span>
               </div>
 
-              {/* Temporary / Incognito Chat Toggle */}
+              {/* Temporary / Incognito Chat Toggle (desktop/tablet; moved to overflow menu on phones) */}
               {tab === "chat" && (
                 <button
                   type="button"
@@ -1765,7 +1790,7 @@ export function AppShell() {
                     }
                   }}
                   title={ru ? "Временный чат (не сохраняется в историю и память)" : "Temporary chat (incognito)"}
-                  className={`inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg border px-2 text-xs ${
+                  className={`hidden h-8 cursor-pointer items-center gap-1 rounded-lg border px-2 text-xs sm:inline-flex ${
                     ephemeralChat
                       ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
                       : "border-[var(--border)] bg-[var(--surface-2)] text-[var(--text-2)] hover:border-[var(--accent)]"
@@ -1776,13 +1801,13 @@ export function AppShell() {
                 </button>
               )}
 
-              {/* HUD quick toggle */}
+              {/* HUD quick toggle (desktop/tablet) */}
               <button
                 type="button"
                 aria-pressed={prefs.telemetryHudEnabled}
                 onClick={() => prefs.setPref("telemetryHudEnabled", !prefs.telemetryHudEnabled)}
                 title={ru ? "Показать / скрыть виджет телеметрии сервера" : "Toggle server telemetry HUD"}
-                className={`inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg border px-2 text-xs ${
+                className={`hidden h-8 cursor-pointer items-center gap-1 rounded-lg border px-2 text-xs sm:inline-flex ${
                   prefs.telemetryHudEnabled
                     ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent)]"
                     : "border-[var(--border)] bg-[var(--surface-2)] text-[var(--text-2)] hover:border-[var(--accent)]"
@@ -1791,7 +1816,7 @@ export function AppShell() {
                 <Activity className="h-3.5 w-3.5" />
               </button>
 
-              {/* Settings gear button */}
+              {/* Settings gear button (desktop/tablet; moved to overflow menu on phones) */}
               <button
                 type="button"
                 aria-label={ru ? "Настройки" : "Settings"}
@@ -1800,7 +1825,7 @@ export function AppShell() {
                   setSettingsOpen(true);
                 }}
                 title={ru ? `Настройки ${brand.brandName} и Студия Rudex` : `${brand.brandName} Settings & Rudex Studio`}
-                className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 text-xs text-[var(--text-2)] hover:border-[var(--accent)] hover:text-[var(--text)]"
+                className="hidden h-8 cursor-pointer items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 text-xs text-[var(--text-2)] hover:border-[var(--accent)] hover:text-[var(--text)] sm:inline-flex"
               >
                 <Settings2 className="h-3.5 w-3.5" />
               </button>
@@ -1866,93 +1891,167 @@ export function AppShell() {
                 </>
               )}
 
-              {/* Mobile overflow menu */}
+              {/* Mobile quick New Chat + overflow menu */}
+              <button
+                type="button"
+                aria-label={String(t.newChat)}
+                onClick={() => handleNewThread("")}
+                className="inline-flex h-9 w-9 cursor-pointer items-center justify-center rounded-lg border border-[var(--border)] bg-[var(--surface-2)] text-[var(--text-2)] sm:hidden"
+              >
+                <Plus className="h-4 w-4" />
+              </button>
               <button
                 type="button"
                 aria-label={ru ? "Меню действий" : "Actions"}
                 onClick={() => setMobileHeaderMenuOpen((v) => !v)}
-                className="inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg border border-[var(--border)] bg-[var(--surface-2)] text-[var(--text-2)] sm:hidden"
+                className="inline-flex h-9 w-9 cursor-pointer items-center justify-center rounded-lg border border-[var(--border)] bg-[var(--surface-2)] text-[var(--text-2)] sm:hidden"
               >
                 <MoreHorizontal className="h-4 w-4" />
               </button>
             </div>
+            </div>
 
             {mobileHeaderMenuOpen && (
-              <div className="absolute right-3 top-14 z-40 w-52 rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] p-1.5 text-xs shadow-xl sm:hidden">
+              <>
                 <button
                   type="button"
-                  onClick={() => {
-                    setMobileHeaderMenuOpen(false);
-                    handleNewThread("");
-                  }}
-                  className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[var(--text)] hover:bg-[var(--surface-2)]"
-                >
-                  <Plus className="h-3.5 w-3.5 text-[var(--accent)]" />
-                  <span>{t.newChat}</span>
-                </button>
-                {tab === "chat" && (
-                  <>
+                  aria-label={ru ? "Закрыть меню" : "Close menu"}
+                  onClick={() => setMobileHeaderMenuOpen(false)}
+                  className="fixed inset-0 z-30 sm:hidden"
+                />
+                <div className="absolute right-2.5 top-[calc(100%-2px)] z-40 w-60 rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] p-1.5 text-xs shadow-xl sm:hidden">
+                  <div className="mb-1 flex items-center justify-between rounded-lg bg-[var(--surface-2)] px-2.5 py-1.5 font-mono text-[11px] tabular-nums text-[var(--text-2)]">
+                    <span>{ru ? "Контекст:" : "Context:"}</span>
+                    <span>
+                      {fmtK(promptTokens)} / {fmtK(effectiveMaxCtx)} ({ctxPct}%)
+                    </span>
+                  </div>
+                  {tab === "chat" && (
                     <button
                       type="button"
                       onClick={() => {
                         setMobileHeaderMenuOpen(false);
-                        setArtifactMode("files");
-                        setArtifactDrawerOpen((v) => !v);
+                        const next = !ephemeralChat;
+                        setEphemeralChat(next);
+                        if (next) {
+                          runIdRef.current += 1;
+                          setQueuedFollowUp("");
+                          void cancelActiveRun();
+                          setIsRunning(false);
+                          setSid("");
+                          setMessages([]);
+                          setPromptTokens(0);
+                          toast.info(ru ? "Включён временный чат (без записи в историю)" : "Temporary chat ON");
+                        } else {
+                          toast.info(ru ? "Обычный режим (история сохраняется)" : "Normal history mode");
+                        }
                       }}
-                      className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[var(--text)] hover:bg-[var(--surface-2)]"
+                      className={`flex w-full cursor-pointer items-center justify-between rounded-lg px-2.5 py-2 text-left hover:bg-[var(--surface-2)] ${
+                        ephemeralChat ? "bg-[var(--accent-soft)] text-[var(--accent)]" : "text-[var(--text)]"
+                      }`}
                     >
-                      <FolderArchive className="h-3.5 w-3.5 text-[var(--accent)]" />
-                      <span>{t.filesDrawerBtn}</span>
+                      <span className="flex items-center gap-2">
+                        <Ghost className="h-3.5 w-3.5 text-[var(--accent)]" />
+                        <span>{ru ? "Временный чат" : "Temporary chat"}</span>
+                      </span>
+                      <span className="font-mono text-[10px]">{ephemeralChat ? "ON" : "OFF"}</span>
                     </button>
-                    <button
-                      type="button"
-                      disabled={isCompacting || isRunning || !sid || ephemeralChat}
-                      onClick={() => {
-                        setMobileHeaderMenuOpen(false);
-                        void handleCompact();
-                      }}
-                      className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[var(--text)] hover:bg-[var(--surface-2)] disabled:opacity-45"
-                    >
-                      <Minimize2 className="h-3.5 w-3.5" />
-                      <span>{t.compactBtn}</span>
-                    </button>
-                    <button
-                      type="button"
-                      disabled={messages.length === 0}
-                      onClick={() => {
-                        setMobileHeaderMenuOpen(false);
-                        handleExportMarkdown();
-                      }}
-                      className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[var(--text)] hover:bg-[var(--surface-2)] disabled:opacity-45"
-                    >
-                      <Download className="h-3.5 w-3.5" />
-                      <span>{t.exportMdBtn}</span>
-                    </button>
-                  </>
-                )}
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMobileHeaderMenuOpen(false);
-                    setTab("telemetry");
-                  }}
-                  className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[var(--text)] hover:bg-[var(--surface-2)]"
-                >
-                  <Activity className="h-3.5 w-3.5 text-[var(--accent)]" />
-                  <span>{ru ? "Мониторинг сервера" : "Server Telemetry"}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMobileHeaderMenuOpen(false);
-                    prefs.setPref("lang", prefs.lang === "ru" ? "en" : "ru");
-                  }}
-                  className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[var(--text)] hover:bg-[var(--surface-2)]"
-                >
-                  <Globe className="h-3.5 w-3.5" />
-                  <span>{ru ? "Язык: Русский / EN" : "Language: EN / RU"}</span>
-                </button>
-              </div>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMobileHeaderMenuOpen(false);
+                      setSettingsTab("general");
+                      setSettingsOpen(true);
+                    }}
+                    className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[var(--text)] hover:bg-[var(--surface-2)]"
+                  >
+                    <Settings2 className="h-3.5 w-3.5 text-[var(--accent)]" />
+                    <span>{ru ? "Настройки" : "Settings"}</span>
+                  </button>
+                  {tab === "chat" && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMobileHeaderMenuOpen(false);
+                          setArtifactMode("files");
+                          setArtifactDrawerOpen((v) => !v);
+                        }}
+                        className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[var(--text)] hover:bg-[var(--surface-2)]"
+                      >
+                        <FolderArchive className="h-3.5 w-3.5 text-[var(--accent)]" />
+                        <span>{t.filesDrawerBtn}</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isCompacting || isRunning || !sid || ephemeralChat}
+                        onClick={() => {
+                          setMobileHeaderMenuOpen(false);
+                          void handleCompact();
+                        }}
+                        className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[var(--text)] hover:bg-[var(--surface-2)] disabled:opacity-45"
+                      >
+                        <Minimize2 className="h-3.5 w-3.5" />
+                        <span>{t.compactBtn}</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={messages.length === 0}
+                        onClick={() => {
+                          setMobileHeaderMenuOpen(false);
+                          handleExportMarkdown();
+                        }}
+                        className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[var(--text)] hover:bg-[var(--surface-2)] disabled:opacity-45"
+                      >
+                        <Download className="h-3.5 w-3.5" />
+                        <span>{t.exportMdBtn}</span>
+                      </button>
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMobileHeaderMenuOpen(false);
+                      prefs.setPref("telemetryHudEnabled", !prefs.telemetryHudEnabled);
+                    }}
+                    className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[var(--text)] hover:bg-[var(--surface-2)]"
+                  >
+                    <Activity className="h-3.5 w-3.5 text-[var(--accent)]" />
+                    <span>
+                      {prefs.telemetryHudEnabled
+                        ? ru
+                          ? "Скрыть HUD телеметрии"
+                          : "Hide Telemetry HUD"
+                        : ru
+                          ? "Показать HUD телеметрии"
+                          : "Show Telemetry HUD"}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMobileHeaderMenuOpen(false);
+                      setTab("telemetry");
+                    }}
+                    className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[var(--text)] hover:bg-[var(--surface-2)]"
+                  >
+                    <Activity className="h-3.5 w-3.5 text-[var(--accent)]" />
+                    <span>{ru ? "Мониторинг сервера" : "Server Telemetry"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMobileHeaderMenuOpen(false);
+                      prefs.setPref("lang", prefs.lang === "ru" ? "en" : "ru");
+                    }}
+                    className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[var(--text)] hover:bg-[var(--surface-2)]"
+                  >
+                    <Globe className="h-3.5 w-3.5" />
+                    <span>{ru ? "Язык: Русский / EN" : "Language: EN / RU"}</span>
+                  </button>
+                </div>
+              </>
             )}
           </header>
         )}
@@ -2022,9 +2121,13 @@ export function AppShell() {
                   setArtifactMode("snippet");
                   setArtifactDrawerOpen(true);
                 }}
-                onOpenProjectFiles={() => {
+                onOpenProjectFiles={(targetPath?: string) => {
                   setArtifactMode("files");
                   setFilesRefreshTick((n) => n + 1);
+                  if (targetPath) {
+                    setArtifactTargetPath(targetPath);
+                    setArtifactTargetNonce((n) => n + 1);
+                  }
                   setArtifactDrawerOpen(true);
                 }}
                 onSlashCommand={handleSlashCommand}
@@ -2090,33 +2193,37 @@ export function AppShell() {
               artifact={activeArtifact}
               project={activeProject}
               refreshSignal={filesRefreshTick}
+              targetPath={artifactTargetPath}
+              targetPathNonce={artifactTargetNonce}
               onClose={() => setArtifactDrawerOpen(false)}
             />
           )}
         </main>
       </div>
 
-      {/* Floating Draggable Seppia Telemetry HUD */}
+      {/* Floating Draggable Seppia Telemetry HUD (desktop only; on <lg stays docked inside drawer) */}
       {prefs.telemetryHudEnabled && prefs.telemetryHudMode === "floating" && !prefs.zenMode && (
-        <TelemetryHud
-          lang={prefs.lang}
-          mode="floating"
-          collapsed={prefs.telemetryHudCollapsed}
-          pos={prefs.telemetryHudPos}
-          snapshot={telemetrySnapshot}
-          history={telemetryHistory}
-          liveStream={liveStream}
-          selectedModel={selectedModel}
-          models={models}
-          promptTokens={promptTokens}
-          agentMode={prefs.agentMode}
-          orchestratorModel={prefs.orchestratorModel}
-          onToggleMode={() => prefs.setPref("telemetryHudMode", "docked")}
-          onToggleCollapsed={() => prefs.setPref("telemetryHudCollapsed", !prefs.telemetryHudCollapsed)}
-          onChangePos={(p) => prefs.setPref("telemetryHudPos", p)}
-          onOpenFullPage={() => setTab("telemetry")}
-          onClose={() => prefs.setPref("telemetryHudEnabled", false)}
-        />
+        <div className="hidden lg:block">
+          <TelemetryHud
+            lang={prefs.lang}
+            mode="floating"
+            collapsed={prefs.telemetryHudCollapsed}
+            pos={prefs.telemetryHudPos}
+            snapshot={telemetrySnapshot}
+            history={telemetryHistory}
+            liveStream={liveStream}
+            selectedModel={selectedModel}
+            models={models}
+            promptTokens={promptTokens}
+            agentMode={prefs.agentMode}
+            orchestratorModel={prefs.orchestratorModel}
+            onToggleMode={() => prefs.setPref("telemetryHudMode", "docked")}
+            onToggleCollapsed={() => prefs.setPref("telemetryHudCollapsed", !prefs.telemetryHudCollapsed)}
+            onChangePos={(p) => prefs.setPref("telemetryHudPos", p)}
+            onOpenFullPage={() => setTab("telemetry")}
+            onClose={() => prefs.setPref("telemetryHudEnabled", false)}
+          />
+        </div>
       )}
 
       <SettingsDialog

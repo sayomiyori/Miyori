@@ -2,39 +2,43 @@
 
 Living handoff, not an archive. Overwritten at the end of each session.
 
-Updated: **2026-12-15**, Windows bench (`E:\Work\Miyori`, `sayomiyori/Miyori` branch `main`) + live `hardpro-llm` (`OpenCode` presets, Prometheus/Jaeger/Grafana observability stack, `ROADMAP.md` & `TASK-QUEUE.md` reconciled).
+Updated: **2026-12-15**, Windows bench (`D:\Programming\Miyori`, `sayomiyori/Miyori` branch `main`, including `ADR-0011` Phase 2/3/6/7 closures, SVG/doc sync, merged live rig fixes, and `T-6.5` full-stage 3D Hologram UI).
 
 ## Current Verified State (Where We Stopped)
 
-### Windows Bench (`E:\Work\Miyori`, Python 3.14.8)
-- `.\.venv\Scripts\python.exe -m pytest -q` -> **`213 passed, 4 skipped`**
+### Windows Bench (`D:\Programming\Miyori`, Python 3.14.0)
+- `.\.venv\Scripts\python.exe -m pytest -q` -> **`240 passed, 4 skipped`** (39 test files; includes `test_workflows_phase2.py`, `test_phase3_sandbox_and_skills_git.py`, `test_mcp_widgets_phase6.py`, `test_memory_phase7.py`)
 - `.\.venv\Scripts\python.exe -m compileall -q agent gateway models hub traceproxy bin config/mcp/miyori_mcp` -> **exit `0`**
-- `cd web && npx tsc --noEmit --incremental false && npm run build` -> **exit `0`**
-- Chromium Browser QA -> **PASS (`0` console errors)** across Settings (`Review` model & MCP Health), `MemoryView`, `CreateStudioView`, and `TelemetryView`
+- `cd web && npx tsc --noEmit --incremental false && npm run build` -> **exit `0`** (`Route /`: `460 kB`, `First Load JS 575 kB`; full-stage `920`-particle `MorphOrb`, `660ms` FLIP composer docking, full-page `LoginView` orb, `GlobalHoloSidebarCard`, created file cards + `ArtifactDrawer` navigation, mobile header/HUD fixes)
+- All SVGs under `assets/` verified valid XML; benchmarks in `README*`, `hero-banner.svg`, `badge-decode.svg`, `badge-tests.svg`, and `chart-single-gpu-engines.svg` aligned with `qwen4-35b-a3b-lab` & `rtx3090-videogen-lab`.
 
-### Live Rig (`hardpro-llm`, Python 3.12.3, `~/miyori-repo/.venv`, booted `2026-12-15 11:00:49`)
-- `pytest -q` -> **`215 passed, 2 skipped`**, `compileall` -> **exit `0`**, `web/` built (`npm run build`)
-- `config/mcp`: `miyori-mcp-comfy` rebuilt (`variants: 1..4`) and all 6 `miyori-mcp-*` containers `Up` (`5/5` `probe_ok=True`)
-- Live verifications: OTLP `/v1/traces` + `MIYORI_TURN_LOG` (`0600`) + `MIYORI_BASELINE_DECODE_TPS=440` (`33e8301`), `review_model=qwen4-35b-a3b` + `ask_model("review")`, `GPU 2` `flux2-klein` `variants=2` (`2.28 s`) & `member` `minimax-h3` (`12.57 s`), cross-machine LAN `bin/miyori-device.py` (`Windows <-> rig` `read_file`/`write_file`), `O-1`, `O-2`, and physical reboot auto-recovery (`:8003/:8180/:9444/:9443/:8080/:8775/:18935` all `200`)
-- **GPU isolation:** `GPU 0` `20,225 MiB` (`seppia :8003`), **`GPU 1` untouched at `4 MiB`**, `GPU 2` `17,014 MiB` (`media_router :8180`)
+### Live Rig (`hardpro-llm-remote` / `10.161.47.1`, read-only SSH check `2026-12-15`)
+- `~/miyori-repo` at `7f5849b` with **8 local uncommitted files** (`+568/-197` in `agent/app.py`, `agent/core.py`, `web/src/app/layout.tsx`, `AppShell.tsx`, `ArtifactDrawer.tsx`, `ChatView.tsx`, `HoloProgressBar.tsx`, `MarkdownView.tsx`: UTF-8 download filenames, admin workspace fix, chat file cards opening in `ArtifactDrawer`, `aria-label` polish) + untracked `config/mcp/data/`. Preserved untouched.
+- `systemd --user`: `miyori-{agent,hub,web,gateway}` + `miyori-spaceweb-link` + protected `hardpro-*` units all `active running`.
+- HTTP (10/10 `200 OK`): `:9444/healthz`, `:9443/healthz`, `:8080/`, `:8775/agent/healthz`, `:8775/grafana/api/health`, `:8180/health` (`daily`), `:8003/v1/models` (`seppia v0.6.4`), `:9091/-/healthy`, `:3001/api/health`, `:16686/`.
+- Docker (10/10 `Up`): 6 `miyori-mcp-*` containers, `miyori-prometheus`, `miyori-grafana`, `miyori-jaeger`, `hardpro-gpustack-pilot`.
+- **GPU isolation:** `GPU 0` `20,515 MiB` (`seppia v0.6.4`), **`GPU 1` untouched at `4 MiB`**, `GPU 2` `18,744 MiB` (`media_router :8180`).
+- *(Last full Linux pytest run was `215 passed, 2 skipped` at `15b61b5` before `e414241`/`7f5849b`/today's changes.)*
 
 ## Not Verified Yet
 
-- None (all open engineering items, live GPU 2/device/observability runs, `O-1`/`O-2`/`O-3`, `T-1.2` physical reboot, and all 4 SpaceWeb reverse tunnels are verified and `active`).
+1. **Rig sync & Linux test/rebuild** for today's commits (`e414241`, `7f5849b`, and `ADR-0011` Phase 2/3/6/7 closures), reconciling the 8 uncommitted live edits on `hardpro-llm` first.
+2. **Docker compose runtime restart** of `config/mcp/docker-compose.yml` on `hardpro-llm` with the new `read_only: true` / `cap_drop: ALL` / `no-new-privileges` / `tmpfs` hardening.
+3. **Live browser visual QA (`T-6.5`)** across desktop and mobile (`375px`) viewports (all tabs, Zen Mode, composer, empty chat hero, login screen, touch drag/tap & Rudex themes).
+4. **Remaining open phases & deferred heavy upgrades:** tracked in `TASK-QUEUE.md` ("Open Phases & Deferred Complex Upgrades") — **Phase 8 (`T-8.1`)**, **Phase 9 (`T-9.1`)**, and **`U-1..U-5`** (Temporal, ToolHive/microVM, Qdrant+local embed/rerank, Langfuse, `vLLM`).
 
 ## Ordered Backlog Blueprint (Continue From Here)
 
-Execute one bounded slice at a time with tests + adversarial checks:
-
-1. ~~**Live UI Smoke + `O-3` Obscura Digest Pin:**~~ (**done 2026-12-15**) — `config/mcp/docker-compose.yml` pinned to `h4ckf0r0day/obscura@sha256:75d13c945fd13596575cc26ac256944650834d7dea343a1a0b4f94d2098afe0d`, rig `/agent/api/mcp/status?probe=1` + `:8180` + Playwright Chromium QA passed (`0` console errors).
-2. ~~**`T-3.6` Review Lane (`ask_model` + `agent/providers.py`) & Rough Edge `#4` (`/v1/chat/completions` `include_usage`):**~~ (**done 2026-12-15**) — `ask_model` routes `review` / `qwen4-review` / `api:...` through `providers.py` (`review_model` + admin `POST /api/providers/review` + Settings selector), checks `assert_fits` 524K, returns explicit error if unconfigured; `v1_chat` emits non-stream `usage` and SSE `stream_options.include_usage`.
-3. ~~**`T-4.1` Structured Turn Observability, W3C `traceparent` & `>3%` Regression Alert (`Phase 4`):**~~ (**done 2026-12-15**) — `agent/observability.py`, `traceparent` propagation end-to-end, `turns` metrics columns, `MIYORI_TURN_LOG`/`MIYORI_OTLP_ENDPOINT`, `>3%` decode regression metrics + UI alert, and `config/grafana/miyori-observability.json`.
-4. ~~**`T-5.1` Outbound Device Agent (`Phase 5`):**~~ (**done 2026-12-15**) — `agent/devices.py` + `bin/miyori-device.py` over `httpx` long-polling (`POST /api/devices/pair/start`, `POST /api/devices/pair`, `GET /api/devices/poll`, `POST /api/devices/reply/{req_id}`), SHA-256 tokens, strict `--root` sandbox, and `device_exec`.
-5. ~~**`Phase 7` Line/Page Citations & `Phase 10` Multi-Variant Media:**~~ (**done 2026-12-15**) — sibling `ctx_chunk_meta` (`line_start`/`line_end`/`page` citations in `ctx_search`), `memories.category` (`store.py`, `app.py`, `MemoryView.tsx`), and `variants: 1..4` (`seed + i`) in `comfy_srv.py`, `MediaGenIn`, and `CreateStudioView.tsx`.
-6. ~~**Maintainer Host Ops (operator-only on `hardpro-llm`):**~~ (**done 2026-12-15**)
-   - ~~`O-1`~~: SSH password login verified rejected; `hardpro-gpustack-pilot` rotated (`server.env` mode `0600`, old login `401`, new login `200`).
-   - ~~`O-2`~~: `ufw` `8003/8013/8095` on `eno1` restricted to `192.168.88.206` + WireGuard `10.161.47.0/28`.
-   - ~~`T-1.2` tail~~: Physical server reboot (`2026-12-15 11:00:49`) auto-recovery verified across systemd, Docker, GPU 0/1/2, and HTTP/MCP probes.
+1. ~~**Live UI Smoke + `O-3` Obscura Digest Pin**~~ (**done 2026-12-15**)
+2. ~~**`T-3.6` Review Lane & `#4` `/v1/chat/completions` `include_usage`**~~ (**done 2026-12-15**)
+3. ~~**`T-4.1` W3C `traceparent`, OTLP/Jaeger/Grafana & `>3%` Alert**~~ (**done 2026-12-15**)
+4. ~~**`T-5.1` Outbound HTTP Long-Poll Device Agent**~~ (**done 2026-12-15**)
+5. ~~**`Phase 10` Multi-Variant Media (`variants: 1..4`) & `Phase 7` Citations/Categories**~~ (**done 2026-12-15**)
+6. ~~**Maintainer Host Ops (`O-1`, `O-2`, `O-3`, `T-1.2` physical reboot, SpaceWeb tunnels)**~~ (**done 2026-12-15**)
+7. ~~**`ADR-0011` Lean Closures for Phases 2, 3, 6, 7 & SVG/Doc Sync**~~ (**done 2026-12-15**) — `agent/workflows.py` + `BoundedSubagentPool`, hardened `config/mcp/docker-compose.yml` + git/subtree `agent/skills.py` + `bin/miyori-skills.py`, `McpWidgetRenderer.tsx`, hybrid `ctx_chunk_vec` + `agent/memory_graph.py`.
+8. ~~**`T-6.5` Full-Stage 3D Hologram Companion + Merged Rig Fixes**~~ (**done 2026-12-15**) — `920`-particle `fullStage` `MorphOrb`, `660ms` FLIP composer flight, `LoginView` full-page background orb, `GlobalHoloSidebarCard`, plus merged rig UTF-8 downloads, admin workspace access, created file cards, and mobile header/HUD layout.
+9. **Next:** Reconcile stash on `hardpro-llm`, pull `main`, rebuild `web/` & hardened `config/mcp` containers, run Linux `pytest -q` and restart `miyori-agent` + `miyori-web`.
+10. **Open Phases & Deferred Complex Upgrades:** Execute **Phase 8 (`T-8.1` Documents/OCR)**, **Phase 9 (`T-9.1` Voice)**, and heavy scale-up items **`U-1..U-5`** (`Temporal`, `ToolHive`/microVM, local `embed/rerank` + `Qdrant`, `Langfuse`, `vLLM`) from `TASK-QUEUE.md` in dedicated sprints.
 
 ## Two Machines
 

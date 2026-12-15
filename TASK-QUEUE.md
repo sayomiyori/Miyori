@@ -3,7 +3,7 @@
 One bounded task at a time. A task is done when its check is demonstrated, not when
 the code exists.
 
-## Order of work (updated 2026-12-13)
+## Order of work (updated 2026-12-15)
 
 | # | Task | Status / Why it is here |
 |---|---|---|
@@ -23,7 +23,12 @@ the code exists.
 | 14 | ~~**T-2.1** & **T-2.2** Durable turn state, startup recovery & clean cancellation~~ | **done 2026-12-13** (`328f211`) — SQLite `turns` table, lifespan `interrupted` recovery + `await cancel_all_active_turns()`, synthetic tool-pair responses on mid-batch cancel, `POST /api/turns/{id}/cancel`, `anyio.CancelScope(shield=True)` ASGI disconnect handling, PWA `AbortController` + cancel propagation |
 | 15 | ~~**T-3.1** Interactive per-tool approval flow~~ | **done 2026-12-13** (`e14ee6a`) — `permission_mode="ask"`, `classify_tool_risk`, secret-redacted `args_preview`, `GET /api/approvals`, `POST /api/approvals/{id}`, fail-closed timeout/deny/cancel, `ApprovalDialog.tsx` + `SettingsDialog` `"ask"` card |
 | 16 | ~~**T-3.2** MCP health probes, circuit breaker & redacted call logs~~ | **done 2026-12-14** (`0aba1a9` + Settings UI) — `McpServer.health_probe()`, transport-only circuit breaker (`closed`/`open`/`half_open` with epoch guard), per-`rid` stdio waiter demux, 200-entry redacted call log, `/api/mcp/{status,logs,reset}`, and Studio Settings `Tools` tab MCP Health panel (`Probe`, admin `Reset`, `Call log`) |
-| 17 | ~~**T-4.2** Benchmark CLI & `CreateStudioView` GPU 2 Media Router upgrade~~ | **done 2026-12-13** — `bin/miyori-bench.py` (`raw`/`agent`/`mcp`/`all`, median + p95 JSON/MD reports, `--fail-regression-pct` exit code `2`) + `CreateStudioView.tsx` updated for `GPU 2 · Media Router :8180` (`image`/`video`/`upscale`, `ROUTER_MODELS` presets, `frames`, `2x`/`4x`) |
+| 17 | ~~**T-4.2** Benchmark CLI & `CreateStudioView` GPU 2 Media Router upgrade~~ | **done 2026-12-13** — `bin/miyori-bench.py` (`raw`/`agent`/`mcp`/`all`, median + p95 JSON/MD report, `--fail-regression-pct` exit code `2`) + `CreateStudioView.tsx` updated for `GPU 2 · Media Router :8180` (`image`/`video`/`upscale`, `ROUTER_MODELS` presets, `frames`, `2x`/`4x`) |
+| 18 | ~~**T-2.3** Durable SQLite workflows & bounded subagent pool (`Phase 2`)~~ | **done 2026-12-15 (`ADR-0011`)** — `agent/workflows.py` (`workflows`, `workflow_steps`, `recover_interrupted_workflows()`, `resume_workflow()`, `BoundedSubagentPool` in `_run_subagent_loop`, `/api/workflows*`) |
+| 19 | ~~**T-3.7** Hardened MCP Docker sandboxing & git/subtree skills versioning (`Phase 3`)~~ | **done 2026-12-15 (`ADR-0011`)** — `read_only`, `cap_drop: [ALL]`, `no-new-privileges`, `tmpfs` in `config/mcp/docker-compose.yml`; git commit history, rollback & `git subtree` in `agent/skills.py`, `bin/miyori-skills.py`, `/api/skills/{history,rollback}` |
+| 20 | ~~**T-6.4** Typed declarative MCP Apps widgets (`Phase 6`)~~ | **done 2026-12-15 (`ADR-0011`)** — `validate_mcp_widget` / `extract_mcp_widgets` (`agent/mcp.py`) + `McpWidgetRenderer.tsx` in `ChatView.tsx` (zero model JS/HTML) |
+| 21 | ~~**T-7.1** Hybrid vector+BM25 retrieval & SQLite Temporal Knowledge Graph (`Phase 7`)~~ | **done 2026-12-15 (`ADR-0011`)** — `ctx_chunk_vec` RRF + optional reranker (`agent/ctx_index.py`) & `agent/memory_graph.py` (`kg_entities`, `kg_facts`, `as_of`, `memory_graph_add`/`memory_graph_query`, `/api/memory/graph*`) |
+| 22 | ~~**T-6.5** Global Signature 3D Hologram Companion (`web/`)~~ | **done 2026-12-15** — upgraded `MorphOrb` (`HoloProgressBar.tsx`), created `GlobalHoloCompanion.tsx` (sidebar stage + global header/Zen pill + mobile bottom-sheet / desktop popover), added Hero orbs in `ChatView.tsx` & `LoginView.tsx`; `tsc` + `next build` + `240 pytest` passed (live desktop/mobile browser visual QA pending) |
 
 *(Pre-`ADR-0005`/`ADR-0010` freeze rule on UI/transport decisions retired after `T-1.5`, `T-1.6`, `ADR-0009`, and `T-6.1`–`T-6.3` shipped.)*
 
@@ -316,6 +321,20 @@ miyori-model check        -> on the rig: no problems; on this Windows box: names
 | T-5.1 | ~~Device agent~~ | **done 2026-12-15** — `agent/devices.py` + `bin/miyori-device.py` over outbound HTTP long-polling (`httpx`, zero extra deps), SHA-256 tokens, pairing codes, strict `--root` sandbox, and `device_exec` |
 | T-6.1–T-6.3 | Miyori Studio PWA (`web/`) | **done 2026-12-12** — Next.js 15 + `@assistant-ui/react`, RU/EN, Rudex Studio, Recharts/Mermaid, Telemetry HUD, FTS5 Vault, multi-user auth isolation |
 | Phase 7 / 10 | ~~`ctx_chunk_meta` line/page citations, `memories.category` & image `variants`~~ | **done 2026-12-15** — sibling `ctx_chunk_meta` table (`ctx_search` citations), typed `memories.category` + UI filters, `variants: 1..4` (`seed + i`) in `comfy_srv.py`, `/api/media/generate`, and `CreateStudioView.tsx` |
+
+### Open Phases & Deferred Complex Upgrades (to finish in dedicated sprints)
+
+*(Lean native baselines for Phases 2/3/4/6/7 are live under `ADR-0011`; the heavier services and remaining roadmap phases below remain queued so nothing is forgotten.)*
+
+| # | Item | Scope / Trigger to Build |
+|---|---|---|
+| **T-8.1** | **Phase 8: Document Intelligence & OCR** | Dedicated MinerU / PaddleOCR / Docling sidecar for scanned PDFs, complex tables, formulas, and layout-aware parsing into `ctx_index` with page/line citations. |
+| **T-9.1** | **Phase 9: Real-time Voice & Audio** | Full-duplex voice pipeline (Pipecat / local Qwen3-ASR or Whisper + low-latency TTS such as Kokoro / Chatterbox) wired into Miyori Studio and voice-reactive `MorphOrb` states. |
+| **U-1** | **Temporal Server (`ADR-0008` scale-up)** | Back or upgrade SQLite WAL `agent/workflows.py` with a Temporal worker/server when multi-node or multi-day durable workflows are required. |
+| **U-2** | **ToolHive / microVM MCP Isolation** | Upgrade beyond hardened read-only Docker sidecars (`cap_drop: ALL`, `no-new-privileges`) to ToolHive or Firecracker/gVisor sandboxing for untrusted third-party MCP servers. |
+| **U-3** | **Dedicated Qdrant + Local Embed/Rerank Service** | Run local `bge-m3` / `qwen3-embed` + `bge-reranker-v2` behind `MIYORI_EMBED_BASE` / `MIYORI_RERANK_BASE` (already supported by `agent/ctx_index.py`) and optional Qdrant backend past >100K chunks. |
+| **U-4** | **Langfuse Prompt & Eval Platform** | Optional opt-in LLM evaluation and prompt versioning layered on top of existing OTLP/Jaeger + Prometheus + Grafana telemetry. |
+| **U-5** | **Multi-stream Serving (`vLLM` on `GPU 0`)** | Evaluate/deploy `vLLM` if concurrent multi-user load outweighs single-stream `seppia` decode latency. |
 
 ## Open questions
 

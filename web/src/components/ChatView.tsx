@@ -1,6 +1,6 @@
 "use client";
 
-import React, { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
+import React, { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   AssistantRuntimeProvider,
   ComposerPrimitive,
@@ -21,6 +21,9 @@ import {
   Copy,
   Download,
   ExternalLink,
+  Eye,
+  FileCode2,
+  FileSpreadsheet,
   FileText,
   Film,
   FolderArchive,
@@ -65,9 +68,10 @@ import type {
   UiLang,
 } from "@/lib/types";
 import { useBrand } from "./BrandProvider";
-import { HoloProgressBar } from "./HoloProgressBar";
+import { HoloProgressBar, MorphOrb, type HoloReaction, type HoloSphereMetrics } from "./HoloProgressBar";
 import { ImageAnnotatorModal } from "./ImageAnnotatorModal";
 import { MarkdownView } from "./MarkdownView";
+import { McpWidgetRenderer, extractMcpWidgetsFromText } from "./McpWidgetRenderer";
 import { ModelPicker } from "./ModelPicker";
 
 interface ChatViewProps {
@@ -122,8 +126,98 @@ interface ChatViewProps {
   onEditResend: (userText: string) => void;
   onPinMemory: (text: string) => void;
   onOpenArtifact: (art: ArtifactItem) => void;
-  onOpenProjectFiles: () => void;
+  onOpenProjectFiles: (targetPath?: string) => void;
   onSlashCommand: (cmd: string) => void;
+}
+
+interface CreatedFileCard {
+  path: string;
+  name: string;
+  ext: string;
+  bytes?: number;
+}
+
+function decodeJsonEscapes(s: string): string {
+  return s.replace(/\\u([0-9a-fA-F]{4})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+}
+
+function normalizeWorkspacePath(raw: string): string {
+  let s = decodeJsonEscapes((raw || "").trim()).replace(/\\/g, "/");
+  if (!s || /^https?:\/\//i.test(s) || s.includes("..")) return "";
+  s = s.replace(/^\/workspace\//, "");
+  s = s.replace(/^\/srv\/models\/miyori-workspaces\//, "");
+  s = s.replace(/^\/srv\/miyori\/workspace\//, "");
+  s = s.replace(/^\/home\/[^/]+\/miyori-workspaces\//, "");
+  s = s.replace(/^\.\//, "");
+  if (s.startsWith("/")) return "";
+  return s;
+}
+
+const FILE_WRITE_TOOL_RE = /(write_file|edit_file|doc_write|doc_convert|create_file|save_file)$/i;
+const DOC_EXT_RE = /\.(docx?|xlsx?|pptx?|pdf|csv|tsv|zip|html?|md)$/i;
+
+function extractCreatedFiles(msg: UiChatMessage, skipMediaNames: Set<string>): CreatedFileCard[] {
+  const seen = new Set<string>();
+  const out: CreatedFileCard[] = [];
+  const pushFile = (rawPath: string, bytes?: number) => {
+    const clean = normalizeWorkspacePath(rawPath);
+    if (!clean || seen.has(clean)) return;
+    const name = clean.split("/").pop() || clean;
+    if (!name || skipMediaNames.has(name)) return;
+    if (/\.(png|jpe?g|webp|gif|mp4|webm|mov)$/i.test(name)) return;
+    seen.add(clean);
+    const ext = name.includes(".") ? name.split(".").pop()!.toUpperCase() : "FILE";
+    out.push({ path: clean, name, ext, bytes: typeof bytes === "number" && bytes > 0 ? bytes : undefined });
+  };
+
+  let hadShellOrWrite = false;
+  for (const tool of msg.tools || []) {
+    if (tool.ok === false) continue;
+    const tName = tool.name || "";
+    if (/shell/i.test(tName)) hadShellOrWrite = true;
+    if (!FILE_WRITE_TOOL_RE.test(tName)) continue;
+    hadShellOrWrite = true;
+
+    let foundInResult = false;
+    const resTxt = tool.resultText || "";
+    if (resTxt) {
+      try {
+        const parsed = JSON.parse(resTxt) as Record<string, unknown>;
+        const cand = parsed.workspace_path || parsed.path || parsed.output_path;
+        if (typeof cand === "string" && cand.trim()) {
+          const sz = typeof parsed.bytes === "number" ? parsed.bytes : typeof parsed.size === "number" ? parsed.size : undefined;
+          pushFile(cand, sz);
+          foundInResult = true;
+        }
+      } catch {
+        // regex fallback below
+      }
+      if (!foundInResult) {
+        const mPath = resTxt.match(/\\?"(?:workspace_path|path|output_path)\\?"\s*:\s*\\?"([^"\\]+(?:\\u[0-9a-fA-F]{4}[^"\\]*)*)\\?"/);
+        if (mPath?.[1]) {
+          const mBytes = resTxt.match(/\\?"(?:bytes|size)\\?"\s*:\s*(\d+)/);
+          pushFile(mPath[1], mBytes ? Number(mBytes[1]) : undefined);
+          foundInResult = true;
+        }
+      }
+    }
+    if (!foundInResult && tool.argsText) {
+      const mArg = tool.argsText.match(/\\?"path\\?"\s*:\s*\\?"([^"\\]+(?:\\u[0-9a-fA-F]{4}[^"\\]*)*)\\?"/);
+      if (mArg?.[1]) pushFile(mArg[1]);
+    }
+  }
+
+  if (hadShellOrWrite && msg.text) {
+    const codeRe = /`([^`\n]{2,140})`/g;
+    let m: RegExpExecArray | null;
+    while ((m = codeRe.exec(msg.text)) !== null) {
+      const cand = m[1].trim();
+      if (DOC_EXT_RE.test(cand) && !cand.includes(" ")) {
+        pushFile(cand);
+      }
+    }
+  }
+  return out;
 }
 
 function formatBytes(bytes: number): string {
@@ -191,6 +285,7 @@ function MiyoriAssistantMessage({
   ttsEnabled,
   ttsRate,
   ttsVoice,
+  activeProjectId,
   onRegenerate,
   onPinMemory,
   onOpenArtifact,
@@ -205,10 +300,11 @@ function MiyoriAssistantMessage({
   ttsEnabled: boolean;
   ttsRate: number;
   ttsVoice: string;
+  activeProjectId?: string;
   onRegenerate: () => void;
   onPinMemory: (text: string) => void;
   onOpenArtifact: (art: ArtifactItem) => void;
-  onOpenProjectFiles: () => void;
+  onOpenProjectFiles: (targetPath?: string) => void;
 }) {
   const t = dict(lang);
   const ru = lang !== "en";
@@ -262,9 +358,30 @@ function MiyoriAssistantMessage({
 
   const regularTools = (msg.tools || []).filter((tool) => !tool.pinned);
   const pinnedTools = (msg.tools || []).filter((tool) => tool.pinned);
+  const mcpWidgets = useMemo(
+    () =>
+      (msg.tools || [])
+        .filter((tool) => tool.ok !== false && tool.resultText)
+        .flatMap((tool) => extractMcpWidgetsFromText(tool.resultText)),
+    [msg.tools]
+  );
   const hasRunningTool = isStreaming && regularTools.some((tool) => tool.resultText === undefined);
-  const builtFiles = (msg.tools || []).some((tool) => /^(write_file|edit_file)$/.test(tool.name));
+  const builtFiles = (msg.tools || []).some((tool) => FILE_WRITE_TOOL_RE.test(tool.name));
+  const pinnedMediaNames = useMemo(() => {
+    const s = new Set<string>();
+    for (const tool of pinnedTools) {
+      if (tool.ok === false) continue;
+      for (const item of extractSavedMedia(tool.resultText)) s.add(item.name);
+    }
+    return s;
+  }, [pinnedTools]);
+  const createdFiles = useMemo(() => extractCreatedFiles(msg, pinnedMediaNames), [msg, pinnedMediaNames]);
+  const createdFilePaths = useMemo(() => createdFiles.map((f) => f.path), [createdFiles]);
   const usageText = showTelemetry ? formatUsage(msg, ru) : "";
+  const buildDownloadUrl = (filePath: string) =>
+    activeProjectId
+      ? `/agent/api/projects/${encodeURIComponent(activeProjectId)}/file?path=${encodeURIComponent(filePath)}&download=1`
+      : `/agent/api/workspace/file?path=${encodeURIComponent(filePath)}&download=1`;
 
   return (
     <div className="w-full space-y-2 py-2">
@@ -432,6 +549,8 @@ function MiyoriAssistantMessage({
         );
       })}
 
+      {mcpWidgets.length > 0 && <McpWidgetRenderer widgets={mcpWidgets} lang={lang} />}
+
       {msg.compaction && (
         <div className="rounded-xl border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3 py-2 text-xs text-[var(--text-2)]">
           <div className="flex flex-wrap items-center gap-1.5 font-mono text-xs font-medium text-[var(--accent)]">
@@ -450,7 +569,14 @@ function MiyoriAssistantMessage({
           <MessagePrimitive.Parts
             components={{
               Text: ({ text }) => (
-                <MarkdownView text={text} streaming={isStreaming} lang={lang} onOpenArtifact={onOpenArtifact} />
+                <MarkdownView
+                  text={text}
+                  streaming={isStreaming}
+                  lang={lang}
+                  onOpenArtifact={onOpenArtifact}
+                  onOpenWorkspaceFile={(p) => onOpenProjectFiles(p)}
+                  workspaceFilePaths={createdFilePaths}
+                />
               ),
             }}
           />
@@ -465,6 +591,64 @@ function MiyoriAssistantMessage({
             {t.emptyResponse}
           </div>
         )
+      )}
+
+      {createdFiles.length > 0 && !isStreaming && (
+        <div className="space-y-1.5 pt-0.5">
+          {createdFiles.map((f) => {
+            const isSheet = /^(XLSX?|ODS|CSV|TSV)$/i.test(f.ext);
+            const isDoc = /^(DOCX?|PPTX?|PDF|MD|TXT|RTF|ODT)$/i.test(f.ext);
+            return (
+              <div
+                key={f.path}
+                className="flex items-center justify-between gap-2 rounded-xl border border-[var(--accent-border)] bg-[var(--surface)] px-2.5 py-2 shadow-xs"
+              >
+                <button
+                  type="button"
+                  onClick={() => onOpenProjectFiles(f.path)}
+                  className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 text-left"
+                >
+                  <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[var(--accent-soft)] text-[var(--accent)]">
+                    {isSheet ? (
+                      <FileSpreadsheet className="h-4 w-4" />
+                    ) : isDoc ? (
+                      <FileText className="h-4 w-4" />
+                    ) : (
+                      <FileCode2 className="h-4 w-4" />
+                    )}
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-xs font-semibold text-[var(--text)]">{f.name}</span>
+                    <span className="block truncate font-mono text-[10px] text-[var(--muted)]">
+                      {f.ext}
+                      {f.bytes ? ` · ${formatBytes(f.bytes)}` : ""}
+                    </span>
+                  </span>
+                </button>
+                <div className="flex shrink-0 items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => onOpenProjectFiles(f.path)}
+                    aria-label={ru ? `Открыть ${f.name}` : `Open ${f.name}`}
+                    className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg bg-[var(--accent-soft)] px-2.5 text-xs font-medium text-[var(--accent)] transition-colors hover:bg-[var(--accent)] hover:text-white"
+                  >
+                    <Eye className="h-3.5 w-3.5 shrink-0" />
+                    <span>{ru ? "Открыть" : "Open"}</span>
+                  </button>
+                  <a
+                    href={buildDownloadUrl(f.path)}
+                    download={f.name}
+                    aria-label={ru ? `Скачать ${f.name}` : `Download ${f.name}`}
+                    title={ru ? "Скачать файл" : "Download file"}
+                    className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--border)] bg-[var(--surface-2)] text-[var(--text-2)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                  </a>
+                </div>
+              </div>
+            );
+          })}
+        </div>
       )}
 
       {regularTools.length > 0 && (
@@ -531,10 +715,10 @@ function MiyoriAssistantMessage({
         </div>
       )}
 
-      {builtFiles && !isStreaming && (
+      {builtFiles && createdFiles.length === 0 && !isStreaming && (
         <button
           type="button"
-          onClick={onOpenProjectFiles}
+          onClick={() => onOpenProjectFiles()}
           className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3 py-1.5 text-xs font-medium text-[var(--accent)] hover:bg-[var(--accent)] hover:text-white"
         >
           <FolderArchive className="h-3.5 w-3.5" />
@@ -558,7 +742,7 @@ function MiyoriAssistantMessage({
       )}
 
       {/* Telemetry + Actions row */}
-      <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-xs text-[var(--muted)]">
+      <div className="flex flex-wrap items-center justify-between gap-1.5 px-1 text-[11px] text-[var(--muted)] sm:gap-2 sm:text-xs">
         <div className="flex flex-wrap items-center gap-2 font-mono tabular-nums">
           {usageText && <span>{usageText}</span>}
           {msg.memories && msg.memories.length > 0 && (
@@ -576,17 +760,19 @@ function MiyoriAssistantMessage({
         </div>
 
         {!isStreaming && msg.text.trim() && (
-          <div className="flex flex-wrap items-center gap-1">
+          <div className="flex flex-wrap items-center gap-0.5 sm:gap-1">
             {ttsEnabled && (
               <button
                 type="button"
                 onClick={toggleSpeak}
-                className={`inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-1 text-[11px] hover:bg-[var(--surface-2)] ${
+                aria-label={speaking ? (ru ? "Остановить озвучку" : "Stop reading") : ru ? "Озвучить" : "Read aloud"}
+                title={speaking ? (ru ? "Стоп" : "Stop") : ru ? "Озвучить" : "Read"}
+                className={`inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-1.5 text-[11px] hover:bg-[var(--surface-2)] sm:py-1 ${
                   speaking ? "text-[var(--accent)]" : "hover:text-[var(--text)]"
                 }`}
               >
-                {speaking ? <VolumeX className="h-3 w-3" /> : <Volume2 className="h-3 w-3" />}
-                <span>{speaking ? (ru ? "Стоп" : "Stop") : ru ? "Озвучить" : "Read"}</span>
+                {speaking ? <VolumeX className="h-3.5 w-3.5 sm:h-3 sm:w-3" /> : <Volume2 className="h-3.5 w-3.5 sm:h-3 sm:w-3" />}
+                <span className="hidden sm:inline">{speaking ? (ru ? "Стоп" : "Stop") : ru ? "Озвучить" : "Read"}</span>
               </button>
             )}
             <button
@@ -595,26 +781,32 @@ function MiyoriAssistantMessage({
                 navigator.clipboard?.writeText(msg.text);
                 toast.success(String(t.copied));
               }}
-              className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-1 text-[11px] hover:bg-[var(--surface-2)] hover:text-[var(--text)]"
+              aria-label={String(t.copy)}
+              title={String(t.copy)}
+              className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-1.5 text-[11px] hover:bg-[var(--surface-2)] hover:text-[var(--text)] sm:py-1"
             >
-              <Copy className="h-3 w-3" />
-              <span>{t.copy}</span>
+              <Copy className="h-3.5 w-3.5 sm:h-3 sm:w-3" />
+              <span className="hidden sm:inline">{t.copy}</span>
             </button>
             <button
               type="button"
               onClick={onRegenerate}
-              className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-1 text-[11px] hover:bg-[var(--surface-2)] hover:text-[var(--text)]"
+              aria-label={String(t.regenerate)}
+              title={String(t.regenerate)}
+              className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-1.5 text-[11px] hover:bg-[var(--surface-2)] hover:text-[var(--text)] sm:py-1"
             >
-              <RefreshCw className="h-3 w-3" />
-              <span>{t.regenerate}</span>
+              <RefreshCw className="h-3.5 w-3.5 sm:h-3 sm:w-3" />
+              <span className="hidden sm:inline">{t.regenerate}</span>
             </button>
             <button
               type="button"
               onClick={() => onPinMemory(msg.text)}
-              className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-1 text-[11px] hover:bg-[var(--surface-2)] hover:text-[var(--text)]"
+              aria-label={String(t.pinMemory)}
+              title={String(t.pinMemory)}
+              className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-1.5 text-[11px] hover:bg-[var(--surface-2)] hover:text-[var(--text)] sm:py-1"
             >
-              <BookmarkPlus className="h-3 w-3" />
-              <span>{t.pinMemory}</span>
+              <BookmarkPlus className="h-3.5 w-3.5 sm:h-3 sm:w-3" />
+              <span className="hidden sm:inline">{t.pinMemory}</span>
             </button>
             <button
               type="button"
@@ -625,7 +817,9 @@ function MiyoriAssistantMessage({
                   content: msg.text,
                 })
               }
-              className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-1 text-[11px] hover:bg-[var(--surface-2)] hover:text-[var(--text)]"
+              aria-label={String(t.toCanvas)}
+              title={String(t.toCanvas)}
+              className="hidden cursor-pointer items-center gap-1 rounded-lg px-2 py-1 text-[11px] hover:bg-[var(--surface-2)] hover:text-[var(--text)] sm:inline-flex"
             >
               <Code2 className="h-3 w-3" />
               <span>{t.toCanvas}</span>
@@ -659,12 +853,13 @@ interface ChatMessagesContextValue {
   ttsEnabled: boolean;
   ttsRate: number;
   ttsVoice: string;
+  activeProjectId?: string;
   updateDraft: (val: string) => void;
   onEditResend: (userText: string) => void;
   onRegenerate: (assistantMsgId: string) => void;
   onPinMemory: (text: string) => void;
   onOpenArtifact: (art: ArtifactItem) => void;
-  onOpenProjectFiles: () => void;
+  onOpenProjectFiles: (targetPath?: string) => void;
   textareaRef: React.RefObject<HTMLTextAreaElement | null>;
 }
 
@@ -677,8 +872,8 @@ function StableUserMessage() {
   const raw = ctx.msgMap.get(id);
   const cleanText = raw?.text || "";
   return (
-    <MessagePrimitive.Root className="group mb-4 flex flex-col items-end gap-1">
-      <div className="miyori-card max-w-[85%] border border-[var(--accent-border)] bg-[var(--accent-soft)] px-4 py-2.5 text-[var(--text)]">
+    <MessagePrimitive.Root className="group mb-2.5 flex flex-col items-end gap-1 sm:mb-4">
+      <div className="miyori-card max-w-[88%] border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3 py-2 text-[var(--text)] sm:max-w-[85%] sm:px-4 sm:py-2.5">
         {raw?.images && raw.images.length > 0 && (
           <div className="mb-2 flex flex-wrap gap-2">
             {raw.images.map((src, idx) => (
@@ -738,10 +933,12 @@ function StableUserMessage() {
             navigator.clipboard?.writeText(cleanText);
             toast.success(String(ctx.t.copied));
           }}
+          aria-label={String(ctx.t.copy)}
+          title={String(ctx.t.copy)}
           className="inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-[var(--muted)] hover:text-[var(--text)]"
         >
           <Copy className="h-3 w-3" />
-          <span>{ctx.t.copy}</span>
+          <span className="hidden sm:inline">{ctx.t.copy}</span>
         </button>
         <button
           type="button"
@@ -750,10 +947,12 @@ function StableUserMessage() {
             ctx.onEditResend(cleanText);
             requestAnimationFrame(() => ctx.textareaRef.current?.focus());
           }}
+          aria-label={String(ctx.t.editResend)}
+          title={String(ctx.t.editResend)}
           className="inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-[var(--muted)] hover:text-[var(--text)]"
         >
           <Pencil className="h-3 w-3" />
-          <span>{ctx.t.editResend}</span>
+          <span className="hidden sm:inline">{ctx.t.editResend}</span>
         </button>
       </div>
     </MessagePrimitive.Root>
@@ -768,7 +967,7 @@ function StableAssistantMessage() {
   const isLast = ctx.messages.length > 0 && ctx.messages[ctx.messages.length - 1]?.id === id;
   if (!raw) {
     return (
-      <MessagePrimitive.Root className="mb-4">
+      <MessagePrimitive.Root className="mb-3 sm:mb-4">
         <div className="miyori-card border border-[var(--border)] border-l-2 border-l-[var(--accent)] bg-[var(--surface)] px-4 py-3">
           <MessagePrimitive.Parts
             components={{
@@ -787,7 +986,7 @@ function StableAssistantMessage() {
     );
   }
   return (
-    <MessagePrimitive.Root className="mb-4">
+    <MessagePrimitive.Root className="mb-3 sm:mb-4">
       <MiyoriAssistantMessage
         msg={raw}
         lang={ctx.lang}
@@ -798,6 +997,7 @@ function StableAssistantMessage() {
         ttsEnabled={ctx.ttsEnabled}
         ttsRate={ctx.ttsRate}
         ttsVoice={ctx.ttsVoice}
+        activeProjectId={ctx.activeProjectId}
         onRegenerate={() => ctx.onRegenerate(raw.id)}
         onPinMemory={ctx.onPinMemory}
         onOpenArtifact={ctx.onOpenArtifact}
@@ -811,6 +1011,13 @@ const THREAD_MESSAGE_COMPONENTS = {
   UserMessage: StableUserMessage,
   AssistantMessage: StableAssistantMessage,
 };
+
+const SUGGESTION_AIMS: ReadonlyArray<{ x: number; y: number }> = [
+  { x: -0.35, y: 0.2 },
+  { x: 0.35, y: 0.2 },
+  { x: -0.35, y: 0.35 },
+  { x: 0.35, y: 0.35 },
+];
 
 export function ChatView(props: ChatViewProps) {
   const {
@@ -881,11 +1088,118 @@ export function ChatView(props: ChatViewProps) {
   const [historyOpen, setHistoryOpen] = useState(false);
   const [mobileToolsOpen, setMobileToolsOpen] = useState(false);
   const [agentMenuOpen, setAgentMenuOpen] = useState(false);
+  const [showScrollBtn, setShowScrollBtn] = useState(false);
   const [listening, setListening] = useState(false);
+  const [holoImpulse, setHoloImpulse] = useState(0);
+  const [composerFocused, setComposerFocused] = useState(false);
+  const [aimOffset, setAimOffset] = useState<{ x: number; y: number } | null>(null);
+  const [flightState, setFlightState] = useState<{
+    fromX: number;
+    fromY: number;
+    fromR: number;
+    canvasSize: number;
+    startScale: number;
+    toX: number;
+    toY: number;
+    endScale: number;
+  } | null>(null);
   const recognitionRef = useRef<{ stop: () => void } | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const agentMenuRef = useRef<HTMLDivElement>(null);
+  const heroStageWrapRef = useRef<HTMLDivElement>(null);
+  const heroMetricsRef = useRef<HoloSphereMetrics | null>(null);
+  const composerOrbSlotRef = useRef<HTMLDivElement>(null);
+  const flightElRef = useRef<HTMLDivElement>(null);
+  const lastHeroSphereRef = useRef<{ cx: number; cy: number; r: number } | null>(null);
+  const pendingHeroFlightRef = useRef(false);
+
+  const bumpHolo = useCallback(() => setHoloImpulse((n) => n + 1), []);
+  const isHeroStage = messages.length === 0 && !isRunning;
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 144)}px`;
+  }, [draft]);
+
+  useEffect(() => {
+    if (messages.length === 0) {
+      setShowScrollBtn(false);
+    }
+  }, [messages.length]);
+
+  const captureFullStageOrigin = useCallback(() => {
+    const wrapRect = heroStageWrapRef.current?.getBoundingClientRect();
+    const m = heroMetricsRef.current;
+    if (wrapRect && wrapRect.width > 0 && m && m.r > 0) {
+      lastHeroSphereRef.current = {
+        cx: wrapRect.left + m.cx,
+        cy: wrapRect.top + m.cy,
+        r: m.r,
+      };
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!isHeroStage) return;
+    captureFullStageOrigin();
+    const id = window.requestAnimationFrame(captureFullStageOrigin);
+    return () => window.cancelAnimationFrame(id);
+  }, [isHeroStage, captureFullStageOrigin, draft.length, pendingImages.length, pendingAttachments.length]);
+
+  useLayoutEffect(() => {
+    if (isHeroStage || !pendingHeroFlightRef.current) return;
+    pendingHeroFlightRef.current = false;
+    if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
+    const from = lastHeroSphereRef.current;
+    const to = composerOrbSlotRef.current?.getBoundingClientRect();
+    if (!from || !to || from.r <= 0 || to.width <= 0) return;
+    const canvasSize = Math.min(620, Math.max(240, Math.round(from.r / 0.34)));
+    const flyBaseR = canvasSize * 0.34;
+    const toR = to.width * 0.36;
+    setFlightState({
+      fromX: from.cx,
+      fromY: from.cy,
+      fromR: from.r,
+      canvasSize,
+      startScale: from.r / flyBaseR,
+      toX: to.left + to.width / 2,
+      toY: to.top + to.height / 2,
+      endScale: toR / flyBaseR,
+    });
+  }, [isHeroStage]);
+
+  useLayoutEffect(() => {
+    if (!flightState || !flightElRef.current) return;
+    const el = flightElRef.current;
+    const dx = flightState.toX - flightState.fromX;
+    const dy = flightState.toY - flightState.fromY;
+    const anim = el.animate(
+      [
+        { transform: `translate3d(-50%, -50%, 0) scale(${flightState.startScale})`, opacity: 1 },
+        {
+          transform: `translate3d(calc(-50% + ${dx}px), calc(-50% + ${dy}px), 0) scale(${flightState.endScale})`,
+          opacity: 1,
+        },
+      ],
+      { duration: 660, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "forwards" },
+    );
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      setFlightState(null);
+    };
+    anim.onfinish = finish;
+    const timer = window.setTimeout(finish, 700);
+    return () => {
+      done = true;
+      window.clearTimeout(timer);
+      anim.cancel();
+    };
+  }, [flightState]);
 
   useEffect(() => {
     if (!agentMenuOpen) return;
@@ -919,6 +1233,7 @@ export function ChatView(props: ChatViewProps) {
   const defaultLocalId = localModels[0]?.id || "qwen4-35b-a3b";
 
   const switchAgentMode = (next: AgentMode) => {
+    bumpHolo();
     onChangeAgentMode(next);
     if (next === "orchestrator" && !orchestratorModel && apiModels.length > 0) {
       onChangeOrchestratorModel(apiModels[0].id);
@@ -950,6 +1265,7 @@ export function ChatView(props: ChatViewProps) {
   }, [draftStorageKey]);
 
   const updateDraft = (val: string) => {
+    if (val !== draftRef.current) bumpHolo();
     draftRef.current = val;
     setDraft(val);
     try {
@@ -1026,10 +1342,24 @@ export function ChatView(props: ChatViewProps) {
       return;
     }
 
+    if (isHeroStage) {
+      captureFullStageOrigin();
+      pendingHeroFlightRef.current = true;
+    }
+    setAimOffset(null);
     updateDraft("");
     setPendingImages([]);
     setPendingAttachments([]);
     await onSendMessage(raw, imgs, atts);
+  };
+
+  const captureHeroAndSend = async (prompt: string) => {
+    if (isHeroStage) {
+      captureFullStageOrigin();
+      pendingHeroFlightRef.current = true;
+    }
+    setAimOffset(null);
+    await onSendMessage(prompt, []);
   };
 
   const runtime = useExternalStoreRuntime<ThreadMessageLike>({
@@ -1053,6 +1383,7 @@ export function ChatView(props: ChatViewProps) {
     if (!input) return;
     const list = Array.from(input).slice(0, 6);
     if (list.length === 0) return;
+    bumpHolo();
 
     for (const f of list) {
       if (f.type.startsWith("image/")) {
@@ -1184,6 +1515,7 @@ export function ChatView(props: ChatViewProps) {
       ttsEnabled,
       ttsRate,
       ttsVoice,
+      activeProjectId: activeProject?.id,
       updateDraft,
       onEditResend,
       onRegenerate,
@@ -1214,6 +1546,16 @@ export function ChatView(props: ChatViewProps) {
   );
 
   const selectedOnline = Boolean(models.find((m) => m.id === selectedModel)?.online);
+  const holoReaction = useMemo<HoloReaction>(
+    () => ({
+      impulseTick: holoImpulse,
+      attentive: composerFocused || draft.trim().length > 0,
+      listening,
+      attracting: isDragging || uploadingCount > 0,
+      aimOffset,
+    }),
+    [holoImpulse, composerFocused, draft, listening, isDragging, uploadingCount, aimOffset],
+  );
 
   return (
     <AssistantRuntimeProvider runtime={runtime}>
@@ -1255,19 +1597,44 @@ export function ChatView(props: ChatViewProps) {
             </div>
           </div>
         )}
+        {isHeroStage && (
+          <div
+            ref={heroStageWrapRef}
+            className="absolute inset-0 z-0 overflow-hidden"
+          >
+            <MorphOrb
+              fullStage
+              centerYRatio={0.39}
+              sphereMetricsRef={heroMetricsRef}
+              mode={listening ? "listening" : "idle"}
+              variant="hero"
+              interactive
+              greetOnMount
+              greetKey={sessionKey}
+              reaction={holoReaction}
+            />
+          </div>
+        )}
         <ThreadPrimitive.Viewport
           ref={viewportRef}
           autoScroll={false}
           onScroll={(e) => {
             const el = e.currentTarget;
-            isNearBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 160;
+            const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+            isNearBottomRef.current = dist < 140;
+            setShowScrollBtn(messages.length > 0 && dist > 180);
           }}
-          className="flex-1 overflow-y-auto px-3 pt-4 pb-14 sm:px-6 sm:pt-5 sm:pb-14"
+          className={`flex-1 overflow-y-auto px-2.5 pt-2.5 sm:px-6 sm:pt-5 ${
+            isHeroStage ? "pointer-events-none relative z-10 flex flex-col pb-3 sm:pb-5" : "pb-4 sm:pb-14"
+          }`}
         >
-          <div className="mx-auto w-full" style={{ maxWidth: `${chatWidth}px` }}>
+          <div
+            className={`mx-auto w-full ${isHeroStage ? "mt-auto" : ""}`}
+            style={{ maxWidth: `${chatWidth}px` }}
+          >
             <ThreadPrimitive.Empty>
-              <div className="flex min-h-[34vh] flex-col items-center justify-center py-4 text-center sm:min-h-[46vh] sm:py-8">
-                <div className="mb-2.5 inline-flex max-w-full items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-1 font-mono text-[11px] text-[var(--text-2)] sm:text-xs">
+              <div className="pointer-events-auto mx-auto flex w-full max-w-2xl flex-col items-center rounded-2xl px-2 pt-3 pb-1 text-center">
+                <div className="mb-2 inline-flex max-w-full items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--surface)]/80 px-3 py-1 font-mono text-[11px] text-[var(--text-2)] backdrop-blur-md sm:text-xs">
                   <span
                     className={`h-2 w-2 shrink-0 rounded-full ${
                       selectedOnline ? "bg-[var(--ok)]" : "bg-[var(--muted)]"
@@ -1279,21 +1646,25 @@ export function ChatView(props: ChatViewProps) {
                       : t.heroBadgeDefault}
                   </span>
                 </div>
-                <h1 className="text-xl font-semibold tracking-tight text-[var(--text)] sm:text-3xl">
+                <h1 className="text-xl font-semibold tracking-tight text-[var(--text)] drop-shadow-xs sm:text-3xl">
                   {activeProject ? activeProject.name : brand.brandName}
                 </h1>
-                <p className="mt-1.5 max-w-md px-2 text-xs text-[var(--muted)] sm:mt-2 sm:text-sm">
+                <p className="mt-1 max-w-md px-2 text-xs text-[var(--muted)] sm:mt-1.5 sm:text-sm">
                   {ru ? (brand.heroSubtitleRu || t.heroSubtitle) : (brand.heroSubtitleEn || t.heroSubtitle)}
                 </p>
-                <div className="mt-4 grid w-full max-w-xl grid-cols-1 gap-2 sm:mt-6 sm:grid-cols-2">
-                  {(t.suggestions as readonly string[]).map((s) => (
+                <div className="mt-3.5 grid w-full max-w-xl grid-cols-1 gap-2 sm:mt-4 sm:grid-cols-2">
+                  {(t.suggestions as readonly string[]).map((s, idx) => (
                     <button
                       key={s}
                       type="button"
-                      onClick={() => void onSendMessage(s, [])}
-                      className="miyori-card cursor-pointer border border-[var(--border)] bg-[var(--surface)] px-3.5 py-2.5 text-left text-xs text-[var(--text-2)] transition-colors hover:border-[var(--accent)] hover:text-[var(--text)]"
+                      onMouseEnter={() => setAimOffset(SUGGESTION_AIMS[idx % SUGGESTION_AIMS.length])}
+                      onMouseLeave={() => setAimOffset(null)}
+                      onClick={() => void captureHeroAndSend(s)}
+                      className={`miyori-card cursor-pointer border border-[var(--border)]/85 bg-[var(--surface)]/74 px-3 py-2 text-left text-xs text-[var(--text-2)] backdrop-blur-md transition-colors hover:border-[var(--accent)] hover:bg-[var(--surface)]/92 hover:text-[var(--text)] sm:px-3.5 sm:py-2.5 ${
+                        idx >= 2 ? "hidden sm:block" : ""
+                      }`}
                     >
-                      {s}
+                      <span className="line-clamp-2">{s}</span>
                     </button>
                   ))}
                 </div>
@@ -1305,18 +1676,19 @@ export function ChatView(props: ChatViewProps) {
         </ThreadPrimitive.Viewport>
 
         {/* Unified Composer */}
-        <div className="relative px-3 pb-[calc(12px+env(safe-area-inset-bottom))] pt-2 sm:px-6">
-          {/* Scroll-to-bottom floating pill (cleanly above composer, never overlaps telemetry) */}
-          <ThreadPrimitive.ScrollToBottom asChild>
+        <div className="relative z-20 px-2.5 pb-[max(8px,env(safe-area-inset-bottom))] pt-1 sm:px-6 sm:pb-[calc(12px+env(safe-area-inset-bottom))] sm:pt-2">
+          {/* Scroll-to-bottom floating pill (only when thread is scrolled up) */}
+          {showScrollBtn && messages.length > 0 && (
             <button
               type="button"
               aria-label={String(t.scrollLatest)}
-              className="absolute -top-9 left-1/2 z-20 inline-flex -translate-x-1/2 cursor-pointer items-center gap-1.5 rounded-full border border-[var(--accent-border)] bg-[var(--surface)]/95 px-3 py-1 text-xs font-medium text-[var(--accent)] shadow-md backdrop-blur-sm transition-colors hover:border-[var(--accent)] disabled:hidden"
+              onClick={() => viewportRef.current?.scrollTo({ top: viewportRef.current.scrollHeight, behavior: "smooth" })}
+              className="absolute -top-9 left-1/2 z-20 inline-flex -translate-x-1/2 cursor-pointer items-center gap-1.5 rounded-full border border-[var(--accent-border)] bg-[var(--surface)]/95 px-3 py-1 text-xs font-medium text-[var(--accent)] shadow-md backdrop-blur-sm transition-colors hover:border-[var(--accent)]"
             >
               <ArrowDown className="h-3.5 w-3.5" />
               <span>{isRunning ? t.workingStatus : t.scrollLatest}</span>
             </button>
-          </ThreadPrimitive.ScrollToBottom>
+          )}
 
           <div className="relative mx-auto w-full" style={{ maxWidth: `${chatWidth}px` }}>
             {/* Queued follow-up pill */}
@@ -1458,22 +1830,30 @@ export function ChatView(props: ChatViewProps) {
               </div>
             )}
 
-            <ComposerPrimitive.Root className="miyori-card miyori-composer-box border border-[var(--border-strong)] bg-[var(--surface)] p-2.5 shadow-sm transition-colors focus-within:border-[var(--accent)]">
-              <HoloProgressBar
-                embedded
-                activeMsg={messages.length > 0 && messages[messages.length - 1]?.role === "assistant" ? messages[messages.length - 1] : null}
-                lang={lang}
-                isRunning={isRunning}
-              />
+            <ComposerPrimitive.Root className="miyori-card miyori-composer-box border border-[var(--border-strong)] bg-[var(--surface)] p-2 shadow-sm transition-colors focus-within:border-[var(--accent)] sm:p-2.5">
+              {!isHeroStage && (
+                <HoloProgressBar
+                  embedded
+                  orbSlotRef={composerOrbSlotRef}
+                  orbHidden={Boolean(flightState)}
+                  reaction={holoReaction}
+                  activeMsg={messages.length > 0 && messages[messages.length - 1]?.role === "assistant" ? messages[messages.length - 1] : null}
+                  lang={lang}
+                  isRunning={isRunning}
+                />
+              )}
               {/* Top status & full-width model strip (prevents crowded/clipped dropdown on phones) */}
-              <div className="mb-1.5 flex flex-wrap items-center justify-between gap-1.5 border-b border-[var(--border)]/70 pb-1.5">
+              <div className="mb-1 flex flex-wrap items-center justify-between gap-1.5 border-b border-[var(--border)]/70 pb-1 sm:mb-1.5 sm:pb-1.5">
                 <ModelPicker
                   lang={lang}
                   models={models}
                   selectedModel={selectedModel}
                   isAdmin={isAdmin}
                   switchingModelId={switchingModelId}
-                  onSelectModel={onSelectModel}
+                  onSelectModel={(m) => {
+                    bumpHolo();
+                    onSelectModel(m);
+                  }}
                   onSwitchLocalModel={onSwitchLocalModel || (async () => {})}
                 />
 
@@ -1482,7 +1862,10 @@ export function ChatView(props: ChatViewProps) {
                   <div ref={agentMenuRef} className="relative">
                     <button
                       type="button"
-                      onClick={() => setAgentMenuOpen((v) => !v)}
+                      onClick={() => {
+                        bumpHolo();
+                        setAgentMenuOpen((v) => !v);
+                      }}
                       className={`inline-flex h-7 cursor-pointer items-center gap-1 rounded-lg border px-2 text-[11px] font-medium transition-colors ${
                         agentMode === "orchestrator"
                           ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
@@ -1751,6 +2134,8 @@ export function ChatView(props: ChatViewProps) {
                 ref={textareaRef}
                 aria-label={ru ? `Сообщение для ${brand.agentNameRu}` : `Message for ${brand.agentNameEn}`}
                 value={draft}
+                onFocus={() => setComposerFocused(true)}
+                onBlur={() => setComposerFocused(false)}
                 onChange={(e) => updateDraft(e.target.value)}
                 onKeyDown={(e) => {
                   if (e.key === "Enter") {
@@ -1766,21 +2151,21 @@ export function ChatView(props: ChatViewProps) {
                   }
                 }}
                 onPaste={handlePaste}
-                rows={2}
+                rows={1}
                 placeholder={
                   sendKey === "ctrl_enter"
                     ? ru
-                      ? `Напишите ${brand.agentNameDativeRu}… (Ctrl+Enter — отправить, / — команды)`
-                      : `Message ${brand.agentNameEn}… (Ctrl+Enter to send, / for commands)`
+                      ? `Напишите ${brand.agentNameDativeRu}… (Ctrl+Enter, / команды)`
+                      : `Message ${brand.agentNameEn}… (Ctrl+Enter, / commands)`
                     : ru
-                      ? `Напишите ${brand.agentNameDativeRu}… (вставьте фото, перетащите файл или введите / для команд)`
-                      : `Message ${brand.agentNameEn}… (paste image, drop file, or type / for commands)`
+                      ? `Напишите ${brand.agentNameDativeRu}… (/ команды)`
+                      : `Message ${brand.agentNameEn}… (/ commands)`
                 }
-                className="max-h-40 min-h-[44px] w-full resize-none rounded-lg bg-transparent px-1.5 py-1 text-[16px] leading-snug text-[var(--text)] placeholder:text-[var(--muted)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] sm:text-[15px]"
+                className="max-h-36 min-h-[36px] w-full resize-none rounded-lg bg-transparent px-1.5 py-1 text-[16px] leading-snug text-[var(--text)] placeholder:text-[var(--muted)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] sm:min-h-[44px] sm:text-[15px]"
               />
 
               {/* Single-row responsive bottom action bar */}
-              <div className="relative mt-1.5 flex flex-nowrap items-center justify-between gap-1.5 border-t border-[var(--border)] pt-2">
+              <div className="relative mt-1 flex flex-nowrap items-center justify-between gap-1.5 border-t border-[var(--border)] pt-1.5 sm:mt-1.5 sm:pt-2">
                 <div className="flex min-w-0 flex-1 flex-nowrap items-center gap-1 sm:gap-1.5">
                   <input
                     ref={fileRef}
@@ -1795,6 +2180,7 @@ export function ChatView(props: ChatViewProps) {
                   />
                   <button
                     type="button"
+                    aria-label={ru ? "Прикрепить файл" : "Attach file"}
                     onClick={() => fileRef.current?.click()}
                     title={
                       ru
@@ -1808,6 +2194,7 @@ export function ChatView(props: ChatViewProps) {
 
                   <button
                     type="button"
+                    aria-label={listening ? String(t.voiceStop) : String(t.voiceStart)}
                     onClick={toggleVoice}
                     title={listening ? String(t.voiceStop) : String(t.voiceStart)}
                     className={`inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-lg border ${
@@ -1823,7 +2210,11 @@ export function ChatView(props: ChatViewProps) {
                   <button
                     type="button"
                     aria-pressed={thinking}
-                    onClick={onToggleThinking}
+                    aria-label={String(t.thinkingLabel)}
+                    onClick={() => {
+                      bumpHolo();
+                      onToggleThinking();
+                    }}
                     title={thinking ? String(t.thinkingOnTitle) : String(t.thinkingOffTitle)}
                     className={`inline-flex h-8 shrink-0 cursor-pointer items-center gap-1 rounded-lg border px-2 text-xs font-medium transition-colors sm:px-2.5 ${
                       thinking
@@ -1832,7 +2223,7 @@ export function ChatView(props: ChatViewProps) {
                     }`}
                   >
                     <Brain className="h-3.5 w-3.5 shrink-0" />
-                    <span className="hidden min-[400px]:inline">{t.thinkingLabel}</span>
+                    <span className="hidden sm:inline">{t.thinkingLabel}</span>
                   </button>
 
                   {/* Effort selector */}
@@ -1841,7 +2232,10 @@ export function ChatView(props: ChatViewProps) {
                     <select
                       aria-label={String(t.effortLabel)}
                       value={effort}
-                      onChange={(e) => onChangeEffort(e.target.value as EffortLevel)}
+                      onChange={(e) => {
+                        bumpHolo();
+                        onChangeEffort(e.target.value as EffortLevel);
+                      }}
                       className="cursor-pointer rounded bg-transparent text-xs text-[var(--text)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
                     >
                       {(["low", "medium", "high", "max"] as EffortLevel[]).map((lv) => (
@@ -1864,7 +2258,7 @@ export function ChatView(props: ChatViewProps) {
 
                   <button
                     type="button"
-                    onClick={onOpenProjectFiles}
+                    onClick={() => onOpenProjectFiles()}
                     title={String(t.filesDrawerBtn)}
                     className="hidden h-8 shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-[var(--border)] px-2 text-xs text-[var(--text-2)] hover:border-[var(--accent)] hover:text-[var(--accent)] sm:inline-flex"
                   >
@@ -1916,20 +2310,22 @@ export function ChatView(props: ChatViewProps) {
                       {draft.trim() && (
                         <button
                           type="button"
+                          aria-label={String(t.queueBtn)}
                           onClick={() => void triggerSend()}
                           className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg border border-[var(--accent)] bg-[var(--accent-soft)] px-2 text-xs font-medium text-[var(--accent)] sm:px-2.5"
                         >
                           <ArrowUp className="h-3.5 w-3.5" />
-                          <span className="hidden min-[420px]:inline">{t.queueBtn}</span>
+                          <span className="hidden sm:inline">{t.queueBtn}</span>
                         </button>
                       )}
                       <button
                         type="button"
+                        aria-label={String(t.stopBtn)}
                         onClick={onCancelRun}
                         className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg bg-[var(--accent)] px-2.5 text-xs font-medium text-white hover:bg-[var(--accent-hover)] sm:px-3"
                       >
                         <Square className="h-3.5 w-3.5 fill-current" />
-                        <span>{t.stopBtn}</span>
+                        <span className="hidden sm:inline">{t.stopBtn}</span>
                       </button>
                     </>
                   ) : (
@@ -1944,7 +2340,7 @@ export function ChatView(props: ChatViewProps) {
                       className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg bg-[var(--accent)] px-2.5 text-xs font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-45 sm:px-3.5"
                     >
                       <ArrowUp className="h-3.5 w-3.5" />
-                      <span className="hidden min-[390px]:inline">{t.sendBtn}</span>
+                      <span className="hidden sm:inline">{t.sendBtn}</span>
                     </button>
                   )}
                 </div>
@@ -1953,6 +2349,29 @@ export function ChatView(props: ChatViewProps) {
           </div>
         </div>
       </ThreadPrimitive.Root>
+
+      {/* Seamless FLIP glide overlay from Full-Page Hero Sphere -> Composer Progress Bar */}
+      {flightState && (
+        <div
+          ref={flightElRef}
+          aria-hidden="true"
+          style={{
+            left: flightState.fromX,
+            top: flightState.fromY,
+            width: flightState.canvasSize,
+            height: flightState.canvasSize,
+            transformOrigin: "center center",
+          }}
+          className="pointer-events-none fixed z-50 flex items-center justify-center"
+        >
+          <MorphOrb
+            mode="solving"
+            size={flightState.canvasSize}
+            variant="hero"
+            interactive={false}
+          />
+        </div>
+      )}
 
       <ImageAnnotatorModal
         open={annotateIndex !== null}
