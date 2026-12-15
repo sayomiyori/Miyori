@@ -1,0 +1,592 @@
+"use client";
+
+import { useEffect, useMemo, useRef, useState } from "react";
+import { ChevronLeft, ChevronRight, Download, FileArchive, Folder, FileText, Loader2, Search } from "lucide-react";
+import { toast } from "sonner";
+import { api } from "@/lib/api";
+
+export interface PptxRun {
+  text: string;
+  size_pt?: number | null;
+  bold?: boolean;
+  italic?: boolean;
+  color?: string | null;
+}
+
+export interface PptxParagraph {
+  align?: string;
+  bullet?: string;
+  runs: PptxRun[];
+}
+
+export interface PptxElement {
+  type: "line" | "shape" | "image" | "table";
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  color?: string;
+  width_pt?: number;
+  fill?: string | null;
+  stroke?: string | null;
+  paragraphs?: PptxParagraph[];
+  src?: string;
+  rows?: string[][];
+}
+
+export interface PptxSlide {
+  index: number;
+  bg: string;
+  notes: string;
+  elements: PptxElement[];
+}
+
+export interface DocxBlock {
+  type: "heading" | "paragraph" | "table" | "image";
+  level?: number;
+  list?: boolean;
+  runs?: PptxRun[];
+  rows?: string[][];
+  src?: string;
+}
+
+export interface SpreadsheetSheet {
+  name: string;
+  rows: string[][];
+  total_rows: number;
+  truncated: boolean;
+}
+
+export interface ArchiveEntry {
+  path: string;
+  size: number;
+  compressed: number;
+  is_dir: boolean;
+}
+
+export type OfficePreviewPayload =
+  | { ok: true; path?: string; kind: "pptx"; slide_w_pt: number; slide_h_pt: number; slides: PptxSlide[] }
+  | { ok: true; path?: string; kind: "docx"; blocks: DocxBlock[] }
+  | { ok: true; path?: string; kind: "spreadsheet"; sheets: SpreadsheetSheet[] }
+  | { ok: true; path?: string; kind: "archive"; entries: ArchiveEntry[]; total: number }
+  | { ok: false; path?: string; error: string };
+
+function formatBytes(n: number): string {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function alignCss(algn?: string): "left" | "center" | "right" | "justify" {
+  if (algn === "ctr") return "center";
+  if (algn === "r") return "right";
+  if (algn === "just") return "justify";
+  return "left";
+}
+
+function SlideCanvas({
+  slide,
+  widthPx,
+  heightPx,
+}: {
+  slide: PptxSlide;
+  widthPx: number;
+  heightPx: number;
+}) {
+  return (
+    <div
+      className="relative overflow-hidden select-text"
+      style={{
+        width: widthPx,
+        height: heightPx,
+        backgroundColor: slide.bg || "#FFFFFF",
+        color: "#0F172A",
+        fontFamily: "system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif",
+      }}
+    >
+      {slide.elements.map((el, idx) => {
+        const baseStyle: React.CSSProperties = {
+          position: "absolute",
+          left: `${el.x}%`,
+          top: `${el.y}%`,
+          width: `${Math.max(el.w, 0.2)}%`,
+          height: el.type === "line" ? undefined : `${Math.max(el.h, 0.2)}%`,
+        };
+        if (el.type === "line") {
+          return (
+            <div
+              key={idx}
+              style={{
+                ...baseStyle,
+                borderTop: `${el.width_pt || 1}pt solid ${el.color || "#94A3B8"}`,
+                height: 0,
+              }}
+            />
+          );
+        }
+        if (el.type === "image" && el.src) {
+          return (
+            <img
+              key={idx}
+              src={el.src}
+              alt=""
+              style={{ ...baseStyle, objectFit: "contain" }}
+              draggable={false}
+            />
+          );
+        }
+        if (el.type === "table" && el.rows) {
+          return (
+            <div key={idx} style={{ ...baseStyle, overflow: "hidden" }}>
+              <table className="w-full h-full border-collapse text-[11pt]">
+                <tbody>
+                  {el.rows.map((row, ri) => (
+                    <tr key={ri} className={ri === 0 ? "bg-slate-200/80 font-semibold" : "odd:bg-white/60 even:bg-slate-100/60"}>
+                      {row.map((cell, ci) => (
+                        <td key={ci} className="border border-slate-300 px-2 py-1 align-top">
+                          {cell}
+                        </td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          );
+        }
+        return (
+          <div
+            key={idx}
+            style={{
+              ...baseStyle,
+              backgroundColor: el.fill || "transparent",
+              border: el.stroke ? `1pt solid ${el.stroke}` : undefined,
+              padding: "4pt 6pt",
+              boxSizing: "border-box",
+              overflow: "hidden",
+              display: "flex",
+              flexDirection: "column",
+              justifyContent: "flex-start",
+              gap: "4pt",
+            }}
+          >
+            {(el.paragraphs || []).map((p, pi) => (
+              <p
+                key={pi}
+                style={{
+                  margin: 0,
+                  textAlign: alignCss(p.align),
+                  lineHeight: 1.3,
+                  whiteSpace: "pre-wrap",
+                  wordBreak: "break-word",
+                }}
+              >
+                {p.bullet ? <span style={{ marginRight: "6pt" }}>{p.bullet}</span> : null}
+                {p.runs.map((r, ri) => (
+                  <span
+                    key={ri}
+                    style={{
+                      fontSize: r.size_pt ? `${r.size_pt}pt` : "16pt",
+                      fontWeight: r.bold ? 700 : 400,
+                      fontStyle: r.italic ? "italic" : "normal",
+                      color: r.color || "#0F172A",
+                    }}
+                  >
+                    {r.text}
+                  </span>
+                ))}
+              </p>
+            ))}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function PptxViewer({ data }: { data: Extract<OfficePreviewPayload, { kind: "pptx" }> }) {
+  const [idx, setIdx] = useState(0);
+  const stageRef = useRef<HTMLDivElement>(null);
+  const [stageWidth, setStageWidth] = useState(640);
+
+  const slideCount = data.slides.length;
+  const activeSlide = data.slides[Math.min(idx, Math.max(0, slideCount - 1))];
+  const virtualW = (data.slide_w_pt || 960) * (96 / 72);
+  const virtualH = (data.slide_h_pt || 540) * (96 / 72);
+  const scale = Math.max(0.15, Math.min(1.5, (stageWidth - 24) / virtualW));
+  const scaledW = Math.round(virtualW * scale);
+  const scaledH = Math.round(virtualH * scale);
+
+  useEffect(() => {
+    setIdx(0);
+  }, [data.slides]);
+
+  useEffect(() => {
+    const el = stageRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        if (entry.contentRect.width > 0) setStageWidth(entry.contentRect.width);
+      }
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA") return;
+      if (e.key === "ArrowLeft") setIdx((i) => Math.max(0, i - 1));
+      if (e.key === "ArrowRight") setIdx((i) => Math.min(slideCount - 1, i + 1));
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [slideCount]);
+
+  if (!activeSlide) {
+    return <div className="p-6 text-center text-xs text-[var(--muted)]">Презентация пуста</div>;
+  }
+
+  return (
+    <div className="flex flex-col h-full min-h-0 bg-[var(--bg)]">
+      <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-[var(--border)] bg-[var(--surface-2)]/60">
+        <span className="text-xs font-medium text-[var(--muted)]">
+          Слайд {idx + 1} из {slideCount}
+        </span>
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            disabled={idx === 0}
+            onClick={() => setIdx((i) => Math.max(0, i - 1))}
+            className="inline-flex items-center justify-center w-7 h-7 rounded-md border border-[var(--border)] bg-[var(--surface)] text-[var(--fg)] disabled:opacity-40 hover:border-[var(--accent)]"
+            title="Предыдущий слайд (←)"
+          >
+            <ChevronLeft className="w-4 h-4" />
+          </button>
+          <button
+            type="button"
+            disabled={idx >= slideCount - 1}
+            onClick={() => setIdx((i) => Math.min(slideCount - 1, i + 1))}
+            className="inline-flex items-center justify-center w-7 h-7 rounded-md border border-[var(--border)] bg-[var(--surface)] text-[var(--fg)] disabled:opacity-40 hover:border-[var(--accent)]"
+            title="Следующий слайд (→)"
+          >
+            <ChevronRight className="w-4 h-4" />
+          </button>
+        </div>
+      </div>
+
+      <div ref={stageRef} className="flex-1 min-h-0 overflow-auto p-3 flex flex-col items-center gap-3">
+        <div
+          className="relative rounded-lg overflow-hidden shadow-lg ring-1 ring-black/15 shrink-0"
+          style={{ width: scaledW, height: scaledH }}
+        >
+          <div style={{ width: virtualW, height: virtualH, transform: `scale(${scale})`, transformOrigin: "top left" }}>
+            <SlideCanvas slide={activeSlide} widthPx={virtualW} heightPx={virtualH} />
+          </div>
+        </div>
+
+        {activeSlide.notes ? (
+          <div className="w-full max-w-3xl rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2 text-xs text-[var(--muted)]">
+            <div className="font-medium text-[var(--fg)] mb-1">Заметки к слайду</div>
+            <p className="whitespace-pre-wrap">{activeSlide.notes}</p>
+          </div>
+        ) : null}
+      </div>
+
+      {slideCount > 1 ? (
+        <div className="flex items-center gap-2 px-3 py-2 border-t border-[var(--border)] overflow-x-auto bg-[var(--surface-2)]/40 shrink-0">
+          {data.slides.map((s, sIdx) => {
+            const thumbW = 112;
+            const thumbScale = thumbW / virtualW;
+            const thumbH = Math.round(virtualH * thumbScale);
+            const active = sIdx === idx;
+            return (
+              <button
+                key={s.index}
+                type="button"
+                onClick={() => setIdx(sIdx)}
+                className={`relative shrink-0 rounded overflow-hidden border transition ${
+                  active
+                    ? "border-[var(--accent)] ring-2 ring-[var(--accent)]/40"
+                    : "border-[var(--border)] opacity-75 hover:opacity-100"
+                }`}
+                style={{ width: thumbW, height: thumbH }}
+                title={`Слайд ${s.index}`}
+              >
+                <div style={{ width: virtualW, height: virtualH, transform: `scale(${thumbScale})`, transformOrigin: "top left", pointerEvents: "none" }}>
+                  <SlideCanvas slide={s} widthPx={virtualW} heightPx={virtualH} />
+                </div>
+                <span className="absolute bottom-0.5 right-1 rounded bg-black/60 px-1 text-[10px] text-white">
+                  {s.index}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function DocxViewer({ data }: { data: Extract<OfficePreviewPayload, { kind: "docx" }> }) {
+  if (!data.blocks.length) {
+    return <div className="p-6 text-center text-xs text-[var(--muted)]">Документ пуст</div>;
+  }
+  return (
+    <div className="h-full overflow-auto p-4 bg-[var(--bg)]">
+      <div className="max-w-3xl mx-auto rounded-xl bg-white text-slate-900 shadow-sm ring-1 ring-black/10 p-6 space-y-3">
+        {data.blocks.map((b, idx) => {
+          if (b.type === "image" && b.src) {
+            return <img key={idx} src={b.src} alt="" className="max-w-full rounded-md my-2" />;
+          }
+          if (b.type === "table" && b.rows) {
+            return (
+              <div key={idx} className="overflow-x-auto my-3">
+                <table className="w-full border-collapse text-xs">
+                  <tbody>
+                    {b.rows.map((row, ri) => (
+                      <tr key={ri} className={ri === 0 ? "bg-slate-100 font-semibold" : "odd:bg-white even:bg-slate-50"}>
+                        {row.map((cell, ci) => (
+                          <td key={ci} className="border border-slate-300 px-2.5 py-1.5 align-top whitespace-pre-wrap">
+                            {cell}
+                          </td>
+                        ))}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            );
+          }
+          const content = (b.runs || []).map((r, ri) => (
+            <span
+              key={ri}
+              style={{
+                fontWeight: r.bold ? 700 : undefined,
+                fontStyle: r.italic ? "italic" : undefined,
+                color: r.color || undefined,
+              }}
+            >
+              {r.text}
+            </span>
+          ));
+          if (b.type === "heading") {
+            const cls =
+              b.level === 1
+                ? "text-xl font-bold mt-2"
+                : b.level === 2
+                  ? "text-lg font-semibold mt-2"
+                  : "text-base font-semibold mt-1";
+            return (
+              <div key={idx} className={cls}>
+                {content}
+              </div>
+            );
+          }
+          return (
+            <p key={idx} className="text-sm leading-relaxed whitespace-pre-wrap">
+              {b.list ? <span className="mr-2">•</span> : null}
+              {content}
+            </p>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+function SpreadsheetViewer({ data }: { data: Extract<OfficePreviewPayload, { kind: "spreadsheet" }> }) {
+  const [sheetIdx, setSheetIdx] = useState(0);
+  const [query, setQuery] = useState("");
+  const activeSheet = data.sheets[Math.min(sheetIdx, Math.max(0, data.sheets.length - 1))];
+
+  useEffect(() => {
+    setSheetIdx(0);
+    setQuery("");
+  }, [data.sheets]);
+
+  const filteredRows = useMemo(() => {
+    if (!activeSheet) return [];
+    const q = query.trim().toLowerCase();
+    if (!q) return activeSheet.rows;
+    return activeSheet.rows.filter((row, idx) => idx === 0 || row.some((c) => c.toLowerCase().includes(q)));
+  }, [activeSheet, query]);
+
+  if (!activeSheet) {
+    return <div className="p-6 text-center text-xs text-[var(--muted)]">Таблица пуста</div>;
+  }
+
+  return (
+    <div className="flex flex-col h-full min-h-0">
+      <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 border-b border-[var(--border)] bg-[var(--surface-2)]/60">
+        <div className="flex items-center gap-1 flex-wrap">
+          {data.sheets.map((sh, i) => (
+            <button
+              key={sh.name}
+              type="button"
+              onClick={() => setSheetIdx(i)}
+              className={`px-2.5 py-1 rounded-md text-xs border ${
+                i === sheetIdx
+                  ? "bg-[var(--accent)]/15 border-[var(--accent)] text-[var(--fg)] font-medium"
+                  : "border-[var(--border)] text-[var(--muted)] hover:text-[var(--fg)]"
+              }`}
+            >
+              {sh.name}
+            </button>
+          ))}
+        </div>
+        <div className="relative">
+          <Search className="w-3.5 h-3.5 absolute left-2 top-1/2 -translate-y-1/2 text-[var(--muted)]" />
+          <input
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="Фильтр строк…"
+            className="pl-7 pr-2.5 py-1 rounded-md text-xs bg-[var(--surface)] border border-[var(--border)] text-[var(--fg)] outline-none focus:border-[var(--accent)]"
+          />
+        </div>
+      </div>
+
+      {activeSheet.truncated ? (
+        <div className="px-3 py-1.5 text-[11px] text-amber-300 bg-amber-500/10 border-b border-[var(--border)]">
+          Показаны первые {activeSheet.rows.length} из {activeSheet.total_rows} строк.
+        </div>
+      ) : null}
+
+      <div className="flex-1 min-h-0 overflow-auto">
+        <table className="w-full border-collapse text-xs">
+          <tbody>
+            {filteredRows.map((row, ri) => (
+              <tr key={ri} className={ri === 0 ? "sticky top-0 bg-[var(--surface-2)] font-semibold z-10" : "odd:bg-[var(--surface)] even:bg-[var(--surface-2)]/30"}>
+                <td className="border-b border-r border-[var(--border)] px-2 py-1 text-[10px] text-[var(--muted)] select-none w-9 text-right">
+                  {ri + 1}
+                </td>
+                {row.map((cell, ci) => (
+                  <td
+                    key={ci}
+                    onClick={() => {
+                      navigator.clipboard?.writeText(cell);
+                      toast.success("Ячейка скопирована");
+                    }}
+                    title="Нажмите, чтобы скопировать"
+                    className="border-b border-r border-[var(--border)] px-2.5 py-1.5 max-w-[260px] truncate cursor-pointer hover:bg-[var(--accent)]/10"
+                  >
+                    {cell}
+                  </td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
+function ArchiveViewer({ data }: { data: Extract<OfficePreviewPayload, { kind: "archive" }> }) {
+  const [query, setQuery] = useState("");
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return data.entries;
+    return data.entries.filter((e) => e.path.toLowerCase().includes(q));
+  }, [data.entries, query]);
+
+  return (
+    <div className="flex flex-col h-full min-h-0">
+      <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-[var(--border)] bg-[var(--surface-2)]/60">
+        <span className="inline-flex items-center gap-1.5 text-xs text-[var(--muted)]">
+          <FileArchive className="w-3.5 h-3.5" />
+          Файлов в архиве: {data.total}
+        </span>
+        <div className="relative">
+          <Search className="w-3.5 h-3.5 absolute left-2 top-1/2 -translate-y-1/2 text-[var(--muted)]" />
+          <input
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="Поиск в архиве…"
+            className="pl-7 pr-2.5 py-1 rounded-md text-xs bg-[var(--surface)] border border-[var(--border)] text-[var(--fg)] outline-none focus:border-[var(--accent)]"
+          />
+        </div>
+      </div>
+      <div className="flex-1 min-h-0 overflow-auto divide-y divide-[var(--border)]">
+        {filtered.map((entry) => (
+          <div key={entry.path} className="flex items-center justify-between gap-3 px-3 py-2 text-xs">
+            <span className="inline-flex items-center gap-2 min-w-0">
+              {entry.is_dir ? <Folder className="w-3.5 h-3.5 text-amber-400 shrink-0" /> : <FileText className="w-3.5 h-3.5 text-[var(--muted)] shrink-0" />}
+              <span className="truncate font-mono">{entry.path}</span>
+            </span>
+            <span className="shrink-0 text-[11px] text-[var(--muted)] tabular-nums">
+              {entry.is_dir ? "папка" : formatBytes(entry.size)}
+            </span>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+export function OfficePreview({
+  path,
+  projectId,
+  onDownload,
+}: {
+  path: string;
+  projectId?: string;
+  onDownload?: () => void;
+}) {
+  const [data, setData] = useState<OfficePreviewPayload | null>(null);
+  const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    setData(null);
+    api
+      .getOfficePreview(path, projectId)
+      .then((res) => {
+        if (!cancelled) setData(res);
+      })
+      .catch((err) => {
+        if (!cancelled) setData({ ok: false, error: err instanceof Error ? err.message : String(err) });
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [path, projectId]);
+
+  if (loading) {
+    return (
+      <div className="flex-1 h-full flex flex-col items-center justify-center gap-2 text-xs text-[var(--muted)]">
+        <Loader2 className="w-5 h-5 animate-spin text-[var(--accent)]" />
+        <span>Подготовка предпросмотра…</span>
+      </div>
+    );
+  }
+
+  if (!data || !data.ok) {
+    return (
+      <div className="flex-1 h-full flex flex-col items-center justify-center gap-3 p-6 text-center">
+        <p className="text-sm font-medium text-[var(--fg)]">Не удалось построить предпросмотр</p>
+        <p className="text-xs text-[var(--muted)] max-w-md">{data?.error || "Неизвестная ошибка"}</p>
+        {onDownload ? (
+          <button
+            type="button"
+            onClick={onDownload}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--accent)] text-white text-xs font-medium"
+          >
+            <Download className="w-3.5 h-3.5" />
+            Скачать файл
+          </button>
+        ) : null}
+      </div>
+    );
+  }
+
+  if (data.kind === "pptx") return <PptxViewer data={data} />;
+  if (data.kind === "docx") return <DocxViewer data={data} />;
+  if (data.kind === "spreadsheet") return <SpreadsheetViewer data={data} />;
+  return <ArchiveViewer data={data} />;
+}

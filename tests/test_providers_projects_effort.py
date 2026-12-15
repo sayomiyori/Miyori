@@ -310,3 +310,15 @@ def test_local_provider_bypasses_system_http_proxy(monkeypatch, tmp_path):
         assert "local-model" in body["models"]
     finally:
         srv.shutdown()
+
+
+def test_opencode_go_extra_request_headers():
+    import agent.providers as providers
+
+    assert providers.extra_request_headers(
+        "https://opencode.ai/zen/go/v1/chat/completions", "sess_abc"
+    ) == {"x-opencode-session": "sess_abc"}
+    assert providers.extra_request_headers(
+        "https://opencode.ai/zen/go/v1/chat/completions", ""
+    ) == {"x-opencode-session": "miyori-session"}
+    assert providers.extra_request_headers("https://api.openai.com/v1/chat/completions", "sess_abc") == {}

@@ -244,7 +244,8 @@ export function humanToolName(raw: string, lang: UiLang = "ru"): string {
     ctx_index: "Индексация FTS5",
     ctx_stats: "Статистика FTS5",
     ask_model: "Запрос другой модели",
-    delegate_to_local_agent: "Делегирование GPU 0 агенту",
+    auto_review: "Авто-ревью",
+    delegate_to_local_agent: "Субагент GPU 0",
   };
   const enMap: Record<string, string> = {
     shell: "Shell",
@@ -263,7 +264,8 @@ export function humanToolName(raw: string, lang: UiLang = "ru"): string {
     ctx_index: "FTS5 Index Source",
     ctx_stats: "FTS5 Savings Stats",
     ask_model: "Ask model",
-    delegate_to_local_agent: "Delegate to GPU 0 Agent",
+    auto_review: "Auto-Review",
+    delegate_to_local_agent: "GPU 0 Subagent",
   };
   return (lang === "en" ? enMap : ruMap)[raw] || raw;
 }

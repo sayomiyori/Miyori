@@ -11,7 +11,9 @@ import {
   X,
 } from "lucide-react";
 import type {
+  AgentMode,
   LiveStreamStats,
+  ModelCard,
   TelemetryHudMode,
   TelemetrySample,
   TelemetrySnapshot,
@@ -26,6 +28,11 @@ interface TelemetryHudProps {
   snapshot: TelemetrySnapshot | null;
   history: TelemetrySample[];
   liveStream: LiveStreamStats;
+  selectedModel?: string;
+  models?: ModelCard[];
+  promptTokens?: number;
+  agentMode?: AgentMode;
+  orchestratorModel?: string;
   onToggleMode: () => void;
   onToggleCollapsed: () => void;
   onChangePos: (pos: { x: number; y: number }) => void;
@@ -81,6 +88,11 @@ export function TelemetryHud({
   snapshot,
   history,
   liveStream,
+  selectedModel = "",
+  models = [],
+  promptTokens = 0,
+  agentMode = "direct",
+  orchestratorModel = "",
   onToggleMode,
   onToggleCollapsed,
   onChangePos,
@@ -113,23 +125,65 @@ export function TelemetryHud({
   const gpu0 = snapshot?.gpus?.[0];
   const sys = snapshot?.system;
 
-  const displayTps = liveStream.active
-    ? liveStream.tps
-    : lr?.decode_tok_s || 0;
-  const displayTokens = liveStream.active
-    ? liveStream.tokens
-    : lr?.generated_tokens || 0;
-  const displayTtft = liveStream.active
-    ? liveStream.ttftS
-    : lr?.ttft_s || null;
+  const activeModelId =
+    liveStream.active && liveStream.modelId
+      ? liveStream.modelId
+      : agentMode === "orchestrator" && orchestratorModel
+        ? orchestratorModel
+        : selectedModel || "";
+  const activeCard = models.find((m) => m.id === activeModelId);
+  const isApiModel = Boolean(activeModelId.startsWith("api:") || activeCard?.backend?.startsWith("api:"));
+  const apiStats = isApiModel ? snapshot?.models_metrics?.[activeModelId] : undefined;
+  const isLiveOnActive = liveStream.active && (!liveStream.modelId || liveStream.modelId === activeModelId);
+  const hasRecentLiveForActive = !liveStream.active && liveStream.modelId === activeModelId && liveStream.tps > 0;
 
-  const kvUsed = kv?.used_tokens || 0;
-  const kvMax = kv?.max_tokens || 524288;
+  const displayTps = isApiModel
+    ? isLiveOnActive
+      ? liveStream.tps
+      : apiStats?.decode_tok_s || (hasRecentLiveForActive ? liveStream.tps : 0)
+    : liveStream.active
+      ? liveStream.tps
+      : lr?.decode_tok_s || 0;
+
+  const displayTokens = isApiModel
+    ? isLiveOnActive
+      ? liveStream.tokens
+      : apiStats?.generated_tokens || (hasRecentLiveForActive ? liveStream.tokens : 0)
+    : liveStream.active
+      ? liveStream.tokens
+      : lr?.generated_tokens || 0;
+
+  const displayTtft = isApiModel
+    ? isLiveOnActive
+      ? liveStream.ttftS
+      : apiStats?.ttft_s && apiStats.ttft_s > 0
+        ? apiStats.ttft_s
+        : hasRecentLiveForActive
+          ? liveStream.ttftS
+          : null
+    : liveStream.active
+      ? liveStream.ttftS
+      : lr?.ttft_s || null;
+
+  const kvUsed = isApiModel ? apiStats?.prompt_tokens || promptTokens || 0 : kv?.used_tokens || 0;
+  const kvMax = isApiModel ? apiStats?.context_max || activeCard?.context?.max || 524288 : kv?.max_tokens || 524288;
   const kvPct = kvMax > 0 ? Math.min(100, (kvUsed / kvMax) * 100) : 0;
 
+  const activeDisplayName = isApiModel
+    ? activeCard?.label || activeModelId.replace(/^api:/, "")
+    : eng?.model || activeCard?.label || "seppia / HUD";
+
+  const apiProviderShort = isApiModel
+    ? `${(activeCard?.label || activeModelId.replace(/^api:/, "")).split("·")[0].trim()} · API`
+    : eng?.drafter?.kind && eng.drafter.kind !== "none"
+      ? `${eng.drafter.kind}${lr?.spec_tokens_per_round ? ` ×${lr.spec_tokens_per_round.toFixed(1)}` : ""}`
+      : eng?.backend || "engine";
+
   const sparkPaths = useMemo(() => {
-    const vals = history.slice(-28).map((s) => s.tps || 0);
-    if (liveStream.active && liveStream.tps > 0) vals.push(liveStream.tps);
+    const vals = isApiModel
+      ? (apiStats?.tps_history || []).slice(-28).map((s) => s.tps || 0)
+      : history.slice(-28).map((s) => s.tps || 0);
+    if (isLiveOnActive && liveStream.tps > 0) vals.push(liveStream.tps);
     if (vals.length < 2) {
       return { line: "", area: "" };
     }
@@ -144,7 +198,7 @@ export function TelemetryHud({
     const line = pts.map(([x, y], i) => `${i === 0 ? "M" : "L"}${x},${y}`).join(" ");
     const area = `${line} L${W},${H} L0,${H} Z`;
     return { line, area };
-  }, [history, liveStream.active, liveStream.tps]);
+  }, [isApiModel, apiStats?.tps_history, history, isLiveOnActive, liveStream.tps]);
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (mode !== "floating") return;
@@ -169,9 +223,9 @@ export function TelemetryHud({
     dragRef.current = null;
   };
 
-  const statusTone = liveStream.active || (eng?.queue?.running || 0) > 0
+  const statusTone = isLiveOnActive || (!isApiModel && (eng?.queue?.running || 0) > 0)
     ? "bg-amber-400"
-    : eng?.online
+    : (isApiModel ? (activeCard ? activeCard.online : true) : eng?.online)
       ? "bg-[var(--ok)]"
       : "bg-[var(--muted)]";
 
@@ -224,8 +278,8 @@ export function TelemetryHud({
       >
         <div className="flex min-w-0 items-center gap-1.5">
           <span className={`h-2 w-2 shrink-0 rounded-full ${statusTone}`} />
-          <span className="truncate font-mono text-[11px] font-semibold text-[var(--text)]">
-            {eng?.model || "seppia / HUD"}
+          <span className="truncate font-mono text-[11px] font-semibold text-[var(--text)]" title={activeDisplayName}>
+            {activeDisplayName}
           </span>
         </div>
         <div className="flex shrink-0 items-center gap-0.5">
@@ -284,9 +338,7 @@ export function TelemetryHud({
             <span className="text-[10px] text-[var(--muted)]">tok/s</span>
           </div>
           <span className="font-mono text-[10px] text-[var(--muted)]">
-            {eng?.drafter?.kind && eng.drafter.kind !== "none"
-              ? `${eng.drafter.kind}${lr?.spec_tokens_per_round ? ` ×${lr.spec_tokens_per_round.toFixed(1)}` : ""}`
-              : eng?.backend || "engine"}
+            {apiProviderShort}
           </span>
         </div>
 
@@ -314,7 +366,7 @@ export function TelemetryHud({
           <span>tok: {displayTokens > 0 ? displayTokens : "—"}</span>
           <span>ttft: {displayTtft !== null && displayTtft > 0 ? `${displayTtft.toFixed(2)}s` : "—"}</span>
           <span>
-            kv: {fmtTok(kvUsed)}/{fmtTok(kvMax)}
+            {isApiModel ? "ctx" : "kv"}: {fmtTok(kvUsed)}/{fmtTok(kvMax)}
           </span>
         </div>
       </div>
@@ -322,7 +374,7 @@ export function TelemetryHud({
       {/* Hardware & System bars */}
       <div className="space-y-1.5">
         <MiniBar
-          label={`KV ${kv?.format || "512K"}`}
+          label={isApiModel ? (ru ? "Контекст API" : "API Context") : `KV ${kv?.format || "512K"}`}
           valText={`${kvPct.toFixed(1)}%`}
           pct={kvPct}
           tone="ok"

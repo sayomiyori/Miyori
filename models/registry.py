@@ -637,6 +637,19 @@ def _logfile(model: str) -> Path:
     return LOG_DIR / f"model-{slug}.log"
 
 
+def _systemd_cmd(prof: dict, action: str) -> list[str] | None:
+    """Return systemctl command for a profile with systemd_unit on POSIX, else None."""
+    if os.name == "nt":
+        return None
+    unit = str(prof.get("systemd_unit") or "").strip()
+    if not unit:
+        return None
+    scope = str(prof.get("systemd_scope") or "user").strip().lower()
+    if scope == "system":
+        return ["systemctl", action, unit]
+    return ["systemctl", "--user", action, unit]
+
+
 def launch(model: str, evict: bool | None = None, wait: bool = True) -> dict:
     """Start a model. Returns {ok, base, port, gpus, pid, evicted}."""
     cat = catalog()
@@ -649,21 +662,32 @@ def launch(model: str, evict: bool | None = None, wait: bool = True) -> dict:
         evict = bool(cat["policy"].get("evict", True))
 
     port = int(prof["port"])
+    sys_start = _systemd_cmd(prof, "start")
     rec = running().get(model)
-    if rec and _health(port):
+    if (rec or sys_start) and _health(port):
         return {"ok": True, "model": model, "base": base_for(model), "port": port,
-                "gpus": prof["gpus"], "pid": rec.get("pid"), "evicted": [], "cached": True}
+                "gpus": prof["gpus"], "pid": (rec or {}).get("pid"), "evicted": [], "cached": True}
 
-    binary, bin_env, bin_name = _binary_for(prof)
-    if not Path(binary).is_file() and not shutil.which(binary):
-        raise RegistryError(f"missing {bin_name}: {binary} ({bin_env})")
+    if not sys_start:
+        binary, bin_env, bin_name = _binary_for(prof)
+        if not Path(binary).is_file() and not shutil.which(binary):
+            raise RegistryError(f"missing {bin_name}: {binary} ({bin_env})")
 
     # Evict the neighbours on the same cards or port before measuring free VRAM:
     # otherwise the switch fails on memory that eviction is about to release.
     evicted: list[str] = []
     if evict:
         want_gpus = {int(g) for g in prof["gpus"]}
-        for other, orec in running().items():
+        candidates = set(running().keys())
+        for mid in cat["profiles"]:
+            if mid != model and mid not in candidates:
+                try:
+                    mprof = _merged(cat, mid)
+                except RegistryError:
+                    continue
+                if mprof.get("systemd_unit") and online(mid):
+                    candidates.add(mid)
+        for other in sorted(candidates):
             if other == model:
                 continue
             try:
@@ -671,12 +695,13 @@ def launch(model: str, evict: bool | None = None, wait: bool = True) -> dict:
             except RegistryError:
                 continue
             clash = int(oprof.get("port") or -1) == port or \
-                want_gpus & {int(g) for g in oprof.get("gpus") or []}
+                bool(want_gpus & {int(g) for g in oprof.get("gpus") or []})
             if clash:
                 ev_res = stop(other)
                 if not ev_res.get("ok"):
                     raise RegistryError(ev_res.get("error") or f"failed to evict {other}")
-                evicted.append(other)
+                if ev_res.get("stopped"):
+                    evicted.append(other)
         if evicted:
             time.sleep(2.0)
 
@@ -684,6 +709,27 @@ def launch(model: str, evict: bool | None = None, wait: bool = True) -> dict:
     if not memory["ok"]:
         raise RegistryError(memory["error"] +
                             (f" (evicted: {', '.join(evicted)})" if evicted else ""))
+
+    if sys_start:
+        try:
+            res = subprocess.run(sys_start, capture_output=True, text=True, timeout=30, check=False)
+        except OSError as exc:
+            raise RegistryError(f"systemctl start failed for {model}: {exc}") from exc
+        if res.returncode != 0:
+            detail = (res.stderr or res.stdout or "").strip()
+            raise RegistryError(f"systemctl start failed for {model}: {detail or res.returncode}")
+        if not wait:
+            return {"ok": True, "model": model, "base": base_for(model), "port": port,
+                    "gpus": prof["gpus"], "evicted": evicted, "loading": True}
+        raw_bt = cat["policy"].get("boot_timeout")
+        budget = max(0.05, float(BOOT_TIMEOUT if raw_bt is None else raw_bt))
+        deadline = time.time() + budget
+        while time.time() < deadline:
+            if _health(port):
+                return {"ok": True, "model": model, "base": base_for(model), "port": port,
+                        "gpus": prof["gpus"], "evicted": evicted}
+            time.sleep(1.5)
+        raise RegistryError(f"{model}: systemd unit did not become healthy after {budget:g}s")
 
     cmd = _cmd(prof)
     env = os.environ.copy()
@@ -802,6 +848,28 @@ def stop(model: str) -> dict:
     for a process-group signal, so this narrows the race instead of eliminating
     it; when identity cannot be read, the call refuses rather than guessing.
     """
+    try:
+        prof = _merged(catalog(), model)
+    except RegistryError:
+        prof = {}
+    sys_stop = _systemd_cmd(prof, "stop") if prof else None
+    if sys_stop:
+        port = int(prof.get("port") or 0)
+        was_up = _health(port) if port else False
+        try:
+            res = subprocess.run(sys_stop, capture_output=True, text=True, timeout=20, check=False)
+        except OSError as exc:
+            return {"ok": False, "model": model, "stopped": False, "error": str(exc)}
+        if res.returncode != 0:
+            detail = (res.stderr or res.stdout or "").strip()
+            return {"ok": False, "model": model, "stopped": False, "error": detail or f"exit {res.returncode}"}
+        if port:
+            deadline = time.time() + 10.0
+            while time.time() < deadline and _health(port):
+                time.sleep(0.25)
+        _forget(model)
+        return {"ok": True, "model": model, "stopped": was_up, "systemd_unit": prof.get("systemd_unit", "")}
+
     rec = running().get(model)
     if not rec:
         _forget(model)
@@ -892,6 +960,10 @@ def status() -> dict:
             "gpu_util": prof.get("gpu_util"),
             "alias": prof.get("alias") or prof.get("served_name"),
             "note": prof.get("note", ""),
+            "group": str(prof.get("group") or ""),
+            "badge": str(prof.get("badge") or ""),
+            "recommended": bool(prof.get("recommended", False)),
+            "systemd_unit": str(prof.get("systemd_unit") or ""),
             "context": context,
             "context_error": context_error,
             "roles": [r for r, m in cat["roles"].items() if m == mid],

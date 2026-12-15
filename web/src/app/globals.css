@@ -291,20 +291,25 @@ body {
 
 /* UI Style Personalities inspired by Rudex */
 html[data-ui-style="claude"] .miyori-assistant-card {
-  border-color: transparent !important;
-  border-left-width: 2px !important;
-  border-left-color: var(--accent) !important;
-  background-color: transparent !important;
-  padding-left: 14px !important;
-  padding-right: 4px !important;
+  border-left: 2px solid var(--accent);
+  padding-left: 14px;
+  padding-right: 4px;
 }
 
 html[data-ui-style="codex"] .miyori-assistant-card {
-  border-left-width: 1px !important;
-  border-color: var(--border-strong) !important;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--miyori-radius, 16px);
+  background-color: var(--surface);
+  padding: 12px 16px;
 }
 
-html[data-ui-style="opencode"] .miyori-assistant-card,
+html[data-ui-style="opencode"] .miyori-assistant-card {
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--miyori-radius, 16px);
+  background-color: var(--surface);
+  padding: 12px 16px;
+}
+
 html[data-ui-style="opencode"] .miyori-composer-box {
   border-style: dashed !important;
 }

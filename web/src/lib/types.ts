@@ -51,6 +51,11 @@ export interface ModelCard {
   context: { default: number; max: number };
   roles: string[];
   note: string;
+  group?: string;
+  group_label?: string;
+  badge?: string;
+  recommended?: boolean;
+  startable?: boolean;
   kv_quant?: string | null;
   vision_quant?: string | null;
   drafter?: string | null;
@@ -197,11 +202,23 @@ export interface ProvidersState {
   presets: Record<string, ProviderPreset>;
 }
 
+export interface ChatAttachment {
+  name: string;
+  saved_name: string;
+  kind: "video" | "image" | "audio" | "document";
+  workspace_path: string;
+  rel_path: string;
+  mime: string;
+  size: number;
+  preview_url?: string;
+}
+
 export interface UiChatMessage {
   id: string;
   role: "user" | "assistant" | "system";
   text: string;
   images?: string[];
+  attachments?: ChatAttachment[];
   reasoning?: string;
   tools?: ToolStep[];
   usage?: UsageStats;
@@ -217,6 +234,22 @@ export interface UiChatMessage {
 export type PermissionMode = "auto" | "ask" | "safe_read" | "no_shell";
 export type SendKeyMode = "enter" | "ctrl_enter";
 export type TelemetryHudMode = "docked" | "floating";
+export type AgentMode = "direct" | "orchestrator" | "auto_review";
+export type AutoReviewTrigger = "after_edits" | "always";
+
+export interface ModelRuntimeMetrics {
+  model: string;
+  protocol: string;
+  prompt_tokens: number;
+  generated_tokens: number;
+  cached_tokens: number;
+  context_max: number;
+  ttft_s: number;
+  decode_tok_s: number;
+  wall_s: number;
+  ts: number;
+  tps_history: { ts: number; tps: number; ttft_s: number }[];
+}
 
 export interface PendingApproval {
   id: string;
@@ -293,6 +326,7 @@ export interface TelemetrySnapshot {
     threshold_pct: number;
     alert: boolean;
   };
+  models_metrics?: Record<string, ModelRuntimeMetrics>;
 }
 
 export interface TelemetrySample {
@@ -313,6 +347,8 @@ export interface LiveStreamStats {
   tokens: number;
   ttftS: number | null;
   elapsedS: number;
+  modelId?: string;
+  modelLabel?: string;
 }
 
 export interface ToolDescriptor {

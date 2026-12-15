@@ -12,6 +12,7 @@ import contextvars
 import json
 import os
 import re
+import threading
 import time
 import uuid
 from datetime import datetime
@@ -72,6 +73,58 @@ _READ_BUILTIN_TOOLS = frozenset({
 })
 
 Emit = Callable[[dict[str, Any]], Awaitable[None]]
+
+_MODEL_METRICS_LOCK = threading.Lock()
+_MODEL_METRICS: dict[str, dict[str, Any]] = {}
+
+
+def record_model_metrics(
+    model_id: str,
+    *,
+    protocol: str,
+    prompt_tokens: int = 0,
+    generated_tokens: int = 0,
+    cached_tokens: int = 0,
+    ttft_s: float = 0.0,
+    decode_tok_s: float = 0.0,
+    wall_s: float = 0.0,
+    context_max: int | None = None,
+) -> None:
+    """Record latest per-model runtime metrics (TPS, TTFT, tokens, context) for HUD telemetry."""
+    mid = (model_id or "").strip()
+    if not mid:
+        return
+    now = time.time()
+    tps_val = round(max(0.0, float(decode_tok_s or 0.0)), 1)
+    ttft_val = round(max(0.0, float(ttft_s or 0.0)), 3)
+    with _MODEL_METRICS_LOCK:
+        prev = _MODEL_METRICS.get(mid) or {}
+        hist = list(prev.get("tps_history") or [])
+        if tps_val > 0.0:
+            hist.append({"ts": now, "tps": tps_val, "ttft_s": ttft_val})
+            hist = hist[-30:]
+        _MODEL_METRICS[mid] = {
+            "model": mid,
+            "protocol": protocol,
+            "prompt_tokens": int(prompt_tokens or 0),
+            "generated_tokens": int(generated_tokens or 0),
+            "cached_tokens": int(cached_tokens or 0),
+            "context_max": int(context_max or prev.get("context_max") or 524288),
+            "ttft_s": ttft_val,
+            "decode_tok_s": tps_val,
+            "wall_s": round(max(0.0, float(wall_s or 0.0)), 2),
+            "ts": now,
+            "tps_history": hist,
+        }
+
+
+def snapshot_model_metrics() -> dict[str, dict[str, Any]]:
+    """Return a shallow-copied snapshot of per-model runtime metrics."""
+    with _MODEL_METRICS_LOCK:
+        return {
+            k: {**v, "tps_history": [dict(pt) for pt in (v.get("tps_history") or [])]}
+            for k, v in _MODEL_METRICS.items()
+        }
 
 
 def json_safe(value: Any) -> Any:
@@ -536,6 +589,25 @@ def _compile_traits(traits: dict[str, str] | None) -> str:
     return " ".join(notes)
 
 
+def brand_info() -> dict[str, str]:
+    """Return runtime white-label brand & agent identity from environment variables."""
+    brand_name = os.environ.get("MIYORI_BRAND_NAME", "").strip() or "Miyori Studio"
+    agent_ru = os.environ.get("MIYORI_AGENT_NAME", "").strip() or "Miyori"
+    agent_en = os.environ.get("MIYORI_AGENT_NAME_EN", "").strip() or agent_ru
+    agent_dat = os.environ.get("MIYORI_AGENT_NAME_DATIVE", "").strip() or agent_ru
+    gender = "m" if os.environ.get("MIYORI_AGENT_GENDER", "").strip().lower() == "m" else "f"
+    return {
+        "brand_name": brand_name,
+        "agent_name_ru": agent_ru,
+        "agent_name_en": agent_en,
+        "agent_name_dative_ru": agent_dat,
+        "agent_gender_ru": gender,
+        "logo_badge": os.environ.get("MIYORI_BRAND_BADGE", "").strip()[:4],
+        "hero_subtitle_ru": os.environ.get("MIYORI_HERO_SUBTITLE_RU", "").strip(),
+        "hero_subtitle_en": os.environ.get("MIYORI_HERO_SUBTITLE_EN", "").strip(),
+    }
+
+
 def _system_prompt(project: dict[str, Any] | None = None,
                    memories: list[dict[str, Any]] | None = None,
                    tone: str = "balanced",
@@ -549,8 +621,16 @@ def _system_prompt(project: dict[str, Any] | None = None,
             ws_label = f"SSH {project['ssh_host']}:{project['workspace_path']}"
         else:
             ws_label = str(project["workspace_path"])
+    b = brand_info()
+    if b["brand_name"] != "Miyori Studio" or b["agent_name_ru"] != "Miyori" or b["agent_name_en"] != "Miyori":
+        intro = (
+            f"You are {b['agent_name_ru']} ({b['agent_name_en']}), the AI engineering and operations assistant "
+            f"of {b['brand_name']}, running on a self-hosted server."
+        )
+    else:
+        intro = "You are an engineering agent running on a self-hosted server."
     parts = [
-        "You are an engineering agent running on a self-hosted server.",
+        intro,
         f"Active project workspace: {ws_label}. Relative file paths resolve inside this workspace. "
         "You have full access to shell, file tools, the web, and MCP servers.",
         "Autonomous Project Building: when the user asks you to build a website, .html page, mini-app, script, "
@@ -734,12 +814,14 @@ async def _chat_stream(messages: list[dict], schema: list[dict],
                        thinking: bool | None = None,
                        effort: str | None = None,
                        protocol: str | None = None,
-                       on_reasoning: Callable[[str], Awaitable[None]] | None = None) -> tuple[str, str, list[dict], dict]:
+                       on_reasoning: Callable[[str], Awaitable[None]] | None = None,
+                       record_model_id: str = "") -> tuple[str, str, list[dict], dict]:
     """One model round. Returns (content, reasoning, tool_calls, usage)."""
     opts = _TURN_OPTS.get()
     eff_thinking = opts.get("thinking") if thinking is None else thinking
     eff_effort = opts.get("effort") if effort is None else effort
     eff_protocol = protocol or opts.get("protocol") or "local"
+    eff_record_id = (record_model_id or str(opts.get("record_model_id") or "")).strip()
     eff_max_tokens = MAX_TOKENS if max_tokens is None else int(max_tokens)
     cancel_ev: asyncio.Event | None = opts.get("cancel_event")
     eff_on_reasoning = on_reasoning if on_reasoning is not None else opts.get("_on_reasoning")
@@ -747,11 +829,45 @@ async def _chat_stream(messages: list[dict], schema: list[dict],
         raise asyncio.CancelledError()
 
     if eff_protocol == "anthropic":
-        return await providers_mod.stream_anthropic(
+        t_req = time.perf_counter()
+        first_chunk_t: float | None = None
+
+        async def _anth_reason_wrap(chunk: str) -> None:
+            nonlocal first_chunk_t
+            if chunk and first_chunk_t is None:
+                first_chunk_t = time.perf_counter()
+            if eff_on_reasoning is not None:
+                await eff_on_reasoning(chunk)
+
+        a_content, a_reasoning, a_calls, a_usage = await providers_mod.stream_anthropic(
             messages, schema, base, name, token, eff_max_tokens,
             thinking=bool(eff_thinking), effort=str(eff_effort or "medium"),
-            cancel_event=cancel_ev, on_reasoning=eff_on_reasoning,
+            cancel_event=cancel_ev, on_reasoning=_anth_reason_wrap,
+            session_id=str(opts.get("session_id") or ""),
         )
+        end_t = time.perf_counter()
+        wall_s = max(0.01, end_t - t_req)
+        gen_tok = int((a_usage or {}).get("completion_tokens") or 0)
+        if gen_tok <= 0 and (a_content or a_reasoning):
+            gen_tok = max(1, (len(a_content) + len(a_reasoning)) // 4)
+        dec_s = (end_t - first_chunk_t) if first_chunk_t is not None and (end_t - first_chunk_t) > 0.005 else wall_s
+        dec_tps = round(gen_tok / dec_s, 2) if gen_tok > 0 else None
+        ttft_ms = round(((first_chunk_t - t_req) if first_chunk_t is not None else wall_s) * 1000.0, 2)
+        if isinstance(opts, dict):
+            opts["_last_metrics"] = {"ttft_ms": ttft_ms, "decode_tok_s": dec_tps}
+        if eff_record_id:
+            record_model_metrics(
+                eff_record_id,
+                protocol=eff_protocol,
+                prompt_tokens=int((a_usage or {}).get("prompt_tokens") or 0),
+                generated_tokens=gen_tok,
+                cached_tokens=int(((a_usage or {}).get("prompt_tokens_details") or {}).get("cached_tokens") or 0),
+                ttft_s=ttft_ms / 1000.0,
+                decode_tok_s=dec_tps or 0.0,
+                wall_s=wall_s,
+                context_max=opts.get("api_ctx_max") if isinstance(opts, dict) else None,
+            )
+        return a_content, a_reasoning, a_calls, a_usage
 
     opt_temp = opts.get("temperature")
     opt_top_p = opts.get("top_p")
@@ -794,6 +910,7 @@ async def _chat_stream(messages: list[dict], schema: list[dict],
     first_chunk_t: float | None = None
     async with httpx.AsyncClient(timeout=httpx.Timeout(20, read=900), trust_env=not providers_mod._is_local_url(url)) as cli:
         headers = {"Authorization": f"Bearer {token}"} if token else {}
+        headers.update(providers_mod.extra_request_headers(url, str(opts.get("session_id") or "")))
         tp = observability.current_traceparent()
         if tp:
             headers["traceparent"] = tp
@@ -853,16 +970,33 @@ async def _chat_stream(messages: list[dict], schema: list[dict],
         await eff_on_reasoning("".join(reasoning_buf))
         reasoning_buf.clear()
     end_t = time.perf_counter()
+    wall_s = max(0.01, end_t - t_req)
+    full_content = "".join(content)
+    full_reasoning = "".join(reasoning)
+    ttft_ms = round((first_chunk_t - t_req) * 1000.0, 2) if first_chunk_t is not None else None
+    gen_tok = int((usage or {}).get("completion_tokens") or 0)
+    if gen_tok <= 0 and (full_content or full_reasoning):
+        gen_tok = max(1, (len(full_content) + len(full_reasoning)) // 4)
+    if gen_tok > 0:
+        dec_s = (end_t - first_chunk_t) if first_chunk_t is not None and (end_t - first_chunk_t) > 0.005 else wall_s
+        dec_tps = round(gen_tok / dec_s, 2)
+    else:
+        dec_tps = None
     if isinstance(opts, dict):
-        ttft_ms = round((first_chunk_t - t_req) * 1000.0, 2) if first_chunk_t is not None else None
-        gen_tok = int((usage or {}).get("completion_tokens") or 0)
-        if gen_tok > 0:
-            dec_s = (end_t - first_chunk_t) if first_chunk_t is not None and (end_t - first_chunk_t) > 0.005 else max(end_t - t_req, 0.01)
-            dec_tps = round(gen_tok / dec_s, 2)
-        else:
-            dec_tps = None
         opts["_last_metrics"] = {"ttft_ms": ttft_ms, "decode_tok_s": dec_tps}
-    return "".join(content), "".join(reasoning), calls, usage
+    if eff_record_id:
+        record_model_metrics(
+            eff_record_id,
+            protocol=eff_protocol,
+            prompt_tokens=int((usage or {}).get("prompt_tokens") or 0),
+            generated_tokens=gen_tok,
+            cached_tokens=int(((usage or {}).get("prompt_tokens_details") or {}).get("cached_tokens") or 0),
+            ttft_s=(ttft_ms / 1000.0) if ttft_ms is not None else wall_s,
+            decode_tok_s=dec_tps or 0.0,
+            wall_s=wall_s,
+            context_max=opts.get("api_ctx_max") if isinstance(opts, dict) else None,
+        )
+    return full_content, full_reasoning, calls, usage
 
 
 AUTO_START = os.environ.get("MIYORI_AUTO_START", "1") not in ("0", "false", "no")
@@ -1161,18 +1295,432 @@ _DELEGATE_TOOL_SCHEMA: dict[str, Any] = {
     "function": {
         "name": "delegate_to_local_agent",
         "description": (
-            "Delegate a focused coding, 1C, document, or server inspection subtask to the fast local GPU 0 worker model."
+            "Spawn a focused multi-step local subagent with full workspace tools (files, shell, grep, 1C, docs) "
+            "to execute a self-contained coding, verification, or research subtask."
         ),
         "parameters": {
             "type": "object",
             "properties": {
-                "task": {"type": "string", "description": "Clear, self-contained instruction for the local GPU 0 model"},
-                "context": {"type": "string", "description": "Optional context snippet or constraints"},
+                "task": {"type": "string", "description": "Clear, self-contained instruction for the subagent"},
+                "role": {"type": "string", "description": "Short role label such as Coder, Researcher, or Verifier"},
+                "context": {"type": "string", "description": "Optional context, file paths, or constraints"},
+                "max_steps": {"type": "integer", "description": "Optional step cap (1-20, default 10)"},
             },
             "required": ["task"],
         },
     },
 }
+
+
+_REVIEW_READ_TOOLS = frozenset({"read_file", "list_dir", "grep", "ctx_search", "ctx_stats"})
+
+
+def _is_mutating_tool(tool_name: str, args: dict[str, Any] | None = None) -> bool:
+    if tool_name in _READ_BUILTIN_TOOLS or tool_name == "ask_model":
+        return False
+    if tool_name.startswith("mcp__"):
+        risk = classify_tool_risk(tool_name, args or {})
+        return risk != "read"
+    return True
+
+
+def _collect_review_file_snapshots(touched_files: set[str], mutated_via_shell: bool) -> tuple[str, list[str]]:
+    """Read up to 8 touched files (or workspace listing if shell-mutated) for the auto-reviewer."""
+    blocks: list[str] = []
+    inspected: list[str] = []
+    total_chars = 0
+    max_file_chars = 12_000
+    max_total_chars = 48_000
+
+    for rel in sorted(touched_files)[:8]:
+        if total_chars >= max_total_chars:
+            blocks.append(f"### File: {rel}\n[omitted: snapshot budget {max_total_chars} chars reached; call read_file]")
+            continue
+        try:
+            res = tools.call("read_file", {"path": rel})
+        except Exception as exc:
+            blocks.append(f"### File: {rel}\n[read error: {exc}]")
+            continue
+        if not isinstance(res, dict) or not res.get("ok"):
+            err = res.get("error") if isinstance(res, dict) else "read failed"
+            blocks.append(f"### File: {rel}\n[unavailable: {err}]")
+            continue
+        raw_txt = str(res.get("content") or "")
+        orig_len = len(raw_txt)
+        room = max(512, max_total_chars - total_chars)
+        cap = min(max_file_chars, room)
+        if orig_len > cap:
+            snippet = raw_txt[:cap] + f"\n[truncated: showing first {cap} of {orig_len} chars; call read_file to inspect more]"
+        else:
+            snippet = raw_txt
+        blocks.append(f"### File: {rel}\n```\n{snippet}\n```")
+        inspected.append(rel)
+        total_chars += len(snippet)
+
+    if not touched_files and mutated_via_shell:
+        try:
+            ld = tools.call("list_dir", {"path": "."})
+        except Exception:
+            ld = {}
+        if isinstance(ld, dict) and ld.get("ok"):
+            entries = ld.get("entries") or ""
+            if isinstance(entries, list):
+                lines = [str(e) for e in entries[:30]]
+            else:
+                lines = [ln for ln in str(entries).splitlines()[:30] if ln.strip()]
+            if lines:
+                blocks.append("### Workspace listing (`.`, up to 30 entries)\n```\n" + "\n".join(lines) + "\n```")
+
+    return ("\n\n".join(blocks) if blocks else "(no file changes recorded)"), inspected
+
+
+async def _run_auto_review_pass(
+    *,
+    review_id: str,
+    review_round: int,
+    eff_trigger: str,
+    user_request: str,
+    worker_model_name: str,
+    worker_content: str,
+    touched_files: set[str],
+    mutated_in_turn: bool,
+    action_log: list[str],
+    parent_schema: list[dict[str, Any]],
+    session_id: str,
+    eff_cancel: asyncio.Event,
+    emit: Emit,
+) -> dict[str, Any]:
+    """Run a bounded 4-step read-only inspection pass by review_id on the worker's output."""
+    try:
+        rev_base, rev_name, rev_tok, rev_proto, rev_ctx_max = endpoint_info(review_id)
+    except RuntimeError as exc:
+        return {"ok": False, "reviewer": review_id, "round": review_round, "error": str(exc)}
+
+    snapshots_text, inspected_files = await asyncio.to_thread(
+        _collect_review_file_snapshots, touched_files, mutated_in_turn
+    )
+    rev_schema = [
+        item for item in parent_schema
+        if (item.get("function") or {}).get("name") in _REVIEW_READ_TOOLS
+    ]
+    rev_prompt = (
+        f"User request:\n{user_request}\n\n"
+        f"Touched files: {', '.join(sorted(touched_files)) if touched_files else 'none'}\n"
+        f"Actions log:\n" + ("\n".join(action_log[-12:]) if action_log else "(no tools called)") + "\n\n"
+        f"Disk snapshots:\n{snapshots_text}\n\n"
+        f"Worker ({worker_model_name}) response:\n{worker_content}"
+    )
+    rev_msgs: list[dict[str, Any]] = [
+        {
+            "role": "system",
+            "content": (
+                "You are a strict senior reviewer checking the worker model's output and real disk files "
+                "against the user's request. You may call read-only tools (read_file, list_dir, grep, ctx_search) "
+                "if you need to inspect additional files before deciding. "
+                "When ready, begin line 1 of your final answer with exactly `VERDICT: APPROVE` or `VERDICT: FIX`. "
+                "If FIX, provide concise numbered fixes the worker must apply and verify."
+            ),
+        },
+        {"role": "user", "content": rev_prompt},
+    ]
+
+    max_review_steps = 4
+    rev_tools_used: list[str] = []
+    total_usage: dict[str, int] = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    last_content = ""
+
+    rev_tok_guard = _TURN_OPTS.set({
+        "session_id": session_id,
+        "thinking": False,
+        "effort": "medium",
+        "protocol": rev_proto,
+        "api_ctx_max": rev_ctx_max,
+        "desired_max_tokens": 2048,
+        "record_model_id": review_id,
+        "cancel_event": eff_cancel,
+    })
+    try:
+        for rstep in range(1, max_review_steps + 1):
+            if eff_cancel.is_set():
+                raise asyncio.CancelledError()
+            rev_budget, rev_budget_err = _context_budget(
+                review_id, rev_msgs, desired_max_tokens=2048, api_ctx_max=rev_ctx_max
+            )
+            if rev_budget_err:
+                return {
+                    "ok": False,
+                    "reviewer": review_id,
+                    "round": review_round,
+                    "error": rev_budget_err,
+                }
+            step_suffix = f" (step {rstep})" if rstep > 1 else ""
+            await emit({
+                "type": "status",
+                "text": f"auto-review #{review_round}: {rev_name} checking {worker_model_name}{step_suffix}",
+                "model": review_id,
+            })
+            try:
+                rev_content, _, rev_calls, rev_usage = await _chat_stream(
+                    rev_msgs,
+                    rev_schema if rstep < max_review_steps else [],
+                    rev_base,
+                    rev_name,
+                    rev_tok,
+                    max_tokens=rev_budget,
+                    thinking=False,
+                    protocol=rev_proto,
+                )
+            except (httpx.HTTPError, RuntimeError) as exc:
+                return {
+                    "ok": False,
+                    "reviewer": review_id,
+                    "round": review_round,
+                    "error": f"auto-review {rev_name} failed: {exc}",
+                }
+
+            if rev_content:
+                last_content = rev_content
+            for k in ("prompt_tokens", "completion_tokens", "total_tokens"):
+                if isinstance(rev_usage, dict) and rev_usage.get(k):
+                    total_usage[k] += int(rev_usage.get(k) or 0)
+
+            if not rev_calls or rstep >= max_review_steps:
+                final_fb = rev_content or last_content
+                is_fix = bool(
+                    re.search(r"^\s*(?:\*\*)?VERDICT\s*:\s*FIX\b", final_fb, flags=re.IGNORECASE | re.MULTILINE)
+                )
+                return {
+                    "ok": True,
+                    "reviewer": review_id,
+                    "reviewer_name": rev_name,
+                    "round": review_round,
+                    "trigger": eff_trigger,
+                    "verdict": "fix" if is_fix else "approve",
+                    "feedback": final_fb,
+                    "inspected_files": inspected_files,
+                    "tools_used": rev_tools_used,
+                    "usage": total_usage,
+                }
+
+            rev_msgs.append({"role": "assistant", "content": rev_content, "tool_calls": rev_calls})
+            for rc in rev_calls:
+                if eff_cancel.is_set():
+                    raise asyncio.CancelledError()
+                rname = (rc.get("function") or {}).get("name", "")
+                rraw = (rc.get("function") or {}).get("arguments") or "{}"
+                if rname not in _REVIEW_READ_TOOLS:
+                    r_payload = json.dumps(
+                        {"ok": False, "error": "auto-review only permits read-only inspection tools"},
+                        ensure_ascii=False,
+                    )
+                else:
+                    try:
+                        rargs = json.loads(rraw) if rraw.strip() else {}
+                        if not isinstance(rargs, dict):
+                            raise ValueError("arguments are not an object")
+                    except ValueError as exc:
+                        r_payload = json.dumps({"ok": False, "error": f"bad tool JSON: {exc}"}, ensure_ascii=False)
+                    else:
+                        rev_tools_used.append(rname)
+                        if rname == "read_file" and rargs.get("path") and str(rargs["path"]) not in inspected_files:
+                            inspected_files.append(str(rargs["path"]))
+                        rres = await asyncio.to_thread(tools.call, rname, rargs)
+                        r_raw_json = json.dumps(json_safe(rres), ensure_ascii=False)
+                        if len(r_raw_json) > 12_000:
+                            r_payload = (
+                                r_raw_json[:12_000]
+                                + f"\n[truncated: showing 12000 of {len(r_raw_json)} chars]"
+                            )
+                        else:
+                            r_payload = r_raw_json
+                rev_msgs.append({
+                    "role": "tool",
+                    "tool_call_id": rc.get("id", ""),
+                    "name": rname,
+                    "content": r_payload,
+                })
+    finally:
+        _TURN_OPTS.reset(rev_tok_guard)
+    return {"ok": False, "reviewer": review_id, "round": review_round, "error": "auto-review exited unexpectedly"}
+
+
+async def _run_subagent_loop(
+    *,
+    worker_id: str,
+    orchestrator_id: str,
+    role: str,
+    task: str,
+    context: str,
+    max_steps: int,
+    active_ws: Path | str,
+    parent_schema: list[dict[str, Any]],
+    eff_perm: str,
+    disabled_set: set[str],
+    eff_cancel: asyncio.Event,
+    emit: Emit,
+    turn_id: str,
+    session_id: str,
+    eff_owner: str,
+) -> dict[str, Any]:
+    """Run a multi-step tool-using subagent on worker_id and return structured results."""
+    try:
+        w_base, w_name, w_tok, w_proto, w_ctx_max = endpoint_info(worker_id)
+    except RuntimeError as exc:
+        return {"ok": False, "worker": worker_id, "role": role, "error": str(exc)}
+
+    if w_proto == "local":
+        await _ensure_model_ready(w_name)
+
+    sub_schema = [
+        item for item in parent_schema
+        if (item.get("function") or {}).get("name") != "delegate_to_local_agent"
+    ]
+    sub_max_steps = max(1, min(20, int(max_steps or 10)))
+    sub_msgs: list[dict[str, Any]] = [
+        {
+            "role": "system",
+            "content": (
+                f"You are subagent [{role}] running on {w_name} for lead orchestrator {orchestrator_id}. "
+                f"Active workspace: {active_ws}. Use your tools directly to complete the assigned task, "
+                "verify your work, and return a concise factual summary of files changed, commands run, and results."
+            ),
+        },
+        {"role": "user", "content": f"{task}\n\n{context}".strip()},
+    ]
+    sub_touched: set[str] = set()
+    tools_used: list[str] = []
+    total_usage: dict[str, int] = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    last_content = ""
+
+    w_tok_guard = _TURN_OPTS.set({
+        "session_id": session_id,
+        "thinking": False,
+        "effort": "medium",
+        "protocol": w_proto,
+        "api_ctx_max": w_ctx_max,
+        "desired_max_tokens": 4096,
+        "record_model_id": worker_id,
+        "cancel_event": eff_cancel,
+    })
+    try:
+        for sub_step in range(1, sub_max_steps + 1):
+            if eff_cancel.is_set():
+                raise asyncio.CancelledError()
+            sub_budget, budget_err = _context_budget(
+                worker_id if w_ctx_max is not None else w_name,
+                sub_msgs,
+                desired_max_tokens=4096,
+                api_ctx_max=w_ctx_max,
+            )
+            if budget_err:
+                return {
+                    "ok": False,
+                    "worker": worker_id,
+                    "role": role,
+                    "steps": sub_step - 1,
+                    "touched_files": sorted(sub_touched),
+                    "tools_used": tools_used,
+                    "error": budget_err,
+                }
+            await emit({
+                "type": "status",
+                "text": f"subagent [{role}] ({w_name}) step {sub_step}: working",
+                "model": worker_id,
+            })
+            try:
+                sub_content, _, sub_calls, sub_usage = await _chat_stream(
+                    sub_msgs, sub_schema, w_base, w_name, w_tok,
+                    max_tokens=min(sub_budget, 4096),
+                    protocol=w_proto,
+                )
+            except (httpx.HTTPError, RuntimeError) as exc:
+                return {
+                    "ok": False,
+                    "worker": worker_id,
+                    "role": role,
+                    "steps": sub_step,
+                    "touched_files": sorted(sub_touched),
+                    "tools_used": tools_used,
+                    "error": str(exc),
+                }
+            if sub_content:
+                last_content = sub_content
+            for k in ("prompt_tokens", "completion_tokens", "total_tokens"):
+                if isinstance(sub_usage, dict) and sub_usage.get(k):
+                    total_usage[k] += int(sub_usage.get(k) or 0)
+
+            if not sub_calls:
+                return {
+                    "ok": True,
+                    "worker": worker_id,
+                    "role": role,
+                    "steps": sub_step,
+                    "touched_files": sorted(sub_touched),
+                    "tools_used": tools_used,
+                    "content": sub_content,
+                    "usage": total_usage,
+                }
+
+            sub_msgs.append({"role": "assistant", "content": sub_content, "tool_calls": sub_calls})
+            for sc in sub_calls:
+                if eff_cancel.is_set():
+                    raise asyncio.CancelledError()
+                sname = (sc.get("function") or {}).get("name", "")
+                sraw = (sc.get("function") or {}).get("arguments") or "{}"
+                try:
+                    sargs = json.loads(sraw) if sraw.strip() else {}
+                    if not isinstance(sargs, dict):
+                        raise ValueError("arguments are not an object")
+                except ValueError as exc:
+                    sargs = {}
+                    sres: Any = {"ok": False, "error": f"bad tool JSON: {exc}"}
+                else:
+                    blocked = _is_tool_blocked(sname, eff_perm, disabled_set)
+                    if blocked:
+                        sres = {"ok": False, "error": blocked}
+                    else:
+                        approved = True
+                        deny_err = ""
+                        if eff_perm == "ask":
+                            srisk = classify_tool_risk(sname, sargs)
+                            if srisk in ("write", "dangerous"):
+                                approved, deny_err = await request_tool_approval(
+                                    emit,
+                                    turn_id=turn_id,
+                                    session_id=session_id,
+                                    owner=eff_owner,
+                                    tool_name=f"{role}:{sname}",
+                                    args=sargs,
+                                    risk=srisk,
+                                    cancel_event=eff_cancel,
+                                )
+                        if not approved:
+                            sres = {"ok": False, "error": deny_err}
+                        else:
+                            tools_used.append(sname)
+                            if sname in ("write_file", "edit_file") and sargs.get("path"):
+                                sub_touched.add(str(sargs["path"]))
+                            sres = await asyncio.to_thread(tools.call, sname, sargs)
+                sres_json = json.dumps(json_safe(sres), ensure_ascii=False)[:16000]
+                sub_msgs.append({
+                    "role": "tool",
+                    "tool_call_id": sc.get("id", ""),
+                    "name": sname,
+                    "content": sres_json,
+                })
+
+        return {
+            "ok": False,
+            "worker": worker_id,
+            "role": role,
+            "steps": sub_max_steps,
+            "touched_files": sorted(sub_touched),
+            "tools_used": tools_used,
+            "content": last_content,
+            "error": f"subagent step limit {sub_max_steps} reached",
+        }
+    finally:
+        _TURN_OPTS.reset(w_tok_guard)
 
 
 _WRITE_TOOLS = frozenset({"write_file", "edit_file"})
@@ -1204,6 +1752,11 @@ async def run_turn(session_id: str, text: str, emit: Emit, model: str | None = N
                    traits: dict[str, str] | None = None,
                    use_orchestrator: bool = False,
                    orchestrator_model: str | None = None,
+                   agent_mode: str = "",
+                   worker_model: str | None = None,
+                   review_model: str | None = None,
+                   auto_review_trigger: str = "after_edits",
+                   auto_review_max_rounds: int = 2,
                    owner: str = "",
                    admin_user: str = "",
                    about_user: str = "",
@@ -1221,12 +1774,42 @@ async def run_turn(session_id: str, text: str, emit: Emit, model: str | None = N
                    turn_id: str | None = None,
                    cancel_event: asyncio.Event | None = None,
                    trace_id: str | None = None) -> None:
-    worker_id = (model or "").strip() or default_model()
+    req_model = (model or "").strip()
     orch_cfg = providers_mod.get_orchestrator()
-    eff_orch_id = (orchestrator_model or "").strip() or (
-        orch_cfg["model"] if (use_orchestrator and orch_cfg["model"]) or orch_cfg["enabled"] else ""
-    )
-    active_id = eff_orch_id if (eff_orch_id and eff_orch_id != worker_id) else worker_id
+    mode_norm = (agent_mode or "").strip().lower()
+    mode_err = ""
+    auto_review_enabled = False
+    eff_review_id = ""
+
+    if mode_norm == "direct":
+        worker_id = req_model or default_model()
+        active_id = worker_id
+        orchestrating = False
+    elif mode_norm == "orchestrator":
+        eff_orch_id = (orchestrator_model or "").strip() or orch_cfg["model"]
+        if not eff_orch_id:
+            mode_err = "orchestrator model is not configured"
+        eff_worker = (worker_model or "").strip()
+        if not eff_worker:
+            eff_worker = req_model if (req_model and req_model != eff_orch_id) else default_model()
+        worker_id = eff_worker
+        active_id = eff_orch_id or worker_id
+        orchestrating = bool(eff_orch_id)
+    elif mode_norm == "auto_review":
+        worker_id = req_model or default_model()
+        active_id = worker_id
+        orchestrating = False
+        eff_review_id = (review_model or "").strip() or providers_mod.get_review_model()
+        if not eff_review_id:
+            mode_err = "auto-review model is not configured"
+        auto_review_enabled = bool(eff_review_id)
+    else:
+        worker_id = req_model or default_model()
+        eff_orch_id = (orchestrator_model or "").strip() or (
+            orch_cfg["model"] if (use_orchestrator and orch_cfg["model"]) or orch_cfg["enabled"] else ""
+        )
+        orchestrating = bool(eff_orch_id and eff_orch_id != worker_id)
+        active_id = eff_orch_id if orchestrating else worker_id
 
     trace_ctx = observability.current_trace_context()
     eff_trace_id = (trace_id or "").strip() or trace_ctx.get("trace_id") or observability.new_trace_id()
@@ -1278,21 +1861,29 @@ async def run_turn(session_id: str, text: str, emit: Emit, model: str | None = N
         if eff_cancel.is_set():
             raise asyncio.CancelledError()
         await emit({"type": "turn", "id": tid, "status": "working", "trace_id": eff_trace_id})
-        final_status, final_error = await _run_turn_inner(
-            session_id, text, emit, worker_id=worker_id, active_id=active_id,
-            orchestrating=bool(eff_orch_id and eff_orch_id != worker_id),
-            eff_owner=eff_owner, tid=tid, eff_cancel=eff_cancel, steps_box=steps_box,
-            metrics_box=metrics_box,
-            history=history, user_content=user_content, user_extra=user_extra,
-            project_id=project_id, tone=tone, custom_tone=custom_tone,
-            auto_compact=auto_compact, thinking=thinking, effort=effort,
-            traits=traits, admin_user=admin_user, about_user=about_user,
-            memory_enabled=memory_enabled, auto_extract_memory=auto_extract_memory,
-            temperature=temperature, top_p=top_p, max_steps_override=max_steps_override,
-            cache_prompt=cache_prompt, auto_compact_threshold=auto_compact_threshold,
-            ctx_externalize_chars=ctx_externalize_chars, permission_mode=permission_mode,
-            disabled_tools=disabled_tools, ephemeral=ephemeral,
-        )
+        if mode_err:
+            await emit({"type": "error", "text": mode_err})
+            final_status, final_error = "failed", mode_err
+        else:
+            final_status, final_error = await _run_turn_inner(
+                session_id, text, emit, worker_id=worker_id, active_id=active_id,
+                orchestrating=orchestrating,
+                auto_review_enabled=auto_review_enabled,
+                review_id=eff_review_id,
+                auto_review_trigger=auto_review_trigger,
+                auto_review_max_rounds=auto_review_max_rounds,
+                eff_owner=eff_owner, tid=tid, eff_cancel=eff_cancel, steps_box=steps_box,
+                metrics_box=metrics_box,
+                history=history, user_content=user_content, user_extra=user_extra,
+                project_id=project_id, tone=tone, custom_tone=custom_tone,
+                auto_compact=auto_compact, thinking=thinking, effort=effort,
+                traits=traits, admin_user=admin_user, about_user=about_user,
+                memory_enabled=memory_enabled, auto_extract_memory=auto_extract_memory,
+                temperature=temperature, top_p=top_p, max_steps_override=max_steps_override,
+                cache_prompt=cache_prompt, auto_compact_threshold=auto_compact_threshold,
+                ctx_externalize_chars=ctx_externalize_chars, permission_mode=permission_mode,
+                disabled_tools=disabled_tools, ephemeral=ephemeral,
+            )
         wall_ms_val = round((time.perf_counter() - metrics_box["started_perf"]) * 1000.0, 2)
         if not ephemeral:
             await asyncio.to_thread(
@@ -1378,6 +1969,10 @@ async def _run_turn_inner(
     worker_id: str,
     active_id: str,
     orchestrating: bool,
+    auto_review_enabled: bool = False,
+    review_id: str = "",
+    auto_review_trigger: str = "after_edits",
+    auto_review_max_rounds: int = 2,
     eff_owner: str | None,
     tid: str,
     eff_cancel: asyncio.Event,
@@ -1503,8 +2098,9 @@ async def _run_turn_inner(
         )
     if orchestrating:
         messages[0]["content"] += (
-            f"\n\nOrchestrator mode active ({active_id}). You can coordinate high-level planning and call "
-            f"`delegate_to_local_agent` to run focused subtasks on local GPU 0 ({worker_id})."
+            f"\n\nOrchestrator mode active ({active_id}). You coordinate high-level planning and can call "
+            f"`delegate_to_local_agent` to spawn autonomous multi-step subagents on {worker_id} with full "
+            "access to workspace files, shell, tests, 1C, and MCP tools."
         )
     messages.extend(prior_history)
     messages.append({"role": "user", "content": user_content if user_content is not None else text})
@@ -1520,6 +2116,7 @@ async def _run_turn_inner(
     started = time.perf_counter()
     stateful = (history is None) and (not ephemeral)
     turn_tok = _TURN_OPTS.set({
+        "session_id": session_id,
         "thinking": thinking,
         "effort": eff_key or None,
         "protocol": protocol,
@@ -1530,10 +2127,17 @@ async def _run_turn_inner(
         "cache_prompt": cache_prompt,
         "auto_compact_threshold": auto_compact_threshold,
         "auto_extract_memory": auto_extract_memory,
+        "record_model_id": active_id,
         "cancel_event": eff_cancel,
     })
     proj_tok = tools.set_project_context(eff_proj_ctx)
     ctx_tok = ctx_index_mod.set_ctx_scope(session_id=session_id, owner=eff_owner or "", allow_legacy=allow_legacy)
+    mutated_in_turn = False
+    touched_files: set[str] = set()
+    action_log: list[str] = []
+    review_round = 0
+    eff_review_max = max(1, min(3, int(auto_review_max_rounds or 2)))
+    eff_trigger = "always" if auto_review_trigger == "always" else "after_edits"
     try:
         for step in range(max_steps):
             if eff_cancel.is_set():
@@ -1553,7 +2157,7 @@ async def _run_turn_inner(
             if budget_error:
                 await emit({"type": "error", "text": budget_error})
                 return "failed", budget_error
-            await emit({"type": "status", "text": f"step {step + 1}: {model_name} thinking"})
+            await emit({"type": "status", "text": f"step {step + 1}: {model_name} thinking", "model": active_id})
             streamed_reasoning = [False]
 
             async def _on_reasoning_delta(chunk: str) -> None:
@@ -1566,7 +2170,7 @@ async def _run_turn_inner(
                 cur_opts["_on_reasoning"] = _on_reasoning_delta
             try:
                 content, reasoning, calls, usage = await _chat_stream(
-                    messages, schema, base, model_name, token, max_tokens=budget
+                    messages, schema, base, model_name, token, max_tokens=budget,
                 )
             except (httpx.HTTPError, RuntimeError) as exc:
                 err_msg = f"{model_name} did not answer: {exc}"
@@ -1594,17 +2198,85 @@ async def _run_turn_inner(
                 await emit({"type": "usage", "text": json.dumps(usage, ensure_ascii=False)})
 
             if not calls:
+                if (
+                    auto_review_enabled
+                    and review_id
+                    and review_round < eff_review_max
+                    and (eff_trigger == "always" or mutated_in_turn)
+                ):
+                    review_round += 1
+                    rev_args = {
+                        "reviewer": review_id,
+                        "round": review_round,
+                        "trigger": eff_trigger,
+                        "touched_files": sorted(touched_files),
+                    }
+                    await emit({"type": "tool", "name": "auto_review", "args": rev_args})
+                    rev_res = await _run_auto_review_pass(
+                        review_id=review_id,
+                        review_round=review_round,
+                        eff_trigger=eff_trigger,
+                        user_request=text,
+                        worker_model_name=model_name,
+                        worker_content=content,
+                        touched_files=touched_files,
+                        mutated_in_turn=mutated_in_turn,
+                        action_log=action_log,
+                        parent_schema=schema,
+                        session_id=session_id,
+                        eff_cancel=eff_cancel,
+                        emit=emit,
+                    )
+                    await emit({"type": "tool_result", "name": "auto_review", "result": rev_res})
+                    if not rev_res.get("ok"):
+                        err_rev = str(rev_res.get("error") or "auto-review failed")
+                        await emit({"type": "error", "text": err_rev})
+                        return "failed", err_rev
+                    if rev_res.get("verdict") == "fix":
+                        rev_label = str(rev_res.get("reviewer_name") or review_id)
+                        messages.append({"role": "assistant", "content": content})
+                        messages.append({
+                            "role": "user",
+                            "content": (
+                                f"[Auto-Review #{review_round} from {rev_label} — FIX REQUIRED]\n"
+                                f"{rev_res.get('feedback', '')}\n\n"
+                                "Apply all requested fixes now, verify the result, and present the updated final response."
+                            ),
+                        })
+                        mutated_in_turn = False
+                        continue
+
                 wall_s = round(time.perf_counter() - started, 2)
                 comp = int((usage or {}).get("completion_tokens") or 0)
-                tok_s = round(comp / max(wall_s, 0.01), 1) if comp > 0 else 0.0
+                ttft_s = (
+                    round(float(metrics_box["ttft_ms"]) / 1000.0, 2)
+                    if metrics_box is not None and metrics_box.get("ttft_ms") is not None
+                    else None
+                )
+                dec_tps = (
+                    round(float(metrics_box["decode_tok_s"]), 1)
+                    if metrics_box is not None and metrics_box.get("decode_tok_s")
+                    else None
+                )
+                tok_s = (
+                    dec_tps
+                    if (dec_tps and dec_tps > 0)
+                    else (round(comp / max(wall_s, 0.01), 1) if comp > 0 else 0.0)
+                )
                 extra_done: dict[str, Any] = {"usage": usage}
                 if orchestrating:
                     extra_done["orchestrator"] = active_id
+                if review_round > 0:
+                    extra_done["review_rounds"] = review_round
                 if not ephemeral:
                     store.append(session_id, "assistant", content, extra_done)
                 await emit({
                     "type": "done", "text": content, "wall_s": wall_s,
                     "usage": usage, "tok_s": tok_s, "turn_id": tid,
+                    "model": active_id,
+                    "ttft_s": ttft_s,
+                    "decode_tok_s": dec_tps,
+                    "review_rounds": review_round,
                     **({"orchestrator": active_id} if orchestrating else {}),
                 })
                 return "completed", ""
@@ -1656,29 +2328,40 @@ async def _run_turn_inner(
                                 if eff_cancel.is_set() or (cur_task is not None and cur_task.cancelling() > 0):
                                     raise asyncio.CancelledError()
                                 if name == "delegate_to_local_agent" and orchestrating:
-                                    w_base, w_name, w_tok, w_proto, _ = endpoint_info(worker_id)
                                     sub_task = str(args.get("task") or "")
                                     sub_ctx = str(args.get("context") or "")
-                                    sub_msgs = [
-                                        {"role": "system", "content": f"You are local GPU worker {w_name} helping orchestrator {active_id}. Active workspace: {active_ws}."},
-                                        {"role": "user", "content": f"{sub_task}\n\n{sub_ctx}".strip()},
-                                    ]
-                                    w_tok_guard = _TURN_OPTS.set({
-                                        "thinking": False,
-                                        "effort": "medium",
-                                        "protocol": w_proto,
-                                        "cancel_event": eff_cancel,
-                                    })
+                                    sub_role = str(args.get("role") or "Worker").strip() or "Worker"
                                     try:
-                                        w_content, _, _, w_usage = await _chat_stream(
-                                            sub_msgs, [], w_base, w_name, w_tok, max_tokens=2048
-                                        )
-                                        result = {"ok": True, "worker": worker_id, "content": w_content, "usage": w_usage}
-                                    except (httpx.HTTPError, RuntimeError) as exc:
-                                        result = {"ok": False, "worker": worker_id, "error": str(exc)}
-                                    finally:
-                                        _TURN_OPTS.reset(w_tok_guard)
+                                        sub_steps = int(args.get("max_steps") or 10)
+                                    except (TypeError, ValueError):
+                                        sub_steps = 10
+                                    result = await _run_subagent_loop(
+                                        worker_id=worker_id,
+                                        orchestrator_id=active_id,
+                                        role=sub_role,
+                                        task=sub_task,
+                                        context=sub_ctx,
+                                        max_steps=sub_steps,
+                                        active_ws=active_ws,
+                                        parent_schema=schema,
+                                        eff_perm=eff_perm,
+                                        disabled_set=disabled_set,
+                                        eff_cancel=eff_cancel,
+                                        emit=emit,
+                                        turn_id=tid,
+                                        session_id=session_id,
+                                        eff_owner=eff_owner or "",
+                                    )
+                                    for tf in (result.get("touched_files") or []):
+                                        touched_files.add(str(tf))
+                                        mutated_in_turn = True
+                                    action_log.append(f"subagent[{sub_role}]: {sub_task[:80]}")
                                 else:
+                                    if _is_mutating_tool(name, args):
+                                        mutated_in_turn = True
+                                    if name in ("write_file", "edit_file") and args.get("path"):
+                                        touched_files.add(str(args["path"]))
+                                    action_log.append(f"{name}({', '.join(f'{k}={str(v)[:40]}' for k, v in list(args.items())[:2])})")
                                     result = await asyncio.to_thread(tools.call, name, args)
                     result = json_safe(result)
                     await emit({"type": "tool_result", "name": name, "result": result})

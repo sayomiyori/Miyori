@@ -3,6 +3,7 @@
 config/librechat/.env
 config/miyori/miyori.env
 config/miyori/providers.json
+config/miyori/profiles.local.json
 agent/providers.json
 config/mcp/.env
 config/observability/.env
@@ -60,6 +61,7 @@ weights/
 web/node_modules/
 web/.next/
 web/out/
+web/tsconfig.tsbuildinfo
 
 # Editor / OS
 .vscode/

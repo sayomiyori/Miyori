@@ -4,11 +4,13 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Check, ChevronDown, ChevronUp, Loader2 } from "lucide-react";
 import { humanToolName } from "@/lib/i18n";
 import type { UiChatMessage, UiLang } from "@/lib/types";
+import { useBrand } from "./BrandProvider";
 
 interface HoloProgressBarProps {
   activeMsg?: UiChatMessage | null;
   lang: UiLang;
   isRunning: boolean;
+  embedded?: boolean;
 }
 
 type OrbMode =
@@ -84,7 +86,7 @@ const ORB_SEEDS: OrbSeed[] = (() => {
 })();
 
 const ORB_SEARCH_RE =
-  /search|read|view|grep|find|list|glob|browse|inspect|resource|fetch|web|doc|wiki|drive|outline|symbol|lookup|query|onec|ctx_search/i;
+  /search|read|view|grep|find|list|glob|browse|inspect|resource|fetch|web|doc|wiki|drive|outline|symbol|lookup|query|onec|ctx_search|auto_review/i;
 const ORB_CONNECT_RE = /subagent|swarm|agent|message|mcp|connect|sync|remote|ssh|device|quota|account|auth|login/i;
 
 function rot3(x: number, y: number, z: number, ax: number, ay: number): [number, number, number] {
@@ -110,9 +112,17 @@ function orbParticleTarget(mode: OrbMode, i: number, t: number): ParticleState {
     return { x, y, z, a: visible ? (mode === "stopped" ? 0.52 : 0.78) : 0, r: visible ? 0.78 : 0.4 };
   }
   if (mode === "idle") {
-    const ang = (i / ORB_N) * Math.PI * 2;
-    const visible = i % 4 === 0;
-    return { x: Math.cos(ang) * 0.94, y: Math.sin(ang) * 0.94, z: 0, a: visible ? 0.42 : 0, r: 0.72 };
+    const rad = 0.94 + Math.sin(t * 0.9 + s.h2 * 6.283) * 0.035;
+    const [x, y, z] = rot3(
+      s.fx * rad,
+      s.fy * rad,
+      s.fz * rad,
+      0.22 + Math.sin(t * 0.32) * 0.1,
+      t * 0.26,
+    );
+    const a = 0.28 + 0.56 * (0.5 + 0.5 * Math.sin(t * 1.35 + s.h1 * 6.283));
+    const r = 0.52 + 0.3 * s.h3;
+    return { x, y, z, a, r };
   }
   if (mode === "breathing") {
     const b = Math.sin(t * 1.9);
@@ -212,10 +222,12 @@ function drawMorphOrb(
   accentRgb: [number, number, number],
   tiltX: number,
   tiltY: number,
+  hoverProx = 0,
+  idleEdgeBoost = 0,
 ) {
   const cx = size / 2;
   const cy = size / 2;
-  const R = size * 0.39;
+  const R = size * (0.39 + 0.04 * hoverProx);
   const fov = 3.4;
   const unit = size / 44;
   const mono = isDark ? [244, 244, 246] : [24, 24, 27];
@@ -229,7 +241,8 @@ function drawMorphOrb(
     return { sx: cx + rx * R * s, sy: cy + ry * R * s, z: rz, s, d: (rz + 1) * 0.5, a: p.a, r: p.r, i };
   });
 
-  if (channels.edge > 0.01) {
+  const edgeStrength = Math.max(channels.edge, idleEdgeBoost);
+  if (edgeStrength > 0.01) {
     ctx.lineWidth = Math.max(0.55, unit * 0.6);
     const nodeCount = Math.min(26, particles.length);
     const activeEdges: [typeof projected[number], typeof projected[number]][] = [];
@@ -241,7 +254,7 @@ function drawMorphOrb(
         const dist = Math.hypot(a0.x - b0.x, a0.y - b0.y, a0.z - b0.z);
         if (dist < 0.95) {
           const pb = projected[j];
-          const fade = (1 - dist / 0.95) * (0.2 + 0.8 * ((pa.d + pb.d) * 0.5)) * channels.edge;
+          const fade = (1 - dist / 0.95) * (0.2 + 0.8 * ((pa.d + pb.d) * 0.5)) * edgeStrength;
           ctx.strokeStyle = rgba(accentRgb, fade * (isDark ? 0.55 : 0.42));
           ctx.beginPath();
           ctx.moveTo(pa.sx, pa.sy);
@@ -254,7 +267,7 @@ function drawMorphOrb(
     for (let k = 0; k < activeEdges.length; k++) {
       const [pa, pb] = activeEdges[k];
       const u = (t * 0.85 + k * 0.33) % 1;
-      ctx.fillStyle = rgba(accentRgb, 0.95 * channels.edge);
+      ctx.fillStyle = rgba(accentRgb, 0.95 * edgeStrength);
       ctx.beginPath();
       ctx.arc(pa.sx + (pb.sx - pa.sx) * u, pa.sy + (pb.sy - pa.sy) * u, Math.max(0.75, unit * 0.95), 0, Math.PI * 2);
       ctx.fill();
@@ -309,7 +322,7 @@ function drawMorphOrb(
   }
 }
 
-function MorphOrb({ mode }: { mode: OrbMode }) {
+function MorphOrb({ mode, size = 44 }: { mode: OrbMode; size?: number }) {
   const wrapRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const stateRef = useRef<{
@@ -322,6 +335,13 @@ function MorphOrb({ mode }: { mode: OrbMode }) {
     tiltY: number;
     targetX: number;
     targetY: number;
+    hoverProx: number;
+    targetProx: number;
+    spinOffset: number;
+    spinVel: number;
+    lastPtrX: number;
+    lastPtrY: number;
+    hasPtr: boolean;
     wake: (() => void) | null;
   } | null>(null);
 
@@ -342,11 +362,19 @@ function MorphOrb({ mode }: { mode: OrbMode }) {
       tiltY: 0,
       targetX: 0,
       targetY: 0,
+      hoverProx: 0,
+      targetProx: 0,
+      spinOffset: 0,
+      spinVel: 0,
+      lastPtrX: 0,
+      lastPtrY: 0,
+      hasPtr: false,
       wake: null,
     };
   }
 
   const isAnimated =
+    mode === "idle" ||
     mode === "solving" ||
     mode === "searching" ||
     mode === "working" ||
@@ -367,7 +395,6 @@ function MorphOrb({ mode }: { mode: OrbMode }) {
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
 
-    const size = 44;
     const dpr = Math.min(3, Math.max(2, window.devicePixelRatio || 2));
     const px = Math.round(size * dpr);
     if (canvas.width !== px || canvas.height !== px) {
@@ -378,17 +405,39 @@ function MorphOrb({ mode }: { mode: OrbMode }) {
     const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
     let rafId = 0;
     let lastMs = 0;
+    let lastStyleMs = -1000;
+    let cachedIsDark = true;
+    let cachedAccentRgb: [number, number, number] = [201, 104, 102];
     let stopped = false;
 
-    const drawNow = () => {
+    const refreshTheme = (now: number) => {
+      if (now - lastStyleMs < 350) return;
+      lastStyleMs = now;
+      cachedIsDark = document.documentElement.classList.contains("dark");
+      const accentRaw = getComputedStyle(document.documentElement).getPropertyValue("--accent");
+      cachedAccentRgb = parseCssColorRgb(accentRaw, [201, 104, 102]);
+    };
+
+    const drawNow = (now = performance.now()) => {
       const st = stateRef.current;
       if (!st) return;
-      const isDark = document.documentElement.classList.contains("dark");
-      const accentRaw = getComputedStyle(document.documentElement).getPropertyValue("--accent");
-      const accentRgb = parseCssColorRgb(accentRaw, [201, 104, 102]);
+      refreshTheme(now);
+      const idleEdgeBoost = st.mode === "idle" ? st.hoverProx * 0.42 : 0;
       ctx.save();
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      drawMorphOrb(ctx, size, st.particles, st.channels, st.t, isDark, accentRgb, st.tiltX, st.tiltY);
+      drawMorphOrb(
+        ctx,
+        size,
+        st.particles,
+        st.channels,
+        st.t,
+        cachedIsDark,
+        cachedAccentRgb,
+        st.tiltX,
+        st.tiltY + st.spinOffset,
+        st.hoverProx,
+        idleEdgeBoost,
+      );
       ctx.restore();
     };
 
@@ -422,6 +471,9 @@ function MorphOrb({ mode }: { mode: OrbMode }) {
       const k = 1 - Math.exp(-dt * 6.2);
       st.tiltX += (st.targetX - st.tiltX) * Math.min(1, dt * 10);
       st.tiltY += (st.targetY - st.tiltY) * Math.min(1, dt * 10);
+      st.hoverProx += (st.targetProx - st.hoverProx) * Math.min(1, dt * 8);
+      st.spinOffset += st.spinVel * dt;
+      st.spinVel *= Math.exp(-dt * 3.5);
 
       let maxDelta = 0;
       for (let i = 0; i < ORB_N; i++) {
@@ -453,8 +505,15 @@ function MorphOrb({ mode }: { mode: OrbMode }) {
         if (Math.abs(diff) > maxDelta) maxDelta = Math.abs(diff);
       }
 
-      drawNow();
-      if (!st.isAnimated && maxDelta < 0.004 && Math.abs(st.tiltX) < 0.002 && Math.abs(st.tiltY) < 0.002) {
+      drawNow(now);
+      if (
+        !st.isAnimated &&
+        maxDelta < 0.004 &&
+        Math.abs(st.tiltX) < 0.002 &&
+        Math.abs(st.tiltY) < 0.002 &&
+        Math.abs(st.spinVel) < 0.002 &&
+        st.hoverProx < 0.005
+      ) {
         snapToTarget();
         lastMs = 0;
         return;
@@ -472,53 +531,82 @@ function MorphOrb({ mode }: { mode: OrbMode }) {
     const onVis = () => {
       if (!document.hidden) wake();
     };
+    const onPointerMove = (e: PointerEvent) => {
+      const st = stateRef.current;
+      if (!st) return;
+      const rect = canvas.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const cx = rect.left + rect.width / 2;
+      const cy = rect.top + rect.height / 2;
+      const dx = e.clientX - cx;
+      const dy = e.clientY - cy;
+      const nx = Math.max(-1, Math.min(1, dx / 220));
+      const ny = Math.max(-1, Math.min(1, dy / 220));
+      st.targetY = nx * 0.95;
+      st.targetX = -ny * 0.95;
+      const dist = Math.hypot(dx, dy);
+      st.targetProx = Math.max(0, 1 - dist / 240);
+      if (st.hasPtr && dist < 150) {
+        const pdx = e.clientX - st.lastPtrX;
+        const pdy = e.clientY - st.lastPtrY;
+        const impulse = Math.max(-3.5, Math.min(3.5, (pdx - pdy * 0.35) * 0.035));
+        st.spinVel = Math.max(-5, Math.min(5, st.spinVel + impulse));
+      }
+      st.lastPtrX = e.clientX;
+      st.lastPtrY = e.clientY;
+      st.hasPtr = true;
+      st.wake?.();
+    };
+    const resetPointer = () => {
+      const st = stateRef.current;
+      if (!st) return;
+      st.targetX = 0;
+      st.targetY = 0;
+      st.targetProx = 0;
+      st.hasPtr = false;
+      st.wake?.();
+    };
+
     document.addEventListener("visibilitychange", onVis);
+    window.addEventListener("pointermove", onPointerMove, { passive: true });
+    document.documentElement.addEventListener("mouseleave", resetPointer);
+    window.addEventListener("blur", resetPointer);
     wake();
 
     return () => {
       stopped = true;
       document.removeEventListener("visibilitychange", onVis);
+      window.removeEventListener("pointermove", onPointerMove);
+      document.documentElement.removeEventListener("mouseleave", resetPointer);
+      window.removeEventListener("blur", resetPointer);
       if (rafId) cancelAnimationFrame(rafId);
       if (stateRef.current) stateRef.current.wake = null;
     };
-  }, []);
+  }, [size]);
 
   return (
     <div
       ref={wrapRef}
-      onPointerMove={(e) => {
-        const st = stateRef.current;
-        const el = wrapRef.current;
-        if (!st || !el) return;
-        const rect = el.getBoundingClientRect();
-        const nx = ((e.clientX - rect.left) / Math.max(1, rect.width) - 0.5) * 2;
-        const ny = ((e.clientY - rect.top) / Math.max(1, rect.height) - 0.5) * 2;
-        st.targetY = Math.max(-0.45, Math.min(0.45, nx * 0.45));
-        st.targetX = Math.max(-0.45, Math.min(0.45, -ny * 0.45));
-        st.wake?.();
-      }}
-      onPointerLeave={() => {
-        const st = stateRef.current;
-        if (!st) return;
-        st.targetX = 0;
-        st.targetY = 0;
-        st.wake?.();
-      }}
-      className="relative flex h-11 w-11 shrink-0 items-center justify-center rounded-full select-none"
+      style={{ width: size, height: size }}
+      className="relative flex shrink-0 items-center justify-center rounded-full select-none"
     >
       <div
         className="pointer-events-none absolute inset-1 rounded-full opacity-20 blur-md"
         style={{ background: "var(--accent)" }}
       />
-      <canvas ref={canvasRef} className="relative h-11 w-11" aria-hidden="true" />
+      <canvas ref={canvasRef} style={{ width: size, height: size }} className="relative" aria-hidden="true" />
     </div>
   );
 }
 
-function resolveOrbMode(activeMsg: UiChatMessage | null | undefined, isRunning: boolean, settleDone: boolean): OrbMode {
+function resolveOrbMode(
+  activeMsg: UiChatMessage | null | undefined,
+  isRunning: boolean,
+  settleKind: "complete" | "error" | null,
+): OrbMode {
   if (!isRunning) {
-    if (activeMsg?.error) return "error";
-    if (settleDone) return "complete";
+    if (settleKind === "error") return "error";
+    if (settleKind === "complete") return "complete";
     return "idle";
   }
   const statusNote = activeMsg?.statusNote || "";
@@ -536,8 +624,9 @@ function resolveOrbMode(activeMsg: UiChatMessage | null | undefined, isRunning: 
   return "solving";
 }
 
-export function HoloProgressBar({ activeMsg, lang, isRunning }: HoloProgressBarProps) {
+export function HoloProgressBar({ activeMsg, lang, isRunning, embedded = true }: HoloProgressBarProps) {
   const ru = lang !== "en";
+  const brand = useBrand();
   const [expanded, setExpanded] = useState(false);
   const [elapsedS, setElapsedS] = useState(0);
   const [settleKind, setSettleKind] = useState<"complete" | "error" | null>(null);
@@ -547,6 +636,7 @@ export function HoloProgressBar({ activeMsg, lang, isRunning }: HoloProgressBarP
     if (isRunning) {
       wasRunningRef.current = true;
       setSettleKind(null);
+      setElapsedS(0);
       const started = Date.now();
       const id = window.setInterval(() => {
         setElapsedS(Math.floor((Date.now() - started) / 1000));
@@ -561,130 +651,137 @@ export function HoloProgressBar({ activeMsg, lang, isRunning }: HoloProgressBarP
     }
   }, [isRunning, activeMsg?.id, activeMsg?.error]);
 
+  useEffect(() => {
+    if (!isRunning && settleKind === null) {
+      setExpanded(false);
+    }
+  }, [isRunning, settleKind]);
+
   const tools = useMemo(() => activeMsg?.tools || [], [activeMsg?.tools]);
   const completedTools = useMemo(() => tools.filter((t) => t.resultText !== undefined).length, [tools]);
   const runningTool = useMemo(() => [...tools].reverse().find((t) => t.resultText === undefined), [tools]);
 
-  const visible = isRunning || settleKind !== null;
-  if (!visible) return null;
-
-  const orbMode = resolveOrbMode(activeMsg, isRunning, settleKind === "complete");
+  const orbMode = resolveOrbMode(activeMsg, isRunning, settleKind);
+  const isIdle = orbMode === "idle";
   const isDone = orbMode === "complete";
   const isErr = orbMode === "error";
 
   const totalSlots = Math.max(tools.length + 1, activeMsg?.text ? 3 : 2);
   const completedSlots = completedTools + (activeMsg?.text ? 0.5 : 0) + (activeMsg?.reasoning ? 0.25 : 0);
-  const pct = isDone ? 100 : Math.min(96, Math.max(8, Math.round((completedSlots / totalSlots) * 100)));
+  const pct = isIdle ? 0 : isDone ? 100 : Math.min(96, Math.max(8, Math.round((completedSlots / totalSlots) * 100)));
 
   const modeLabel =
-    orbMode === "complete"
+    isIdle
       ? ru
-        ? "Готово"
-        : "Complete"
-      : orbMode === "error"
+        ? `${brand.agentNameRu} ${brand.agentGenderRu === "m" ? "готов" : "готова"}`
+        : `${brand.agentNameEn} ready`
+      : orbMode === "complete"
         ? ru
-          ? "Ошибка выполнения"
-          : "Execution error"
-        : orbMode === "breathing"
+          ? "Готово"
+          : "Complete"
+        : orbMode === "error"
           ? ru
-            ? "Ожидание подтверждения"
-            : "Waiting for approval"
-          : orbMode === "connecting"
+            ? "Ошибка выполнения"
+            : "Execution error"
+          : orbMode === "breathing"
             ? ru
-              ? "Подключение к модели / MCP"
-              : "Connecting"
-            : orbMode === "searching"
+              ? "Ожидание подтверждения"
+              : "Waiting for approval"
+            : orbMode === "connecting"
               ? ru
-                ? "Поиск и чтение данных"
-                : "Searching & reading"
-              : orbMode === "working"
-                ? runningTool
-                  ? humanToolName(runningTool.name, lang)
-                  : ru
-                    ? "Выполнение инструмента"
-                    : "Running tool"
-                : orbMode === "composing"
-                  ? ru
-                    ? "Формирует ответ"
-                    : "Composing response"
-                  : ru
-                    ? "Думает над задачей"
-                    : "Solving & reasoning";
+                ? "Подключение к модели / MCP"
+                : "Connecting"
+              : orbMode === "searching"
+                ? ru
+                  ? "Поиск и чтение данных"
+                  : "Searching & reading"
+                : orbMode === "working"
+                  ? runningTool
+                    ? humanToolName(runningTool.name, lang)
+                    : ru
+                      ? "Выполнение инструмента"
+                      : "Running tool"
+                  : orbMode === "composing"
+                    ? ru
+                      ? "Формирует ответ"
+                      : "Composing response"
+                    : ru
+                      ? "Думает над задачей"
+                      : "Solving & reasoning";
 
-  const subtitle = isDone
+  const subtitle = isIdle
     ? ru
-      ? "Задача завершена"
-      : "Task completed"
-    : isErr
-      ? activeMsg?.error || (ru ? "Выполнение прервано" : "Execution failed")
-      : activeMsg?.statusNote ||
-        (runningTool
-          ? ru
-            ? `Шаг ${tools.length}: ${humanToolName(runningTool.name, lang)}`
-            : `Step ${tools.length}: ${humanToolName(runningTool.name, lang)}`
-          : ru
-            ? "Потоковая обработка ответа…"
-            : "Processing stream…");
+      ? "Ожидание запроса"
+      : "Waiting for prompt"
+    : isDone
+      ? ru
+        ? "Задача завершена"
+        : "Task completed"
+      : isErr
+        ? activeMsg?.error || (ru ? "Выполнение прервано" : "Execution failed")
+        : activeMsg?.statusNote ||
+          (runningTool
+            ? ru
+              ? `Шаг ${tools.length}: ${humanToolName(runningTool.name, lang)}`
+              : `Step ${tools.length}: ${humanToolName(runningTool.name, lang)}`
+            : ru
+              ? "Потоковая обработка ответа…"
+              : "Processing stream…");
 
   const mins = Math.floor(elapsedS / 60);
   const secs = String(elapsedS % 60).padStart(2, "0");
   const dots = 18;
-  const filledDots = Math.max(1, Math.round((pct / 100) * dots));
+  const filledDots = isIdle ? 0 : Math.max(1, Math.round((pct / 100) * dots));
 
-  return (
-    <div
-      className={`mb-2 rounded-2xl border px-3 py-2.5 shadow-lg backdrop-blur-md transition-colors ${
+  const containerCls = embedded
+    ? "mb-2 border-b border-[var(--border)]/70 pb-2 transition-colors"
+    : `mb-2 rounded-2xl border px-3 py-2.5 shadow-lg backdrop-blur-md transition-colors ${
         isErr
           ? "border-[var(--danger)]/60 bg-[var(--surface)]/95"
           : isDone
             ? "border-[var(--ok)]/50 bg-[var(--surface)]/95"
             : "border-[var(--border-strong)] bg-[var(--surface)]/95"
-      }`}
-    >
-      <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--muted)]">
-        <div className="flex items-center gap-2">
-          <span className="font-semibold tracking-tight text-[var(--text-2)]">
-            {ru ? "Ход выполнения" : "Execution progress"}
-          </span>
-          <span
-            className={`rounded-md px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
-              isErr
-                ? "bg-[var(--danger)]/15 text-[var(--danger)]"
-                : isDone
-                  ? "bg-[var(--ok)]/15 text-[var(--ok)]"
-                  : "bg-[var(--accent-soft)] text-[var(--accent)]"
-            }`}
-          >
-            {tools.length > 0 ? `${completedTools}/${tools.length}` : `${mins}:${secs}`}
-          </span>
-        </div>
-        <div className="flex items-center gap-2 font-mono tabular-nums">
-          <span>
-            {mins}:{secs}
-          </span>
-          <span className="font-semibold text-[var(--text)]">{pct}%</span>
-          {tools.length > 0 && (
-            <button
-              type="button"
-              onClick={() => setExpanded((v) => !v)}
-              aria-label={ru ? "Показать шаги" : "Toggle steps"}
-              className="cursor-pointer rounded p-0.5 text-[var(--muted)] hover:bg-[var(--surface-2)] hover:text-[var(--text)]"
-            >
-              {expanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronUp className="h-3.5 w-3.5" />}
-            </button>
-          )}
-        </div>
-      </div>
+      }`;
 
-      <div className="mt-1.5 flex items-center gap-3">
-        <MorphOrb mode={orbMode} />
+  return (
+    <div className={containerCls}>
+      <div className="flex items-center gap-2.5">
+        <MorphOrb mode={orbMode} size={embedded ? 38 : 44} />
+
         <div className="min-w-0 flex-1">
-          <div
-            className={`truncate text-xs font-semibold ${
-              isErr ? "text-[var(--danger)]" : isDone ? "text-[var(--ok)]" : "text-[var(--accent)]"
-            }`}
-          >
-            {modeLabel}
+          <div className="flex items-center gap-1.5">
+            <span
+              className={`truncate text-xs font-semibold ${
+                isIdle
+                  ? "text-[var(--text-2)]"
+                  : isErr
+                    ? "text-[var(--danger)]"
+                    : isDone
+                      ? "text-[var(--ok)]"
+                      : "text-[var(--accent)]"
+              }`}
+            >
+              {modeLabel}
+            </span>
+            <span
+              className={`shrink-0 rounded-md px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
+                isIdle
+                  ? "bg-[var(--surface-2)] text-[var(--muted)]"
+                  : isErr
+                    ? "bg-[var(--danger)]/15 text-[var(--danger)]"
+                    : isDone
+                      ? "bg-[var(--ok)]/15 text-[var(--ok)]"
+                      : "bg-[var(--accent-soft)] text-[var(--accent)]"
+              }`}
+            >
+              {!isIdle && tools.length > 0
+                ? `${completedTools}/${tools.length}`
+                : isIdle
+                  ? ru
+                    ? "Ожидание"
+                    : "Idle"
+                  : `${mins}:${secs}`}
+            </span>
           </div>
           <div
             className={`truncate font-mono text-[11px] ${
@@ -694,11 +791,37 @@ export function HoloProgressBar({ activeMsg, lang, isRunning }: HoloProgressBarP
             {subtitle}
           </div>
         </div>
+
+        <div className="flex shrink-0 items-center gap-2 font-mono text-[11px] tabular-nums text-[var(--muted)]">
+          {isIdle ? (
+            <>
+              <span>—</span>
+              <span className="font-semibold text-[var(--muted)]">0%</span>
+            </>
+          ) : (
+            <>
+              <span>
+                {mins}:{secs}
+              </span>
+              <span className="font-semibold text-[var(--text)]">{pct}%</span>
+              {tools.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setExpanded((v) => !v)}
+                  aria-label={ru ? "Показать шаги" : "Toggle steps"}
+                  className="cursor-pointer rounded p-0.5 text-[var(--muted)] hover:bg-[var(--surface-2)] hover:text-[var(--text)]"
+                >
+                  {expanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronUp className="h-3.5 w-3.5" />}
+                </button>
+              )}
+            </>
+          )}
+        </div>
       </div>
 
       {/* Dotted illuminated progress bar */}
       <div
-        className="mt-2 flex items-center justify-between gap-1 rounded-full border border-[var(--border)] bg-[var(--surface-2)] px-2 py-1"
+        className="mt-1.5 flex items-center justify-between gap-1 rounded-full border border-[var(--border)] bg-[var(--surface-2)] px-2 py-1"
         role="progressbar"
         aria-valuenow={pct}
         aria-valuemin={0}
@@ -712,18 +835,20 @@ export function HoloProgressBar({ activeMsg, lang, isRunning }: HoloProgressBarP
             <span
               key={idx}
               className={`h-1.5 w-1.5 rounded-full transition-all duration-300 ${
-                isHead
-                  ? `scale-125 ${dotColor} shadow-[0_0_8px_var(--accent)]`
-                  : isLit
-                    ? `${dotColor}/80`
-                    : "bg-[var(--border-strong)]/60"
+                isIdle
+                  ? "bg-[var(--border-strong)]/45"
+                  : isHead
+                    ? `scale-125 ${dotColor} shadow-[0_0_8px_var(--accent)]`
+                    : isLit
+                      ? `${dotColor}/80`
+                      : "bg-[var(--border-strong)]/60"
               }`}
             />
           );
         })}
       </div>
 
-      {expanded && tools.length > 0 && (
+      {expanded && !isIdle && tools.length > 0 && (
         <div className="mt-2 max-h-28 space-y-1 overflow-y-auto border-t border-[var(--border)] pt-2">
           {tools.map((tool, i) => {
             const done = tool.resultText !== undefined;

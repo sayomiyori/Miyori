@@ -36,7 +36,7 @@ function CodeBlock({
 
   if (!isBlock) {
     return (
-      <code className="rounded border border-[var(--border)] bg-[var(--surface-2)] px-1.5 py-0.5 font-mono text-[0.88em] text-[var(--text)]">
+      <code className="rounded-md border border-[var(--border)]/80 bg-[var(--surface-2)]/90 px-1.5 py-[1px] font-mono text-[0.86em] text-[var(--accent)]">
         {children}
       </code>
     );
@@ -97,7 +97,7 @@ export function MarkdownView({
 }) {
   const prepared = streaming ? closeOpenMarkdown(text) : text;
   return (
-    <div className="miyori-chat-prose space-y-2.5 leading-relaxed text-[var(--text)]">
+    <div className="miyori-chat-prose space-y-3 text-[15px] leading-[1.68] text-[var(--text)]">
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
         components={{
@@ -107,6 +107,27 @@ export function MarkdownView({
             </CodeBlock>
           ),
           pre: ({ children }) => <>{children}</>,
+          h1: ({ children }) => (
+            <h1 className="mt-4 mb-1.5 first:mt-0 text-[1.18em] font-semibold tracking-tight text-[var(--text)]">
+              {children}
+            </h1>
+          ),
+          h2: ({ children }) => (
+            <h2 className="mt-4 mb-1.5 first:mt-0 text-[1.06em] font-semibold tracking-tight text-[var(--text)]">
+              {children}
+            </h2>
+          ),
+          h3: ({ children }) => (
+            <h3 className="mt-3 mb-1 first:mt-0 text-[0.98em] font-semibold tracking-tight text-[var(--text)]">
+              {children}
+            </h3>
+          ),
+          h4: ({ children }) => (
+            <h4 className="mt-3 mb-1 first:mt-0 text-[0.95em] font-semibold text-[var(--text)]">
+              {children}
+            </h4>
+          ),
+          strong: ({ children }) => <strong className="font-semibold text-[var(--text)]">{children}</strong>,
           a: ({ href, children }) => {
             const clean = typeof href === "string" ? href.trim() : "";
             const safe = /^(https?:\/\/|mailto:|\/|#)/i.test(clean);
@@ -118,10 +139,10 @@ export function MarkdownView({
                 href={clean}
                 target="_blank"
                 rel="noreferrer noopener"
-                className="inline-flex items-center gap-1 rounded-full border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2.5 py-0.5 align-baseline text-xs font-medium text-[var(--accent)] no-underline transition-colors hover:border-[var(--accent)] hover:bg-[var(--accent)] hover:text-white"
+                className="inline-flex items-baseline gap-0.5 text-[var(--accent)] underline decoration-[var(--accent)]/40 underline-offset-2 transition-colors hover:decoration-[var(--accent)]"
               >
                 <span>{children}</span>
-                <ExternalLink className="h-3 w-3 shrink-0 opacity-80" />
+                <ExternalLink className="inline h-3 w-3 shrink-0 self-center opacity-75" />
               </a>
             );
           },
@@ -144,8 +165,15 @@ export function MarkdownView({
               />
             );
           },
-          ul: ({ children }) => <ul className="list-disc space-y-1 pl-5">{children}</ul>,
-          ol: ({ children }) => <ol className="list-decimal space-y-1 pl-5">{children}</ol>,
+          ul: ({ children }) => <ul className="list-disc space-y-1.5 pl-5 marker:text-[var(--muted)]">{children}</ul>,
+          ol: ({ children }) => <ol className="list-decimal space-y-1.5 pl-5 marker:text-[var(--muted)]">{children}</ol>,
+          li: ({ children }) => <li className="leading-[1.65]">{children}</li>,
+          blockquote: ({ children }) => (
+            <blockquote className="border-l-2 border-[var(--border-strong)] pl-3.5 text-[var(--text-2)]">
+              {children}
+            </blockquote>
+          ),
+          hr: () => <hr className="my-4 border-[var(--border)]/70" />,
           table: ({ children }) => (
             <div className="overflow-x-auto rounded-lg border border-[var(--border)]">
               <table className="w-full border-collapse text-sm">{children}</table>

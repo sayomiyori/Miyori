@@ -29,7 +29,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Streamin
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel, Field
 
-from . import core, ctx_index as ctx_index_mod, devices as devices_mod, mcp as mcp_mod, observability, providers as providers_mod, status_report, store, telemetry as telemetry_mod
+from . import core, ctx_index as ctx_index_mod, devices as devices_mod, mcp as mcp_mod, observability, office_preview, providers as providers_mod, status_report, store, telemetry as telemetry_mod
 from .security import auth_limiter, check_csrf
 
 try:
@@ -157,12 +157,18 @@ class ChatIn(BaseModel):
     tone: str | None = None
     custom_tone: str | None = None
     images: list[str] = Field(default_factory=list)
+    attachments: list[dict[str, Any]] = Field(default_factory=list)
     auto_compact: bool = True
     thinking: bool | None = None
     effort: str | None = None
     traits: dict[str, str] | None = None
     use_orchestrator: bool = False
     orchestrator_model: str | None = None
+    agent_mode: str = ""
+    worker_model: str | None = None
+    review_model: str | None = None
+    auto_review_trigger: str = "after_edits"
+    auto_review_max_rounds: int = 2
     ephemeral: bool = False
     history: list[dict[str, Any]] | None = None
     about_user: str = ""
@@ -874,6 +880,11 @@ async def api_skills_delete(name: str, info: dict[str, Any] = Depends(auth_info)
     return JSONResponse({"ok": True})
 
 
+@app.get("/api/brand")
+async def api_brand() -> JSONResponse:
+    return JSONResponse(core.brand_info())
+
+
 @app.get("/api/telemetry")
 async def api_telemetry(user: str = Depends(auth)) -> JSONResponse:
     snap = await asyncio.to_thread(telemetry_mod.collect_telemetry, user, _allow_legacy(user))
@@ -1361,6 +1372,41 @@ async def api_ws_preview(owner: str, ptok: str, relpath: str) -> Response:
     return _preview_response(raw, target_rel)
 
 
+@app.get("/api/workspace/office-preview")
+async def api_ws_office_preview(path: str, user: str = Depends(auth)) -> JSONResponse:
+    root = _user_default_workspace(user)
+    try:
+        raw = await asyncio.to_thread(core.tools.read_workspace_bytes, root, path, "local", "")
+    except (ValueError, FileNotFoundError) as exc:
+        raise HTTPException(404, str(exc)) from None
+    payload = await asyncio.to_thread(office_preview.parse_preview, raw, path)
+    return JSONResponse({"path": path, **payload})
+
+
+@app.get("/api/projects/{pid}/office-preview")
+async def api_project_office_preview(pid: str, path: str, user: str = Depends(auth)) -> JSONResponse:
+    proj = store.get_project(pid, owner=user, allow_legacy=_allow_legacy(user))
+    if not proj:
+        raise HTTPException(404, "project not found")
+    wpath = (proj.get("workspace_path") or "").strip()
+    if not wpath:
+        raise HTTPException(404, "project has no workspace")
+    kind = "remote" if proj.get("kind") == "remote" else "local"
+    host = (proj.get("ssh_host") or "").strip()
+    try:
+        raw = await asyncio.to_thread(
+            core.tools.read_workspace_bytes,
+            wpath if kind == "remote" else Path(wpath),
+            path,
+            kind,
+            host,
+        )
+    except (ValueError, FileNotFoundError) as exc:
+        raise HTTPException(404, str(exc)) from None
+    payload = await asyncio.to_thread(office_preview.parse_preview, raw, path)
+    return JSONResponse({"path": path, **payload})
+
+
 # ---------------------------------------------------------------- memories
 
 @app.get("/api/memories")
@@ -1460,7 +1506,104 @@ async def api_set_review_model(body: ReviewModelIn, info: dict[str, Any] = Depen
 
 # ---------------------------------------------------------------- media & chat
 
-_ALLOWED_MEDIA_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".mp4", ".webm")
+_ALLOWED_MEDIA_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".mp4", ".webm", ".mov", ".m4v", ".mp3", ".wav", ".ogg", ".m4a")
+_MAX_UPLOAD_FILE_BYTES = 60 * 1024 * 1024
+_VIDEO_UPLOAD_EXTS = frozenset({".mp4", ".webm", ".mov", ".m4v", ".mkv", ".avi"})
+_AUDIO_UPLOAD_EXTS = frozenset({".mp3", ".wav", ".ogg", ".m4a"})
+_IMAGE_UPLOAD_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"})
+_DOC_UPLOAD_EXTS = frozenset({
+    ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".odt", ".ods", ".rtf",
+    ".csv", ".tsv", ".txt", ".md", ".json", ".xml", ".yaml", ".yml", ".log",
+    ".py", ".js", ".ts", ".tsx", ".jsx", ".html", ".htm", ".css", ".sql", ".sh", ".rs", ".go", ".zip",
+})
+_ALLOWED_UPLOAD_EXTS = _VIDEO_UPLOAD_EXTS | _AUDIO_UPLOAD_EXTS | _IMAGE_UPLOAD_EXTS | _DOC_UPLOAD_EXTS
+
+
+def _sanitize_upload_filename(raw_name: str) -> tuple[str, str]:
+    base = Path(str(raw_name or "").replace("\\", "/").split("/")[-1]).name.strip()
+    if not base:
+        raise HTTPException(400, "filename required")
+    ext = Path(base).suffix.lower()
+    if ext not in _ALLOWED_UPLOAD_EXTS:
+        raise HTTPException(400, f"unsupported file extension: {ext or '(none)'}")
+    stem = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(base).stem).strip("._-") or "file"
+    safe = f"{stem[:64]}{ext}"
+    return base[:120], safe
+
+
+def _upload_kind(ext: str) -> str:
+    if ext in _VIDEO_UPLOAD_EXTS:
+        return "video"
+    if ext in _IMAGE_UPLOAD_EXTS:
+        return "image"
+    if ext in _AUDIO_UPLOAD_EXTS:
+        return "audio"
+    return "document"
+
+
+@app.post("/api/workspace/upload")
+async def api_ws_upload(
+    request: Request,
+    name: str = "",
+    project_id: str = "",
+    user: str = Depends(auth),
+) -> JSONResponse:
+    display_name, safe_name = _sanitize_upload_filename(name or request.headers.get("x-file-name", ""))
+    blob = await request.body()
+    if not blob:
+        raise HTTPException(400, "empty upload")
+    if len(blob) > _MAX_UPLOAD_FILE_BYTES:
+        raise HTTPException(413, f"file too large (max {_MAX_UPLOAD_FILE_BYTES // (1024 * 1024)} MB)")
+
+    ext = Path(safe_name).suffix.lower()
+    kind = _upload_kind(ext)
+    pid = (project_id or "").strip()
+    ws_root = core.WORKSPACE.resolve()
+
+    if pid:
+        proj = store.get_project(pid, owner=user, allow_legacy=_allow_legacy(user))
+        if not proj:
+            raise HTTPException(404, "project not found")
+        if proj.get("kind") == "remote":
+            raise HTTPException(400, "direct upload to remote SSH projects is not supported; clear project or use local workspace")
+        target_root = Path(str(proj.get("workspace_path") or _user_default_workspace(user))).expanduser().resolve()
+        dest_dir = target_root / ("media" if kind in ("video", "image", "audio") else "uploads")
+    else:
+        target_root = _user_default_workspace(user)
+        dest_dir = _user_media_dir(user) if kind in ("video", "image", "audio") else (target_root / "uploads")
+
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    saved_name = f"{int(time.time())}_{os.urandom(3).hex()}_{safe_name}"
+    target = (dest_dir / saved_name).resolve()
+    if dest_dir.resolve() not in target.parents:
+        raise HTTPException(400, "invalid upload destination")
+    await asyncio.to_thread(target.write_bytes, blob)
+
+    try:
+        ws_path = target.relative_to(ws_root).as_posix()
+    except ValueError:
+        ws_path = target.relative_to(target_root.resolve()).as_posix()
+    try:
+        rel_path = target.relative_to(target_root.resolve()).as_posix()
+    except ValueError:
+        rel_path = ws_path
+
+    preview_url = ""
+    if not pid and kind in ("video", "image", "audio") and ext in _ALLOWED_MEDIA_EXTS:
+        preview_url = f"/agent/api/media/file/{saved_name}"
+
+    mime = mimetypes.guess_type(safe_name)[0] or "application/octet-stream"
+    return JSONResponse({
+        "ok": True,
+        "name": display_name,
+        "saved_name": saved_name,
+        "kind": kind,
+        "workspace_path": ws_path,
+        "rel_path": rel_path,
+        "mime": mime,
+        "size": len(blob),
+        "preview_url": preview_url,
+    })
 
 
 @app.get("/api/media")
@@ -1758,17 +1901,74 @@ async def api_chat(request: Request, body: ChatIn, user: str = Depends(auth)) ->
     else:
         sid = store.new_session(body.model or default_model(), project_id=pid, tone=tone, owner=user)
 
-    if not body.text.strip() and not body.images:
+    if not body.text.strip() and not body.images and not body.attachments:
         raise HTTPException(400, "empty request")
     raw_images = [img.strip() for img in body.images[:6] if isinstance(img, str) and img.strip()]
     saved_images = [] if is_ephemeral else _persist_user_images(raw_images, user)
-    user_extra = {"images": saved_images} if saved_images else None
+    clean_attachments: list[dict[str, Any]] = []
+    for raw_att in (body.attachments or [])[:8]:
+        if not isinstance(raw_att, dict):
+            continue
+        ws_p = str(raw_att.get("workspace_path") or "").strip()[:300]
+        rel_p = str(raw_att.get("rel_path") or ws_p).strip()[:300]
+        att_name = str(raw_att.get("name") or Path(ws_p or "file").name).strip()[:120]
+        if not ws_p and not rel_p:
+            continue
+        clean_attachments.append({
+            "name": att_name,
+            "saved_name": str(raw_att.get("saved_name") or Path(ws_p).name).strip()[:160],
+            "kind": str(raw_att.get("kind") or "document").strip()[:20],
+            "workspace_path": ws_p,
+            "rel_path": rel_p,
+            "mime": str(raw_att.get("mime") or "application/octet-stream").strip()[:100],
+            "size": int(raw_att.get("size") or 0),
+            "preview_url": str(raw_att.get("preview_url") or "").strip()[:300],
+        })
+
+    extra_dict: dict[str, Any] = {}
+    if saved_images:
+        extra_dict["images"] = saved_images
+    if clean_attachments:
+        extra_dict["attachments"] = clean_attachments
+    user_extra = extra_dict or None
+
+    att_lines: list[str] = []
+    for att in clean_attachments:
+        akind = att["kind"]
+        ws_p = att["workspace_path"]
+        rel_p = att["rel_path"]
+        sz = att["size"]
+        if akind == "video":
+            att_lines.append(
+                f'[Attached video: {att["name"]} | workspace_path="{ws_p}" ({sz} bytes)] -> '
+                f'Call mcp__media__analyze_video(path="{ws_p}") to inspect sampled frames and describe/understand the video '
+                f'(if asked to recreate or generate a similar video, pass a detailed prompt to mcp__comfy__gen_video).'
+            )
+        elif akind == "audio":
+            att_lines.append(f'[Attached audio: {att["name"]} | workspace_path="{ws_p}" ({sz} bytes)]')
+        else:
+            att_lines.append(
+                f'[Attached document: {att["name"]} | workspace_path="{ws_p}" | rel_path="{rel_p}" ({sz} bytes)] -> '
+                f'Use mcp__docs__doc_read(path="{ws_p}") for PDF/Office files or read_file(path="{rel_p}") for text/code.'
+            )
+
+    display_text = body.text.strip() or (
+        "Анализ прикреплённых файлов" if clean_attachments else "[image]"
+    )
+    prompt_text = body.text.strip() or (
+        "Please analyze the attached file(s)." if clean_attachments else "Describe attached image."
+    )
+    if att_lines:
+        prompt_text = f"{prompt_text}\n\n" + "\n".join(att_lines)
+
     user_content: str | list[dict] | None = None
     if raw_images:
-        parts: list[dict] = [{"type": "text", "text": body.text or "Describe attached image."}]
+        parts: list[dict] = [{"type": "text", "text": prompt_text}]
         for img in raw_images:
             parts.append({"type": "image_url", "image_url": {"url": _hydrate_chat_image_url(img, user)}})
         user_content = parts
+    elif att_lines:
+        user_content = prompt_text
     queue: asyncio.Queue[dict | None] = asyncio.Queue()
 
     async def emit(event: dict) -> None:
@@ -1787,7 +1987,7 @@ async def api_chat(request: Request, body: ChatIn, user: str = Depends(auth)) ->
                 extra_kw["cancel_event"] = cancel_ev
             await core.run_turn(
                 sid,
-                body.text or "[image]",
+                display_text,
                 emit,
                 body.model,
                 history=clean_history,
@@ -1802,6 +2002,11 @@ async def api_chat(request: Request, body: ChatIn, user: str = Depends(auth)) ->
                 traits=body.traits,
                 use_orchestrator=body.use_orchestrator,
                 orchestrator_model=body.orchestrator_model,
+                agent_mode=body.agent_mode,
+                worker_model=body.worker_model,
+                review_model=body.review_model,
+                auto_review_trigger=body.auto_review_trigger,
+                auto_review_max_rounds=body.auto_review_max_rounds,
                 owner=user,
                 admin_user=USER,
                 about_user=body.about_user,
@@ -1880,6 +2085,7 @@ if models_api is not None:
         merged = dict(status)
         merged["models"] = [*list(status.get("models") or []), *providers_mod.as_model_cards()]
         merged["orchestrator"] = providers_mod.get_orchestrator()
+        merged["review_model"] = providers_mod.get_review_model()
         return JSONResponse(merged)
 
     app.include_router(models_api.router, dependencies=[Depends(_auth_models)])

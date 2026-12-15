@@ -42,6 +42,7 @@ import { applyRudexDomTheme } from "@/lib/rudex-themes";
 import type {
   ArtifactItem,
   AuthUser,
+  ChatAttachment,
   EffortLevel,
   GpuInfo,
   LiveStreamStats,
@@ -58,6 +59,7 @@ import type {
 import { extractSyncablePrefs, usePrefsStore } from "@/store/prefs";
 import { ApprovalDialog } from "./ApprovalDialog";
 import { ArtifactDrawer } from "./ArtifactDrawer";
+import { BrandMark, useBrand } from "./BrandProvider";
 import { ChatView } from "./ChatView";
 import { CreateStudioView } from "./CreateStudioView";
 import { LoginView } from "./LoginView";
@@ -116,11 +118,13 @@ function mapStoredMessages(
       const imgs = rawImgs
         .filter((x): x is string => typeof x === "string" && x.length > 0)
         .map((u) => (u.startsWith("api/") ? `/agent/${u}` : u));
+      const rawAtts = Array.isArray(extra.attachments) ? (extra.attachments as ChatAttachment[]) : [];
       out.push({
         id: `db_u_${i}_${r.created}`,
         role: "user",
         text: r.content,
         images: imgs.length > 0 ? imgs : undefined,
+        attachments: rawAtts.length > 0 ? rawAtts : undefined,
       });
     } else if (r.role === "assistant") {
       const usage = extra.usage as UiChatMessage["usage"] | undefined;
@@ -177,6 +181,7 @@ function mapStoredMessages(
 export function AppShell() {
   const { resolvedTheme } = useTheme();
   const prefs = usePrefsStore();
+  const brand = useBrand();
   const t = dict(prefs.lang);
   const ru = prefs.lang !== "en";
 
@@ -223,6 +228,7 @@ export function AppShell() {
   const [gpus, setGpus] = useState<GpuInfo[]>([]);
   const [platformCtx, setPlatformCtx] = useState(524288);
   const [selectedModel, setSelectedModel] = useState("");
+  const [switchingModelId, setSwitchingModelId] = useState("");
 
   const [projects, setProjects] = useState<ProjectItem[]>([]);
   const [memories, setMemories] = useState<MemoryItem[]>([]);
@@ -351,11 +357,18 @@ export function AppShell() {
       setGpus(res.gpu || []);
       if (res.platform_context) setPlatformCtx(res.platform_context);
       setSelectedModel((prev) => prev || res.roles?.agent || res.models?.[0]?.id || "");
-      if (res.orchestrator) {
-        prefs.patchPrefs({
-          orchestratorModel: res.orchestrator.model || prefs.orchestratorModel,
-          useOrchestrator: Boolean(res.orchestrator.enabled),
-        });
+      if (res.orchestrator || res.review_model) {
+        const st = usePrefsStore.getState();
+        const patch: Partial<{ orchestratorModel: string; reviewModel: string }> = {};
+        if (!st.orchestratorModel && res.orchestrator?.model) {
+          patch.orchestratorModel = res.orchestrator.model;
+        }
+        if (!st.reviewModel && res.review_model) {
+          patch.reviewModel = res.review_model;
+        }
+        if (Object.keys(patch).length > 0) {
+          prefs.patchPrefs(patch);
+        }
       }
     } catch {
       // ignore initial offline race
@@ -428,6 +441,22 @@ export function AppShell() {
       // ignore offline telemetry race
     }
   }, [liveStream.active, liveStream.tps]);
+
+  const handleSwitchLocalModel = useCallback(async (id: string) => {
+    setSwitchingModelId(id);
+    const tid = toast.loading(ru ? `Запускаю профиль ${id} на GPU 0…` : `Starting ${id} on GPU 0…`);
+    try {
+      await api.switchModel(id);
+      await refreshModels();
+      await refreshTelemetry();
+      setSelectedModel(id);
+      toast.success(ru ? `Профиль ${id} активен на GPU 0` : `Switched GPU 0 to ${id}`, { id: tid });
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err), { id: tid });
+    } finally {
+      setSwitchingModelId("");
+    }
+  }, [refreshModels, refreshTelemetry, ru]);
 
   const needTelemetryPoll =
     Boolean(user) &&
@@ -668,7 +697,7 @@ export function AppShell() {
     const title = activeSession?.title || "miyori-chat";
     const lines = [`# ${title}`, ""];
     for (const m of messages) {
-      lines.push(`## ${m.role === "user" ? (ru ? "Пользователь" : "User") : "Miyori"}`);
+      lines.push(`## ${m.role === "user" ? (ru ? "Пользователь" : "User") : ru ? brand.agentNameRu : brand.agentNameEn}`);
       lines.push(m.text || "");
       lines.push("");
     }
@@ -681,7 +710,7 @@ export function AppShell() {
     URL.revokeObjectURL(url);
   };
 
-  const handleSendMessage = async (text: string, images: string[]) => {
+  const handleSendMessage = async (text: string, images: string[], attachments: ChatAttachment[] = []) => {
     if (isRunning) return;
     if (text.trim()) prefs.pushPromptHistory(text.trim());
     const myRun = ++runIdRef.current;
@@ -697,31 +726,44 @@ export function AppShell() {
     const aid = `a_${Date.now()}_${Math.random().toString(16).slice(2, 6)}`;
     setMessages((prev) => [
       ...prev,
-      { id: uid, role: "user", text: text || "[image]", images },
+      {
+        id: uid,
+        role: "user",
+        text: text || (attachments.length > 0 ? (ru ? "Анализ прикреплённых файлов" : "Analyze attached files") : "[image]"),
+        images,
+        attachments: attachments.length > 0 ? attachments : undefined,
+      },
       { id: aid, role: "assistant", text: "", statusNote: String(t.connectingStatus) },
     ]);
     setIsRunning(true);
+    if (attachments.length > 0) setFilesRefreshTick((n) => n + 1);
 
+    const effectiveTurnModelId =
+      prefs.agentMode === "orchestrator" && prefs.orchestratorModel
+        ? prefs.orchestratorModel
+        : selectedModel || "";
     const startedPerf = performance.now();
     let firstTokPerf: number | null = null;
     let streamChars = 0;
-    setLiveStream({ active: true, tps: 0, tokens: 0, ttftS: null, elapsedS: 0 });
+    setLiveStream({ active: true, tps: 0, tokens: 0, ttftS: null, elapsedS: 0, modelId: effectiveTurnModelId });
 
     const bumpStreamStats = (addedChars: number) => {
       if (addedChars <= 0) return;
       const now = performance.now();
       if (firstTokPerf === null) firstTokPerf = now;
+      const firstTok = firstTokPerf;
       streamChars += addedChars;
       const elapsedS = (now - startedPerf) / 1000;
-      const decodeS = Math.max(0.05, (now - firstTokPerf) / 1000);
+      const decodeS = Math.max(0.05, (now - firstTok) / 1000);
       const estTok = Math.max(1, Math.round(streamChars / 3.8));
-      setLiveStream({
+      setLiveStream((prev) => ({
+        ...prev,
         active: true,
         tps: Number((estTok / decodeS).toFixed(1)),
         tokens: estTok,
-        ttftS: Number(((firstTokPerf - startedPerf) / 1000).toFixed(2)),
+        ttftS: Number(((firstTok - startedPerf) / 1000).toFixed(2)),
         elapsedS: Number(elapsedS.toFixed(2)),
-      });
+      }));
     };
 
     const ac = new AbortController();
@@ -768,9 +810,20 @@ export function AppShell() {
           ctx_externalize_chars: prefs.ctxExternalizeChars,
           permission_mode: prefs.permissionMode,
           disabled_tools: prefs.disabledTools,
-          use_orchestrator: prefs.useOrchestrator,
-          orchestrator_model: prefs.useOrchestrator ? prefs.orchestratorModel : undefined,
+          use_orchestrator: prefs.agentMode === "orchestrator" || prefs.useOrchestrator,
+          orchestrator_model:
+            prefs.agentMode === "orchestrator"
+              ? prefs.orchestratorModel || undefined
+              : prefs.useOrchestrator
+                ? prefs.orchestratorModel
+                : undefined,
+          agent_mode: prefs.agentMode,
+          worker_model: prefs.agentMode === "orchestrator" ? prefs.workerModel || undefined : undefined,
+          review_model: prefs.agentMode === "auto_review" ? prefs.reviewModel || undefined : undefined,
+          auto_review_trigger: prefs.autoReviewTrigger,
+          auto_review_max_rounds: prefs.autoReviewMaxRounds,
           images,
+          attachments,
         }),
       });
 
@@ -843,7 +896,9 @@ export function AppShell() {
               if (runIdRef.current === myRun) setPendingApprovals([]);
               patchAssistant((cur) => ({ ...cur, statusNote: undefined }));
             } else if (kind === "orchestrator") {
-              patchAssistant((cur) => ({ ...cur, orchestrator: String(ev.orchestrator || "") }));
+              const orchId = String(ev.orchestrator || "");
+              if (orchId) setLiveStream((prev) => ({ ...prev, modelId: orchId }));
+              patchAssistant((cur) => ({ ...cur, orchestrator: orchId }));
             } else if (kind === "memory_report") {
               const items = (ev.items as UiChatMessage["memories"]) || [];
               patchAssistant((cur) => ({ ...cur, memories: items }));
@@ -864,6 +919,10 @@ export function AppShell() {
               }
             } else if (kind === "status") {
               needReasoningBreak = true;
+              if (typeof ev.model === "string" && ev.model) {
+                const statusModel = ev.model;
+                setLiveStream((prev) => ({ ...prev, modelId: statusModel }));
+              }
               patchAssistant((cur) => ({ ...cur, statusNote: String(ev.text || "") }));
             } else if (kind === "reasoning_delta") {
               const chunk = String(ev.text || "");
@@ -958,11 +1017,19 @@ export function AppShell() {
               if (runIdRef.current === myRun) setPendingApprovals([]);
               const u = ev.usage as UiChatMessage["usage"] | undefined;
               if (u?.prompt_tokens && runIdRef.current === myRun) setPromptTokens(Number(u.prompt_tokens));
+              const doneTps =
+                typeof ev.decode_tok_s === "number" && ev.decode_tok_s > 0
+                  ? ev.decode_tok_s
+                  : typeof ev.tok_s === "number" && ev.tok_s > 0
+                    ? ev.tok_s
+                    : 0;
               setLiveStream((prev) => ({
+                ...prev,
                 active: false,
-                tps: typeof ev.tok_s === "number" && ev.tok_s > 0 ? ev.tok_s : prev.tps,
+                modelId: typeof ev.model === "string" && ev.model ? ev.model : prev.modelId,
+                tps: doneTps > 0 ? doneTps : prev.tps,
                 tokens: Number(u?.completion_tokens || prev.tokens),
-                ttftS: prev.ttftS,
+                ttftS: typeof ev.ttft_s === "number" ? ev.ttft_s : prev.ttftS,
                 elapsedS: typeof ev.wall_s === "number" ? ev.wall_s : prev.elapsedS,
               }));
               patchAssistant((cur) => ({
@@ -972,6 +1039,7 @@ export function AppShell() {
                 tok_s: typeof ev.tok_s === "number" ? ev.tok_s : cur.tok_s,
                 statusNote: undefined,
               }));
+              void refreshTelemetry();
               if (prefs.soundOnDone) playDoneChime();
             }
           }
@@ -1073,7 +1141,7 @@ export function AppShell() {
   if (!authChecked) {
     return (
       <div className="flex h-[100dvh] items-center justify-center bg-[var(--bg)] text-sm text-[var(--muted)]">
-        Miyori Studio…
+        {brand.brandName}…
       </div>
     );
   }
@@ -1213,8 +1281,8 @@ export function AppShell() {
     <div className="flex h-full flex-col bg-[var(--surface)]">
       <div className="flex items-center justify-between border-b border-[var(--border)] px-3.5 py-3">
         <div className="flex items-center gap-2">
-          <img src="/icon.svg" alt="Miyori" className="h-6 w-6 rounded-md" />
-          <span className="font-semibold tracking-tight text-[var(--text)]">{t.appName}</span>
+          <BrandMark size="sm" />
+          <span className="font-semibold tracking-tight text-[var(--text)]">{brand.brandName}</span>
         </div>
         <button
           type="button"
@@ -1480,6 +1548,11 @@ export function AppShell() {
           snapshot={telemetrySnapshot}
           history={telemetryHistory}
           liveStream={liveStream}
+          selectedModel={selectedModel}
+          models={models}
+          promptTokens={promptTokens}
+          agentMode={prefs.agentMode}
+          orchestratorModel={prefs.orchestratorModel}
           onToggleMode={() => prefs.patchPrefs({ telemetryHudMode: "floating", telemetryHudCollapsed: false })}
           onToggleCollapsed={() => {}}
           onChangePos={(p) => prefs.setPref("telemetryHudPos", p)}
@@ -1726,7 +1799,7 @@ export function AppShell() {
                   setSettingsTab("general");
                   setSettingsOpen(true);
                 }}
-                title={ru ? "Настройки Miyori и Студия Rudex" : "Settings & Rudex Studio"}
+                title={ru ? `Настройки ${brand.brandName} и Студия Rudex` : `${brand.brandName} Settings & Rudex Studio`}
                 className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 text-xs text-[var(--text-2)] hover:border-[var(--accent)] hover:text-[var(--text)]"
               >
                 <Settings2 className="h-3.5 w-3.5" />
@@ -1895,12 +1968,30 @@ export function AppShell() {
                 models={models}
                 selectedModel={selectedModel}
                 onSelectModel={setSelectedModel}
+                isAdmin={user?.role === "admin"}
+                switchingModelId={switchingModelId}
+                onSwitchLocalModel={handleSwitchLocalModel}
                 thinking={prefs.thinking}
                 onToggleThinking={() => prefs.setPref("thinking", !prefs.thinking)}
                 effort={prefs.effort}
                 onChangeEffort={(lv: EffortLevel) => prefs.setPref("effort", lv)}
                 useOrchestrator={prefs.useOrchestrator}
                 orchestratorModel={prefs.orchestratorModel}
+                agentMode={prefs.agentMode}
+                onChangeAgentMode={(m) => prefs.setPref("agentMode", m)}
+                onChangeOrchestratorModel={(m) => prefs.setPref("orchestratorModel", m)}
+                workerModel={prefs.workerModel}
+                onChangeWorkerModel={(m) => prefs.setPref("workerModel", m)}
+                reviewModel={prefs.reviewModel}
+                onChangeReviewModel={(m) => prefs.setPref("reviewModel", m)}
+                autoReviewTrigger={prefs.autoReviewTrigger}
+                onChangeAutoReviewTrigger={(tr) => prefs.setPref("autoReviewTrigger", tr)}
+                autoReviewMaxRounds={prefs.autoReviewMaxRounds}
+                onChangeAutoReviewMaxRounds={(r) => prefs.setPref("autoReviewMaxRounds", r)}
+                onOpenProvidersSettings={() => {
+                  setSettingsTab("providers");
+                  setSettingsOpen(true);
+                }}
                 activeProject={activeProject}
                 chatWidth={prefs.chatWidth}
                 showTelemetry={prefs.showTelemetry}
@@ -2015,6 +2106,11 @@ export function AppShell() {
           snapshot={telemetrySnapshot}
           history={telemetryHistory}
           liveStream={liveStream}
+          selectedModel={selectedModel}
+          models={models}
+          promptTokens={promptTokens}
+          agentMode={prefs.agentMode}
+          orchestratorModel={prefs.orchestratorModel}
           onToggleMode={() => prefs.setPref("telemetryHudMode", "docked")}
           onToggleCollapsed={() => prefs.setPref("telemetryHudCollapsed", !prefs.telemetryHudCollapsed)}
           onChangePos={(p) => prefs.setPref("telemetryHudPos", p)}

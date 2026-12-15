@@ -384,6 +384,7 @@ def collect_telemetry(owner: str = "", allow_legacy: bool = False) -> dict[str, 
         "system": system,
         "ctx_vault": ctx_vault,
         "regression": _compute_regression(decode_tps, generated_tokens=gen_tokens),
+        "models_metrics": core.snapshot_model_metrics(),
     }
 
 

@@ -21,18 +21,24 @@ import {
   Copy,
   Download,
   ExternalLink,
+  FileText,
+  Film,
   FolderArchive,
   Ghost,
+  GitBranch,
   History,
-  ImagePlus,
+  Loader2,
   Lock,
   Mic,
   MicOff,
   Minimize2,
   MoreHorizontal,
+  Music,
+  Paperclip,
   Pencil,
   RefreshCw,
   Shield,
+  ShieldCheck,
   Shuffle,
   SlidersHorizontal,
   Square,
@@ -43,9 +49,13 @@ import {
   Zap,
 } from "lucide-react";
 import { toast } from "sonner";
+import { api } from "@/lib/api";
 import { dict, effortLabel, humanToolName, pluralSteps } from "@/lib/i18n";
 import type {
+  AgentMode,
   ArtifactItem,
+  AutoReviewTrigger,
+  ChatAttachment,
   EffortLevel,
   ModelCard,
   PermissionMode,
@@ -54,9 +64,11 @@ import type {
   UiChatMessage,
   UiLang,
 } from "@/lib/types";
+import { useBrand } from "./BrandProvider";
 import { HoloProgressBar } from "./HoloProgressBar";
 import { ImageAnnotatorModal } from "./ImageAnnotatorModal";
 import { MarkdownView } from "./MarkdownView";
+import { ModelPicker } from "./ModelPicker";
 
 interface ChatViewProps {
   sessionKey: string;
@@ -66,12 +78,27 @@ interface ChatViewProps {
   models: ModelCard[];
   selectedModel: string;
   onSelectModel: (m: string) => void;
+  isAdmin?: boolean;
+  switchingModelId?: string;
+  onSwitchLocalModel?: (id: string) => Promise<void>;
   thinking: boolean;
   onToggleThinking: () => void;
   effort: EffortLevel;
   onChangeEffort: (e: EffortLevel) => void;
   useOrchestrator: boolean;
   orchestratorModel: string;
+  agentMode: AgentMode;
+  onChangeAgentMode: (m: AgentMode) => void;
+  onChangeOrchestratorModel: (m: string) => void;
+  workerModel: string;
+  onChangeWorkerModel: (m: string) => void;
+  reviewModel: string;
+  onChangeReviewModel: (m: string) => void;
+  autoReviewTrigger: AutoReviewTrigger;
+  onChangeAutoReviewTrigger: (t: AutoReviewTrigger) => void;
+  autoReviewMaxRounds: 1 | 2 | 3;
+  onChangeAutoReviewMaxRounds: (r: 1 | 2 | 3) => void;
+  onOpenProvidersSettings: () => void;
   activeProject?: ProjectItem | null;
   chatWidth: number;
   showTelemetry: boolean;
@@ -89,7 +116,7 @@ interface ChatViewProps {
   promptHistory: string[];
   queuedFollowUp: string;
   onQueueFollowUp: (txt: string) => void;
-  onSendMessage: (text: string, images: string[]) => Promise<void>;
+  onSendMessage: (text: string, images: string[], attachments?: ChatAttachment[]) => Promise<void>;
   onCancelRun: () => void;
   onRegenerate: (assistantMsgId: string) => void;
   onEditResend: (userText: string) => void;
@@ -97,6 +124,12 @@ interface ChatViewProps {
   onOpenArtifact: (art: ArtifactItem) => void;
   onOpenProjectFiles: () => void;
   onSlashCommand: (cmd: string) => void;
+}
+
+function formatBytes(bytes: number): string {
+  if (!bytes || bytes < 1024) return `${bytes || 0} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 function extractSavedMedia(raw?: string): { name: string; url: string; kind: "image" | "video" }[] {
@@ -179,6 +212,7 @@ function MiyoriAssistantMessage({
 }) {
   const t = dict(lang);
   const ru = lang !== "en";
+  const brand = useBrand();
   const [thinkOpen, setThinkOpen] = useState(autoExpandThinking);
   const [thinkUserToggled, setThinkUserToggled] = useState(false);
   const [toolsOpen, setToolsOpen] = useState(autoExpandTools);
@@ -412,7 +446,7 @@ function MiyoriAssistantMessage({
       )}
 
       {msg.text.trim() ? (
-        <div className="miyori-card miyori-assistant-card border border-[var(--border)] border-l-2 border-l-[var(--accent)] bg-[var(--surface)] px-4 py-3">
+        <div className="miyori-assistant-card px-1 py-1">
           <MessagePrimitive.Parts
             components={{
               Text: ({ text }) => (
@@ -427,7 +461,7 @@ function MiyoriAssistantMessage({
         !(msg.tools && msg.tools.length) &&
         !msg.compaction &&
         !msg.reasoning && (
-          <div className="miyori-card border border-[var(--border)] bg-[var(--surface)] px-4 py-3 text-xs text-[var(--muted)]">
+          <div className="px-1 py-1 text-xs text-[var(--muted)]">
             {t.emptyResponse}
           </div>
         )
@@ -445,8 +479,8 @@ function MiyoriAssistantMessage({
                 : "text-[var(--muted)] hover:bg-[var(--surface-2)]/80 hover:text-[var(--text)]"
             }`}
           >
-            {hasRunningTool && <span className="miyori-breathe-dot" aria-hidden="true" />}
-            <span className={hasRunningTool ? "miyori-shimmer-text font-medium" : ""}>
+            {isStreaming && <span className="miyori-breathe-dot" aria-hidden="true" />}
+            <span className={isStreaming ? "miyori-shimmer-text font-medium" : ""}>
               {regularTools.length} {pluralSteps(regularTools.length, lang)} · {t.toolLatest}:{" "}
               {humanToolName(regularTools[regularTools.length - 1].name, lang)}
             </span>
@@ -508,7 +542,7 @@ function MiyoriAssistantMessage({
         </button>
       )}
 
-      {isStreaming && !msg.error && (
+      {isStreaming && !msg.error && regularTools.length === 0 && !msg.text.trim() && (
         <div className="flex items-center gap-2.5 px-2 py-1 text-xs">
           <span className="miyori-breathe-dot" aria-hidden="true" />
           <span className="miyori-shimmer-text font-mono text-[12px] font-medium">
@@ -657,6 +691,42 @@ function StableUserMessage() {
             ))}
           </div>
         )}
+        {raw?.attachments && raw.attachments.length > 0 && (
+          <div className="mb-2 space-y-2">
+            {raw.attachments.map((att, idx) =>
+              att.kind === "video" && att.preview_url ? (
+                <div key={`${att.saved_name}-${idx}`} className="overflow-hidden rounded-xl border border-[var(--border)] bg-black/90">
+                  <video
+                    src={att.preview_url}
+                    controls
+                    playsInline
+                    preload="metadata"
+                    className="max-h-56 w-full object-contain"
+                  />
+                  <div className="flex items-center justify-between gap-2 bg-[var(--surface)]/90 px-2.5 py-1 font-mono text-[11px] text-[var(--muted)]">
+                    <span className="truncate">{att.name}</span>
+                    <span>{formatBytes(att.size)}</span>
+                  </div>
+                </div>
+              ) : (
+                <div
+                  key={`${att.saved_name}-${idx}`}
+                  className="inline-flex max-w-full items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--surface)]/80 px-2.5 py-1.5 text-xs text-[var(--text)]"
+                >
+                  {att.kind === "video" ? (
+                    <Film className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+                  ) : att.kind === "audio" ? (
+                    <Music className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+                  ) : (
+                    <FileText className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+                  )}
+                  <span className="truncate font-medium">{att.name}</span>
+                  <span className="shrink-0 font-mono text-[10px] text-[var(--muted)]">{formatBytes(att.size)}</span>
+                </div>
+              ),
+            )}
+          </div>
+        )}
         <div className="miyori-chat-prose whitespace-pre-wrap break-words text-[15px]">
           <MessagePrimitive.Parts />
         </div>
@@ -751,12 +821,27 @@ export function ChatView(props: ChatViewProps) {
     models,
     selectedModel,
     onSelectModel,
+    isAdmin = false,
+    switchingModelId = "",
+    onSwitchLocalModel,
     thinking,
     onToggleThinking,
     effort,
     onChangeEffort,
     useOrchestrator,
     orchestratorModel,
+    agentMode,
+    onChangeAgentMode,
+    onChangeOrchestratorModel,
+    workerModel,
+    onChangeWorkerModel,
+    reviewModel,
+    onChangeReviewModel,
+    autoReviewTrigger,
+    onChangeAutoReviewTrigger,
+    autoReviewMaxRounds,
+    onChangeAutoReviewMaxRounds,
+    onOpenProvidersSettings,
     activeProject,
     chatWidth,
     showTelemetry,
@@ -786,19 +871,70 @@ export function ChatView(props: ChatViewProps) {
 
   const t = dict(lang);
   const ru = lang !== "en";
+  const brand = useBrand();
   const [draft, setDraft] = useState("");
   const [pendingImages, setPendingImages] = useState<string[]>([]);
+  const [pendingAttachments, setPendingAttachments] = useState<ChatAttachment[]>([]);
+  const [uploadingCount, setUploadingCount] = useState(0);
+  const [isDragging, setIsDragging] = useState(false);
   const [annotateIndex, setAnnotateIndex] = useState<number | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [mobileToolsOpen, setMobileToolsOpen] = useState(false);
+  const [agentMenuOpen, setAgentMenuOpen] = useState(false);
   const [listening, setListening] = useState(false);
   const recognitionRef = useRef<{ stop: () => void } | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const agentMenuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!agentMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (agentMenuRef.current && !agentMenuRef.current.contains(e.target as Node)) {
+        setAgentMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setAgentMenuOpen(false);
+    };
+    document.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [agentMenuOpen]);
+
+  const shortModelLabel = (id: string) => {
+    const clean = (id || "").trim();
+    if (!clean) return ru ? "Авто" : "Auto";
+    const card = models.find((m) => m.id === clean);
+    const raw = card?.label || clean.replace(/^api:[^/]+\//, "");
+    const parts = raw.split("·");
+    return (parts[parts.length - 1] || raw).trim();
+  };
+
+  const apiModels = useMemo(() => models.filter((m) => m.id.startsWith("api:")), [models]);
+  const localModels = useMemo(() => models.filter((m) => !m.id.startsWith("api:")), [models]);
+  const defaultLocalId = localModels[0]?.id || "qwen4-35b-a3b";
+
+  const switchAgentMode = (next: AgentMode) => {
+    onChangeAgentMode(next);
+    if (next === "orchestrator" && !orchestratorModel && apiModels.length > 0) {
+      onChangeOrchestratorModel(apiModels[0].id);
+    }
+    if (next === "orchestrator" && !workerModel) {
+      onChangeWorkerModel(defaultLocalId);
+    }
+    if (next === "auto_review" && !reviewModel && apiModels.length > 0) {
+      onChangeReviewModel(apiModels[0].id);
+    }
+  };
   const viewportRef = useRef<HTMLDivElement>(null);
   const draftRef = useRef("");
   const isNearBottomRef = useRef(true);
   const prevMsgCountRef = useRef(messages.length);
+  const dragDepthRef = useRef(0);
 
   const draftStorageKey = `miyori-draft:${sessionKey || "new"}`;
 
@@ -865,7 +1001,12 @@ export function ChatView(props: ChatViewProps) {
   const triggerSend = async (explicitText?: string) => {
     const raw = (explicitText !== undefined ? explicitText : draft).trim();
     const imgs = [...pendingImages];
-    if (!raw && imgs.length === 0) return;
+    const atts = [...pendingAttachments];
+    if (uploadingCount > 0) {
+      toast.info(ru ? "Дождитесь завершения загрузки файлов…" : "Please wait for file upload to finish…");
+      return;
+    }
+    if (!raw && imgs.length === 0 && atts.length === 0) return;
 
     if (raw.startsWith("/")) {
       const head = raw.split(/\s+/)[0].toLowerCase();
@@ -887,7 +1028,8 @@ export function ChatView(props: ChatViewProps) {
 
     updateDraft("");
     setPendingImages([]);
-    await onSendMessage(raw, imgs);
+    setPendingAttachments([]);
+    await onSendMessage(raw, imgs, atts);
   };
 
   const runtime = useExternalStoreRuntime<ThreadMessageLike>({
@@ -907,12 +1049,13 @@ export function ChatView(props: ChatViewProps) {
     },
   });
 
-  const handleFiles = (files: FileList | null) => {
-    if (!files) return;
-    Array.from(files)
-      .slice(0, 4)
-      .forEach((f) => {
-        if (!f.type.startsWith("image/")) return;
+  const handleFiles = async (input: FileList | File[] | null) => {
+    if (!input) return;
+    const list = Array.from(input).slice(0, 6);
+    if (list.length === 0) return;
+
+    for (const f of list) {
+      if (f.type.startsWith("image/")) {
         const reader = new FileReader();
         reader.onload = () => {
           if (typeof reader.result === "string") {
@@ -920,7 +1063,47 @@ export function ChatView(props: ChatViewProps) {
           }
         };
         reader.readAsDataURL(f);
-      });
+        continue;
+      }
+      if (f.size > 60 * 1024 * 1024) {
+        toast.error(ru ? `Файл слишком большой (>60 МБ): ${f.name}` : `File too large (>60 MB): ${f.name}`);
+        continue;
+      }
+      setUploadingCount((c) => c + 1);
+      try {
+        const uploaded = await api.uploadWorkspaceFile(f, activeProject?.id);
+        setPendingAttachments((prev) => [...prev.slice(0, 7), uploaded]);
+      } catch (err) {
+        toast.error(
+          `${f.name}: ${err instanceof Error ? err.message : ru ? "ошибка загрузки" : "upload failed"}`,
+        );
+      } finally {
+        setUploadingCount((c) => Math.max(0, c - 1));
+      }
+    }
+  };
+
+  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const dt = e.clipboardData;
+    if (!dt) return;
+    const collected: File[] = [];
+    const seen = new Set<string>();
+    const pushUnique = (f: File | null) => {
+      if (!f) return;
+      const key = `${f.name}:${f.size}:${f.lastModified}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        collected.push(f);
+      }
+    };
+    Array.from(dt.files || []).forEach(pushUnique);
+    Array.from(dt.items || []).forEach((item) => {
+      if (item.kind === "file") pushUnique(item.getAsFile());
+    });
+    if (collected.length > 0) {
+      e.preventDefault();
+      void handleFiles(collected);
+    }
   };
 
   const toggleVoice = () => {
@@ -1036,13 +1219,42 @@ export function ChatView(props: ChatViewProps) {
     <AssistantRuntimeProvider runtime={runtime}>
       <ChatMessagesContext.Provider value={chatMessagesCtxValue}>
       <ThreadPrimitive.Root
-        className="flex h-full min-h-0 flex-col bg-transparent"
-        onDragOver={(e) => e.preventDefault()}
+        className="relative flex h-full min-h-0 flex-col bg-transparent"
+        onDragEnter={(e) => {
+          if (e.dataTransfer?.types?.includes("Files")) {
+            e.preventDefault();
+            dragDepthRef.current += 1;
+            setIsDragging(true);
+          }
+        }}
+        onDragOver={(e) => {
+          if (e.dataTransfer?.types?.includes("Files")) {
+            e.preventDefault();
+            e.dataTransfer.dropEffect = "copy";
+          }
+        }}
+        onDragLeave={() => {
+          if (dragDepthRef.current > 0) dragDepthRef.current -= 1;
+          if (dragDepthRef.current === 0) setIsDragging(false);
+        }}
         onDrop={(e) => {
           e.preventDefault();
-          handleFiles(e.dataTransfer?.files ?? null);
+          dragDepthRef.current = 0;
+          setIsDragging(false);
+          void handleFiles(e.dataTransfer?.files ?? null);
         }}
       >
+        {isDragging && (
+          <div className="pointer-events-none absolute inset-3 z-40 flex flex-col items-center justify-center rounded-2xl border-2 border-dashed border-[var(--accent)] bg-[var(--surface)]/90 text-center backdrop-blur-sm">
+            <Paperclip className="mb-2 h-8 w-8 text-[var(--accent)]" />
+            <div className="text-sm font-semibold text-[var(--text)]">
+              {ru ? "Отпустите файлы, чтобы прикрепить" : "Drop files to attach"}
+            </div>
+            <div className="mt-1 text-xs text-[var(--muted)]">
+              {ru ? "Фото, видео (.mp4/.webm), PDF, Word, Excel и код" : "Images, videos (.mp4/.webm), PDF, Office docs & code"}
+            </div>
+          </div>
+        )}
         <ThreadPrimitive.Viewport
           ref={viewportRef}
           autoScroll={false}
@@ -1068,9 +1280,11 @@ export function ChatView(props: ChatViewProps) {
                   </span>
                 </div>
                 <h1 className="text-xl font-semibold tracking-tight text-[var(--text)] sm:text-3xl">
-                  {activeProject ? activeProject.name : t.appName}
+                  {activeProject ? activeProject.name : brand.brandName}
                 </h1>
-                <p className="mt-1.5 max-w-md px-2 text-xs text-[var(--muted)] sm:mt-2 sm:text-sm">{t.heroSubtitle}</p>
+                <p className="mt-1.5 max-w-md px-2 text-xs text-[var(--muted)] sm:mt-2 sm:text-sm">
+                  {ru ? (brand.heroSubtitleRu || t.heroSubtitle) : (brand.heroSubtitleEn || t.heroSubtitle)}
+                </p>
                 <div className="mt-4 grid w-full max-w-xl grid-cols-1 gap-2 sm:mt-6 sm:grid-cols-2">
                   {(t.suggestions as readonly string[]).map((s) => (
                     <button
@@ -1105,12 +1319,6 @@ export function ChatView(props: ChatViewProps) {
           </ThreadPrimitive.ScrollToBottom>
 
           <div className="relative mx-auto w-full" style={{ maxWidth: `${chatWidth}px` }}>
-            {/* Hologram execution progress bar (always visible while agent is working) */}
-            <HoloProgressBar
-              activeMsg={messages.length > 0 && messages[messages.length - 1]?.role === "assistant" ? messages[messages.length - 1] : null}
-              lang={lang}
-              isRunning={isRunning}
-            />
             {/* Queued follow-up pill */}
             {queuedFollowUp && (
               <div className="mb-2 flex items-center justify-between gap-2 rounded-xl border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3 py-1.5 text-xs">
@@ -1182,6 +1390,44 @@ export function ChatView(props: ChatViewProps) {
               </div>
             )}
 
+            {/* Pending Attachments (videos, documents, audio) */}
+            {(pendingAttachments.length > 0 || uploadingCount > 0) && (
+              <div className="mb-2 flex flex-wrap gap-1.5">
+                {pendingAttachments.map((att, idx) => (
+                  <div
+                    key={`${att.saved_name}-${idx}`}
+                    className="inline-flex max-w-full items-center gap-1.5 rounded-xl border border-[var(--accent-border)] bg-[var(--surface)] px-2.5 py-1 text-xs text-[var(--text)] shadow-xs"
+                  >
+                    {att.kind === "video" ? (
+                      <Film className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+                    ) : att.kind === "audio" ? (
+                      <Music className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+                    ) : (
+                      <FileText className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+                    )}
+                    <span className="max-w-[180px] truncate font-medium" title={att.workspace_path}>
+                      {att.name}
+                    </span>
+                    <span className="font-mono text-[10px] text-[var(--muted)]">{formatBytes(att.size)}</span>
+                    <button
+                      type="button"
+                      onClick={() => setPendingAttachments((p) => p.filter((_, i) => i !== idx))}
+                      className="cursor-pointer rounded-full p-0.5 text-[var(--muted)] hover:text-[var(--danger)]"
+                      aria-label={ru ? "Убрать файл" : "Remove file"}
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </div>
+                ))}
+                {uploadingCount > 0 && (
+                  <div className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-1 text-xs text-[var(--muted)]">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
+                    <span>{ru ? "Загрузка файла…" : "Uploading…"}</span>
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* Pending Images with Rudex Annotator trigger */}
             {pendingImages.length > 0 && (
               <div className="mb-2 flex flex-wrap gap-2">
@@ -1213,33 +1459,246 @@ export function ChatView(props: ChatViewProps) {
             )}
 
             <ComposerPrimitive.Root className="miyori-card miyori-composer-box border border-[var(--border-strong)] bg-[var(--surface)] p-2.5 shadow-sm transition-colors focus-within:border-[var(--accent)]">
+              <HoloProgressBar
+                embedded
+                activeMsg={messages.length > 0 && messages[messages.length - 1]?.role === "assistant" ? messages[messages.length - 1] : null}
+                lang={lang}
+                isRunning={isRunning}
+              />
               {/* Top status & full-width model strip (prevents crowded/clipped dropdown on phones) */}
               <div className="mb-1.5 flex flex-wrap items-center justify-between gap-1.5 border-b border-[var(--border)]/70 pb-1.5">
-                <div className="flex min-w-0 flex-1 items-center gap-1.5">
-                  <span
-                    className={`h-2 w-2 shrink-0 rounded-full ${
-                      selectedOnline ? "bg-[var(--ok)]" : "bg-[var(--muted)]"
-                    }`}
-                  />
-                  <select
-                    aria-label={ru ? "Модель" : "Model profile"}
-                    value={selectedModel}
-                    onChange={(e) => onSelectModel(e.target.value)}
-                    className="h-7 min-w-0 max-w-full flex-1 cursor-pointer truncate rounded-lg bg-[var(--surface-2)] px-2 text-xs font-medium text-[var(--text)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] sm:max-w-[260px]"
-                  >
-                    {models.length === 0 ? (
-                      <option value="">qwen4-35b-a3b</option>
-                    ) : (
-                      models.map((m) => (
-                        <option key={m.id} value={m.id}>
-                          {m.label} {m.online ? "●" : ""}
-                        </option>
-                      ))
-                    )}
-                  </select>
-                </div>
+                <ModelPicker
+                  lang={lang}
+                  models={models}
+                  selectedModel={selectedModel}
+                  isAdmin={isAdmin}
+                  switchingModelId={switchingModelId}
+                  onSelectModel={onSelectModel}
+                  onSwitchLocalModel={onSwitchLocalModel || (async () => {})}
+                />
 
                 <div className="flex shrink-0 flex-wrap items-center gap-1">
+                  {/* Agent Mode / Orchestrator / Auto-Review Popover */}
+                  <div ref={agentMenuRef} className="relative">
+                    <button
+                      type="button"
+                      onClick={() => setAgentMenuOpen((v) => !v)}
+                      className={`inline-flex h-7 cursor-pointer items-center gap-1 rounded-lg border px-2 text-[11px] font-medium transition-colors ${
+                        agentMode === "orchestrator"
+                          ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                          : agentMode === "auto_review"
+                            ? "border-[var(--ok)]/60 bg-[var(--ok)]/10 text-[var(--ok)]"
+                            : "border-[var(--border)] bg-[var(--surface-2)] text-[var(--text-2)] hover:border-[var(--accent)]"
+                      }`}
+                      title={ru ? "Режим агента: Обычный / Оркестратор / Авто-ревью" : "Agent Mode"}
+                    >
+                      {agentMode === "auto_review" ? (
+                        <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+                      ) : (
+                        <GitBranch className="h-3.5 w-3.5 shrink-0" />
+                      )}
+                      <span className="sm:hidden">
+                        {agentMode === "orchestrator"
+                          ? ru
+                            ? "Оркестратор"
+                            : "Orchestrator"
+                          : agentMode === "auto_review"
+                            ? ru
+                              ? "Авто-ревью"
+                              : "Auto-Review"
+                            : ru
+                              ? "Обычный"
+                              : "Direct"}
+                      </span>
+                      <span className="hidden max-w-[190px] truncate sm:inline">
+                        {agentMode === "orchestrator"
+                          ? `${ru ? "Оркестратор" : "Orchestrator"}: ${shortModelLabel(orchestratorModel)} → ${shortModelLabel(workerModel || defaultLocalId)}`
+                          : agentMode === "auto_review"
+                            ? `${ru ? "Авто-ревью" : "Auto-Review"}: ${shortModelLabel(selectedModel)} → ${shortModelLabel(reviewModel)}`
+                            : ru
+                              ? "Обычный"
+                              : "Direct"}
+                      </span>
+                    </button>
+
+                    {agentMenuOpen && (
+                      <div className="absolute bottom-full right-0 z-40 mb-2 w-80 max-w-[92vw] rounded-2xl border border-[var(--border-strong)] bg-[var(--surface)] p-3 text-xs shadow-2xl">
+                        <div className="mb-2 flex items-center justify-between">
+                          <span className="font-semibold text-[var(--text)]">
+                            {ru ? "Режим работы агента" : "Agent Mode"}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setAgentMenuOpen(false)}
+                            className="cursor-pointer rounded p-0.5 text-[var(--muted)] hover:text-[var(--text)]"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+
+                        <div className="grid grid-cols-3 gap-1 rounded-xl bg-[var(--surface-2)] p-1">
+                          {(
+                            [
+                              ["direct", ru ? "Обычный" : "Direct"],
+                              ["orchestrator", ru ? "Оркестратор" : "Orchestrator"],
+                              ["auto_review", ru ? "Авто-ревью" : "Auto-Review"],
+                            ] as const
+                          ).map(([id, label]) => (
+                            <button
+                              key={id}
+                              type="button"
+                              onClick={() => switchAgentMode(id)}
+                              className={`cursor-pointer rounded-lg px-2 py-1.5 text-[11px] font-medium transition-colors ${
+                                agentMode === id
+                                  ? "bg-[var(--surface)] text-[var(--accent)] shadow-xs"
+                                  : "text-[var(--muted)] hover:text-[var(--text)]"
+                              }`}
+                            >
+                              {label}
+                            </button>
+                          ))}
+                        </div>
+
+                        {agentMode === "direct" && (
+                          <p className="mt-2.5 text-[11px] leading-relaxed text-[var(--muted)]">
+                            {ru
+                              ? "Выбранная модель отвечает напрямую и сама вызывает инструменты без субагентов и пост-ревью."
+                              : "The selected model handles the turn directly with tools."}
+                          </p>
+                        )}
+
+                        {agentMode === "orchestrator" && (
+                          <div className="mt-2.5 space-y-2">
+                            <div className="rounded-lg border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--accent)]">
+                              {ru
+                                ? "Лид (план) → Субагент (файлы, Shell, MCP)"
+                                : "Lead (plan) → Subagent (files, Shell, MCP)"}
+                            </div>
+                            <label className="block space-y-1">
+                              <span className="text-[11px] text-[var(--muted)]">
+                                {ru ? "Оркестратор (Лид)" : "Orchestrator (Lead)"}
+                              </span>
+                              <select
+                                value={orchestratorModel}
+                                onChange={(e) => onChangeOrchestratorModel(e.target.value)}
+                                className="h-8 w-full rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 text-xs text-[var(--text)]"
+                              >
+                                <option value="">{ru ? "— Выберите модель —" : "— Select model —"}</option>
+                                {models.map((m) => (
+                                  <option key={m.id} value={m.id}>
+                                    {m.label}
+                                  </option>
+                                ))}
+                              </select>
+                            </label>
+                            <label className="block space-y-1">
+                              <span className="text-[11px] text-[var(--muted)]">
+                                {ru ? "Субагент (Воркер)" : "Subagent (Worker)"}
+                              </span>
+                              <select
+                                value={workerModel || defaultLocalId}
+                                onChange={(e) => onChangeWorkerModel(e.target.value)}
+                                className="h-8 w-full rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 text-xs text-[var(--text)]"
+                              >
+                                {models.map((m) => (
+                                  <option key={m.id} value={m.id}>
+                                    {m.label}
+                                  </option>
+                                ))}
+                              </select>
+                            </label>
+                          </div>
+                        )}
+
+                        {agentMode === "auto_review" && (
+                          <div className="mt-2.5 space-y-2">
+                            <div className="rounded-lg border border-[var(--ok)]/40 bg-[var(--ok)]/10 px-2.5 py-1.5 text-[11px] font-medium text-[var(--ok)]">
+                              {ru
+                                ? "Исполнитель → Ревьюер → Исправления"
+                                : "Worker → Reviewer → Fixes"}
+                            </div>
+                            <label className="block space-y-1">
+                              <span className="text-[11px] text-[var(--muted)]">
+                                {ru ? "Модель-ревьюер" : "Reviewer model"}
+                              </span>
+                              <select
+                                value={reviewModel}
+                                onChange={(e) => onChangeReviewModel(e.target.value)}
+                                className="h-8 w-full rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 text-xs text-[var(--text)]"
+                              >
+                                <option value="">{ru ? "— Выберите ревьюера —" : "— Select reviewer —"}</option>
+                                {models.map((m) => (
+                                  <option key={m.id} value={m.id}>
+                                    {m.label}
+                                  </option>
+                                ))}
+                              </select>
+                            </label>
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[11px] text-[var(--muted)]">{ru ? "Запуск:" : "Trigger:"}</span>
+                              <div className="flex rounded-lg bg-[var(--surface-2)] p-0.5 text-[11px]">
+                                <button
+                                  type="button"
+                                  onClick={() => onChangeAutoReviewTrigger("after_edits")}
+                                  className={`cursor-pointer rounded-md px-2 py-0.5 ${
+                                    autoReviewTrigger === "after_edits"
+                                      ? "bg-[var(--surface)] text-[var(--accent)] font-medium"
+                                      : "text-[var(--muted)]"
+                                  }`}
+                                >
+                                  {ru ? "После правок" : "After edits"}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => onChangeAutoReviewTrigger("always")}
+                                  className={`cursor-pointer rounded-md px-2 py-0.5 ${
+                                    autoReviewTrigger === "always"
+                                      ? "bg-[var(--surface)] text-[var(--accent)] font-medium"
+                                      : "text-[var(--muted)]"
+                                  }`}
+                                >
+                                  {ru ? "Всегда" : "Always"}
+                                </button>
+                              </div>
+                            </div>
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[11px] text-[var(--muted)]">{ru ? "Макс. кругов:" : "Max rounds:"}</span>
+                              <div className="flex rounded-lg bg-[var(--surface-2)] p-0.5 text-[11px]">
+                                {([1, 2] as const).map((r) => (
+                                  <button
+                                    key={r}
+                                    type="button"
+                                    onClick={() => onChangeAutoReviewMaxRounds(r)}
+                                    className={`cursor-pointer rounded-md px-2 py-0.5 ${
+                                      autoReviewMaxRounds === r
+                                        ? "bg-[var(--surface)] text-[var(--accent)] font-medium"
+                                        : "text-[var(--muted)]"
+                                    }`}
+                                  >
+                                    {r} {ru ? (r === 1 ? "круг" : "круга") : r === 1 ? "round" : "rounds"}
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+                          </div>
+                        )}
+
+                        <div className="mt-2.5 border-t border-[var(--border)] pt-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setAgentMenuOpen(false);
+                              onOpenProvidersSettings();
+                            }}
+                            className="cursor-pointer text-[11px] font-medium text-[var(--accent)] hover:underline"
+                          >
+                            {ru ? "Настроить API-провайдеры…" : "Configure API providers…"}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
                   {ephemeralChat && (
                     <span className="inline-flex items-center gap-1 rounded-md border border-[var(--accent-border)] bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent)]">
                       <Ghost className="h-3 w-3" />
@@ -1290,7 +1749,7 @@ export function ChatView(props: ChatViewProps) {
 
               <textarea
                 ref={textareaRef}
-                aria-label={ru ? "Сообщение для Miyori" : "Message for Miyori"}
+                aria-label={ru ? `Сообщение для ${brand.agentNameRu}` : `Message for ${brand.agentNameEn}`}
                 value={draft}
                 onChange={(e) => updateDraft(e.target.value)}
                 onKeyDown={(e) => {
@@ -1306,14 +1765,16 @@ export function ChatView(props: ChatViewProps) {
                     }
                   }
                 }}
-                onPaste={(e) => handleFiles(e.clipboardData?.files ?? null)}
+                onPaste={handlePaste}
                 rows={2}
                 placeholder={
                   sendKey === "ctrl_enter"
                     ? ru
-                      ? "Напишите Miyori… (Ctrl+Enter — отправить, / — команды)"
-                      : "Message Miyori… (Ctrl+Enter to send, / for commands)"
-                    : String(t.composerPlaceholder)
+                      ? `Напишите ${brand.agentNameDativeRu}… (Ctrl+Enter — отправить, / — команды)`
+                      : `Message ${brand.agentNameEn}… (Ctrl+Enter to send, / for commands)`
+                    : ru
+                      ? `Напишите ${brand.agentNameDativeRu}… (вставьте фото, перетащите файл или введите / для команд)`
+                      : `Message ${brand.agentNameEn}… (paste image, drop file, or type / for commands)`
                 }
                 className="max-h-40 min-h-[44px] w-full resize-none rounded-lg bg-transparent px-1.5 py-1 text-[16px] leading-snug text-[var(--text)] placeholder:text-[var(--muted)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] sm:text-[15px]"
               />
@@ -1324,18 +1785,25 @@ export function ChatView(props: ChatViewProps) {
                   <input
                     ref={fileRef}
                     type="file"
-                    accept="image/*"
+                    accept="image/*,video/*,audio/*,.pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.odt,.ods,.rtf,.csv,.tsv,.txt,.md,.json,.xml,.yaml,.yml,.py,.js,.ts,.tsx,.jsx,.html,.css,.sql,.zip"
                     multiple
                     className="hidden"
-                    onChange={(e) => handleFiles(e.target.files)}
+                    onChange={(e) => {
+                      void handleFiles(e.target.files);
+                      e.currentTarget.value = "";
+                    }}
                   />
                   <button
                     type="button"
                     onClick={() => fileRef.current?.click()}
-                    title={String(t.attachImage)}
+                    title={
+                      ru
+                        ? "Прикрепить фото, видео (.mp4) или документ (или перетащите / Ctrl+V)"
+                        : "Attach photo, video (.mp4), or document (or drag / Ctrl+V)"
+                    }
                     className="inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-[var(--border)] text-[var(--text-2)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
                   >
-                    <ImagePlus className="h-4 w-4" />
+                    <Paperclip className="h-4 w-4" />
                   </button>
 
                   <button
@@ -1468,7 +1936,10 @@ export function ChatView(props: ChatViewProps) {
                     <button
                       type="button"
                       aria-label={String(t.sendBtn)}
-                      disabled={!draft.trim() && pendingImages.length === 0}
+                      disabled={
+                        uploadingCount > 0 ||
+                        (!draft.trim() && pendingImages.length === 0 && pendingAttachments.length === 0)
+                      }
                       onClick={() => void triggerSend()}
                       className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg bg-[var(--accent)] px-2.5 text-xs font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-45 sm:px-3.5"
                     >

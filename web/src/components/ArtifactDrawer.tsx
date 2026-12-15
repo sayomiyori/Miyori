@@ -1,20 +1,35 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Archive,
   Check,
+  ChevronDown,
+  ChevronRight,
   Code2,
   Copy,
   Download,
   ExternalLink,
   Eye,
   FileCode2,
+  FileSpreadsheet,
+  FileText,
+  Film,
+  Folder,
   FolderArchive,
   Globe,
+  Image as ImageIcon,
+  Maximize2,
+  Minimize2,
+  Music,
+  PanelLeft,
   RefreshCw,
   Save,
+  Search,
+  Upload,
   X,
+  ZoomIn,
+  ZoomOut,
 } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "@/lib/api";
@@ -22,6 +37,7 @@ import type { ArtifactItem, ProjectItem, UiLang, WorkspaceFileEntry } from "@/li
 import { ChartBlock } from "./ChartBlock";
 import { MarkdownView } from "./MarkdownView";
 import { MermaidBlock } from "./MermaidBlock";
+import { OfficePreview } from "./OfficePreview";
 
 interface ArtifactDrawerProps {
   open: boolean;
@@ -32,6 +48,41 @@ interface ArtifactDrawerProps {
   project?: ProjectItem | null;
   refreshSignal?: number;
   onClose: () => void;
+}
+
+type FileKind = "image" | "video" | "audio" | "pdf" | "office" | "html" | "markdown" | "json" | "code";
+type FileFilter = "all" | "media" | "docs" | "code";
+
+function detectFileKind(p: string): FileKind {
+  const low = p.trim().toLowerCase();
+  if (/\.(png|jpe?g|webp|gif|bmp|avif)$/.test(low)) return "image";
+  if (/\.(mp4|webm|mov|m4v|mkv|avi)$/.test(low)) return "video";
+  if (/\.(mp3|wav|ogg|m4a)$/.test(low)) return "audio";
+  if (/\.pdf$/.test(low)) return "pdf";
+  if (/\.(docx?|xlsx?|pptx?|csv|tsv|odt|ods|rtf|zip)$/.test(low)) return "office";
+  if (/\.(html?|svg)$/.test(low)) return "html";
+  if (/\.md$/.test(low)) return "markdown";
+  if (/\.json$/.test(low)) return "json";
+  return "code";
+}
+
+function formatSize(bytes: number): string {
+  if (!bytes || bytes < 1024) return `${bytes || 0} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function FileTypeIcon({ path, kind }: { path: string; kind: FileKind }) {
+  const low = path.toLowerCase();
+  if (kind === "video") return <Film className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />;
+  if (kind === "image") return <ImageIcon className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />;
+  if (kind === "audio") return <Music className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />;
+  if (/\.(xlsx?|ods|csv|tsv)$/.test(low)) return <FileSpreadsheet className="h-3.5 w-3.5 shrink-0 text-[var(--ok)]" />;
+  if (kind === "office" && /\.zip$/.test(low)) return <Archive className="h-3.5 w-3.5 shrink-0 text-[var(--muted)]" />;
+  if (kind === "pdf" || kind === "office" || kind === "markdown") {
+    return <FileText className="h-3.5 w-3.5 shrink-0 text-[var(--warn)]" />;
+  }
+  return <FileCode2 className="h-3.5 w-3.5 shrink-0 text-[var(--text-2)]" />;
 }
 
 export function ArtifactDrawer({
@@ -53,6 +104,7 @@ export function ArtifactDrawer({
   const [previewUser, setPreviewUser] = useState("");
   const [wsRoot, setWsRoot] = useState("");
   const [loadingFiles, setLoadingFiles] = useState(false);
+  const [uploadingFile, setUploadingFile] = useState(false);
   const [filesError, setFilesError] = useState("");
 
   const [selectedPath, setSelectedPath] = useState("");
@@ -61,20 +113,60 @@ export function ArtifactDrawer({
   const [viewTab, setViewTab] = useState<"preview" | "code">("code");
   const [previewNonce, setPreviewNonce] = useState(0);
   const [copied, setCopied] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [filterKind, setFilterKind] = useState<FileFilter>("all");
+  const [listOpen, setListOpen] = useState(true);
+  const [drawerWidth, setDrawerWidth] = useState(600);
+  const [isMaximized, setIsMaximized] = useState(false);
+  const [resizing, setResizing] = useState(false);
+  const [imageZoom, setImageZoom] = useState<"fit" | number>("fit");
+  const uploadRef = useRef<HTMLInputElement>(null);
 
-  const fileKind = (p: string): "image" | "video" | "audio" | "pdf" | "html" | "markdown" | "code" => {
-    const low = p.trim().toLowerCase();
-    if (/\.(png|jpe?g|webp|gif|bmp|avif)$/.test(low)) return "image";
-    if (/\.(mp4|webm|mov|m4v)$/.test(low)) return "video";
-    if (/\.(mp3|wav|ogg|m4a)$/.test(low)) return "audio";
-    if (/\.pdf$/.test(low)) return "pdf";
-    if (/\.(html?|svg)$/.test(low)) return "html";
-    if (/\.md$/.test(low)) return "markdown";
-    return "code";
-  };
+  useEffect(() => {
+    try {
+      const saved = Number(localStorage.getItem("miyori-drawer-width") || "0");
+      if (saved >= 360 && saved <= 1320) setDrawerWidth(saved);
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
 
-  const selectedKind = fileKind(selectedPath);
-  const isBinaryMedia = selectedKind === "image" || selectedKind === "video" || selectedKind === "audio" || selectedKind === "pdf";
+  useEffect(() => {
+    if (!open || !isMaximized) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setIsMaximized(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [open, isMaximized]);
+
+  useEffect(() => {
+    setImageZoom("fit");
+  }, [selectedPath]);
+
+  const startResize = useCallback((e: React.PointerEvent) => {
+    e.preventDefault();
+    setResizing(true);
+    let latestWidth = drawerWidth;
+    const onMove = (ev: PointerEvent) => {
+      const maxW = Math.min(1320, Math.max(420, window.innerWidth - 180));
+      const next = Math.max(360, Math.min(maxW, Math.round(window.innerWidth - ev.clientX)));
+      latestWidth = next;
+      setDrawerWidth(next);
+    };
+    const onUp = () => {
+      setResizing(false);
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      try {
+        localStorage.setItem("miyori-drawer-width", String(latestWidth));
+      } catch {
+        // ignore storage errors
+      }
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  }, [drawerWidth]);
 
   useEffect(() => {
     setSelectedPath("");
@@ -99,7 +191,7 @@ export function ArtifactDrawer({
       } else if (res.files?.length && !selectedPath) {
         const first = res.files[0].path;
         setSelectedPath(first);
-        setViewTab(fileKind(first) !== "code" ? "preview" : "code");
+        setViewTab(detectFileKind(first) !== "code" ? "preview" : "code");
       }
     } catch (err) {
       setFiles([]);
@@ -113,6 +205,14 @@ export function ArtifactDrawer({
     if (!open || mode !== "files") return;
     void refreshFiles();
   }, [open, mode, refreshSignal, refreshFiles]);
+
+  const selectedKind = detectFileKind(selectedPath);
+  const isBinaryMedia =
+    selectedKind === "image" ||
+    selectedKind === "video" ||
+    selectedKind === "audio" ||
+    selectedKind === "pdf" ||
+    selectedKind === "office";
 
   useEffect(() => {
     if (!open || mode !== "files" || !selectedPath || isBinaryMedia) {
@@ -139,17 +239,49 @@ export function ArtifactDrawer({
     };
   }, [open, mode, selectedPath, isBinaryMedia, pid, refreshSignal]);
 
+  const counts = useMemo(() => {
+    let media = 0;
+    let docs = 0;
+    let code = 0;
+    for (const f of files) {
+      const k = detectFileKind(f.path);
+      if (k === "image" || k === "video" || k === "audio") media += 1;
+      else if (k === "pdf" || k === "office" || k === "markdown") docs += 1;
+      else code += 1;
+    }
+    return { all: files.length, media, docs, code };
+  }, [files]);
+
+  const groupedFiles = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    const filtered = files.filter((f) => {
+      if (q && !f.path.toLowerCase().includes(q)) return false;
+      if (filterKind === "all") return true;
+      const k = detectFileKind(f.path);
+      if (filterKind === "media") return k === "image" || k === "video" || k === "audio";
+      if (filterKind === "docs") return k === "pdf" || k === "office" || k === "markdown";
+      return k === "code" || k === "html";
+    });
+    const groups = new Map<string, WorkspaceFileEntry[]>();
+    for (const f of filtered) {
+      const parts = f.path.split("/");
+      const folder = parts.length > 1 ? parts.slice(0, -1).join("/") : "";
+      if (!groups.has(folder)) groups.set(folder, []);
+      groups.get(folder)!.push(f);
+    }
+    return Array.from(groups.entries()).sort(([a], [b]) => {
+      if (a === b) return 0;
+      if (!a) return 1;
+      if (!b) return -1;
+      return a.localeCompare(b);
+    });
+  }, [files, searchQuery, filterKind]);
+
   if (!open) return null;
 
-  const isHtmlOrSvgSnippet = Boolean(
-    artifact && /^(html|htm|svg|xml)$/i.test(artifact.language.trim()),
-  );
-  const isChartSnippet = Boolean(
-    artifact && /^(chart|json:chart)$/i.test(artifact.language.trim()),
-  );
-  const isMermaidSnippet = Boolean(
-    artifact && /^mermaid$/i.test(artifact.language.trim()),
-  );
+  const isHtmlOrSvgSnippet = Boolean(artifact && /^(html|htm|svg|xml)$/i.test(artifact.language.trim()));
+  const isChartSnippet = Boolean(artifact && /^(chart|json:chart)$/i.test(artifact.language.trim()));
+  const isMermaidSnippet = Boolean(artifact && /^mermaid$/i.test(artifact.language.trim()));
 
   const buildPreviewUrl = (target: string) => {
     if (!previewToken || !target) return "";
@@ -165,11 +297,11 @@ export function ArtifactDrawer({
 
   const selectedPreviewUrl = selectedPath ? buildPreviewUrl(selectedPath) : "";
   const previewUrl = (() => {
-    if (selectedKind === "html" || isBinaryMedia) return selectedPreviewUrl;
+    if (selectedKind === "html" || (isBinaryMedia && selectedKind !== "office")) return selectedPreviewUrl;
     if (entryHtml) return buildPreviewUrl(entryHtml);
     return "";
   })();
-  const canPreview = Boolean(previewUrl || selectedKind === "markdown");
+  const canPreview = Boolean(previewUrl || selectedKind === "markdown" || selectedKind === "office" || selectedKind === "json");
   const displayBrowserPath = selectedPath || entryHtml || "";
   const fullBrowserUrl =
     typeof window !== "undefined" && previewUrl ? `${window.location.origin}${previewUrl}` : previewUrl;
@@ -180,6 +312,30 @@ export function ArtifactDrawer({
     pid
       ? `/agent/api/projects/${encodeURIComponent(pid)}/file?path=${encodeURIComponent(p)}&download=1`
       : `/agent/api/workspace/file?path=${encodeURIComponent(p)}&download=1`;
+
+  const selectedEntry = files.find((f) => f.path === selectedPath);
+
+  const handleUploadFromDrawer = async (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return;
+    setUploadingFile(true);
+    let lastRelPath = "";
+    try {
+      for (const f of Array.from(fileList).slice(0, 6)) {
+        const res = await api.uploadWorkspaceFile(f, pid || undefined);
+        lastRelPath = res.rel_path;
+      }
+      toast.success(ru ? "Файлы загружены в рабочую папку" : "Uploaded to workspace");
+      await refreshFiles();
+      if (lastRelPath) {
+        setSelectedPath(lastRelPath);
+        setViewTab(detectFileKind(lastRelPath) !== "code" ? "preview" : "code");
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setUploadingFile(false);
+    }
+  };
 
   const handleSaveEditedFile = async () => {
     if (!selectedPath) return;
@@ -213,47 +369,103 @@ export function ArtifactDrawer({
     URL.revokeObjectURL(url);
   };
 
-  return (
-    <aside className="fixed inset-0 z-40 flex flex-col border-l border-[var(--border)] bg-[var(--surface)] shadow-2xl lg:static lg:z-auto lg:w-[460px] xl:w-[540px] lg:shrink-0">
-      {/* Header */}
-      <div className="flex items-center justify-between border-b border-[var(--border)] px-3.5 py-2.5">
-        <div className="flex items-center gap-1 rounded-xl bg-[var(--surface-2)] p-1 text-xs">
-          <button
-            type="button"
-            onClick={() => onModeChange("files")}
-            className={`flex cursor-pointer items-center gap-1.5 rounded-lg px-2.5 py-1 font-medium ${
-              mode === "files" ? "bg-[var(--surface)] text-[var(--accent)] shadow-xs" : "text-[var(--muted)]"
-            }`}
-          >
-            <FolderArchive className="h-3.5 w-3.5" />
-            <span>{ru ? "Файлы проекта" : "Project Files"}</span>
-            {files.length > 0 && <span className="font-mono text-[11px]">({files.length})</span>}
-          </button>
-          <button
-            type="button"
-            onClick={() => onModeChange("snippet")}
-            className={`flex cursor-pointer items-center gap-1.5 rounded-lg px-2.5 py-1 font-medium ${
-              mode === "snippet" ? "bg-[var(--surface)] text-[var(--accent)] shadow-xs" : "text-[var(--muted)]"
-            }`}
-          >
-            <Code2 className="h-3.5 w-3.5" />
-            <span>{ru ? "Холст" : "Canvas"}</span>
-          </button>
-        </div>
+  const splitMode = isMaximized || drawerWidth >= 780;
 
-        <button
-          type="button"
-          onClick={onClose}
-          aria-label="Close drawer"
-          className="cursor-pointer rounded-lg p-1.5 text-[var(--muted)] hover:text-[var(--text)]"
-        >
-          <X className="h-4 w-4" />
-        </button>
-      </div>
+  return (
+    <>
+      {resizing && <div className="fixed inset-0 z-50 cursor-col-resize select-none" />}
+      <aside
+        style={!isMaximized ? ({ "--drawer-w": `${drawerWidth}px` } as React.CSSProperties) : undefined}
+        className={
+          isMaximized
+            ? "fixed inset-0 z-50 flex flex-col bg-[var(--surface)] shadow-2xl"
+            : "fixed inset-0 z-40 flex flex-col border-l border-[var(--border)] bg-[var(--surface)] shadow-2xl lg:relative lg:inset-auto lg:z-auto lg:w-[var(--drawer-w)] lg:shrink-0"
+        }
+      >
+        {!isMaximized && (
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-label={ru ? "Изменить ширину панели" : "Resize panel"}
+            title={ru ? "Потяните для изменения ширины (двойной клик — сброс)" : "Drag to resize (double-click to reset)"}
+            onPointerDown={startResize}
+            onDoubleClick={() => {
+              setDrawerWidth(600);
+              try {
+                localStorage.setItem("miyori-drawer-width", "600");
+              } catch {
+                // ignore
+              }
+            }}
+            className="hidden lg:flex absolute left-0 top-0 bottom-0 w-2 -ml-1 cursor-col-resize z-30 items-center justify-center group"
+          >
+            <span className="h-12 w-0.5 rounded-full bg-transparent transition-colors group-hover:bg-[var(--accent)]" />
+          </div>
+        )}
+        {/* Header */}
+        <div className="flex items-center justify-between border-b border-[var(--border)] px-3.5 py-2.5">
+          <div className="flex items-center gap-1 rounded-xl bg-[var(--surface-2)] p-1 text-xs">
+            <button
+              type="button"
+              onClick={() => onModeChange("files")}
+              className={`flex cursor-pointer items-center gap-1.5 rounded-lg px-2.5 py-1 font-medium ${
+                mode === "files" ? "bg-[var(--surface)] text-[var(--accent)] shadow-xs" : "text-[var(--muted)]"
+              }`}
+            >
+              <FolderArchive className="h-3.5 w-3.5" />
+              <span>{ru ? "Файлы проекта" : "Project Files"}</span>
+              {files.length > 0 && <span className="font-mono text-[11px]">({files.length})</span>}
+            </button>
+            <button
+              type="button"
+              onClick={() => onModeChange("snippet")}
+              className={`flex cursor-pointer items-center gap-1.5 rounded-lg px-2.5 py-1 font-medium ${
+                mode === "snippet" ? "bg-[var(--surface)] text-[var(--accent)] shadow-xs" : "text-[var(--muted)]"
+              }`}
+            >
+              <Code2 className="h-3.5 w-3.5" />
+              <span>{ru ? "Холст" : "Canvas"}</span>
+            </button>
+          </div>
+
+          <div className="flex items-center gap-1">
+            {mode === "files" && files.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setListOpen((v) => !v)}
+                title={listOpen ? (ru ? "Скрыть дерево файлов" : "Hide file tree") : (ru ? "Показать дерево файлов" : "Show file tree")}
+                className={`cursor-pointer rounded-lg p-1.5 transition-colors ${
+                  listOpen ? "text-[var(--accent)] bg-[var(--accent-soft)]" : "text-[var(--muted)] hover:text-[var(--text)]"
+                }`}
+              >
+                <PanelLeft className="h-4 w-4" />
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setIsMaximized((v) => !v)}
+              title={isMaximized ? (ru ? "Свернуть (Esc)" : "Restore (Esc)") : (ru ? "На весь экран" : "Maximize")}
+              className="hidden sm:inline-flex cursor-pointer rounded-lg p-1.5 text-[var(--muted)] hover:text-[var(--text)]"
+            >
+              {isMaximized ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setIsMaximized(false);
+                onClose();
+              }}
+              aria-label="Close drawer"
+              className="cursor-pointer rounded-lg p-1.5 text-[var(--muted)] hover:text-[var(--text)]"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
 
       {mode === "files" ? (
         <div className="flex min-h-0 flex-1 flex-col">
-          {/* Project path + ZIP action bar */}
+          {/* Project path + Upload + Refresh + ZIP */}
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--surface-2)] px-3.5 py-2 text-xs">
             <div className="min-w-0 flex-1">
               <div className="font-medium text-[var(--text)]">
@@ -266,6 +478,26 @@ export function ArtifactDrawer({
               )}
             </div>
             <div className="flex items-center gap-1.5">
+              <input
+                ref={uploadRef}
+                type="file"
+                multiple
+                className="hidden"
+                onChange={(e) => {
+                  void handleUploadFromDrawer(e.target.files);
+                  e.currentTarget.value = "";
+                }}
+              />
+              <button
+                type="button"
+                disabled={uploadingFile}
+                onClick={() => uploadRef.current?.click()}
+                title={ru ? "Загрузить файл в рабочую папку" : "Upload file to workspace"}
+                className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 text-xs text-[var(--text-2)] hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:opacity-50"
+              >
+                <Upload className={`h-3.5 w-3.5 ${uploadingFile ? "animate-pulse" : ""}`} />
+                <span className="hidden sm:inline">{ru ? "Загрузить" : "Upload"}</span>
+              </button>
               <button
                 type="button"
                 onClick={() => void refreshFiles()}
@@ -296,33 +528,148 @@ export function ArtifactDrawer({
               <p>{ru ? "В рабочей папке проекта пока нет файлов." : "No project files yet in this workspace."}</p>
               <p className="mt-1 text-xs">
                 {ru
-                  ? "Попросите агента собрать проект (например: /build Собери сайт-калькулятор в index.html), и файлы появятся здесь автоматически."
-                  : "Ask the agent to build a project (e.g. /build Build an interactive calculator in index.html) and files will appear here."}
+                  ? "Загрузите видео/документ кнопкой сверху или попросите агента собрать проект."
+                  : "Upload files above or ask the agent to generate files."}
               </p>
             </div>
           ) : (
-            <div className="flex min-h-0 flex-1 flex-col">
-              {/* File chips */}
-              <div className="flex max-h-28 flex-wrap gap-1.5 overflow-y-auto border-b border-[var(--border)] p-2.5">
-                {files.map((f) => (
-                  <button
-                    key={f.path}
-                    type="button"
-                    onClick={() => {
-                      setSelectedPath(f.path);
-                      setViewTab(fileKind(f.path) !== "code" ? "preview" : "code");
-                    }}
-                    className={`inline-flex cursor-pointer items-center gap-1 rounded-lg border px-2 py-1 font-mono text-xs ${
-                      selectedPath === f.path
-                        ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
-                        : "border-[var(--border)] bg-[var(--surface-2)] text-[var(--text-2)] hover:border-[var(--accent)]"
-                    }`}
-                  >
-                    <span>{f.path}</span>
-                  </button>
-                ))}
-              </div>
+            <div className={splitMode ? "flex min-h-0 flex-1 flex-row" : "flex min-h-0 flex-1 flex-col"}>
+              {/* Adaptive Explorer: left sidebar when wide/maximized, collapsible top bar when narrow */}
+              {(!splitMode || listOpen) && (
+                <div
+                  className={
+                    splitMode
+                      ? "flex w-72 shrink-0 flex-col border-r border-[var(--border)] bg-[var(--surface-2)]/40 min-h-0"
+                      : "border-b border-[var(--border)] bg-[var(--surface-2)]/40"
+                  }
+                >
+                  {!splitMode && (
+                    <div className="flex items-center justify-between gap-2 px-3 py-1.5 text-xs">
+                      <button
+                        type="button"
+                        onClick={() => setListOpen((v) => !v)}
+                        className="inline-flex cursor-pointer items-center gap-1.5 font-medium text-[var(--text-2)] hover:text-[var(--text)]"
+                      >
+                        {listOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+                        <span>{listOpen ? (ru ? "Список файлов" : "File explorer") : selectedPath || (ru ? "Показать файлы" : "Show files")}</span>
+                        <span className="font-mono text-[11px] text-[var(--muted)]">({files.length})</span>
+                      </button>
+                      {selectedPath && (
+                        <button
+                          type="button"
+                          onClick={() => setListOpen((v) => !v)}
+                          className="cursor-pointer rounded-md px-2 py-0.5 text-[11px] text-[var(--accent)] hover:bg-[var(--accent-soft)]"
+                        >
+                          {listOpen ? (ru ? "Развернуть превью" : "Expand preview") : ru ? "Выбрать другой файл" : "Switch file"}
+                        </button>
+                      )}
+                    </div>
+                  )}
 
+                  {listOpen && (
+                    <div className={splitMode ? "flex min-h-0 flex-1 flex-col gap-2 px-3 py-2" : "space-y-2 border-t border-[var(--border)]/70 px-3 py-2"}>
+                    {/* Search & Category Filter */}
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <div className="relative min-w-[140px] flex-1">
+                        <Search className="pointer-events-none absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
+                        <input
+                          type="text"
+                          value={searchQuery}
+                          onChange={(e) => setSearchQuery(e.target.value)}
+                          placeholder={ru ? "Поиск по файлам…" : "Search files…"}
+                          className="h-7 w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] pl-7 pr-2 text-xs text-[var(--text)] placeholder:text-[var(--muted)] focus:border-[var(--accent)] focus:outline-none"
+                        />
+                      </div>
+                      <div className="flex items-center gap-1 text-[11px]">
+                        {(
+                          [
+                            ["all", ru ? "Все" : "All", counts.all],
+                            ["media", ru ? "Медиа" : "Media", counts.media],
+                            ["docs", ru ? "Доки" : "Docs", counts.docs],
+                            ["code", ru ? "Код" : "Code", counts.code],
+                          ] as const
+                        ).map(([id, label, cnt]) => (
+                          <button
+                            key={id}
+                            type="button"
+                            onClick={() => setFilterKind(id)}
+                            className={`cursor-pointer rounded-lg px-2 py-1 font-medium transition-colors ${
+                              filterKind === id
+                                ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+                                : "text-[var(--muted)] hover:bg-[var(--surface)] hover:text-[var(--text)]"
+                            }`}
+                          >
+                            {label} {cnt > 0 ? cnt : ""}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {/* Grouped Vertical File List */}
+                    <div className={splitMode ? "min-h-0 flex-1 space-y-2 overflow-y-auto pr-1" : "max-h-52 space-y-2 overflow-y-auto pr-1"}>
+                      {groupedFiles.length === 0 ? (
+                        <div className="py-3 text-center text-xs text-[var(--muted)]">
+                          {ru ? "Файлы по фильтру не найдены" : "No matching files"}
+                        </div>
+                      ) : (
+                        groupedFiles.map(([folder, items]) => (
+                          <div key={folder || "__root"} className="space-y-0.5">
+                            <div className="flex items-center gap-1.5 px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-[var(--muted)]">
+                              <Folder className="h-3 w-3" />
+                              <span>{folder || (ru ? "Корень" : "Root")}</span>
+                            </div>
+                            {items.map((f) => {
+                              const k = detectFileKind(f.path);
+                              const active = selectedPath === f.path;
+                              const baseName = f.path.split("/").pop() || f.path;
+                              return (
+                                <div
+                                  key={f.path}
+                                  className={`group flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-xs transition-colors ${
+                                    active
+                                      ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+                                      : "text-[var(--text-2)] hover:bg-[var(--surface)] hover:text-[var(--text)]"
+                                  }`}
+                                >
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setSelectedPath(f.path);
+                                      setViewTab(k !== "code" ? "preview" : "code");
+                                    }}
+                                    className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left"
+                                    title={f.path}
+                                  >
+                                    <FileTypeIcon path={f.path} kind={k} />
+                                    <span className="truncate font-mono text-[12px]">{baseName}</span>
+                                  </button>
+                                  <div className="flex shrink-0 items-center gap-1.5">
+                                    <span className="font-mono text-[10px] text-[var(--muted)]">
+                                      {formatSize(f.size)}
+                                    </span>
+                                    <a
+                                      href={downloadFileUrl(f.path)}
+                                      download
+                                      title={ru ? "Скачать" : "Download"}
+                                      className="rounded p-0.5 text-[var(--muted)] opacity-75 hover:text-[var(--accent)] group-hover:opacity-100"
+                                    >
+                                      <Download className="h-3 w-3" />
+                                    </a>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+              )}
+
+              {/* Preview & Source Column */}
+              <div className="flex min-w-0 min-h-0 flex-1 flex-col">
               {/* View mode switch + Download/Save */}
               <div className="flex items-center justify-between border-b border-[var(--border)] px-3 py-1.5 text-xs">
                 <div className="flex items-center gap-1">
@@ -421,13 +768,56 @@ export function ArtifactDrawer({
               {/* Content area */}
               <div className="min-h-0 flex-1 overflow-hidden">
                 {viewTab === "preview" && selectedKind === "image" && previewUrl ? (
-                  <div className="flex h-full w-full items-center justify-center overflow-auto bg-black/15 p-4">
-                    <img
-                      key={`${previewUrl}-${previewNonce}`}
-                      src={previewUrl}
-                      alt={selectedPath}
-                      className="max-h-full max-w-full rounded-xl border border-[var(--border)] object-contain shadow-sm"
-                    />
+                  <div className="flex h-full w-full flex-col bg-black/15">
+                    <div className="flex items-center justify-end gap-1 border-b border-[var(--border)] bg-[var(--surface-2)]/70 px-3 py-1 text-[11px]">
+                      <button
+                        type="button"
+                        onClick={() => setImageZoom("fit")}
+                        className={`cursor-pointer rounded px-2 py-0.5 ${imageZoom === "fit" ? "bg-[var(--accent-soft)] text-[var(--accent)] font-medium" : "text-[var(--muted)] hover:text-[var(--text)]"}`}
+                      >
+                        {ru ? "По экрану" : "Fit"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setImageZoom((z) => Math.max(25, (z === "fit" ? 100 : z) - 25))}
+                        className="cursor-pointer rounded p-1 text-[var(--muted)] hover:text-[var(--text)]"
+                        title={ru ? "Уменьшить" : "Zoom out"}
+                      >
+                        <ZoomOut className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setImageZoom(100)}
+                        className={`cursor-pointer rounded px-2 py-0.5 font-mono ${imageZoom === 100 ? "bg-[var(--accent-soft)] text-[var(--accent)] font-medium" : "text-[var(--muted)] hover:text-[var(--text)]"}`}
+                      >
+                        {imageZoom === "fit" ? "100%" : `${imageZoom}%`}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setImageZoom((z) => Math.min(400, (z === "fit" ? 100 : z) + 25))}
+                        className="cursor-pointer rounded p-1 text-[var(--muted)] hover:text-[var(--text)]"
+                        title={ru ? "Увеличить" : "Zoom in"}
+                      >
+                        <ZoomIn className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                    <div className="flex flex-1 min-h-0 items-center justify-center overflow-auto p-4">
+                      <img
+                        key={`${previewUrl}-${previewNonce}`}
+                        src={previewUrl}
+                        alt={selectedPath}
+                        style={
+                          imageZoom === "fit"
+                            ? undefined
+                            : { width: `${imageZoom}%`, maxWidth: "none", maxHeight: "none" }
+                        }
+                        className={
+                          imageZoom === "fit"
+                            ? "max-h-full max-w-full rounded-xl border border-[var(--border)] object-contain shadow-sm"
+                            : "rounded-xl border border-[var(--border)] shadow-sm"
+                        }
+                      />
+                    </div>
                   </div>
                 ) : viewTab === "preview" && selectedKind === "video" && previewUrl ? (
                   <div className="flex h-full w-full items-center justify-center bg-black p-3">
@@ -452,6 +842,30 @@ export function ArtifactDrawer({
                     src={previewUrl}
                     className="h-full w-full border-0 bg-white"
                   />
+                ) : selectedKind === "office" ? (
+                  <OfficePreview
+                    path={selectedPath}
+                    projectId={pid || undefined}
+                    onDownload={() => {
+                      if (!selectedPath) return;
+                      const a = document.createElement("a");
+                      a.href = downloadFileUrl(selectedPath);
+                      a.download = selectedPath.split("/").pop() || "file";
+                      a.click();
+                    }}
+                  />
+                ) : viewTab === "preview" && selectedKind === "json" ? (
+                  <div className="h-full overflow-auto bg-[var(--surface)] p-4">
+                    <pre className="font-mono text-xs leading-relaxed text-[var(--text)] whitespace-pre-wrap break-words">
+                      {(() => {
+                        try {
+                          return JSON.stringify(JSON.parse(fileContent), null, 2);
+                        } catch {
+                          return fileContent;
+                        }
+                      })()}
+                    </pre>
+                  </div>
                 ) : viewTab === "preview" && selectedKind === "markdown" ? (
                   <div className="h-full overflow-y-auto p-4">
                     <MarkdownView text={fileContent} lang={lang} />
@@ -476,6 +890,7 @@ export function ArtifactDrawer({
                     className="h-full w-full resize-none bg-[var(--surface)] p-3 font-mono text-xs leading-relaxed text-[var(--text)] focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--accent)]"
                   />
                 )}
+              </div>
               </div>
             </div>
           )}
@@ -545,5 +960,6 @@ export function ArtifactDrawer({
         </div>
       )}
     </aside>
+    </>
   );
 }

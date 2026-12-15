@@ -3,7 +3,9 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
 import type {
+  AgentMode,
   AgentTraits,
+  AutoReviewTrigger,
   BgGradientId,
   EffortLevel,
   FontChoice,
@@ -77,6 +79,11 @@ export interface PrefsData {
   activeProjectId: string;
   useOrchestrator: boolean;
   orchestratorModel: string;
+  agentMode: AgentMode;
+  workerModel: string;
+  reviewModel: string;
+  autoReviewTrigger: AutoReviewTrigger;
+  autoReviewMaxRounds: 1 | 2 | 3;
   savedPresets: SavedRudexPreset[];
   promptHistory: string[];
 }
@@ -141,6 +148,11 @@ export const DEFAULT_PREFS: PrefsData = {
   activeProjectId: "",
   useOrchestrator: false,
   orchestratorModel: "",
+  agentMode: "direct",
+  workerModel: "",
+  reviewModel: "",
+  autoReviewTrigger: "after_edits",
+  autoReviewMaxRounds: 2,
   savedPresets: [],
   promptHistory: [],
 };
@@ -207,6 +219,11 @@ export function extractSyncablePrefs(state: PrefsData): Partial<PrefsData> {
     ttsVoice: state.ttsVoice,
     useOrchestrator: state.useOrchestrator,
     orchestratorModel: state.orchestratorModel,
+    agentMode: state.agentMode,
+    workerModel: state.workerModel,
+    reviewModel: state.reviewModel,
+    autoReviewTrigger: state.autoReviewTrigger,
+    autoReviewMaxRounds: state.autoReviewMaxRounds,
     savedPresets: state.savedPresets,
   };
 }

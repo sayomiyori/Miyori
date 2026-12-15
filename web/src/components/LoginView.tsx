@@ -4,6 +4,7 @@ import React, { useState } from "react";
 import { Globe, Lock, LogIn } from "lucide-react";
 import { dict } from "@/lib/i18n";
 import { usePrefsStore } from "@/store/prefs";
+import { BrandMark, useBrand } from "./BrandProvider";
 
 interface LoginViewProps {
   onLogin: (username: string, password: string) => Promise<void>;
@@ -11,6 +12,8 @@ interface LoginViewProps {
 
 export function LoginView({ onLogin }: LoginViewProps) {
   const prefs = usePrefsStore();
+  const brand = useBrand();
+  const ru = prefs.lang !== "en";
   const t = dict(prefs.lang);
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
@@ -34,8 +37,8 @@ export function LoginView({ onLogin }: LoginViewProps) {
   return (
     <div className="flex min-h-[100dvh] w-full flex-col items-center justify-center bg-[var(--bg)] p-4 text-[var(--text)]">
       <div className="mb-6 flex items-center gap-2.5">
-        <img src="/icon.svg" alt="Miyori" className="h-9 w-9 rounded-xl shadow-sm" />
-        <span className="text-xl font-semibold tracking-tight">{t.appName}</span>
+        <BrandMark size="md" />
+        <span className="text-xl font-semibold tracking-tight">{brand.brandName}</span>
       </div>
 
       <form
@@ -46,7 +49,7 @@ export function LoginView({ onLogin }: LoginViewProps) {
           <div>
             <h1 className="flex items-center gap-2 text-lg font-semibold text-[var(--text)]">
               <Lock className="h-4 w-4 text-[var(--accent)]" />
-              <span>{t.loginTitle}</span>
+              <span>{ru ? `Вход в ${brand.brandName}` : `Sign in to ${brand.brandName}`}</span>
             </h1>
             <p className="mt-1 text-xs leading-relaxed text-[var(--muted)]">{t.loginSubtitle}</p>
           </div>
@@ -71,7 +74,7 @@ export function LoginView({ onLogin }: LoginViewProps) {
               autoComplete="username"
               value={username}
               onChange={(e) => setUsername(e.target.value)}
-              placeholder="miyori"
+              placeholder={brand.brandName !== "Miyori Studio" ? (ru ? "логин" : "username") : "miyori"}
               className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2 text-sm text-[var(--text)] focus:border-[var(--accent)] focus:outline-none"
             />
           </div>

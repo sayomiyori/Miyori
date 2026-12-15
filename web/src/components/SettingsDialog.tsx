@@ -33,6 +33,7 @@ import {
 } from "lucide-react";
 import { api } from "@/lib/api";
 import { toneLabel } from "@/lib/i18n";
+import { useBrand } from "./BrandProvider";
 import { STARTER_PRESETS } from "@/lib/presets";
 import {
   BG_GRADIENTS,
@@ -132,6 +133,7 @@ export function SettingsDialog({
   const [skillBody, setSkillBody] = useState("");
   const [expandedSkill, setExpandedSkill] = useState("");
   const isAdmin = user?.role === "admin";
+  const brand = useBrand();
 
   // Context Vault & Data controls
   const [ctxStats, setCtxStats] = useState<CtxVaultStats | null>(null);
@@ -479,7 +481,7 @@ export function SettingsDialog({
     if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
     window.speechSynthesis.cancel();
     const u = new SpeechSynthesisUtterance(
-      ru ? "Привет! Голосовое озвучивание Miyori Studio настроено." : "Hello! Miyori Studio voice output is ready.",
+      ru ? `Привет! Голосовое озвучивание ${brand.brandName} настроено.` : `Hello! ${brand.brandName} voice output is ready.`,
     );
     u.rate = prefs.ttsRate || 1;
     const matchVoice = window.speechSynthesis.getVoices().find((v) => v.name === prefs.ttsVoice);
@@ -538,7 +540,7 @@ export function SettingsDialog({
           <div id="settings-dialog-title" className="flex items-center gap-2 font-semibold text-[var(--text)]">
             <SlidersHorizontal className="h-4 w-4 text-[var(--accent)]" />
             <span className="text-sm sm:text-base">
-              {ru ? "Настройки Miyori и Студия Rudex" : "Miyori Settings & Rudex Studio"}
+              {ru ? `Настройки ${brand.brandName} и Студия Rudex` : `${brand.brandName} Settings & Rudex Studio`}
             </span>
           </div>
           <div className="flex items-center gap-2">

@@ -51,10 +51,8 @@
     },
     "media": {
       "transport": "streamable-http",
-      "disabled": true,
-      "reason": "optional fallback; GPU 0 seppia uses native --vision in Host RAM (ADR-0009)",
       "url": "http://127.0.0.1:9104/mcp",
-      "purpose": "vision over images and sampled video frames",
+      "purpose": "analyze images and sampled video frames using GPU 0 Vision",
       "timeout_ms": 180000
     },
     "shell": {
@@ -65,8 +63,8 @@
     }
   },
   "profiles": {
-    "rig-agent": ["files", "docs", "browser-fast", "comfy", "onec"],
-    "rig-media": ["comfy", "docs"],
+    "rig-agent": ["files", "docs", "browser-fast", "comfy", "media", "onec"],
+    "rig-media": ["comfy", "media", "docs"],
     "rig-review": ["files", "docs"],
     "rig-inspect": ["files"],
     "rig-chat": []

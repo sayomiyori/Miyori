@@ -1,6 +1,8 @@
+import type { OfficePreviewPayload } from "@/components/OfficePreview";
 import type {
   AccountEntry,
   AuthUser,
+  ChatAttachment,
   CtxVaultStats,
   FsBrowseResult,
   GpuInfo,
@@ -192,6 +194,36 @@ export const api = {
       pid ? `/agent/api/projects/${encodeURIComponent(pid)}/file` : "/agent/api/workspace/file",
       { method: "PUT", body: JSON.stringify({ path, content }) },
     ),
+  uploadWorkspaceFile: async (file: File, pid?: string): Promise<ChatAttachment> => {
+    const q = new URLSearchParams({ name: file.name || "file" });
+    if (pid) q.set("project_id", pid);
+    const res = await fetch(`/agent/api/workspace/upload?${q.toString()}`, {
+      method: "POST",
+      credentials: "include",
+      headers: {
+        "X-Miyori-Request": "1",
+        "Content-Type": file.type || "application/octet-stream",
+      },
+      body: file,
+    });
+    if (!res.ok) {
+      let detail = `HTTP ${res.status}`;
+      try {
+        const j = await res.json();
+        if (j?.detail) detail = String(j.detail);
+      } catch {
+        // keep status text
+      }
+      throw new Error(detail);
+    }
+    return res.json() as Promise<ChatAttachment>;
+  },
+  getOfficePreview: (path: string, pid?: string) =>
+    reqJson<OfficePreviewPayload>(
+      pid
+        ? `/agent/api/projects/${encodeURIComponent(pid)}/office-preview?path=${encodeURIComponent(path)}`
+        : `/agent/api/workspace/office-preview?path=${encodeURIComponent(path)}`,
+    ),
 
   // Memories
   getMemories: (scope?: string, category?: string) => {
@@ -219,6 +251,7 @@ export const api = {
       gpu: GpuInfo[];
       platform_context: number;
       orchestrator?: { model: string; enabled: boolean };
+      review_model?: string;
     }>("/agent/api/models"),
   switchModel: (model: string) =>
     reqJson<{ ok: boolean; port?: number; gpus?: number[] }>("/agent/api/models/switch", {

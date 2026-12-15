@@ -31,8 +31,8 @@ PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
         "label": "OpenCode Go",
         "base": "https://opencode.ai/zen/go/v1",
         "protocol": "openai",
-        "models": ["claude-sonnet-4-6", "gpt-5.4"],
-        "context_max": 200000,
+        "models": ["deepseek-v4.1-flash", "glm-5.3-flash", "glm-5.4", "deepseek-v4-pro", "glm-5.3"],
+        "context_max": 1000000,
     },
     "openai": {
         "label": "OpenAI",
@@ -388,6 +388,8 @@ def as_model_cards() -> list[dict[str, Any]]:
                 "n_ctx": ctx,
                 "context": {"default": min(ctx, 524288), "max": ctx},
                 "roles": roles,
+                "group": f"api:{pid}",
+                "group_label": str(prov.get("label") or pid),
                 "note": f"API · {prov.get('base', '')}",
             })
     return cards
@@ -407,6 +409,14 @@ def openai_models_urls(base: str) -> list[str]:
     if b.endswith(("/v1", "/v4", "/openai", "/compatible-mode/v1")):
         return [f"{b}/models"]
     return [f"{b}/models", f"{b}/v1/models"]
+
+
+def extra_request_headers(url: str, session_id: str = "") -> dict[str, str]:
+    """Return provider-specific extra HTTP headers (e.g. OpenCode Go session routing)."""
+    if "opencode.ai/zen/go" in (url or "").lower():
+        sid = (session_id or "").strip()[:128] or "miyori-session"
+        return {"x-opencode-session": sid}
+    return {}
 
 
 async def test_provider_connection(provider_id: str) -> dict[str, Any]:
@@ -460,7 +470,13 @@ async def test_provider_connection(provider_id: str) -> dict[str, Any]:
                 resp = await cli.get(url, headers=headers)
                 if resp.status_code == 200:
                     data = resp.json().get("data") or []
-                    models = [str(m.get("id")) for m in data if isinstance(m, dict) and m.get("id")]
+                    models = [
+                        str(m.get("id"))
+                        for m in data
+                        if isinstance(m, dict)
+                        and m.get("id")
+                        and str(m.get("type") or "").lower() not in ("embedding", "decision")
+                    ]
                     if models:
                         prov["models"] = models[:50]
                         _write_state(st)
@@ -558,6 +574,7 @@ async def stream_anthropic(
     effort: str = "medium",
     cancel_event: asyncio.Event | None = None,
     on_reasoning: Callable[[str], Awaitable[None]] | None = None,
+    session_id: str = "",
 ) -> tuple[str, str, list[dict], dict]:
     """Call Anthropic native /v1/messages SSE stream and return OpenAI-compatible 4-tuple."""
     if cancel_event is not None and cancel_event.is_set():
@@ -584,6 +601,7 @@ async def stream_anthropic(
         "x-api-key": api_key,
         "anthropic-version": "2023-06-01",
         "content-type": "application/json",
+        **extra_request_headers(url, session_id),
     }
     content: list[str] = []
     reasoning: list[str] = []
@@ -692,7 +710,11 @@ def ask_external_sync(
         with httpx.Client(timeout=timeout, trust_env=not _is_local_url(base)) as cli:
             if protocol == "anthropic":
                 url = f"{base}/messages" if base.endswith("/v1") else f"{base}/v1/messages"
-                headers = {"anthropic-version": "2023-06-01", "content-type": "application/json"}
+                headers = {
+                    "anthropic-version": "2023-06-01",
+                    "content-type": "application/json",
+                    **extra_request_headers(url, "miyori-review"),
+                }
                 if api_key:
                     headers["x-api-key"] = api_key
                 resp = cli.post(
@@ -721,7 +743,10 @@ def ask_external_sync(
                 return {"ok": True, "model": model_id, "content": text.strip(), "usage": usage}
 
             url = openai_chat_url(base)
-            headers = {"content-type": "application/json"}
+            headers = {
+                "content-type": "application/json",
+                **extra_request_headers(url, "miyori-review"),
+            }
             if api_key:
                 headers["Authorization"] = f"Bearer {api_key}"
             resp = cli.post(

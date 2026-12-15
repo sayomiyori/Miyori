@@ -151,3 +151,57 @@ def test_manual_compact_and_media_safety(monkeypatch, tmp_path):
     )
     assert r_b64.status_code == 502
     assert captured_calls[-1][1]["path"].startswith("media/upload_")
+
+
+def test_workspace_upload_video_and_doc_chat_attachments(monkeypatch, tmp_path):
+    client, core, store = _client(monkeypatch, tmp_path)
+    auth = ("tester", "test-pass")
+    hdr = {"X-Miyori-Request": "1"}
+
+    r_vid = client.post(
+        "/api/workspace/upload?name=sample%20clip.mp4",
+        auth=auth,
+        headers={**hdr, "Content-Type": "video/mp4"},
+        content=b"\x00\x00\x00\x18ftypmp42video-bytes",
+    )
+    assert r_vid.status_code == 200
+    vid_att = r_vid.json()
+    assert vid_att["kind"] == "video"
+    assert vid_att["workspace_path"].startswith("media/")
+    assert vid_att["preview_url"].startswith("/agent/api/media/file/")
+
+    r_doc = client.post(
+        "/api/workspace/upload?name=report.pdf",
+        auth=auth,
+        headers={**hdr, "Content-Type": "application/pdf"},
+        content=b"%PDF-1.4 fake pdf",
+    )
+    assert r_doc.status_code == 200
+    doc_att = r_doc.json()
+    assert doc_att["kind"] == "document"
+    assert doc_att["workspace_path"].startswith("uploads/")
+
+    seen: list[dict] = []
+
+    async def fake_run_turn(session_id, text, emit, *args, **kwargs):
+        seen.append({
+            "session_id": session_id,
+            "text": text,
+            "user_content": kwargs.get("user_content"),
+            "user_extra": kwargs.get("user_extra"),
+        })
+        await emit({"type": "assistant", "text": "Analyzed"})
+        await emit({"type": "done", "text": "Analyzed", "wall_s": 0.1, "usage": {}, "tok_s": 10.0})
+
+    monkeypatch.setattr(core, "run_turn", fake_run_turn)
+    r_chat = client.post(
+        "/api/chat",
+        auth=auth,
+        headers=hdr,
+        json={"text": "", "attachments": [vid_att, doc_att]},
+    )
+    assert r_chat.status_code == 200
+    assert len(seen) == 1
+    assert "mcp__media__analyze_video" in seen[0]["user_content"]
+    assert "mcp__docs__doc_read" in seen[0]["user_content"]
+    assert len(seen[0]["user_extra"]["attachments"]) == 2
