@@ -4,7 +4,7 @@
 
 Last verified:
 - **Windows (`D:\Programming\Miyori`, Python 3.14.0, 2026-12-14):** `204 passed, 4 skipped` (29 test files; passes without `NO_PROXY` even with Windows system HTTP proxy active), `compileall` exit 0, `cd web && npx tsc --noEmit --incremental false` exit 0, `unslop-anything` `0` noticeable findings (`DESIGN.md` authored).
-- **Linux (`hardpro-llm`, Python 3.12.3, `~/miyori-repo/.venv`, 2026-12-14):** target `206 passed, 2 skipped` (re-verified post-push; prior live verification `182 passed, 2 skipped` at `0aba1a9`), `compileall` exit 0, `web/.next` built and running behind `:8775`.
+- **Linux (`hardpro-llm`, Python 3.12.3, `~/miyori-repo/.venv`, 2026-12-14):** `206 passed, 2 skipped` verified at `aa4920b`, `compileall` exit 0, 5 FastMCP containers rebuilt, `web/.next` built and all 4 `miyori-*.service` units active behind `:8775`.
 - **Live rig snapshot (`hardpro-llm`, verified 2026-12-13):** `miyori-{agent,hub,web,gateway}.service` all `enabled` + `active` (`Linger=yes`, `ExecStartPre=miyori-model.py check`); `seppia v0.6.4 cu135` live on `GPU 0 :8003` with Vision + `512K`/`1M` parity (`T-1.3`) + `Stock` vs `SC117` `5/5` eval (`T-1.11` done); `GPU 2` `media_router :8180` live (`daily` + `comfy` auto-switch); `GPU 1` untouched at `4 MiB`; all 6 `miyori-mcp-*` containers up on `127.0.0.1:9100..9105` under host-aligned UID/GID `1000:1000`.
 
 **Repository state:** Active `main` branch tracking `https://github.com/sayomiyori/Miyori`. `.gitignore` excludes local secrets (`*.env`, `agent/mcp.json`, `auth.json`), model weights, SQLite files, `.venv/`, `web/.next/`, and `.serena/`.
@@ -72,7 +72,16 @@ cd web && npm run build                                                -> exit 0
 Desktop (1366x860) & Mobile (375x812) Browser QA                       -> PASS (0 console errors)
 ```
 
-**Linux (`hardpro-llm`, Python 3.12.3, `~/miyori-repo/.venv`, 2026-12-13):**
+**Linux (`hardpro-llm`, Python 3.12.3, `~/miyori-repo/.venv`, 2026-12-14):**
+
+```
+python -m pytest -q                                                    -> 206 passed, 2 skipped (at aa4920b)
+python -m compileall -q agent gateway models hub traceproxy bin config/mcp/miyori_mcp -> exit 0
+cd web && npm run build                                                -> exit 0 (Route /: 425 kB)
+bin/miyori-bench.py --mode all --runs 2 --warmup 1 --no-write          -> raw 16.32ms / agent 79.5ms / mcp 0.97ms
+```
+
+**Linux (`hardpro-llm`, Python 3.12.3, `~/miyori-repo/.venv`, 2026-12-13 baseline log):**
 
 ```
 python -m pytest -q                                                    -> 182 passed, 2 skipped (at 0aba1a9)
