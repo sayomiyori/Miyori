@@ -18,11 +18,25 @@ export function MemoryView({ memories, projects, onRefresh }: MemoryViewProps) {
   const ru = lang !== "en";
   const [content, setContent] = useState("");
   const [scope, setScope] = useState("global");
+  const [category, setCategory] = useState("general");
+  const [filterCat, setFilterCat] = useState("all");
+
+  const categories = [
+    { id: "general", label: ru ? "Общее" : "General" },
+    { id: "profile", label: ru ? "Профиль" : "Profile" },
+    { id: "project", label: ru ? "Проект" : "Project" },
+    { id: "session", label: ru ? "Сессия" : "Session" },
+    { id: "procedural", label: ru ? "Процедуры" : "Procedural" },
+  ];
+
+  const catLabel = (c?: string) => categories.find((x) => x.id === (c || "general"))?.label || c || "general";
+  const visibleMemories =
+    filterCat === "all" ? memories : memories.filter((m) => (m.category || "general") === filterCat);
 
   const add = async () => {
     if (!content.trim()) return;
     try {
-      await api.addMemory({ content: content.trim(), scope });
+      await api.addMemory({ content: content.trim(), scope, category });
       setContent("");
       await onRefresh();
       toast.success(ru ? "Запись добавлена в Память" : "Memory saved");
@@ -88,6 +102,18 @@ export function MemoryView({ memories, projects, onRefresh }: MemoryViewProps) {
               </option>
             ))}
           </select>
+          <select
+            aria-label={ru ? "Категория памяти" : "Memory category"}
+            value={category}
+            onChange={(e) => setCategory(e.target.value)}
+            className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2 text-sm text-[var(--text)]"
+          >
+            {categories.map((c) => (
+              <option key={c.id} value={c.id}>
+                {c.label}
+              </option>
+            ))}
+          </select>
           <button
             type="button"
             disabled={!content.trim()}
@@ -99,14 +125,42 @@ export function MemoryView({ memories, projects, onRefresh }: MemoryViewProps) {
           </button>
         </div>
 
+        <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setFilterCat("all")}
+            className={`cursor-pointer rounded-lg border px-2.5 py-1 text-xs ${
+              filterCat === "all"
+                ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                : "border-[var(--border)] bg-[var(--surface)] text-[var(--text-2)]"
+            }`}
+          >
+            {ru ? `Все (${memories.length})` : `All (${memories.length})`}
+          </button>
+          {categories.map((c) => (
+            <button
+              key={c.id}
+              type="button"
+              onClick={() => setFilterCat(c.id)}
+              className={`cursor-pointer rounded-lg border px-2.5 py-1 text-xs ${
+                filterCat === c.id
+                  ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                  : "border-[var(--border)] bg-[var(--surface)] text-[var(--text-2)]"
+              }`}
+            >
+              {c.label}
+            </button>
+          ))}
+        </div>
+
         <div className="space-y-2">
-          {memories.length === 0 ? (
+          {visibleMemories.length === 0 ? (
             <div className="rounded-2xl border border-dashed border-[var(--border)] p-8 text-center text-sm text-[var(--muted)]">
               <Brain className="mx-auto mb-2 h-6 w-6 opacity-50" />
               {ru ? "Сохранённых фактов пока нет" : "No saved memories"}
             </div>
           ) : (
-            memories.map((m) => (
+            visibleMemories.map((m) => (
               <div
                 key={m.id}
                 className="flex items-center justify-between gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-3"
@@ -115,6 +169,9 @@ export function MemoryView({ memories, projects, onRefresh }: MemoryViewProps) {
                   <div className="flex items-center gap-2 font-mono text-xs text-[var(--muted)]">
                     <span className="rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-[var(--accent)]">
                       {m.scope}
+                    </span>
+                    <span className="rounded border border-[var(--border)] px-1.5 py-0.5 text-[var(--text-2)]">
+                      {catLabel(m.category)}
                     </span>
                     <span>{m.enabled ? (ru ? "активно" : "active") : ru ? "на паузе" : "paused"}</span>
                   </div>

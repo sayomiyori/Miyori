@@ -194,11 +194,14 @@ export const api = {
     ),
 
   // Memories
-  getMemories: (scope?: string) =>
-    reqJson<{ memories: MemoryItem[] }>(
-      scope ? `/agent/api/memories?scope=${encodeURIComponent(scope)}` : "/agent/api/memories",
-    ),
-  addMemory: (body: { content: string; scope: string }) =>
+  getMemories: (scope?: string, category?: string) => {
+    const q = new URLSearchParams();
+    if (scope) q.set("scope", scope);
+    if (category) q.set("category", category);
+    const qs = q.toString();
+    return reqJson<{ memories: MemoryItem[] }>(qs ? `/agent/api/memories?${qs}` : "/agent/api/memories");
+  },
+  addMemory: (body: { content: string; scope: string; category?: string }) =>
     reqJson<{ memory: MemoryItem }>("/agent/api/memories", { method: "POST", body: JSON.stringify(body) }),
   updateMemory: (mid: string, body: Partial<MemoryItem>) =>
     reqJson<{ memory: MemoryItem }>(`/agent/api/memories/${encodeURIComponent(mid)}`, {
@@ -267,6 +270,7 @@ export const api = {
     model?: string;
     frames?: number;
     scale?: number;
+    variants?: number;
   }) =>
     reqJson<{ ok: boolean; content?: string; error?: string }>("/agent/api/media/generate", {
       method: "POST",

@@ -30,6 +30,7 @@ export function CreateStudioView({
   const [ratio, setRatio] = useState<"1:1" | "16:9" | "9:16" | "4:3">("1:1");
   const [stepsRaw, setStepsRaw] = useState("20");
   const [seed, setSeed] = useState(-1);
+  const [variants, setVariants] = useState<1 | 2 | 3 | 4>(1);
   const [sourceImage, setSourceImage] = useState("");
   const [running, setRunning] = useState(false);
   const [lastOutput, setLastOutput] = useState("");
@@ -120,6 +121,7 @@ export function CreateStudioView({
         model: modelPreset || undefined,
         frames: mode === "video" ? effFrames : undefined,
         scale: mode === "upscale" ? scale : undefined,
+        variants: mode === "image" ? variants : undefined,
       });
       if (res.ok === false) {
         throw new Error(res.error || res.content || "Media job failed on GPU 2");
@@ -308,6 +310,24 @@ export function CreateStudioView({
                   ))}
                 </select>
               </div>
+              {mode === "image" && (
+                <div>
+                  <label htmlFor="studio-variants" className="mb-1 block text-[11px] text-[var(--muted)]">
+                    {ru ? "Варианты" : "Variants"}
+                  </label>
+                  <select
+                    id="studio-variants"
+                    value={variants}
+                    onChange={(e) => setVariants(Math.max(1, Math.min(4, Number(e.target.value) || 1)) as 1 | 2 | 3 | 4)}
+                    className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 py-1.5 font-mono text-xs text-[var(--text)]"
+                  >
+                    <option value={1}>1x</option>
+                    <option value={2}>2x</option>
+                    <option value={3}>3x</option>
+                    <option value={4}>4x</option>
+                  </select>
+                </div>
+              )}
               {mode === "video" && (
                 <div>
                   <label className="mb-1 block text-[11px] text-[var(--muted)]">{ru ? "Кадры" : "Frames"}</label>

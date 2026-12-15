@@ -344,91 +344,108 @@ def gen_image(
     model: str = "",
     workflow: str = "",
     image_path: str = "",
+    variants: int = 1,
 ) -> Any:
-    """Generate one image on GPU 2 and return it inline.
+    """Generate 1..4 image variants on GPU 2 and return them inline.
 
     Args:
         prompt: Scene or visual prompt.
         negative: Negative prompt alias.
         negative_prompt: Negative prompt.
-        seed: -1 for random.
+        seed: -1 for random (variant i uses resolved_seed + i).
         steps: Sampling steps (0 picks the model default: 4 for flux2-klein, 8 for z-image-turbo).
         width/height: Pixels (keep to multiples of 64/16).
         cfg: Guidance scale (0 picks the model default).
         model: Router model id (flux2-klein | z-image-turbo).
         workflow: Optional API-format workflow filename inside COMFY_WORKFLOW_DIR.
         image_path: Optional reference image path (reserved for img2img/edit templates).
+        variants: Number of variants to generate (1..4).
     """
     try:
         neg = (negative or negative_prompt).strip()
+        n_variants = max(1, min(int(variants or 1), 4))
         resolved_seed = random.randint(0, 2**31 - 1) if seed < 0 else int(seed)
+        blobs: list[bytes] = []
+        saved_files: list[dict[str, Any]] = []
+        chosen_out = model or DEFAULT_IMAGE_MODEL
+
         with httpx.Client(timeout=COMFY_TIMEOUT) as client:
             mode = _detect_mode(client)
             if mode == "router":
                 chosen = (model or ("z-image-turbo" if workflow else DEFAULT_IMAGE_MODEL)).strip()
-                if workflow:
-                    graph = _fill(
-                        _load_workflow(workflow),
-                        {
-                            "__PROMPT__": prompt,
-                            "__NEGATIVE__": neg,
-                            "__SEED__": resolved_seed,
-                            "__STEPS__": int(steps) if steps > 0 else 8,
-                            "__WIDTH__": int(width),
-                            "__HEIGHT__": int(height),
-                            "__CFG__": float(cfg) if cfg > 0 else 1.0,
-                        },
-                    )
-                    payload: dict[str, Any] = {"model": chosen, "prompt": graph, "wait": True}
-                else:
-                    payload = {
-                        "model": chosen,
-                        "prompt": prompt,
-                        "width": int(width),
-                        "height": int(height),
-                        "seed": resolved_seed,
-                        "wait": True,
-                    }
-                    if "z-image" in chosen.lower():
-                        payload["steps"] = int(steps) if steps > 0 else 8
-                        payload["cfg"] = float(cfg) if cfg > 0 else 1.0
+                chosen_out = chosen
+                for i in range(n_variants):
+                    v_seed = resolved_seed + i
+                    if workflow:
+                        graph = _fill(
+                            _load_workflow(workflow),
+                            {
+                                "__PROMPT__": prompt,
+                                "__NEGATIVE__": neg,
+                                "__SEED__": v_seed,
+                                "__STEPS__": int(steps) if steps > 0 else 8,
+                                "__WIDTH__": int(width),
+                                "__HEIGHT__": int(height),
+                                "__CFG__": float(cfg) if cfg > 0 else 1.0,
+                            },
+                        )
+                        payload: dict[str, Any] = {"model": chosen, "prompt": graph, "wait": True}
                     else:
-                        payload["steps"] = int(steps) if steps > 0 else 4
-                        payload["cfg_scale"] = float(cfg) if cfg > 0 else 1.0
-                    if neg:
-                        payload["negative_prompt"] = neg
-                body = _router_post(client, "/v1/images/generations", payload)
-                blob, filename = _extract_image_from_router(
-                    client, body, chosen.replace(".", "_")
-                )
-                saved = _save_output(filename, blob)
+                        payload = {
+                            "model": chosen,
+                            "prompt": prompt,
+                            "width": int(width),
+                            "height": int(height),
+                            "seed": v_seed,
+                            "wait": True,
+                        }
+                        if "z-image" in chosen.lower():
+                            payload["steps"] = int(steps) if steps > 0 else 8
+                            payload["cfg"] = float(cfg) if cfg > 0 else 1.0
+                        else:
+                            payload["steps"] = int(steps) if steps > 0 else 4
+                            payload["cfg_scale"] = float(cfg) if cfg > 0 else 1.0
+                        if neg:
+                            payload["negative_prompt"] = neg
+                    body = _router_post(client, "/v1/images/generations", payload)
+                    blob, filename = _extract_image_from_router(
+                        client, body, chosen.replace(".", "_")
+                    )
+                    saved = _save_output(filename, blob)
+                    blobs.append(blob)
+                    saved_files.append({"file": str(saved), "filename": saved.name, "seed": v_seed, "bytes": len(blob)})
                 if Image is None:  # pragma: no cover
-                    return ok(model=chosen, file=str(saved), filename=saved.name, bytes=len(blob))
-                return [Image(data=blob, format="png")]
+                    first = saved_files[0]
+                    return ok(model=chosen_out, count=len(saved_files), files=saved_files, **first)
+                return [Image(data=b, format="png") for b in blobs]
 
         name = _pick_workflow("image", workflow)
-        graph = _fill(
-            _load_workflow(name),
-            {
-                "__PROMPT__": prompt,
-                "__NEGATIVE__": neg,
-                "__SEED__": resolved_seed,
-                "__STEPS__": int(steps) if steps > 0 else 28,
-                "__WIDTH__": int(width),
-                "__HEIGHT__": int(height),
-                "__CFG__": float(cfg) if cfg > 0 else 4.0,
-            },
-        )
-        prompt_id = _queue(graph)
-        files = _collect(_history(prompt_id))
-        if not files:
-            return fail("workflow produced no files", prompt_id=prompt_id)
-
-        blob, filename = _fetch(files[0])
-        _save_output(filename, blob)
+        for i in range(n_variants):
+            v_seed = resolved_seed + i
+            graph = _fill(
+                _load_workflow(name),
+                {
+                    "__PROMPT__": prompt,
+                    "__NEGATIVE__": neg,
+                    "__SEED__": v_seed,
+                    "__STEPS__": int(steps) if steps > 0 else 28,
+                    "__WIDTH__": int(width),
+                    "__HEIGHT__": int(height),
+                    "__CFG__": float(cfg) if cfg > 0 else 4.0,
+                },
+            )
+            prompt_id = _queue(graph)
+            files = _collect(_history(prompt_id))
+            if not files:
+                return fail("workflow produced no files", prompt_id=prompt_id)
+            blob, filename = _fetch(files[0])
+            saved = _save_output(filename, blob)
+            blobs.append(blob)
+            saved_files.append({"prompt_id": prompt_id, "file": str(saved), "filename": saved.name, "seed": v_seed, "bytes": len(blob)})
         if Image is None:  # pragma: no cover
-            return ok(prompt_id=prompt_id, filename=filename, bytes=len(blob))
-        return [Image(data=blob, format="png")]
+            first = saved_files[0]
+            return ok(count=len(saved_files), files=saved_files, **first)
+        return [Image(data=b, format="png") for b in blobs]
     except Exception as exc:  # noqa: BLE001
         return fail(f"{type(exc).__name__}: {exc}", prompt=prompt[:200])
 

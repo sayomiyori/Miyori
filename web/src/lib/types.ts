@@ -117,6 +117,7 @@ export interface ArtifactItem {
 export interface MemoryItem {
   id: string;
   scope: string;
+  category?: string;
   content: string;
   enabled: boolean;
   created: number;

@@ -220,12 +220,14 @@ class WorkspaceFileSaveIn(BaseModel):
 class MemoryIn(BaseModel):
     content: str
     scope: str = "global"
+    category: str = "general"
 
 
 class MemoryPatch(BaseModel):
     content: str | None = None
     enabled: bool | None = None
     scope: str | None = None
+    category: str | None = None
 
 
 class SessionPatch(BaseModel):
@@ -251,6 +253,7 @@ class MediaGenIn(BaseModel):
     model: str = ""
     frames: int = 39
     scale: int = 2
+    variants: int = 1
 
 
 class ProviderIn(BaseModel):
@@ -1357,9 +1360,15 @@ async def api_ws_preview(owner: str, ptok: str, relpath: str) -> Response:
 # ---------------------------------------------------------------- memories
 
 @app.get("/api/memories")
-async def api_memories(scope: str | None = None, user: str = Depends(auth)) -> JSONResponse:
+async def api_memories(
+    scope: str | None = None,
+    category: str | None = None,
+    user: str = Depends(auth),
+) -> JSONResponse:
     return JSONResponse({
-        "memories": store.list_memories(scope=scope, owner=user, allow_legacy=_allow_legacy(user))
+        "memories": store.list_memories(
+            scope=scope, category=category, owner=user, allow_legacy=_allow_legacy(user)
+        )
     })
 
 
@@ -1367,14 +1376,16 @@ async def api_memories(scope: str | None = None, user: str = Depends(auth)) -> J
 async def api_add_memory(body: MemoryIn, user: str = Depends(auth)) -> JSONResponse:
     if not body.content.strip():
         raise HTTPException(400, "empty memory content")
-    return JSONResponse({"memory": store.add_memory(body.content, scope=body.scope, owner=user)})
+    return JSONResponse({
+        "memory": store.add_memory(body.content, scope=body.scope, owner=user, category=body.category)
+    })
 
 
 @app.patch("/api/memories/{mid}")
 async def api_update_memory(mid: str, body: MemoryPatch, user: str = Depends(auth)) -> JSONResponse:
     mem = store.update_memory(
         mid, content=body.content, enabled=body.enabled, scope=body.scope,
-        owner=user, allow_legacy=_allow_legacy(user),
+        category=body.category, owner=user, allow_legacy=_allow_legacy(user),
     )
     if not mem:
         raise HTTPException(404, "memory not found")
@@ -1571,6 +1582,8 @@ async def api_media_generate(body: MediaGenIn, info: dict[str, Any] = Depends(au
             args["model"] = body.model
         if body.mode == "video":
             args["frames"] = body.frames
+        else:
+            args["variants"] = max(1, min(int(body.variants or 1), 4))
         if body.source_image:
             args["image_path"] = _resolve_media_path_for_mcp(body.source_image, user, is_admin=admin)
         res = await _call_tool_scoped(user, tool_name, args)

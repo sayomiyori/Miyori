@@ -315,6 +315,7 @@ miyori-model check        -> on the rig: no problems; on this Windows box: names
 | T-4.2 | ~~Benchmark CLI~~ | **done 2026-12-13** — `bin/miyori-bench.py` (`--mode raw|agent|mcp|all`, median + p95 JSON/MD report, `--baseline` + `--fail-regression-pct` exit code `2`) |
 | T-5.1 | ~~Device agent~~ | **done 2026-12-15** — `agent/devices.py` + `bin/miyori-device.py` over outbound HTTP long-polling (`httpx`, zero extra deps), SHA-256 tokens, pairing codes, strict `--root` sandbox, and `device_exec` |
 | T-6.1–T-6.3 | Miyori Studio PWA (`web/`) | **done 2026-12-12** — Next.js 15 + `@assistant-ui/react`, RU/EN, Rudex Studio, Recharts/Mermaid, Telemetry HUD, FTS5 Vault, multi-user auth isolation |
+| Phase 7 / 10 | ~~`ctx_chunk_meta` line/page citations, `memories.category` & image `variants`~~ | **done 2026-12-15** — sibling `ctx_chunk_meta` table (`ctx_search` citations), typed `memories.category` + UI filters, `variants: 1..4` (`seed + i`) in `comfy_srv.py`, `/api/media/generate`, and `CreateStudioView.tsx` |
 
 ## Open questions
 

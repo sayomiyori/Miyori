@@ -68,8 +68,12 @@ def _init_schema(con: sqlite3.Connection) -> None:
         id TEXT PRIMARY KEY, scope TEXT NOT NULL DEFAULT 'global',
         content TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
         owner TEXT NOT NULL DEFAULT '',
+        category TEXT NOT NULL DEFAULT 'general',
         created REAL NOT NULL, updated REAL NOT NULL)""")
-    for col, ddl in (("owner", "TEXT NOT NULL DEFAULT ''"),):
+    for col, ddl in (
+        ("owner", "TEXT NOT NULL DEFAULT ''"),
+        ("category", "TEXT NOT NULL DEFAULT 'general'"),
+    ):
         try:
             con.execute(f"ALTER TABLE memories ADD COLUMN {col} {ddl}")
         except sqlite3.OperationalError:
@@ -716,12 +720,28 @@ def delete_project(project_id: str, owner: str | None = None, allow_legacy: bool
 
 # ---------------------------------------------------------------- explicit memory
 
-def list_memories(scope: str | None = None, owner: str | None = None, allow_legacy: bool = False) -> list[dict[str, Any]]:
+MEMORY_CATEGORIES = frozenset({"profile", "project", "session", "procedural", "general"})
+
+
+def normalize_memory_category(category: str | None) -> str:
+    clean = (category or "general").strip().lower()
+    return clean if clean in MEMORY_CATEGORIES else "general"
+
+
+def list_memories(
+    scope: str | None = None,
+    owner: str | None = None,
+    allow_legacy: bool = False,
+    category: str | None = None,
+) -> list[dict[str, Any]]:
     wheres: list[str] = []
     args: list[Any] = []
     if scope is not None:
         wheres.append("scope=?")
         args.append(scope)
+    if category is not None and category.strip():
+        wheres.append("category=?")
+        args.append(normalize_memory_category(category))
     clause, oparams = _owner_clause(owner, allow_legacy)
     if clause:
         wheres.append(clause)
@@ -729,7 +749,7 @@ def list_memories(scope: str | None = None, owner: str | None = None, allow_lega
     where_sql = ("where " + " and ".join(wheres)) if wheres else ""
     with closing(_con()) as con:
         rows = con.execute(
-            f"select id, scope, content, enabled, owner, created, updated from memories {where_sql} order by updated desc",
+            f"select id, scope, content, enabled, owner, category, created, updated from memories {where_sql} order by updated desc",
             args,
         ).fetchall()
     return [{**dict(r), "enabled": bool(r["enabled"])} for r in rows]
@@ -745,7 +765,7 @@ def active_memories(project_id: str = "", owner: str | None = None, allow_legacy
     args.extend(oparams)
     with closing(_con()) as con:
         q = (
-            f"select id, scope, content, enabled, owner, created, updated from memories "
+            f"select id, scope, content, enabled, owner, category, created, updated from memories "
             f"where enabled=1 and scope in ({','.join('?' for _ in scopes)}) {owner_sql} "
             f"order by updated desc limit 40"
         )
@@ -753,24 +773,31 @@ def active_memories(project_id: str = "", owner: str | None = None, allow_legacy
     return [{**dict(r), "enabled": True} for r in rows]
 
 
-def add_memory(content: str, scope: str = "global", owner: str = "") -> dict[str, Any]:
+def add_memory(
+    content: str,
+    scope: str = "global",
+    owner: str = "",
+    category: str = "general",
+) -> dict[str, Any]:
     mid = "mem_" + uuid.uuid4().hex[:10]
     now = time.time()
+    cat = normalize_memory_category(category)
     with closing(_con()) as con:
         con.execute(
-            "insert into memories(id, scope, content, enabled, owner, created, updated) values(?,?,?,?,?,?,?)",
-            (mid, (scope or "global").strip() or "global", content.strip()[:2000], 1, owner or "", now, now),
+            "insert into memories(id, scope, content, enabled, owner, category, created, updated) values(?,?,?,?,?,?,?,?)",
+            (mid, (scope or "global").strip() or "global", content.strip()[:2000], 1, owner or "", cat, now, now),
         )
         con.commit()
         row = con.execute(
-            "select id, scope, content, enabled, owner, created, updated from memories where id=?",
+            "select id, scope, content, enabled, owner, category, created, updated from memories where id=?",
             (mid,),
         ).fetchone()
     return {**dict(row), "enabled": bool(row["enabled"])}
 
 
 def add_memory_if_new(content: str, scope: str = "global",
-                      owner: str = "", allow_legacy: bool = False) -> dict[str, Any] | None:
+                      owner: str = "", allow_legacy: bool = False,
+                      category: str = "general") -> dict[str, Any] | None:
     cleaned = content.strip()[:2000]
     if not cleaned:
         return None
@@ -784,11 +811,12 @@ def add_memory_if_new(content: str, scope: str = "global",
         ).fetchone()
     if existing:
         return None
-    return add_memory(cleaned, scope=eff_scope, owner=owner)
+    return add_memory(cleaned, scope=eff_scope, owner=owner, category=category)
 
 
 def update_memory(memory_id: str, content: str | None = None,
                   enabled: bool | None = None, scope: str | None = None,
+                  category: str | None = None,
                   owner: str | None = None, allow_legacy: bool = False) -> dict[str, Any] | None:
     clause, oparams = _owner_clause(owner, allow_legacy)
     owner_sql = f"and {clause}" if clause else ""
@@ -803,6 +831,9 @@ def update_memory(memory_id: str, content: str | None = None,
     if scope is not None:
         sets.append("scope=?")
         vals.append(scope.strip() or "global")
+    if category is not None:
+        sets.append("category=?")
+        vals.append(normalize_memory_category(category))
     vals.append(memory_id)
     with closing(_con()) as con:
         existing = con.execute(
@@ -814,7 +845,7 @@ def update_memory(memory_id: str, content: str | None = None,
         con.execute(f"update memories set {', '.join(sets)} where id=?", vals)
         con.commit()
         row = con.execute(
-            "select id, scope, content, enabled, owner, created, updated from memories where id=?",
+            "select id, scope, content, enabled, owner, category, created, updated from memories where id=?",
             (memory_id,),
         ).fetchone()
     return {**dict(row), "enabled": bool(row["enabled"])}
