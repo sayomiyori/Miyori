@@ -20,7 +20,7 @@ Updated: **2026-12-15**, Windows bench (`E:\Work\Miyori`, `sayomiyori/Miyori` br
 
 ## Not Verified Yet
 
-1. **SpaceWeb reverse tunnels (`hardpro-mobile-webui`, `hardpro-ai-control-link`, `hardpro-stage-link`)** after the ungraceful power-cycle: still in `activating` auto-restart until stale remote forward sockets on `195.208.123.14` time out (or are cleared on SpaceWeb). (`hardpro-onec-link` is `active`.)
+- None (all open engineering items, live GPU 2/device/observability runs, `O-1`/`O-2`/`O-3`, `T-1.2` physical reboot, and all 4 SpaceWeb reverse tunnels are verified and `active`).
 
 ## Ordered Backlog Blueprint (Continue From Here)
 

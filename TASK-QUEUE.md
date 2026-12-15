@@ -297,7 +297,7 @@ miyori-model check        -> on the rig: no problems; on this Windows box: names
 |---|---|---|
 | O-1 | ~~Legacy credential rotation (`T-1.1h`)~~ | **done 2026-12-15** — verified SSH password auth rejected (`Permission denied (publickey)`); rotated `hardpro-gpustack-pilot` admin password with `--env-file` (`server.env` mode `0600`, old login `401`, new login `200`) |
 | O-2 | ~~LAN firewall policy (`T-1.7`)~~ | **done 2026-12-15** — removed broad `192.168.88.0/24` `ufw` rules for `8003/8013/8095` and narrowed `eno1` access to owner PC (`192.168.88.206`) + WireGuard `10.161.47.0/28` (`:8775` gateway unchanged) |
-| O-3 | Container digest pins | `h4ckf0r0day/obscura` (`mcp-browser`) **pinned 2026-12-15** (`sha256:75d13c945fd13596575cc26ac256944650834d7dea343a1a0b4f94d2098afe0d`); optional `litellm:main-stable` profile remains tag-pinned |
+| O-3 | ~~Container digest pins~~ | **done 2026-12-15** — `h4ckf0r0day/obscura` (`mcp-browser`, `sha256:75d13c945fd13596575cc26ac256944650834d7dea343a1a0b4f94d2098afe0d`) and `ghcr.io/berriai/litellm` (`config/librechat/docker-compose.yml`, `sha256:929120feb76d45552a9514f1b22a30a18d1ba1fbd0518a70dae63be5dc956759`) pinned by digest |
 
 ### Next engineering backlog
 

@@ -74,7 +74,7 @@ services:
   # Model router. Paid API models only. The local path never touches it (ADR-0003).
   # ---------------------------------------------------------------------------
   litellm:
-    image: ghcr.io/berriai/litellm:main-stable
+    image: ghcr.io/berriai/litellm@sha256:929120feb76d45552a9514f1b22a30a18d1ba1fbd0518a70dae63be5dc956759
     container_name: miyori-litellm
     restart: unless-stopped
     command: ['--config', '/app/config.yaml', '--port', '4000', '--num_workers', '2']
