@@ -233,3 +233,14 @@ def test_v1_chat_completions_usage_and_stream_options(monkeypatch, tmp_path):
     usage_chunk = json.loads(data_lines[-2])
     assert usage_chunk["choices"] == []
     assert usage_chunk["usage"] == {"prompt_tokens": 42, "completion_tokens": 8, "total_tokens": 50}
+
+
+def test_provider_presets_include_opencode_and_popular_apis():
+    from agent import providers
+
+    for key in ("opencode", "opencode-go", "openai", "anthropic", "gemini", "openrouter", "deepseek", "groq", "xai", "mistral", "together", "fireworks", "perplexity", "qwen", "zhipu", "ollama", "custom"):
+        assert key in providers.PROVIDER_PRESETS
+    assert providers.PROVIDER_PRESETS["opencode"]["base"] == "https://opencode.ai/zen/v1"
+    assert providers.openai_chat_url("https://opencode.ai/zen/v1") == "https://opencode.ai/zen/v1/chat/completions"
+    assert providers.openai_chat_url("https://open.bigmodel.cn/api/paas/v4") == "https://open.bigmodel.cn/api/paas/v4/chat/completions"
+    assert providers.openai_chat_url("https://api.perplexity.ai") == "https://api.perplexity.ai/chat/completions"

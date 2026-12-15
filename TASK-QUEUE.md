@@ -320,8 +320,8 @@ miyori-model check        -> on the rig: no problems; on this Windows box: names
 ## Open questions
 
 1. ~~`agent/ui.html` vs external client~~ — **resolved 2026-12-13 (`ADR-0010`)**: `web/` (Miyori Studio PWA) is the primary UI; `agent/ui.html` is the zero-build fallback; `config/librechat/` is historical/optional.
-2. Should `traceproxy` stay a separate opt-in process, or become a gateway middleware flag (one less port to watch)?
-3. Should `hardpro-llm` upgrade `GPU 0` from `seppia v0.6.4 cu134` (`UD-IQ4_XS`) to `seppia main cu135` (`680.0 tok/s` `seal2` 512K) / `SC117` per `qwen4-35b-a3b-lab`, and formalize `vLLM` as an opt-in multi-stream profile?
+2. ~~Should `traceproxy` stay a separate opt-in process, or become a gateway middleware flag?~~ — **resolved 2026-12-15 (`ADR-0003`)**: `traceproxy` stays a separate opt-in process outside the direct hot path (`client -> gateway -> agent -> seppia`).
+3. ~~`GPU 0` `Stock` vs `SC117` / `vLLM`?~~ — **resolved 2026-12-15**: `Stock UD-IQ4_XS` (`qwen4-35b-a3b`) remains the `GPU 0` default, `qwen4-35b-a3b-sc117` stays opt-in in `profiles.json`, and `vLLM` is deferred until multi-stream concurrency demands it.
 4. ~~MCP transport (`ADR-0004`)~~ — **resolved 2026-12-12 (`ADR-0009`)**: persistent `Streamable-HTTP` (`Obscura --slim` + FastMCP fleet on `127.0.0.1`) is the primary transport alongside `stdio`.
 
 Resolved: the copyright holder question is closed — `Sayomi` stays, with no legal name in public files.

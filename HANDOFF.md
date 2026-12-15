@@ -2,7 +2,7 @@
 
 Living handoff, not an archive. Overwritten at the end of each session.
 
-Updated: **2026-12-15**, Windows bench (`E:\Work\Miyori`, `sayomiyori/Miyori` branch `main`, verified through `33e8301`) + live `hardpro-llm` post-reboot verification.
+Updated: **2026-12-15**, Windows bench (`E:\Work\Miyori`, `sayomiyori/Miyori` branch `main`) + live `hardpro-llm` (`OpenCode` presets, Prometheus/Jaeger/Grafana observability stack, `ROADMAP.md` & `TASK-QUEUE.md` reconciled).
 
 ## Current Verified State (Where We Stopped)
 

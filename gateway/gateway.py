@@ -23,11 +23,14 @@ LISTEN_PORT = int(os.environ.get("MIYORI_GW_PORT", "8775"))
 HUB = ("127.0.0.1", int(os.environ.get("MIYORI_GW_HUB_PORT", "9443")))
 AGENT = ("127.0.0.1", int(os.environ.get("MIYORI_GW_AGENT_PORT", "9444")))
 FRONTEND = ("127.0.0.1", int(os.environ.get("MIYORI_GW_FRONTEND_PORT", "8080")))
+GRAFANA = ("127.0.0.1", int(os.environ.get("MIYORI_GW_GRAFANA_PORT", "3001")))
 HEADER_TIMEOUT = float(os.environ.get("MIYORI_GW_HEADER_TIMEOUT", "30"))
 ROUTES = (("/hub", HUB), ("/agent", AGENT))
 
 
 def route(path: str) -> tuple[tuple[str, int], str]:
+    if path == "/grafana" or path.startswith("/grafana/") or path.startswith("/grafana?"):
+        return GRAFANA, path
     for prefix, backend in ROUTES:
         if path == prefix or path.startswith(prefix + "/") or path.startswith(prefix + "?"):
             stripped = path[len(prefix):] or "/"

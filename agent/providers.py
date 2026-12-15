@@ -19,6 +19,20 @@ import httpx
 ROOT = Path(os.environ.get("MIYORI_ROOT", Path.home() / "miyori"))
 
 PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
+    "opencode": {
+        "label": "OpenCode Zen",
+        "base": "https://opencode.ai/zen/v1",
+        "protocol": "openai",
+        "models": ["claude-sonnet-4-6", "gpt-5.4", "gemini-2.5-pro", "deepseek-v4-flash-free"],
+        "context_max": 200000,
+    },
+    "opencode-go": {
+        "label": "OpenCode Go",
+        "base": "https://opencode.ai/zen/go/v1",
+        "protocol": "openai",
+        "models": ["claude-sonnet-4-6", "gpt-5.4"],
+        "context_max": 200000,
+    },
     "openai": {
         "label": "OpenAI",
         "base": "https://api.openai.com/v1",
@@ -66,6 +80,55 @@ PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
         "base": "https://api.x.ai/v1",
         "protocol": "openai",
         "models": ["grok-3", "grok-3-mini"],
+        "context_max": 131072,
+    },
+    "mistral": {
+        "label": "Mistral AI",
+        "base": "https://api.mistral.ai/v1",
+        "protocol": "openai",
+        "models": ["mistral-large-latest", "codestral-latest"],
+        "context_max": 131072,
+    },
+    "together": {
+        "label": "Together AI",
+        "base": "https://api.together.xyz/v1",
+        "protocol": "openai",
+        "models": ["Qwen/Qwen3-235B-A22B-Instruct-FP8", "deepseek-ai/DeepSeek-R1"],
+        "context_max": 131072,
+    },
+    "fireworks": {
+        "label": "Fireworks AI",
+        "base": "https://api.fireworks.ai/inference/v1",
+        "protocol": "openai",
+        "models": ["accounts/fireworks/models/deepseek-v3p1", "accounts/fireworks/models/qwen3-235b-a22b"],
+        "context_max": 131072,
+    },
+    "perplexity": {
+        "label": "Perplexity",
+        "base": "https://api.perplexity.ai",
+        "protocol": "openai",
+        "models": ["sonar-pro", "sonar-reasoning-pro"],
+        "context_max": 128000,
+    },
+    "qwen": {
+        "label": "Alibaba Qwen (DashScope)",
+        "base": "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+        "protocol": "openai",
+        "models": ["qwen-max", "qwen-plus", "qwen3-coder-plus"],
+        "context_max": 131072,
+    },
+    "zhipu": {
+        "label": "Zhipu GLM",
+        "base": "https://open.bigmodel.cn/api/paas/v4",
+        "protocol": "openai",
+        "models": ["glm-4.5", "glm-4-plus"],
+        "context_max": 128000,
+    },
+    "ollama": {
+        "label": "Ollama (Local/LAN)",
+        "base": "http://127.0.0.1:11434/v1",
+        "protocol": "openai",
+        "models": ["qwen3:32b"],
         "context_max": 131072,
     },
     "custom": {
@@ -331,14 +394,16 @@ def as_model_cards() -> list[dict[str, Any]]:
 
 def openai_chat_url(base: str) -> str:
     b = base.rstrip("/")
-    if b.endswith(("/v1", "/openai")):
+    if "perplexity.ai" in b.lower() and not b.endswith("/v1"):
+        return f"{b}/chat/completions"
+    if b.endswith(("/v1", "/v4", "/openai", "/compatible-mode/v1")):
         return f"{b}/chat/completions"
     return f"{b}/v1/chat/completions"
 
 
 def openai_models_urls(base: str) -> list[str]:
     b = base.rstrip("/")
-    if b.endswith(("/v1", "/openai")):
+    if b.endswith(("/v1", "/v4", "/openai", "/compatible-mode/v1")):
         return [f"{b}/models"]
     return [f"{b}/models", f"{b}/v1/models"]
 

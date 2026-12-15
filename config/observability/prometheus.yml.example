@@ -1,0 +1,13 @@
+# Copy to config/observability/prometheus.yml and place MIYORI_PASS in config/observability/miyori_scrape_pass (chmod 600).
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: "miyori-agent"
+    metrics_path: "/api/telemetry/prometheus"
+    basic_auth:
+      username: "miyori"
+      password_file: "/etc/prometheus/miyori_scrape_pass"
+    static_configs:
+      - targets: ["127.0.0.1:9444"]

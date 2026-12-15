@@ -1439,7 +1439,10 @@ export function SettingsDialog({
                     </div>
 
                     <div className="flex flex-wrap gap-1.5">
-                      {(["openai", "anthropic", "gemini", "openrouter", "deepseek", "groq", "xai", "custom"] as const).map(
+                      {(Object.keys(presets).length > 0
+                        ? Object.keys(presets)
+                        : ["opencode", "opencode-go", "openai", "anthropic", "gemini", "openrouter", "deepseek", "groq", "xai", "mistral", "together", "fireworks", "perplexity", "qwen", "zhipu", "ollama", "custom"]
+                      ).map(
                         (k) => (
                           <button
                             key={k}
@@ -1456,6 +1459,13 @@ export function SettingsDialog({
                         ),
                       )}
                     </div>
+                    {(provKind === "opencode" || provKind === "opencode-go") && (
+                      <p className="text-[11px] text-[var(--muted)]">
+                        {ru
+                          ? "OpenCode Zen / Go: вставьте API-ключ из консоли OpenCode и нажмите «Сохранить» → «Проверить», чтобы загрузить доступные модели."
+                          : "OpenCode Zen / Go: paste your OpenCode API key, click Save and Test to fetch live models."}
+                      </p>
+                    )}
 
                     <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                       <input

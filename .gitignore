@@ -5,6 +5,10 @@ config/miyori/miyori.env
 config/miyori/providers.json
 agent/providers.json
 config/mcp/.env
+config/observability/.env
+config/observability/prometheus.yml
+config/observability/miyori_scrape_pass
+config/observability/data/
 *.env
 !examples/*.example
 !**/*.env.example

@@ -52,3 +52,12 @@ def test_rewrite_passes_websocket_upgrade_through():
 
 def test_rewrite_rejects_garbage():
     assert gateway.rewrite(b"not-http\r\n\r\n") is None
+
+
+def test_grafana_subpath_routes_without_stripping_prefix():
+    backend, path = gateway.route("/grafana/api/health?orgId=1")
+    assert backend == gateway.GRAFANA
+    assert path == "/grafana/api/health?orgId=1"
+    backend2, path2 = gateway.route("/grafana")
+    assert backend2 == gateway.GRAFANA
+    assert path2 == "/grafana"

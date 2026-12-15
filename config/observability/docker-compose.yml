@@ -1,0 +1,54 @@
+# Miyori Observability Stack (T-4.1): Prometheus (:9091) + Jaeger OTLP (:4318/:16686) + Grafana (:3001)
+# All listeners bind strictly to 127.0.0.1 per T-1.7.
+# Access Grafana through Miyori Gateway (/grafana/) or via SSH tunnel.
+
+name: miyori-observability
+
+services:
+  prometheus:
+    image: prom/prometheus:v3.2.1
+    container_name: miyori-prometheus
+    restart: unless-stopped
+    user: "${OBS_UID:-1000}:${OBS_GID:-1000}"
+    network_mode: host
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--web.listen-address=127.0.0.1:9091"
+      - "--storage.tsdb.path=/prometheus"
+      - "--storage.tsdb.retention.time=14d"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./miyori_scrape_pass:/etc/prometheus/miyori_scrape_pass:ro
+      - ./data/prometheus:/prometheus
+
+  jaeger:
+    image: jaegertracing/all-in-one:1.65.0
+    container_name: miyori-jaeger
+    restart: unless-stopped
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+    ports:
+      - "127.0.0.1:4318:4318"
+      - "127.0.0.1:16686:16686"
+
+  grafana:
+    image: grafana/grafana-oss:11.5.2
+    container_name: miyori-grafana
+    restart: unless-stopped
+    user: "${OBS_UID:-1000}:${OBS_GID:-1000}"
+    network_mode: host
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      GF_SERVER_HTTP_ADDR: "127.0.0.1"
+      GF_SERVER_HTTP_PORT: "3001"
+      GF_SERVER_ROOT_URL: "%(protocol)s://%(domain)s/grafana/"
+      GF_SERVER_SERVE_FROM_SUB_PATH: "true"
+      GF_SECURITY_ALLOW_EMBEDDING: "true"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ../grafana:/var/lib/grafana/dashboards:ro
+      - ./data/grafana:/var/lib/grafana
