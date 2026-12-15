@@ -9,13 +9,13 @@ moved to another host, or replaced without touching the rest.
 
 | # | Layer | Code | Responsibility |
 |---|---|---|---|
-| 1 | Entry point | `gateway/gateway.py` | single TCP entry (`:8775`), path-prefix routing (`/`, `/agent/*`, `/hub/*`), `Connection: close`, WebSocket pass-through |
-| 2 | Primary UI | `web/` (Miyori Studio PWA), `agent/ui.html` (fallback) | Next.js 15 + `@assistant-ui/react` PWA (`:8080`, runtime `/agent/*` & `/hub/*` proxy routes, RU/EN, Rudex themes, Recharts/Mermaid, Seppia HUD); `agent/ui.html` zero-build dual-theme fallback |
-| 3 | Agent runtime | `agent/core.py`, `agent/tools.py`, `agent/mcp.py`, `agent/providers.py`, `agent/ctx_index.py`, `agent/skills.py` | streaming turn loop (`enable_thinking=false` default), tool belt, `stdio` + persistent `Streamable-HTTP` MCP client, opt-in multi-API orchestrator (`delegate_to_local_agent`), SQLite FTS5 BM25 Context Vault, `SKILL.md` index & CRUD |
-| 4 | HTTP & Auth surface | `agent/app.py`, `agent/security.py`, `hub/app.py` | FastAPI endpoints (`:9444` agent, `:9443` hub), OpenAI-compatible `/v1/chat/completions`, PBKDF2-HMAC-SHA256 + HttpOnly `miyori_session` cookie + Basic/Bearer auth, CSRF `X-Miyori-Request` + `Origin` guard, SSRF IP pinning (`http_fetch`) |
-| 5 | State | `agent/store.py`, `agent/ctx_index.py`, `models/state.json` | SQLite WAL (`users`, `sessions`, `messages`, `projects`, `memories`, `compaction_snapshots`, strict `owner` isolation), SQLite FTS5 BM25 vault, `flock`-guarded running process state |
-| 6 | Model control | `models/registry.py`, `models/api.py`, `config/miyori/profiles.json` | profiles, strict 3-GPU pinning (`seppia`, `vllm`, `llama.cpp`, `external`), start/stop with PID start-time verification, 512K context policy |
-| 7 | Telemetry & Observation | `agent/telemetry.py`, `hub/model_tests.py`, `traceproxy/` (opt-in) | live `seppia /v1/stats` + read-only `nvidia-smi` + CPU/RAM/Disk collector, Prometheus `/agent/api/telemetry/prometheus`, benchmark history, model tests, optional speed tap (`:9090`) |
+| 1 | Entry point | `gateway/gateway.py` | single TCP entry (`:8775`), path-prefix routing (`/`, `/agent/*`, `/hub/*`, `/grafana/*`), `Connection: close`, WebSocket pass-through |
+| 2 | Primary UI | `web/` (Miyori Studio PWA), `agent/ui.html` (fallback) | Next.js 15 + `@assistant-ui/react` PWA (`:8080`, runtime `/agent/*` & `/hub/*` proxy routes with `Range`/`206`), RU/EN, Rudex themes, Recharts/Mermaid, `HoloProgressBar`, `OfficePreview`, `McpWidgetRenderer`, `ModelPicker`, `BrandProvider`, Seppia HUD; `agent/ui.html` fallback |
+| 3 | Agent runtime | `agent/core.py`, `agent/workflows.py`, `agent/tools.py`, `agent/mcp.py`, `agent/providers.py`, `agent/ctx_index.py`, `agent/memory_graph.py`, `agent/devices.py`, `agent/skills.py`, `agent/office_preview.py` | streaming turn loop (`enable_thinking=false`, `reasoning_delta`), Orchestrator/Auto-Review, durable SQLite workflows & `BoundedSubagentPool`, tool belt (18 tools), `stdio` + `Streamable-HTTP` MCP + declarative widgets, outbound long-poll Device Agent, hybrid vector+BM25 Context Vault, SQLite Temporal KG, git/subtree `SKILL.md` |
+| 4 | HTTP & Auth surface | `agent/app.py`, `agent/security.py`, `hub/app.py` | FastAPI endpoints (`:9444` agent, `:9443` hub), OpenAI-compatible `/v1/chat/completions` (`usage`), PBKDF2-HMAC-SHA256 + HttpOnly `miyori_session` cookie + Basic/Bearer auth, `AuthRateLimiter`, CSRF `X-Miyori-Request` + `Origin` guard, SSRF IP pinning (`http_fetch`) |
+| 5 | State | `agent/store.py`, `agent/workflows.py`, `agent/ctx_index.py`, `agent/memory_graph.py`, `agent/devices.py`, `models/state.json` | SQLite WAL (`users`, `turns`, `workflows`, `workflow_steps`, `sessions`, `messages`, `memories`, `compaction_snapshots`, `devices`, `kg_entities`, `kg_facts`, strict `owner` isolation), FTS5 BM25 + `ctx_chunk_vec` + `ctx_chunk_meta`, `flock`-guarded running process state |
+| 6 | Model control | `models/registry.py`, `models/api.py`, `config/miyori/profiles.json` | profiles, strict 3-GPU pinning (`seppia`, `vllm`, `llama.cpp`, `external`, `systemd_unit`), start/stop with PID start-time verification, 512K context policy |
+| 7 | Telemetry & Observation | `agent/telemetry.py`, `agent/observability.py`, `hub/model_tests.py`, `traceproxy/` (opt-in) | live `seppia /v1/stats` + NVML + CPU/RAM/Disk, W3C `traceparent`, redacted `MIYORI_TURN_LOG`, OTLP/HTTP (`Jaeger :4318/:16686`), `>3%` decode alert, Prometheus (`:9091`) + Grafana (`:3001`), benchmark history, optional speed tap (`:9090`) |
 
 Deliberately absent on the direct path: an always-on LLM proxy, an internal message
 bus, or heavy external orchestrators (`ADR-0003`, `ADR-0010`).
@@ -98,9 +98,12 @@ assert_fits(model, prompt_tokens, max_tokens) -> int   # or raises
      splitting `assistant(tool_calls)` + `tool` pairs, archives pre-compaction
      history in `compaction_snapshots`, stores deduplicated `<durable_memories>` in
      `memories`, and emits a visible `compacted` event to the UI.
-- **SQLite FTS5 BM25 Context Vault (`agent/ctx_index.py`):** tool payloads
+- **Hybrid Context Vault (`agent/ctx_index.py`) & Temporal KG (`agent/memory_graph.py`):** tool payloads
   `>= 4,096` chars are indexed losslessly per `owner`; payloads `> 16,000` chars are
-  externalized with head + tail + `source_id` pointer and retrieved via `ctx_search`.
+  externalized with head + tail + `source_id` pointer and retrieved via `ctx_search`
+  (BM25 + optional OpenAI-compatible embeddings in `ctx_chunk_vec` / reranker via RRF,
+  preserving `<label>:p.<page>:L<start>-L<end>` citations); bi-temporal entity/fact
+  history lives in `kg_entities` / `kg_facts` (`memory_graph_add` / `memory_graph_query`).
 
 ## 5. Tool & security contracts
 

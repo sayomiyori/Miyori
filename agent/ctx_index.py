@@ -10,15 +10,25 @@ from __future__ import annotations
 
 from contextlib import closing
 import contextvars
+import json
+import math
+import os
 import re
 import sqlite3
 import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
+
+import httpx
 
 from . import store
+
+_LOCAL_URL_RE = re.compile(
+    r"^https?://(127\.0\.0\.1|localhost|192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)",
+    re.IGNORECASE,
+)
 
 _CTX_SCOPE: contextvars.ContextVar[dict[str, Any]] = contextvars.ContextVar(
     "miyori_ctx_scope", default={}
@@ -79,6 +89,13 @@ def _con() -> sqlite3.Connection:
                     line_start INTEGER NOT NULL DEFAULT 1,
                     line_end INTEGER NOT NULL DEFAULT 1,
                     page INTEGER,
+                    PRIMARY KEY(source_id, chunk_idx))""")
+                con.execute("""CREATE TABLE IF NOT EXISTS ctx_chunk_vec(
+                    source_id TEXT NOT NULL,
+                    chunk_idx INTEGER NOT NULL,
+                    model TEXT NOT NULL DEFAULT '',
+                    dim INTEGER NOT NULL DEFAULT 0,
+                    vec_json TEXT NOT NULL,
                     PRIMARY KEY(source_id, chunk_idx))""")
                 con.commit()
                 _INITIALIZED_DBS.add(resolved)
@@ -170,12 +187,121 @@ def sanitize_fts_query(query: str, mode: str = "or") -> str:
     return " OR ".join(quoted)
 
 
+def _normalize_vec(vec: list[float]) -> list[float]:
+    norm = math.sqrt(sum(float(x) * float(x) for x in vec))
+    if norm <= 0.0:
+        return []
+    return [float(x) / norm for x in vec]
+
+
+def _cosine(a: list[float], b: list[float]) -> float:
+    if not a or not b or len(a) != len(b):
+        return 0.0
+    return sum(x * y for x, y in zip(a, b))
+
+
+def _embed_texts(
+    texts: list[str],
+    embed_fn: Callable[[list[str]], list[list[float]]] | None = None,
+) -> tuple[str, list[list[float]]] | None:
+    if not texts:
+        return None
+    if embed_fn is not None:
+        raw_vecs = embed_fn(texts)
+        if not isinstance(raw_vecs, list) or len(raw_vecs) != len(texts):
+            return None
+        return "custom", [_normalize_vec([float(v) for v in vec]) for vec in raw_vecs]
+
+    base = os.environ.get("MIYORI_EMBED_BASE", "").strip().rstrip("/")
+    if not base:
+        return None
+    model = os.environ.get("MIYORI_EMBED_MODEL", "Qwen3-Embedding").strip() or "Qwen3-Embedding"
+    api_key = os.environ.get("MIYORI_EMBED_API_KEY", "").strip()
+    headers = {"content-type": "application/json"}
+    if api_key:
+        headers["authorization"] = f"Bearer {api_key}"
+    url = base if base.endswith("/embeddings") else f"{base}/embeddings"
+    try:
+        with httpx.Client(trust_env=not bool(_LOCAL_URL_RE.match(url)), timeout=15.0) as client:
+            resp = client.post(url, json={"model": model, "input": texts}, headers=headers)
+            if resp.status_code >= 400:
+                return None
+            payload = resp.json()
+    except (httpx.HTTPError, ValueError):
+        return None
+    data = payload.get("data")
+    if not isinstance(data, list) or len(data) != len(texts):
+        return None
+    ordered = sorted(data, key=lambda d: int(d.get("index", 0)) if isinstance(d, dict) else 0)
+    vecs: list[list[float]] = []
+    for item in ordered:
+        emb = item.get("embedding") if isinstance(item, dict) else None
+        if not isinstance(emb, list) or not emb:
+            return None
+        vecs.append(_normalize_vec([float(v) for v in emb]))
+    return model, vecs
+
+
+def _rerank_hits(
+    query: str,
+    hits: list[dict[str, Any]],
+    rerank_fn: Callable[[str, list[dict[str, Any]]], list[float]] | None = None,
+) -> tuple[list[dict[str, Any]], bool]:
+    if not hits:
+        return hits, False
+    if rerank_fn is not None:
+        scores = rerank_fn(query, hits)
+        if isinstance(scores, list) and len(scores) == len(hits):
+            scored = []
+            for h, sc in zip(hits, scores):
+                item = dict(h)
+                item["rerank_score"] = round(float(sc), 4)
+                scored.append(item)
+            scored.sort(key=lambda x: x["rerank_score"], reverse=True)
+            return scored, True
+        return hits, False
+
+    base = os.environ.get("MIYORI_RERANK_BASE", "").strip().rstrip("/")
+    if not base:
+        return hits, False
+    model = os.environ.get("MIYORI_RERANK_MODEL", "Qwen3-Reranker").strip() or "Qwen3-Reranker"
+    url = base if base.endswith("/rerank") else f"{base}/rerank"
+    docs = [str(h.get("snippet") or "") for h in hits]
+    try:
+        with httpx.Client(trust_env=not bool(_LOCAL_URL_RE.match(url)), timeout=15.0) as client:
+            resp = client.post(url, json={"model": model, "query": query, "documents": docs, "top_n": len(docs)})
+            if resp.status_code >= 400:
+                return hits, False
+            payload = resp.json()
+    except (httpx.HTTPError, ValueError):
+        return hits, False
+    results = payload.get("results")
+    if not isinstance(results, list) or not results:
+        return hits, False
+    reranked: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    for entry in results:
+        if not isinstance(entry, dict):
+            continue
+        idx = entry.get("index")
+        if isinstance(idx, int) and 0 <= idx < len(hits) and idx not in seen:
+            seen.add(idx)
+            item = dict(hits[idx])
+            item["rerank_score"] = round(float(entry.get("relevance_score", 0.0)), 4)
+            reranked.append(item)
+    for idx, h in enumerate(hits):
+        if idx not in seen:
+            reranked.append(dict(h))
+    return reranked, True
+
+
 def index_text(
     text: str,
     label: str = "tool_output",
     session_id: str = "",
     owner: str = "",
     context_bytes: int | None = None,
+    embed_fn: Callable[[list[str]], list[list[float]]] | None = None,
 ) -> dict[str, Any]:
     raw_bytes = len((text or "").encode("utf-8", errors="replace"))
     eff_ctx_bytes = raw_bytes if context_bytes is None else max(0, int(context_bytes))
@@ -183,6 +309,7 @@ def index_text(
     sid = "ctx_" + uuid.uuid4().hex[:10]
     now = time.time()
     clean_label = (label or "source").strip()[:120]
+    emb_res = _embed_texts([ch["body"] for ch in chunks], embed_fn=embed_fn)
     with closing(_con()) as con:
         con.execute(
             "insert into ctx_sources(id, session_id, owner, label, raw_bytes, context_bytes, chunk_count, created) "
@@ -197,6 +324,16 @@ def index_text(
             "insert into ctx_chunk_meta(source_id, chunk_idx, line_start, line_end, page) values(?,?,?,?,?)",
             [(sid, idx, int(ch["line_start"]), int(ch["line_end"]), ch["page"]) for idx, ch in enumerate(chunks)],
         )
+        if emb_res is not None:
+            model_name, vecs = emb_res
+            con.executemany(
+                "insert into ctx_chunk_vec(source_id, chunk_idx, model, dim, vec_json) values(?,?,?,?,?)",
+                [
+                    (sid, idx, model_name, len(vec), json.dumps(vec))
+                    for idx, vec in enumerate(vecs)
+                    if vec
+                ],
+            )
         con.commit()
     return {
         "ok": True,
@@ -205,6 +342,7 @@ def index_text(
         "raw_bytes": raw_bytes,
         "context_bytes": eff_ctx_bytes,
         "chunks": len(chunks),
+        "embedded": emb_res is not None,
     }
 
 
@@ -275,8 +413,11 @@ def search(
     allow_legacy: bool = False,
     source_id: str = "",
     limit: int = 5,
+    embed_fn: Callable[[list[str]], list[list[float]]] | None = None,
+    rerank_fn: Callable[[str, list[dict[str, Any]]], list[float]] | None = None,
 ) -> dict[str, Any]:
     lim = max(1, min(int(limit), 12))
+    pool_lim = max(lim * 3, 15)
     filter_sql, fargs = _scope_sql(session_id=session_id, owner=owner, allow_legacy=allow_legacy, source_id=source_id)
     tokens = _TOKEN_RE.findall((query or "").strip())
 
@@ -303,7 +444,7 @@ def search(
                     "citation": _format_citation(str(r["label"]), meta),
                     "snippet": str(r["body"])[:800],
                 })
-            return {"ok": True, "query": query, "hits": hits, "count": len(hits)}
+            return {"ok": True, "query": query, "hits": hits, "count": len(hits), "mode": "bm25", "reranked": False}
 
         rows = []
         if len(tokens) > 1:
@@ -312,7 +453,7 @@ def search(
                 rows = con.execute(
                     f"SELECT source_id, chunk_idx, label, body, bm25(ctx_fts) AS rank "
                     f"FROM ctx_fts WHERE ctx_fts MATCH ? AND {filter_sql} ORDER BY rank LIMIT ?",
-                    [q_and, *fargs, lim],
+                    [q_and, *fargs, pool_lim],
                 ).fetchall()
         if not rows:
             q_or = sanitize_fts_query(query, mode="or")
@@ -320,27 +461,107 @@ def search(
                 rows = con.execute(
                     f"SELECT source_id, chunk_idx, label, body, bm25(ctx_fts) AS rank "
                     f"FROM ctx_fts WHERE ctx_fts MATCH ? AND {filter_sql} ORDER BY rank LIMIT ?",
-                    [q_or, *fargs, lim],
+                    [q_or, *fargs, pool_lim],
                 ).fetchall()
-        meta_map = _load_meta_map(con, rows)
 
-    hits = []
-    for r in rows:
-        sid = str(r["source_id"])
-        cidx = int(r["chunk_idx"])
-        meta = meta_map.get((sid, cidx))
-        hits.append({
-            "source_id": sid,
-            "chunk": cidx,
-            "label": r["label"],
-            "line_start": meta["line_start"] if meta else None,
-            "line_end": meta["line_end"] if meta else None,
-            "page": meta["page"] if meta else None,
-            "citation": _format_citation(str(r["label"]), meta),
-            "score": round(-float(r["rank"]), 4),
-            "snippet": str(r["body"])[:800],
-        })
-    return {"ok": True, "query": query, "hits": hits, "count": len(hits)}
+        vec_filter_sql = (
+            filter_sql
+            .replace("source_id=?", "f.source_id=?")
+            .replace("session_id=?", "f.session_id=?")
+            .replace("owner=?", "f.owner=?")
+        )
+        vec_rows = con.execute(
+            f"SELECT v.source_id, v.chunk_idx, v.vec_json, f.label, f.body "
+            f"FROM ctx_chunk_vec v "
+            f"JOIN ctx_fts f ON f.source_id = v.source_id AND f.chunk_idx = v.chunk_idx "
+            f"WHERE {vec_filter_sql} LIMIT 2000",
+            fargs,
+        ).fetchall()
+
+        vec_scored: list[tuple[float, sqlite3.Row]] = []
+        mode = "bm25"
+        if vec_rows:
+            q_emb = _embed_texts([query], embed_fn=embed_fn)
+            if q_emb is not None and q_emb[1] and q_emb[1][0]:
+                q_vec = q_emb[1][0]
+                mode = "hybrid"
+                for vr in vec_rows:
+                    try:
+                        c_vec = json.loads(vr["vec_json"])
+                    except ValueError:
+                        continue
+                    sim = _cosine(q_vec, c_vec)
+                    vec_scored.append((sim, vr))
+                vec_scored.sort(key=lambda x: x[0], reverse=True)
+                vec_scored = vec_scored[:pool_lim]
+
+        if mode == "hybrid" and vec_scored:
+            rrf_scores: dict[tuple[str, int], float] = {}
+            payloads: dict[tuple[str, int], dict[str, Any]] = {}
+            for rank_idx, r in enumerate(rows):
+                key = (str(r["source_id"]), int(r["chunk_idx"]))
+                rrf_scores[key] = rrf_scores.get(key, 0.0) + 1.0 / (60.0 + rank_idx + 1.0)
+                payloads[key] = {
+                    "source_id": key[0],
+                    "chunk": key[1],
+                    "label": str(r["label"]),
+                    "body": str(r["body"]),
+                    "bm25": round(-float(r["rank"]), 4),
+                }
+            for rank_idx, (sim, vr) in enumerate(vec_scored):
+                key = (str(vr["source_id"]), int(vr["chunk_idx"]))
+                rrf_scores[key] = rrf_scores.get(key, 0.0) + 1.0 / (60.0 + rank_idx + 1.0)
+                entry = payloads.setdefault(key, {
+                    "source_id": key[0],
+                    "chunk": key[1],
+                    "label": str(vr["label"]),
+                    "body": str(vr["body"]),
+                })
+                entry["vector_score"] = round(float(sim), 4)
+
+            ordered_keys = sorted(rrf_scores.keys(), key=lambda k: rrf_scores[k], reverse=True)[:pool_lim]
+            all_meta_rows = list(rows) + [vr for _, vr in vec_scored]
+            meta_map = _load_meta_map(con, all_meta_rows)
+            hits = []
+            for key in ordered_keys:
+                p = payloads[key]
+                meta = meta_map.get(key)
+                hit: dict[str, Any] = {
+                    "source_id": p["source_id"],
+                    "chunk": p["chunk"],
+                    "label": p["label"],
+                    "line_start": meta["line_start"] if meta else None,
+                    "line_end": meta["line_end"] if meta else None,
+                    "page": meta["page"] if meta else None,
+                    "citation": _format_citation(p["label"], meta),
+                    "score": round(rrf_scores[key], 6),
+                    "snippet": p["body"][:800],
+                }
+                if "vector_score" in p:
+                    hit["vector_score"] = p["vector_score"]
+                hits.append(hit)
+        else:
+            meta_map = _load_meta_map(con, rows)
+            hits = []
+            for r in rows:
+                sid = str(r["source_id"])
+                cidx = int(r["chunk_idx"])
+                meta = meta_map.get((sid, cidx))
+                hits.append({
+                    "source_id": sid,
+                    "chunk": cidx,
+                    "label": r["label"],
+                    "line_start": meta["line_start"] if meta else None,
+                    "line_end": meta["line_end"] if meta else None,
+                    "page": meta["page"] if meta else None,
+                    "citation": _format_citation(str(r["label"]), meta),
+                    "score": round(-float(r["rank"]), 4),
+                    "snippet": str(r["body"])[:800],
+                })
+
+    hits, reranked = _rerank_hits(query, hits, rerank_fn=rerank_fn)
+    hits = hits[:lim]
+    return {"ok": True, "query": query, "hits": hits, "count": len(hits), "mode": mode, "reranked": reranked}
 
 
 def stats(
@@ -391,6 +612,10 @@ def purge(
     filter_sql, args = _scope_sql(session_id=session_id, owner=owner, allow_legacy=allow_legacy)
     with closing(_con()) as con:
         src_filter = filter_sql.replace("source_id=?", "id=?")
+        con.execute(
+            f"DELETE FROM ctx_chunk_vec WHERE source_id IN (SELECT id FROM ctx_sources WHERE {src_filter})",
+            args,
+        )
         con.execute(
             f"DELETE FROM ctx_chunk_meta WHERE source_id IN (SELECT id FROM ctx_sources WHERE {src_filter})",
             args,

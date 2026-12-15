@@ -19,6 +19,13 @@ services:
     container_name: miyori-mcp-docs
     restart: unless-stopped
     user: '${MCP_UID:-1000}:${MCP_GID:-1000}'
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,nosuid,noexec,size=256m
     command: ['python', '-m', 'miyori_mcp.docs_srv']
     ports:
       - '127.0.0.1:9101:9101'
@@ -34,6 +41,13 @@ services:
     container_name: miyori-mcp-comfy
     restart: unless-stopped
     user: '${MCP_UID:-1000}:${MCP_GID:-1000}'
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,nosuid,noexec,size=256m
     command: ['python', '-m', 'miyori_mcp.comfy_srv']
     # Host network avoids Linux UFW drops on bridge->host-gateway and reaches
     # ComfyUI bound strictly to 127.0.0.1; MCP_HOST keeps :9102 loopback-only.
@@ -56,6 +70,13 @@ services:
     container_name: miyori-mcp-onec
     restart: unless-stopped
     user: '${MCP_UID:-1000}:${MCP_GID:-1000}'
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,nosuid,noexec,size=256m
     command: ['python', '-m', 'miyori_mcp.onec_srv']
     ports:
       - '127.0.0.1:9103:9103'
@@ -69,6 +90,13 @@ services:
     container_name: miyori-mcp-media
     restart: unless-stopped
     user: '${MCP_UID:-1000}:${MCP_GID:-1000}'
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,nosuid,noexec,size=256m
     command: ['python', '-m', 'miyori_mcp.media_srv']
     network_mode: host
     env_file:
@@ -85,6 +113,13 @@ services:
     container_name: miyori-mcp-shell
     restart: unless-stopped
     user: '${MCP_UID:-1000}:${MCP_GID:-1000}'
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,nosuid,size=256m
     command: ['python', '-m', 'miyori_mcp.shell_srv']
     ports:
       - '127.0.0.1:9105:9105'
@@ -102,6 +137,13 @@ services:
     image: h4ckf0r0day/obscura@sha256:75d13c945fd13596575cc26ac256944650834d7dea343a1a0b4f94d2098afe0d
     container_name: miyori-mcp-browser
     restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,nosuid,noexec,size=256m
     ports:
       - '127.0.0.1:9100:3000'
     command:

@@ -29,6 +29,7 @@ from . import providers as providers_mod
 from . import skills as skills_mod
 from . import store
 from . import tools
+from . import workflows
 
 try:  # the model catalog lives next to the agent packages, not inside them
     from models import registry as model_registry
@@ -68,7 +69,7 @@ _MCP_READ_WORDS = frozenset({
 })
 _READ_BUILTIN_TOOLS = frozenset({
     "read_file", "list_dir", "grep", "http_fetch", "web_search",
-    "ctx_search", "ctx_stats", "model_list", "gpu_status",
+    "ctx_search", "ctx_stats", "memory_graph_query", "model_list", "gpu_status",
     "skill_list", "skill_read", "delegate_to_local_agent",
 })
 
@@ -1603,127 +1604,128 @@ async def _run_subagent_loop(
         "cancel_event": eff_cancel,
     })
     try:
-        for sub_step in range(1, sub_max_steps + 1):
-            if eff_cancel.is_set():
-                raise asyncio.CancelledError()
-            sub_budget, budget_err = _context_budget(
-                worker_id if w_ctx_max is not None else w_name,
-                sub_msgs,
-                desired_max_tokens=4096,
-                api_ctx_max=w_ctx_max,
-            )
-            if budget_err:
-                return {
-                    "ok": False,
-                    "worker": worker_id,
-                    "role": role,
-                    "steps": sub_step - 1,
-                    "touched_files": sorted(sub_touched),
-                    "tools_used": tools_used,
-                    "error": budget_err,
-                }
-            await emit({
-                "type": "status",
-                "text": f"subagent [{role}] ({w_name}) step {sub_step}: working",
-                "model": worker_id,
-            })
-            try:
-                sub_content, _, sub_calls, sub_usage = await _chat_stream(
-                    sub_msgs, sub_schema, w_base, w_name, w_tok,
-                    max_tokens=min(sub_budget, 4096),
-                    protocol=w_proto,
-                )
-            except (httpx.HTTPError, RuntimeError) as exc:
-                return {
-                    "ok": False,
-                    "worker": worker_id,
-                    "role": role,
-                    "steps": sub_step,
-                    "touched_files": sorted(sub_touched),
-                    "tools_used": tools_used,
-                    "error": str(exc),
-                }
-            if sub_content:
-                last_content = sub_content
-            for k in ("prompt_tokens", "completion_tokens", "total_tokens"):
-                if isinstance(sub_usage, dict) and sub_usage.get(k):
-                    total_usage[k] += int(sub_usage.get(k) or 0)
-
-            if not sub_calls:
-                return {
-                    "ok": True,
-                    "worker": worker_id,
-                    "role": role,
-                    "steps": sub_step,
-                    "touched_files": sorted(sub_touched),
-                    "tools_used": tools_used,
-                    "content": sub_content,
-                    "usage": total_usage,
-                }
-
-            sub_msgs.append({"role": "assistant", "content": sub_content, "tool_calls": sub_calls})
-            for sc in sub_calls:
+        async with workflows.SUBAGENT_POOL.acquire(label=f"{role}:{worker_id}"):
+            for sub_step in range(1, sub_max_steps + 1):
                 if eff_cancel.is_set():
                     raise asyncio.CancelledError()
-                sname = (sc.get("function") or {}).get("name", "")
-                sraw = (sc.get("function") or {}).get("arguments") or "{}"
-                try:
-                    sargs = json.loads(sraw) if sraw.strip() else {}
-                    if not isinstance(sargs, dict):
-                        raise ValueError("arguments are not an object")
-                except ValueError as exc:
-                    sargs = {}
-                    sres: Any = {"ok": False, "error": f"bad tool JSON: {exc}"}
-                else:
-                    blocked = _is_tool_blocked(sname, eff_perm, disabled_set)
-                    if blocked:
-                        sres = {"ok": False, "error": blocked}
-                    else:
-                        approved = True
-                        deny_err = ""
-                        if eff_perm == "ask":
-                            srisk = classify_tool_risk(sname, sargs)
-                            if srisk in ("write", "dangerous"):
-                                approved, deny_err = await request_tool_approval(
-                                    emit,
-                                    turn_id=turn_id,
-                                    session_id=session_id,
-                                    owner=eff_owner,
-                                    tool_name=f"{role}:{sname}",
-                                    args=sargs,
-                                    risk=srisk,
-                                    cancel_event=eff_cancel,
-                                )
-                        if not approved:
-                            sres = {"ok": False, "error": deny_err}
-                        else:
-                            tools_used.append(sname)
-                            if sname in ("write_file", "edit_file") and sargs.get("path"):
-                                sub_touched.add(str(sargs["path"]))
-                            sres = await asyncio.to_thread(tools.call, sname, sargs)
-                sres_json = json.dumps(json_safe(sres), ensure_ascii=False)[:16000]
-                sub_msgs.append({
-                    "role": "tool",
-                    "tool_call_id": sc.get("id", ""),
-                    "name": sname,
-                    "content": sres_json,
+                sub_budget, budget_err = _context_budget(
+                    worker_id if w_ctx_max is not None else w_name,
+                    sub_msgs,
+                    desired_max_tokens=4096,
+                    api_ctx_max=w_ctx_max,
+                )
+                if budget_err:
+                    return {
+                        "ok": False,
+                        "worker": worker_id,
+                        "role": role,
+                        "steps": sub_step - 1,
+                        "touched_files": sorted(sub_touched),
+                        "tools_used": tools_used,
+                        "error": budget_err,
+                    }
+                await emit({
+                    "type": "status",
+                    "text": f"subagent [{role}] ({w_name}) step {sub_step}: working",
+                    "model": worker_id,
                 })
+                try:
+                    sub_content, _, sub_calls, sub_usage = await _chat_stream(
+                        sub_msgs, sub_schema, w_base, w_name, w_tok,
+                        max_tokens=min(sub_budget, 4096),
+                        protocol=w_proto,
+                    )
+                except (httpx.HTTPError, RuntimeError) as exc:
+                    return {
+                        "ok": False,
+                        "worker": worker_id,
+                        "role": role,
+                        "steps": sub_step,
+                        "touched_files": sorted(sub_touched),
+                        "tools_used": tools_used,
+                        "error": str(exc),
+                    }
+                if sub_content:
+                    last_content = sub_content
+                for k in ("prompt_tokens", "completion_tokens", "total_tokens"):
+                    if isinstance(sub_usage, dict) and sub_usage.get(k):
+                        total_usage[k] += int(sub_usage.get(k) or 0)
 
-        return {
-            "ok": False,
-            "worker": worker_id,
-            "role": role,
-            "steps": sub_max_steps,
-            "touched_files": sorted(sub_touched),
-            "tools_used": tools_used,
-            "content": last_content,
-            "error": f"subagent step limit {sub_max_steps} reached",
-        }
+                if not sub_calls:
+                    return {
+                        "ok": True,
+                        "worker": worker_id,
+                        "role": role,
+                        "steps": sub_step,
+                        "touched_files": sorted(sub_touched),
+                        "tools_used": tools_used,
+                        "content": sub_content,
+                        "usage": total_usage,
+                    }
+
+                sub_msgs.append({"role": "assistant", "content": sub_content, "tool_calls": sub_calls})
+                for sc in sub_calls:
+                    if eff_cancel.is_set():
+                        raise asyncio.CancelledError()
+                    sname = (sc.get("function") or {}).get("name", "")
+                    sraw = (sc.get("function") or {}).get("arguments") or "{}"
+                    try:
+                        sargs = json.loads(sraw) if sraw.strip() else {}
+                        if not isinstance(sargs, dict):
+                            raise ValueError("arguments are not an object")
+                    except ValueError as exc:
+                        sargs = {}
+                        sres: Any = {"ok": False, "error": f"bad tool JSON: {exc}"}
+                    else:
+                        blocked = _is_tool_blocked(sname, eff_perm, disabled_set)
+                        if blocked:
+                            sres = {"ok": False, "error": blocked}
+                        else:
+                            approved = True
+                            deny_err = ""
+                            if eff_perm == "ask":
+                                srisk = classify_tool_risk(sname, sargs)
+                                if srisk in ("write", "dangerous"):
+                                    approved, deny_err = await request_tool_approval(
+                                        emit,
+                                        turn_id=turn_id,
+                                        session_id=session_id,
+                                        owner=eff_owner,
+                                        tool_name=f"{role}:{sname}",
+                                        args=sargs,
+                                        risk=srisk,
+                                        cancel_event=eff_cancel,
+                                    )
+                            if not approved:
+                                sres = {"ok": False, "error": deny_err}
+                            else:
+                                tools_used.append(sname)
+                                if sname in ("write_file", "edit_file") and sargs.get("path"):
+                                    sub_touched.add(str(sargs["path"]))
+                                sres = await asyncio.to_thread(tools.call, sname, sargs)
+                    sres_json = json.dumps(json_safe(sres), ensure_ascii=False)[:16000]
+                    sub_msgs.append({
+                        "role": "tool",
+                        "tool_call_id": sc.get("id", ""),
+                        "name": sname,
+                        "content": sres_json,
+                    })
+
+            return {
+                "ok": False,
+                "worker": worker_id,
+                "role": role,
+                "steps": sub_max_steps,
+                "touched_files": sorted(sub_touched),
+                "tools_used": tools_used,
+                "content": last_content,
+                "error": f"subagent step limit {sub_max_steps} reached",
+            }
     finally:
         _TURN_OPTS.reset(w_tok_guard)
 
 
-_WRITE_TOOLS = frozenset({"write_file", "edit_file"})
+_WRITE_TOOLS = frozenset({"write_file", "edit_file", "memory_graph_add"})
 _EXEC_TOOLS = frozenset({"shell"})
 
 
@@ -2062,7 +2064,7 @@ async def _run_turn_inner(
         active_ws = eff_proj_ctx["workspace_path"]
         if eff_proj_ctx.get("kind") != "remote":
             Path(str(active_ws)).expanduser().mkdir(parents=True, exist_ok=True)
-    elif eff_owner and eff_owner != admin_user:
+    elif eff_owner and eff_owner != admin_user and store.get_user_public(eff_owner, admin_user=admin_user).get("role") != "admin":
         u_ws = (WORKSPACE / "users" / eff_owner / "scratch").resolve()
         u_ws.mkdir(parents=True, exist_ok=True)
         eff_proj_ctx = {"kind": "local", "_user_root": str(u_ws)}

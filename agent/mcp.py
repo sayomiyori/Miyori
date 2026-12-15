@@ -50,6 +50,186 @@ _CALL_LOG_MAX = 200
 _CALL_LOG: deque[dict[str, Any]] = deque(maxlen=_CALL_LOG_MAX)
 _CALL_LOG_LOCK = threading.Lock()
 
+WIDGET_MIME_TYPE = "application/vnd.miyori.widget+json"
+ALLOWED_WIDGET_KINDS = frozenset({"kv", "table", "metrics", "status", "list"})
+FORBIDDEN_WIDGET_KEYS = frozenset({
+    "html", "script", "js", "javascript", "onclick", "onerror",
+    "onload", "srcdoc", "iframe", "dangerouslysetinnerhtml",
+})
+_UNSAFE_URI_RE = re.compile(r"^\s*(?:javascript|vbscript|data\s*:\s*text/html)\s*:", re.IGNORECASE)
+_HTML_TAG_RE = re.compile(r"<\s*/?\s*(?:script|iframe|object|embed|svg|style)\b", re.IGNORECASE)
+_VALID_TONES = frozenset({"neutral", "good", "warn", "bad"})
+_VALID_STATUS = frozenset({"ok", "warn", "error", "info"})
+
+
+def _has_forbidden_widget_payload(val: Any, depth: int = 0) -> bool:
+    if depth > 8:
+        return True
+    if isinstance(val, dict):
+        for k, v in val.items():
+            ks = str(k).strip().lower()
+            if ks in FORBIDDEN_WIDGET_KEYS or ks.startswith("on"):
+                return True
+            if _has_forbidden_widget_payload(v, depth + 1):
+                return True
+        return False
+    if isinstance(val, list):
+        return any(_has_forbidden_widget_payload(x, depth + 1) for x in val[:200])
+    if isinstance(val, str):
+        if _UNSAFE_URI_RE.match(val) or _HTML_TAG_RE.search(val):
+            return True
+    return False
+
+
+def _clean_scalar(val: Any, max_len: int = 240) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    return str(val)[:max_len]
+
+
+def validate_mcp_widget(raw: Any) -> dict[str, Any] | None:
+    """Validate and normalize a declarative MCP Apps widget (zero model-supplied JS/HTML)."""
+    if not isinstance(raw, dict):
+        return None
+    if _has_forbidden_widget_payload(raw):
+        return None
+    kind = str(raw.get("kind") or "").strip().lower()
+    if kind not in ALLOWED_WIDGET_KINDS:
+        return None
+    title = _clean_scalar(raw.get("title"), 160).strip()
+
+    if kind == "metrics":
+        src_items = raw.get("items")
+        if not isinstance(src_items, list) or not src_items:
+            return None
+        items: list[dict[str, str]] = []
+        for entry in src_items[:24]:
+            if not isinstance(entry, dict):
+                continue
+            label = _clean_scalar(entry.get("label"), 80).strip()
+            value = _clean_scalar(entry.get("value"), 80).strip()
+            if not label or not value:
+                continue
+            tone = str(entry.get("tone") or "neutral").strip().lower()
+            if tone not in _VALID_TONES:
+                tone = "neutral"
+            item: dict[str, str] = {"label": label, "value": value, "tone": tone}
+            delta = _clean_scalar(entry.get("delta"), 60).strip()
+            if delta:
+                item["delta"] = delta
+            items.append(item)
+        if not items:
+            return None
+        return {"kind": "metrics", "title": title, "items": items}
+
+    if kind == "kv":
+        src_items = raw.get("items")
+        if not isinstance(src_items, list):
+            return None
+        kv_items: list[dict[str, str]] = []
+        for entry in src_items[:50]:
+            if not isinstance(entry, dict):
+                continue
+            key = _clean_scalar(entry.get("key") or entry.get("label"), 100).strip()
+            if not key:
+                continue
+            kv_items.append({"key": key, "value": _clean_scalar(entry.get("value"), 400)})
+        if not kv_items:
+            return None
+        return {"kind": "kv", "title": title, "items": kv_items}
+
+    if kind == "table":
+        raw_cols = raw.get("columns")
+        raw_rows = raw.get("rows")
+        if not isinstance(raw_cols, list) or not raw_cols or not isinstance(raw_rows, list):
+            return None
+        columns = [_clean_scalar(c, 80).strip() for c in raw_cols[:12]]
+        if not any(columns):
+            return None
+        rows: list[list[str]] = []
+        for row in raw_rows[:50]:
+            if isinstance(row, list):
+                cells = [_clean_scalar(row[i] if i < len(row) else "", 200) for i in range(len(columns))]
+                rows.append(cells)
+            elif isinstance(row, dict):
+                rows.append([_clean_scalar(row.get(col, ""), 200) for col in columns])
+        return {"kind": "table", "title": title, "columns": columns, "rows": rows}
+
+    if kind == "status":
+        level = str(raw.get("status") or raw.get("level") or "info").strip().lower()
+        if level not in _VALID_STATUS:
+            level = "info"
+        summary = _clean_scalar(raw.get("summary") or raw.get("text"), 400).strip()
+        if not summary and not title:
+            return None
+        details: list[str] = []
+        if isinstance(raw.get("details"), list):
+            details = [_clean_scalar(d, 200).strip() for d in raw["details"][:20] if _clean_scalar(d, 200).strip()]
+        return {"kind": "status", "title": title, "status": level, "summary": summary, "details": details}
+
+    # kind == "list"
+    src_items = raw.get("items")
+    if not isinstance(src_items, list) or not src_items:
+        return None
+    list_items: list[dict[str, str]] = []
+    for entry in src_items[:50]:
+        if isinstance(entry, str):
+            lbl = _clean_scalar(entry, 240).strip()
+            if lbl:
+                list_items.append({"label": lbl})
+        elif isinstance(entry, dict):
+            lbl = _clean_scalar(entry.get("label") or entry.get("name"), 160).strip()
+            if not lbl:
+                continue
+            li: dict[str, str] = {"label": lbl}
+            det = _clean_scalar(entry.get("detail") or entry.get("description"), 240).strip()
+            if det:
+                li["detail"] = det
+            badge = _clean_scalar(entry.get("badge"), 40).strip()
+            if badge:
+                li["badge"] = badge
+            list_items.append(li)
+    if not list_items:
+        return None
+    return {"kind": "list", "title": title, "items": list_items}
+
+
+def extract_mcp_widgets(result: Any) -> list[dict[str, Any]]:
+    """Extract and validate declarative MCP Apps widgets from tool output or resource payloads."""
+    data = result
+    if isinstance(result, str):
+        s = result.strip()
+        if not s or not s.startswith(("{", "[")):
+            return []
+        try:
+            data = json.loads(s)
+        except ValueError:
+            return []
+
+    candidates: list[Any] = []
+    if isinstance(data, dict):
+        if "miyori_widget" in data:
+            candidates.append(data["miyori_widget"])
+        if isinstance(data.get("miyori_widgets"), list):
+            candidates.extend(data["miyori_widgets"])
+        if data.get("mimeType") == WIDGET_MIME_TYPE and "text" in data:
+            candidates.extend(extract_mcp_widgets(data["text"]))
+        if "kind" in data and ("items" in data or "columns" in data or "summary" in data):
+            candidates.append(data)
+        if isinstance(data.get("content"), str):
+            candidates.extend(extract_mcp_widgets(data["content"]))
+    elif isinstance(data, list):
+        candidates.extend(data)
+
+    widgets: list[dict[str, Any]] = []
+    for cand in candidates[:12]:
+        clean = validate_mcp_widget(cand)
+        if clean is not None:
+            widgets.append(clean)
+    return widgets
+
 
 def _scrub_secret_text(text: str) -> str:
     text = _INLINE_AUTH_RE.sub(r"\1***", text)
@@ -749,7 +929,13 @@ class McpServer:
                 except (ValueError, OSError) as exc:
                     parts.append(f"[image decode error: {exc}]")
             elif itype == "resource":
-                parts.append(json.dumps(item.get("resource", {}), ensure_ascii=False)[:4000])
+                res_obj = item.get("resource", {})
+                if isinstance(res_obj, dict) and res_obj.get("mimeType") == WIDGET_MIME_TYPE:
+                    valid_widgets = extract_mcp_widgets(res_obj)
+                    if valid_widgets:
+                        parts.append(json.dumps({"miyori_widgets": valid_widgets}, ensure_ascii=False))
+                else:
+                    parts.append(json.dumps(res_obj, ensure_ascii=False)[:4000])
         text = "\n".join(p for p in parts if p).strip()
         is_err = bool(res.get("isError"))
         if is_err:

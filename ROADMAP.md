@@ -31,27 +31,27 @@ Exit criterion: after a reboot, `web/`, `agent`, `hub`, `gateway`, and `seppia` 
 
 Per `ADR-0010` (2026-12-13), **Miyori Studio (`web/`) + FastAPI `agent/`** is the settled core stack; LibreChat (`config/librechat/`) is retained only as an optional historical template.
 
-## PHASE 2 — Durable sessions *(core shipped 2026-12-13: `T-2.1` + `T-2.2`; remaining: Temporal multi-worker / subagent concurrency)*
+## PHASE 2 — Durable sessions *(done 2026-12-15: `T-2.1`, `T-2.2`, `workflows.py` per `ADR-0011`)*
 
 1. **Done (`T-2.1`, `328f211`):** Durable SQLite `turns` table, immutable terminal states, startup `"interrupted"` recovery, and graceful lifespan shutdown (`cancel_all_active_turns()`).
 2. **Done (`T-2.2`, `328f211`):** Cooperative `cancel_turn` API, `anyio.CancelScope(shield=True)` ASGI disconnect handling, synthetic tool-pair replies, and frontend cancel propagation.
-3. **Open:** Temporal workflows for multi-day durable orchestration and bounded subagent concurrency (`ADR-0008`).
+3. **Done (`ADR-0011`, 2026-12-15):** SQLite durable `workflows` + `workflow_steps` checkpointing (`agent/workflows.py`), startup crash recovery (`recover_interrupted_workflows()`), step-skipping `resume_workflow()`, `/api/workflows*`, and `BoundedSubagentPool` (`MIYORI_MAX_SUBAGENTS`) gating `_run_subagent_loop` instead of an external Temporal cluster.
 
 Exit criterion: kill the agent mid-turn; on restart the session shows a terminal
-state, never a hung "working". *(Local SQLite exit criterion verified 2026-12-13.)*
+state, never a hung "working". *(Verified for both `turns` and `workflows`.)*
 
-## PHASE 3 — Tools and MCP hardening *(approvals & MCP health shipped 2026-12-13: `T-3.1` + `T-3.2`; remaining: ToolHive + skills versioning)*
+## PHASE 3 — Tools and MCP hardening *(done 2026-12-15: `T-3.1`, `T-3.2`, hardened compose & git skills per `ADR-0011`)*
 
 1. **Done (`T-3.1`, `e14ee6a`):** Per-tool risk classification (`read`/`write`/`dangerous`), `permission_mode="ask"`, fail-closed approval flow (`/api/approvals*`), and `ApprovalDialog.tsx` in Miyori Studio.
 2. **Done (`T-3.2`, `0aba1a9`):** Non-destructive `health_probe()`, transport-only circuit breaker (`closed`/`open`/`half_open`), secret-redacted 200-entry call log, `/api/mcp/{status,logs,reset}`.
-3. **Open:** Third-party MCP server sandboxing (ToolHive) and git-subtree skills versioning.
+3. **Done (`ADR-0011`, 2026-12-15):** Hardened `config/mcp/docker-compose.yml` (`read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, bounded `tmpfs`, `127.0.0.1` loopback, digest-pinned `obscura`) + workspace/symlink containment; git & `git subtree` skills versioning (`agent/skills.py`, `bin/miyori-skills.py`, `/api/skills/history`, `/api/skills/{name}/rollback`) instead of an external ToolHive daemon.
 
 Exit criterion: a malicious MCP server cannot read files outside the workspace, and
-every consequential tool call is in the log.
+every consequential tool call is in the log. *(Verified via path/symlink containment & redacted MCP call-log tests.)*
 
 ## PHASE 4 — Observability *(done 2026-12-15: `T-4.1` + `T-4.2`)*
 
-1. **Done (`T-6.3`, `T-4.1`):** Prometheus `/metrics`, live `seppia /v1/stats`, NVML GPU telemetry, `/proc/stat` snapshots (`agent/telemetry.py`), W3C `traceparent` (`web/` -> `proxy` -> `agent` -> `seppia`/MCP), secret-redacted `MIYORI_TURN_LOG`, OTLP/HTTP trace export (`Jaeger :4318/:16686`), `>3%` direct decode regression alert (`MIYORI_BASELINE_DECODE_TPS`), provisioned Prometheus (`:9091`) + Grafana (`:3001` via `/grafana/`), and `config/grafana/miyori-observability.json`.
+1. **Done (`T-6.3`, `T-4.1`):** Prometheus `/metrics`, live `seppia /v1/stats`, NVML GPU telemetry, `/proc/stat` snapshots (`agent/telemetry.py`), W3C `traceparent` (`web/` -> `proxy` -> `agent` -> `seppia`/MCP), secret-redacted `MIYORI_TURN_LOG`, OTLP/HTTP trace export (`Jaeger :4318/:16686`), `>3%` direct decode regression alert (`MIYORI_BASELINE_DECODE_TPS`), provisioned Prometheus (`:9091`) + Grafana (`:3001` via `/grafana/`), and `config/grafana/miyori-observability.json` (`Langfuse` omitted/optional per `ADR-0011`).
 2. **Done (`T-4.2`):** Benchmark CLI (`bin/miyori-bench.py`) emitting dated median + p95 JSON/Markdown reports and failing (`exit 2`) on regression above threshold.
 
 Exit criterion: a regression above 3% on the direct path is visible in a dashboard
@@ -64,21 +64,21 @@ without reading logs. *(Verified live 2026-12-15.)*
 Exit criterion: a laptop behind NAT runs a command and transfers a file through the
 workspace without opening a port. *(Verified live 2026-12-15 across Windows <-> `hardpro-llm`.)*
 
-## PHASE 6 — Frontend *(Miyori Studio PWA: Next.js 15 + `@assistant-ui/react`, `T-6.1`–`T-6.3` live behind `:8775`)*
+## PHASE 6 — Frontend *(done 2026-12-15: Miyori Studio PWA + Orchestrator/Auto-Review + OfficePreview + HoloProgressBar + Declarative MCP Widgets)*
 
-1. **Done (`T-6.1`–`T-6.3`, `T-1.2`, `3dc5c6e`):** `web/` deployed on `hardpro-llm` (`miyori-web.service` `:8080` behind `:8775`) with RU/EN UI, multi-user auth isolation, sessions, projects + `/build` preview/ZIP, 10-section Settings Center & Rudex Studio, Recharts/Mermaid visuals (SVG preservation verified live), Telemetry HUD, and responsive `375px` mobile layout.
-2. **Open:** Optional typed MCP Apps widgets (no model-generated JS executed).
+1. **Done (`T-6.1`–`T-6.3`, `T-1.2`, `3dc5c6e`, `e414241`, `7f5849b`):** `web/` deployed on `hardpro-llm` (`miyori-web.service` `:8080` behind `:8775`) with RU/EN UI, multi-user auth isolation, Orchestrator / Auto-Review mode switch, `HoloProgressBar` 3D orb, live `reasoning_delta`, inline media + `206` Range video streaming, `OfficePreview` (`.pptx`/`.docx`/`.xlsx`/`.csv`/`.zip`) + resizable `ArtifactDrawer`, `ModelPicker` subgroups, white-label `BrandProvider`, 10-section Settings Center & Rudex Studio, Recharts/Mermaid visuals, Telemetry HUD, and responsive mobile layout.
+2. **Done (`ADR-0011`, 2026-12-15):** Validated declarative MCP Apps widgets (`agent/mcp.py` `validate_mcp_widget` / `extract_mcp_widgets` + `web/src/components/McpWidgetRenderer.tsx` for `metrics`, `kv`, `table`, `status`, `list`) with zero model-supplied JS/HTML.
 
 Exit criterion: a session started on desktop can be followed on a phone, with the same
 tool policy on both.
 
-## PHASE 7 — Memory *(citations & categories done 2026-12-15; remaining: semantic embeddings/reranker + temporal graph)*
+## PHASE 7 — Memory *(done 2026-12-15: FTS5 + Vector/Reranker Hybrid Vault & SQLite Temporal Knowledge Graph per `ADR-0011`)*
 
-1. **Done (`T-6.1`–`T-6.2`, `Phase 7`):** Explicit per-user durable `memories` with typed `category` (`profile | project | session | procedural | general`) and UI filters (`MemoryView.tsx`), lossless SQLite FTS5 BM25 Context Vault (`agent/ctx_index.py`), and `ctx_chunk_meta` line/page citations (`<label>:p.<page>:L<start>-L<end>`).
-2. **Open:** Semantic vector retrieval (`Qwen3-Embedding` + `Qwen3-Reranker`) and temporal knowledge graph (`Hindsight` / `Cognee` / `Graphiti`).
+1. **Done (`T-6.1`–`T-6.2`, `15b61b5`):** Explicit per-user durable `memories` with typed `category` (`profile | project | session | procedural | general`) and UI filters (`MemoryView.tsx`), lossless SQLite FTS5 BM25 Context Vault (`agent/ctx_index.py`), and `ctx_chunk_meta` line/page citations (`<label>:p.<page>:L<start>-L<end>`).
+2. **Done (`ADR-0011`, 2026-12-15):** Hybrid vector+BM25 retrieval via RRF (`ctx_chunk_vec` + OpenAI-compatible `MIYORI_EMBED_BASE` + optional `MIYORI_RERANK_BASE`) preserving page/line citations, and SQLite bi-temporal Knowledge Graph (`agent/memory_graph.py`: `kg_entities`, `kg_facts` with `valid_from`/`valid_to`/`superseded_by`/`as_of`, owner-isolated `memory_graph_add`/`memory_graph_query` tools and `/api/memory/graph*` endpoints).
 
 Exit criterion: an answer cites the exact file and page it came from, and the same
-question a week later does not need the file pasted again.
+question a week later does not need the file pasted again. *(Verified across BM25, zero-overlap vector retrieval, and temporal graph superseding.)*
 
 ## PHASE 8 — Documents *(MinerU + PaddleOCR + Docling)*
 

@@ -1,10 +1,11 @@
-"""Skills index: every SKILL.md under workspace/skills becomes a callable card."""
+"""Skills index and git/subtree versioning: every SKILL.md under workspace/skills becomes a callable card."""
 from __future__ import annotations
 
 import json
 import os
 import re
 import shutil
+import subprocess
 from pathlib import Path
 
 WORKSPACE = Path(os.environ.get("MIYORI_WORKSPACE", Path.home() / "miyori" / "workspace"))
@@ -13,9 +14,66 @@ MAX_BODY = 24000
 PROMPT_LIMIT = int(os.environ.get("MIYORI_SKILL_PROMPT_LIMIT", "30"))
 PROMPT_DESC_MAX = int(os.environ.get("MIYORI_SKILL_DESC_MAX", "100"))
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,48}$")
+_REV_RE = re.compile(r"^[0-9a-f]{7,40}$")
+_REF_RE = re.compile(r"^[A-Za-z0-9._/-]{1,80}$")
 
 _cache: dict[str, dict[str, str]] = {}
 _loaded = False
+
+
+def _git_enabled() -> bool:
+    return os.environ.get("MIYORI_SKILLS_GIT", "1").strip().lower() not in {"0", "false", "no", "off"}
+
+
+def _run_git(args: list[str], cwd: Path | None = None) -> subprocess.CompletedProcess[str] | None:
+    target_dir = (cwd or SKILLS_DIR).resolve()
+    try:
+        return subprocess.run(
+            ["git", *args],
+            cwd=str(target_dir),
+            shell=False,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def ensure_git_repo() -> bool:
+    """Initialize a local git repo inside SKILLS_DIR when MIYORI_SKILLS_GIT is enabled."""
+    if not _git_enabled():
+        return False
+    root = SKILLS_DIR.resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    if not (root / ".git").exists():
+        init_res = _run_git(["init"], cwd=root)
+        if init_res is None or init_res.returncode != 0:
+            return False
+    _run_git(["config", "user.name", "Miyori Skills"], cwd=root)
+    _run_git(["config", "user.email", "skills@miyori.local"], cwd=root)
+    head_res = _run_git(["rev-parse", "--verify", "HEAD"], cwd=root)
+    if head_res is None or head_res.returncode != 0:
+        _run_git(["add", "-A"], cwd=root)
+        _run_git(["commit", "--allow-empty", "-m", "skills: init repository"], cwd=root)
+    return True
+
+
+def _git_commit_skill(message: str) -> str | None:
+    if not ensure_git_repo():
+        return None
+    root = SKILLS_DIR.resolve()
+    _run_git(["add", "-A"], cwd=root)
+    status = _run_git(["status", "--porcelain"], cwd=root)
+    if status is None or not status.stdout.strip():
+        head = _run_git(["rev-parse", "HEAD"], cwd=root)
+        return head.stdout.strip() if head and head.returncode == 0 else None
+    res = _run_git(["commit", "-m", message], cwd=root)
+    if res is None or res.returncode != 0:
+        return None
+    head = _run_git(["rev-parse", "HEAD"], cwd=root)
+    return head.stdout.strip() if head and head.returncode == 0 else None
 
 
 def _front_matter(text: str) -> tuple[dict[str, str], str]:
@@ -107,14 +165,18 @@ def save_skill(name: str, description: str, body: str) -> dict[str, object]:
         f"{clean_body}\n"
     )
     (skill_dir / "SKILL.md").write_text(md, encoding="utf-8")
+    commit_sha = _git_commit_skill(f"skills: save {slug}")
     load()
-    return {
+    out: dict[str, object] = {
         "name": slug,
         "slug": slug,
         "description": clean_desc,
         "body": clean_body,
         "editable": True,
     }
+    if commit_sha:
+        out["commit"] = commit_sha
+    return out
 
 
 def delete_skill(name: str) -> bool:
@@ -135,12 +197,123 @@ def delete_skill(name: str) -> bool:
     p = Path(item["path"]).resolve()
     if p.parent == root_resolved:
         p.unlink(missing_ok=True)
+        slug = p.stem
     elif root_resolved in p.parents and p.parent.parent == root_resolved:
+        slug = p.parent.name
         shutil.rmtree(p.parent, ignore_errors=False)
     else:
         return False
+    _git_commit_skill(f"skills: delete {slug}")
     load()
     return True
+
+
+def skill_history(name: str = "", limit: int = 20) -> list[dict[str, str]]:
+    """Return git commit history for SKILLS_DIR or a specific skill slug."""
+    root = SKILLS_DIR.resolve()
+    if not (root / ".git").exists():
+        return []
+    lim = max(1, min(100, int(limit or 20)))
+    args = ["log", f"-n{lim}", "--format=%H%x1f%aI%x1f%s"]
+    clean_name = (name or "").strip().lower()
+    if clean_name:
+        if not _SLUG_RE.fullmatch(clean_name):
+            raise ValueError("invalid skill name")
+        args.extend(["--", f"{clean_name}/SKILL.md"])
+    res = _run_git(args, cwd=root)
+    if res is None or res.returncode != 0:
+        return []
+    entries: list[dict[str, str]] = []
+    for line in res.stdout.splitlines():
+        parts = line.split("\x1f", 2)
+        if len(parts) == 3:
+            entries.append({"sha": parts[0], "date": parts[1], "message": parts[2]})
+    return entries
+
+
+def rollback_skill(name: str, rev: str) -> dict[str, object]:
+    """Restore `<slug>/SKILL.md` from commit SHA `rev` and commit the rollback."""
+    slug = (name or "").strip().lower()
+    if not _SLUG_RE.fullmatch(slug):
+        raise ValueError("skill name must match ^[a-z0-9][a-z0-9_-]{1,48}$")
+    clean_rev = (rev or "").strip().lower()
+    if not _REV_RE.fullmatch(clean_rev):
+        raise ValueError("revision must be a 7-40 hex commit SHA")
+    root = SKILLS_DIR.resolve()
+    if not (root / ".git").exists():
+        raise FileNotFoundError("skills git history is not initialized")
+    rel_file = f"{slug}/SKILL.md"
+    chk = _run_git(["cat-file", "-e", f"{clean_rev}:{rel_file}"], cwd=root)
+    if chk is None or chk.returncode != 0:
+        raise FileNotFoundError(f"skill {slug!r} not found at revision {clean_rev}")
+    co = _run_git(["checkout", clean_rev, "--", rel_file], cwd=root)
+    if co is None or co.returncode != 0:
+        err = (co.stderr if co else "") or "git checkout failed"
+        raise RuntimeError(err.strip())
+    commit_sha = _git_commit_skill(f"skills: rollback {slug} to {clean_rev[:7]}")
+    load()
+    item = _cache.get(slug)
+    if not item:
+        for val in _cache.values():
+            if Path(val["path"]).parent.name == slug:
+                item = val
+                break
+    out: dict[str, object] = {
+        "name": item["name"] if item else slug,
+        "slug": slug,
+        "description": item["description"] if item else slug,
+        "body": str(item["body"]).strip() if item else "",
+        "editable": True,
+        "rolled_back_to": clean_rev,
+    }
+    if commit_sha:
+        out["commit"] = commit_sha
+    return out
+
+
+def _validate_subtree_url(repo_url: str) -> str:
+    clean = (repo_url or "").strip()
+    if not clean or clean.startswith("-"):
+        raise ValueError("invalid subtree repository url")
+    low = clean.lower()
+    if low.startswith(("https://", "http://", "file://")):
+        return clean
+    cand = Path(clean)
+    if cand.exists():
+        return str(cand.resolve())
+    raise ValueError("subtree repository must be https://, http://, file://, or an existing local path")
+
+
+def import_subtree(prefix: str, repo_url: str, ref: str = "main", *, update: bool = False) -> dict[str, object]:
+    """Import or update a skill pack into SKILLS_DIR/<prefix> via `git subtree`."""
+    slug = (prefix or "").strip().lower()
+    if not _SLUG_RE.fullmatch(slug):
+        raise ValueError("prefix must match ^[a-z0-9][a-z0-9_-]{1,48}$")
+    clean_ref = (ref or "main").strip()
+    if clean_ref.startswith("-") or not _REF_RE.fullmatch(clean_ref):
+        raise ValueError("invalid git ref")
+    clean_url = _validate_subtree_url(repo_url)
+    if not ensure_git_repo():
+        raise RuntimeError("git is unavailable or MIYORI_SKILLS_GIT is disabled")
+    root = SKILLS_DIR.resolve()
+    action = "pull" if update else "add"
+    res = _run_git(
+        ["subtree", action, f"--prefix={slug}", clean_url, clean_ref, "--squash"],
+        cwd=root,
+    )
+    if res is None or res.returncode != 0:
+        err = (res.stderr or res.stdout or "").strip() if res else "git subtree failed"
+        raise RuntimeError(err)
+    head = _run_git(["rev-parse", "HEAD"], cwd=root)
+    load()
+    return {
+        "ok": True,
+        "action": action,
+        "prefix": slug,
+        "ref": clean_ref,
+        "commit": head.stdout.strip() if head and head.returncode == 0 else "",
+        "skills": index(),
+    }
 
 
 def read(name: str) -> str:

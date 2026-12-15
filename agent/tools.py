@@ -598,6 +598,28 @@ SCHEMA: list[dict[str, Any]] = [
             "command": {"type": "string", "description": "command for run_shell"},
             "timeout": {"type": "number", "description": "command timeout in seconds"}},
             "required": ["device_id", "action"]}}},
+    {"type": "function", "function": {
+        "name": "memory_graph_add",
+        "description": "Store a durable temporal fact in the user's knowledge graph with optional citation.",
+        "parameters": {"type": "object", "properties": {
+            "subject": {"type": "string"},
+            "predicate": {"type": "string"},
+            "object_value": {"type": "string"},
+            "citation": {"type": "string"},
+            "subject_kind": {"type": "string"},
+            "confidence": {"type": "number"},
+            "supersede": {"type": "boolean"}},
+            "required": ["subject", "predicate", "object_value"]}}},
+    {"type": "function", "function": {
+        "name": "memory_graph_query",
+        "description": "Query active or historical facts from the user's temporal knowledge graph.",
+        "parameters": {"type": "object", "properties": {
+            "query": {"type": "string"},
+            "subject": {"type": "string"},
+            "predicate": {"type": "string"},
+            "as_of": {"type": "number", "description": "optional UNIX timestamp for point-in-time query"},
+            "include_history": {"type": "boolean"},
+            "limit": {"type": "integer"}}}}},
 ]
 
 def ctx_search(query: str, source_id: str = "", limit: int = 5) -> dict:
@@ -686,6 +708,58 @@ def device_exec(
     return res
 
 
+def memory_graph_add(
+    subject: str,
+    predicate: str,
+    object_value: str,
+    citation: str = "",
+    subject_kind: str = "concept",
+    confidence: float = 1.0,
+    supersede: bool = True,
+) -> dict:
+    from . import ctx_index as _ctx_idx
+    from . import memory_graph as _mg
+
+    scope = _ctx_idx.current_ctx_scope()
+    try:
+        return _mg.assert_fact(
+            scope.get("owner", ""),
+            subject,
+            predicate,
+            object_value,
+            citation=citation,
+            subject_kind=subject_kind,
+            confidence=confidence,
+            supersede=supersede,
+        )
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def memory_graph_query(
+    query: str = "",
+    subject: str = "",
+    predicate: str = "",
+    as_of: float | None = None,
+    include_history: bool = False,
+    limit: int = 20,
+) -> dict:
+    from . import ctx_index as _ctx_idx
+    from . import memory_graph as _mg
+
+    scope = _ctx_idx.current_ctx_scope()
+    return _mg.query_graph(
+        scope.get("owner") or None,
+        query=query,
+        subject=subject,
+        predicate=predicate,
+        as_of=as_of,
+        include_history=include_history,
+        allow_legacy=bool(scope.get("allow_legacy")),
+        limit=limit,
+    )
+
+
 REGISTRY: dict[str, Callable[..., dict]] = {
     "shell": shell,
     "read_file": read_file,
@@ -701,6 +775,8 @@ REGISTRY: dict[str, Callable[..., dict]] = {
     "ctx_index": ctx_index_tool,
     "ctx_stats": ctx_stats_tool,
     "device_exec": device_exec,
+    "memory_graph_add": memory_graph_add,
+    "memory_graph_query": memory_graph_query,
 }
 
 

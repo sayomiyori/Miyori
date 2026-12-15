@@ -22,6 +22,7 @@ import re
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import anyio
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
@@ -29,7 +30,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Streamin
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel, Field
 
-from . import core, ctx_index as ctx_index_mod, devices as devices_mod, mcp as mcp_mod, observability, office_preview, providers as providers_mod, status_report, store, telemetry as telemetry_mod
+from . import core, ctx_index as ctx_index_mod, devices as devices_mod, mcp as mcp_mod, memory_graph as memory_graph_mod, observability, office_preview, providers as providers_mod, status_report, store, telemetry as telemetry_mod, workflows as workflows_mod
 from .security import auth_limiter, check_csrf
 
 try:
@@ -56,6 +57,9 @@ async def lifespan(_app: FastAPI):
     recovered = store.recover_interrupted_turns()
     if recovered:
         log.warning("recovered %d stale in-flight turns as interrupted", recovered)
+    recovered_wf = workflows_mod.recover_interrupted_workflows()
+    if recovered_wf:
+        log.warning("recovered %d stale running workflows/steps as paused", recovered_wf)
     try:
         yield
     finally:
@@ -190,6 +194,10 @@ class SkillIn(BaseModel):
     body: str
 
 
+class SkillRollbackIn(BaseModel):
+    rev: str
+
+
 class ProjectIn(BaseModel):
     name: str
     description: str = ""
@@ -234,6 +242,17 @@ class MemoryPatch(BaseModel):
     enabled: bool | None = None
     scope: str | None = None
     category: str | None = None
+
+
+class MemoryGraphFactIn(BaseModel):
+    subject: str
+    predicate: str
+    object_value: str
+    citation: str = ""
+    subject_kind: str = "concept"
+    confidence: float = 1.0
+    valid_from: float | None = None
+    supersede: bool = True
 
 
 class SessionPatch(BaseModel):
@@ -303,6 +322,14 @@ class DeviceReplyIn(BaseModel):
     error: str = ""
 
 
+class WorkflowCreateIn(BaseModel):
+    title: str = "Workflow"
+    session_id: str = ""
+    max_concurrency: int = 3
+    steps: list[dict[str, Any]] = Field(default_factory=list)
+    state: dict[str, Any] = Field(default_factory=dict)
+
+
 def auth_openai(request: Request) -> str:
     """Bearer for API clients, Basic for the browser and curl users."""
     header = request.headers.get("authorization", "")
@@ -364,8 +391,17 @@ def _user_media_dir(user: str) -> Path:
     return (core.WORKSPACE / "users" / user / "media").resolve()
 
 
+def _attachment_disposition(fname: str) -> str:
+    clean = (fname or "file.bin").replace("\r", "").replace("\n", "").replace('"', "_")
+    stem, dot, ext = clean.rpartition(".")
+    ascii_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", stem if dot else clean).strip("_.") or "file"
+    ascii_ext = re.sub(r"[^A-Za-z0-9]+", "", ext) if dot else ""
+    ascii_fallback = f"{ascii_stem}.{ascii_ext}" if ascii_ext else ascii_stem
+    return f'attachment; filename="{ascii_fallback}"; filename*=UTF-8\'\'{quote(clean, safe="")}'
+
+
 def _user_default_workspace(user: str) -> Path:
-    if user == USER or not user:
+    if user == USER or not user or store.get_user_public(user, admin_user=USER).get("role") == "admin":
         return core.WORKSPACE.resolve()
     ws = (core.WORKSPACE / "users" / user / "scratch").resolve()
     ws.mkdir(parents=True, exist_ok=True)
@@ -787,6 +823,38 @@ async def api_tools_catalog(_: str = Depends(auth)) -> JSONResponse:
 @app.get("/api/skills")
 async def api_skills_list(_: str = Depends(auth)) -> JSONResponse:
     return JSONResponse({"skills": core.skills_mod.list_detailed()})
+
+
+@app.get("/api/skills/history")
+async def api_skills_history(
+    name: str = "",
+    limit: int = 20,
+    _: str = Depends(auth),
+) -> JSONResponse:
+    try:
+        entries = await asyncio.to_thread(core.skills_mod.skill_history, name, limit)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return JSONResponse({"ok": True, "history": entries})
+
+
+@app.post("/api/skills/{name}/rollback")
+async def api_skills_rollback(
+    name: str,
+    body: SkillRollbackIn,
+    info: dict[str, Any] = Depends(auth_info),
+) -> JSONResponse:
+    _require_admin(info)
+    try:
+        restored = await asyncio.to_thread(core.skills_mod.rollback_skill, name, body.rev)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(500, str(exc)) from exc
+    core.tools.register_skills(core.skills_mod)
+    return JSONResponse({"ok": True, "skill": restored})
 
 
 # ---------------------------------------------------------------- device agents (T-5.1)
@@ -1233,7 +1301,7 @@ async def api_project_file_read(pid: str, path: str, download: int = 0, user: st
         return Response(
             content=raw,
             media_type=mime,
-            headers={"Content-Disposition": f'attachment; filename="{fname}"', "Cache-Control": "no-store"},
+            headers={"Content-Disposition": _attachment_disposition(fname), "Cache-Control": "no-store"},
         )
     return JSONResponse({"ok": True, "path": path, "content": raw.decode("utf-8", errors="replace"), "size": len(raw)})
 
@@ -1333,7 +1401,7 @@ async def api_ws_file_read(path: str, download: int = 0, user: str = Depends(aut
         return Response(
             content=raw,
             media_type=mime,
-            headers={"Content-Disposition": f'attachment; filename="{fname}"', "Cache-Control": "no-store"},
+            headers={"Content-Disposition": _attachment_disposition(fname), "Cache-Control": "no-store"},
         )
     return JSONResponse({"ok": True, "path": path, "content": raw.decode("utf-8", errors="replace"), "size": len(raw)})
 
@@ -1446,6 +1514,68 @@ async def api_update_memory(mid: str, body: MemoryPatch, user: str = Depends(aut
 async def api_delete_memory(mid: str, user: str = Depends(auth)) -> JSONResponse:
     if not store.delete_memory(mid, owner=user, allow_legacy=_allow_legacy(user)):
         raise HTTPException(404, "memory not found")
+    return JSONResponse({"ok": True})
+
+
+@app.get("/api/memory/graph")
+async def api_memory_graph_query(
+    q: str = "",
+    subject: str = "",
+    predicate: str = "",
+    as_of: float | None = None,
+    include_history: int = 0,
+    limit: int = 30,
+    user: str = Depends(auth),
+) -> JSONResponse:
+    res = await asyncio.to_thread(
+        memory_graph_mod.query_graph,
+        user,
+        query=q,
+        subject=subject,
+        predicate=predicate,
+        as_of=as_of,
+        include_history=bool(include_history),
+        allow_legacy=_allow_legacy(user),
+        limit=limit,
+    )
+    stats = await asyncio.to_thread(
+        memory_graph_mod.graph_stats,
+        user,
+        allow_legacy=_allow_legacy(user),
+    )
+    return JSONResponse({**res, "stats": stats})
+
+
+@app.post("/api/memory/graph/facts")
+async def api_memory_graph_add(body: MemoryGraphFactIn, user: str = Depends(auth)) -> JSONResponse:
+    try:
+        fact = await asyncio.to_thread(
+            memory_graph_mod.assert_fact,
+            user,
+            body.subject,
+            body.predicate,
+            body.object_value,
+            citation=body.citation,
+            valid_from=body.valid_from,
+            subject_kind=body.subject_kind,
+            confidence=body.confidence,
+            supersede=body.supersede,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return JSONResponse({"ok": True, "fact": fact})
+
+
+@app.delete("/api/memory/graph/facts/{fact_id}")
+async def api_memory_graph_delete(fact_id: str, user: str = Depends(auth)) -> JSONResponse:
+    ok_del = await asyncio.to_thread(
+        memory_graph_mod.invalidate_fact,
+        user,
+        fact_id,
+        allow_legacy=_allow_legacy(user),
+    )
+    if not ok_del:
+        raise HTTPException(404, "fact not found")
     return JSONResponse({"ok": True})
 
 
@@ -1813,6 +1943,77 @@ async def api_turn_cancel(turn_id: str, user: str = Depends(auth)) -> JSONRespon
     if res is None:
         raise HTTPException(404, "turn not found")
     return JSONResponse(res)
+
+
+@app.get("/api/workflows")
+async def api_workflows_list(limit: int = 50, user: str = Depends(auth)) -> JSONResponse:
+    rows = await asyncio.to_thread(
+        workflows_mod.list_workflows,
+        user,
+        limit=limit,
+        allow_legacy=_allow_legacy(user),
+    )
+    return JSONResponse({
+        "ok": True,
+        "workflows": rows,
+        "subagent_pool": workflows_mod.SUBAGENT_POOL.snapshot(),
+    })
+
+
+@app.post("/api/workflows")
+async def api_workflows_create(body: WorkflowCreateIn, user: str = Depends(auth)) -> JSONResponse:
+    try:
+        wf = await asyncio.to_thread(
+            workflows_mod.create_workflow,
+            user,
+            body.title,
+            body.steps,
+            session_id=body.session_id,
+            max_concurrency=body.max_concurrency,
+            state=body.state,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return JSONResponse({"ok": True, "workflow": wf})
+
+
+@app.get("/api/workflows/{wf_id}")
+async def api_workflow_get(wf_id: str, user: str = Depends(auth)) -> JSONResponse:
+    wf = await asyncio.to_thread(
+        workflows_mod.get_workflow,
+        wf_id,
+        user,
+        allow_legacy=_allow_legacy(user),
+    )
+    if wf is None:
+        raise HTTPException(404, "workflow not found")
+    return JSONResponse({"ok": True, "workflow": wf})
+
+
+@app.post("/api/workflows/{wf_id}/cancel")
+async def api_workflow_cancel(wf_id: str, user: str = Depends(auth)) -> JSONResponse:
+    wf = await asyncio.to_thread(
+        workflows_mod.cancel_workflow,
+        wf_id,
+        user,
+        allow_legacy=_allow_legacy(user),
+    )
+    if wf is None:
+        raise HTTPException(404, "workflow not found")
+    return JSONResponse({"ok": True, "workflow": wf})
+
+
+@app.post("/api/workflows/{wf_id}/resume")
+async def api_workflow_resume(wf_id: str, user: str = Depends(auth)) -> JSONResponse:
+    wf = await workflows_mod.resume_workflow(
+        wf_id,
+        executor=None,
+        owner=user,
+        allow_legacy=_allow_legacy(user),
+    )
+    if wf is None:
+        raise HTTPException(404, "workflow not found")
+    return JSONResponse({"ok": True, "workflow": wf})
 
 
 @app.get("/api/approvals")

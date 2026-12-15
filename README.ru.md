@@ -9,19 +9,20 @@
   <a href="CURRENT-STATE.md"><img src="https://img.shields.io/badge/Статус-Live-1D4ED8?style=for-the-badge&labelColor=0B152B" alt="Текущий статус" /></a>
   <a href="docs/decisions/ADR-0009-streamable-http-mcp-and-single-gpu-vision.md"><img src="https://img.shields.io/badge/ADR--0009-MCP%20%2B%20Vision-0284C7?style=for-the-badge&labelColor=0B152B" alt="ADR-0009" /></a>
   <a href="https://github.com/sayomiyori/qwen4-35b-a3b-lab"><img src="https://img.shields.io/badge/Repo-qwen4--35b--a3b--lab-0369A1?style=for-the-badge&logo=github&labelColor=0B152B" alt="qwen4-35b-a3b-lab" /></a>
+  <a href="https://github.com/sayomiyori/rtx3090-videogen-lab"><img src="https://img.shields.io/badge/Repo-rtx3090--videogen--lab-0369A1?style=for-the-badge&logo=github&labelColor=0B152B" alt="rtx3090-videogen-lab" /></a>
   <a href="https://github.com/sayomiyori/3x3090-ai-lab"><img src="https://img.shields.io/badge/Repo-3x3090--ai--lab-0369A1?style=for-the-badge&logo=github&labelColor=0B152B" alt="3x3090-ai-lab" /></a>
 </p>
 
 <p>
-  <img src="https://img.shields.io/badge/Engine-seppia%20v0.6.4%20(644.6%20t%2Fs)-1D4ED8?style=flat-square&labelColor=0B152B" alt="Движок seppia v0.6.4" />
+  <img src="https://img.shields.io/badge/Engine-seppia%20cu135%20(680.0%20t%2Fs%20512K)-1D4ED8?style=flat-square&labelColor=0B152B" alt="Движок seppia cu135 680.0 tok/s" />
   <img src="https://img.shields.io/badge/Context-512K%20Default%20%7C%201M%20seal2-2563EB?style=flat-square&labelColor=0B152B" alt="Контекст 512K по умолчанию / 1M opt-in" />
   <img src="https://img.shields.io/badge/MCP-stdio%20%2B%20Streamable--HTTP-0284C7?style=flat-square&labelColor=0B152B" alt="MCP stdio и Streamable-HTTP" />
-  <img src="https://img.shields.io/badge/Tests-204%20Win%20%7C%20206%20Linux-0EA5E9?style=flat-square&labelColor=0B152B" alt="204 Win / 206 Linux тестов пройдено" />
+  <img src="https://img.shields.io/badge/Tests-240%20Win%20Pass%20(244%20Total)-0EA5E9?style=flat-square&labelColor=0B152B" alt="240 Win тестов пройдено" />
   <img src="https://img.shields.io/badge/License-Apache--2.0-1E40AF?style=flat-square&labelColor=0B152B" alt="Лицензия Apache-2.0" />
 </p>
 
 <p>
-  <a href="assets/dashboard/badge-decode.svg"><img src="assets/dashboard/badge-decode.svg" alt="644.6 tok/s генерация на 1 GPU в 512K на seppia v0.6.4" width="260" /></a>
+  <a href="assets/dashboard/badge-decode.svg"><img src="assets/dashboard/badge-decode.svg" alt="680.0 tok/s генерация на 1 GPU в 512K на seppia cu135 (691.2 int8, 807.2 hybrid)" width="260" /></a>
   <a href="assets/dashboard/badge-context.svg"><img src="assets/dashboard/badge-context.svg" alt="Политика 512K / 1M без молчаливого обрезания" width="260" /></a>
   <a href="assets/dashboard/badge-vision.svg"><img src="assets/dashboard/badge-vision.svg" alt="+0 MiB VRAM нативный Vision через seppia --vision в Host RAM" width="260" /></a>
 </p>
@@ -29,7 +30,7 @@
 <p>
   <a href="assets/dashboard/badge-mcp.svg"><img src="assets/dashboard/badge-mcp.svg" alt="0.46 мс Streamable-HTTP MCP с TCP_NODELAY и 0.044 мс stdio" width="260" /></a>
   <a href="assets/dashboard/badge-browser.svg"><img src="assets/dashboard/badge-browser.svg" alt="~940 токенов схемы браузера Obscura --slim" width="260" /></a>
-  <a href="assets/dashboard/badge-tests.svg"><img src="assets/dashboard/badge-tests.svg" alt="204 Win / 206 Linux кроссплатформенных тестов пройдено" width="260" /></a>
+  <a href="assets/dashboard/badge-tests.svg"><img src="assets/dashboard/badge-tests.svg" alt="240/244 кроссплатформенных тестов пройдено на Windows" width="260" /></a>
 </p>
 
 <p>
@@ -91,12 +92,12 @@ flowchart LR
 
 ## <a id="бенчмарки"></a><img src="assets/icons/chart.svg" width="22" align="absmiddle" /> Измеренные бенчмарки
 
-Все графики ниже построены по реальным замерам на сервере `hardpro-llm` (`benchmarks/0.2/` и `sayomiyori/qwen4-35b-a3b-lab`). Непроверенные режимы и конфиги отмечены отдельно как ограничения в [CURRENT-STATE.md](CURRENT-STATE.md).
+Все графики ниже построены по реальным замерам на сервере `hardpro-llm` (`benchmarks/0.2/`, [`sayomiyori/qwen4-35b-a3b-lab`](https://github.com/sayomiyori/qwen4-35b-a3b-lab) и [`sayomiyori/rtx3090-videogen-lab`](https://github.com/sayomiyori/rtx3090-videogen-lab)). Пиковые замеры стенда на `seppia main cu135` (**691.2 tok/s** `int8` 262K, **680.0 tok/s** `seal2` 512K, **807.2 tok/s** `--drafter hybrid`) приведены рядом с боевым сервисом на `GPU 0` (`seppia v0.6.4`, базовый профиль `644.6 tok/s`). Непроверенные режимы отмечены отдельно в [CURRENT-STATE.md](CURRENT-STATE.md).
 
 ### 1. Почему `seppia` — основной движок для `GPU 0`
 
 <p align="center">
-  <a href="assets/dashboard/chart-single-gpu-engines.svg"><img src="assets/dashboard/chart-single-gpu-engines.svg" alt="Сравнение скорости генерации на одной RTX 3090: seppia 644.6 tok/s против QEngine, Strata, llama.cpp и Maya" width="100%" /></a>
+  <a href="assets/dashboard/chart-single-gpu-engines.svg"><img src="assets/dashboard/chart-single-gpu-engines.svg" alt="Сравнение скорости генерации на одной RTX 3090: seppia main cu135 (691.2/680.0), SC117 (652.8), QEngine 2.2.0 B/A-KF, Strata, llama.cpp и Maya" width="100%" /></a>
 </p>
 
 ### 2. Стоимость цикла агента и оптимизация `T-1.9` (`T-1.5`)
@@ -132,7 +133,7 @@ flowchart LR
 | :--- | :--- | :--- | :--- | :--- |
 | **GPU 0** | **Мозг агента Miyori** | `seppia v0.6.4 cu134` (`qwen4-35b-a3b`, 512K / 1M opt-in) | Веса + `DFlash2` + `kv=seal2` в VRAM; `--embed-host` и `--vision` (`BF16`, `861 MiB`) в **Pinned Host RAM (`+0 MiB` постоянной VRAM)** | Выделенная карта агента; профили 512K и 1M делят GPU 0 взаимным вытеснением |
 | **GPU 1** | **ИИ-помощник сайта** | Внешний продакшн-сервис | Управляется полностью вне Miyori | **НИКОГДА не объявляется, не опрашивается и не вытесняется** |
-| **GPU 2** | **Контент-генератор** | Единый `media_router` (`:8180`, `health_path: /health`, оркестрирует `Flux2-Klein`, `MiniMax-H3`, `Pulse2x` и `ComfyUI :8199`) | Объявлен как `external` с `{default: 0, max: 0}` | Виден в `/hub/` и Studio Create; не вытесняется как LLM |
+| **GPU 2** | **Контент-генератор** | Единый `media_router` (`:8180`, `health_path: /health`: `ed-server` `FLUX.2-Klein` **2.51 с / 2.64 с**, `tela v0.5.20` `MiniMax-H3` **40.11 с** `5.83×`, `PULSE 2x` **0.10 с** / `RelayVSR` **4.38 с**, `Wan 2.2 A14B` **44.66 с** `7.78×` через `ComfyUI :8199`; `variants: 1..4`) | Объявлен как `external` с `{default: 0, max: 0}` | Виден в `/hub/` и Studio Create (`rtx3090-videogen-lab`); не вытесняется как LLM |
 
 ---
 
@@ -140,16 +141,16 @@ flowchart LR
 
 | Модуль | Назначение |
 | :--- | :--- |
-| [`agent/`](agent/) | FastAPI-цикл агента: долговечные ходы `turns` и кооперативная отмена (`T-2.1`/`T-2.2`), подтверждение вызовов тулов (`permission_mode="ask"`, `T-3.1`), строгий RBAC, изоляция сессий/проектов/медиафайлов (`PBKDF2` + HttpOnly cookie), `AuthRateLimiter`, локальные и SSH-проекты, `/build` превью + `.zip`, хранилище SQLite FTS5 BM25 (`ctx_index.py`, по идее [`mksglu/context-mode`](https://github.com/mksglu/context-mode)), телеметрия JSON + Prometheus `/metrics`, мульти-API оркестратор, 2-уровневое сжатие, `SKILL.md` CRUD, MCP (`stdio` + `Streamable-HTTP`) с `health_probe()`, circuit breaker и журналом вызовов (`T-3.2`) |
-| [`web/`](web/) | Мобильный PWA **Miyori Studio** (Next.js 15 + `@assistant-ui/react` + Tailwind v4, дизайн-токены в [DESIGN.md](DESIGN.md)): 10 разделов настроек (включая здоровье MCP: `Probe`/`Reset`/`Call log`), **Студия Rudex**, генератор **GPU 2 Media Router** (`image`/`video`/`upscale`), диалог подтверждений **ApprovalDialog**, графики **Recharts** и диаграммы **Mermaid**, виджет телеметрии **Seppia HUD** + `/?view=telemetry`, временный чат, TTS/STT и мобильный композитор |
-| [`models/`](models/) | Кроссплатформенный свитчборд (`seppia`, `vllm`, `llama.cpp`, `external`): пиннинг GPU, проверка портов и путей, строгий бюджет `512K`, безопасный `stop()` по времени старта PID |
+| [`agent/`](agent/) | FastAPI-цикл агента: долговечные ходы `turns`, SQLite-воркфлоу с возобновлением и пулом субагентов `workflows.py`, кооперативная отмена (`T-2.1`/`T-2.2`), подтверждение вызовов (`permission_mode="ask"`, `T-3.1`), режимы Оркестратор и Авто-ревью, офисный парсер (`office_preview.py`), живой стриминг `reasoning_delta`, строгий RBAC и изоляция (`PBKDF2` + HttpOnly cookie), `AuthRateLimiter`, агент устройств по HTTP long-poll (`devices.py`, `T-5.1`), трассы W3C `traceparent` + OTLP/JSONL (`observability.py`, `T-4.1`), гибридное вектор+BM25 хранилище (`ctx_index.py`) и темпоральный граф памяти (`memory_graph.py`), телеметрия + Prometheus `/metrics`, пресеты OpenCode/API (`providers.py`), 2-уровневое сжатие, git/subtree-версионирование `SKILL.md`, MCP (`stdio` + `Streamable-HTTP`) с `health_probe()`, circuit breaker, журналом (`T-3.2`) и декларативными виджетами MCP Apps |
+| [`web/`](web/) | Мобильный PWA **Miyori Studio** (Next.js 15 + `@assistant-ui/react` + Tailwind v4, дизайн-токены в [DESIGN.md](DESIGN.md)): переключатель Обычный / Оркестратор / Авто-ревью, 3D-голограмма `HoloProgressBar`, рендер медиа в чате + `OfficePreview` + ресайзимый `ArtifactDrawer`, декларативный `McpWidgetRenderer`, группы моделей `ModelPicker`, white-label `BrandProvider`, 10 разделов настроек (MCP Health + выбор модели ревью), **Студия Rudex**, **GPU 2 Media Router** (`variants: 1..4`), **ApprovalDialog**, фильтры категорий в **MemoryView**, **Recharts** + **Mermaid**, **Seppia HUD** + `/?view=telemetry`, `206` стриминг видео |
+| [`models/`](models/) | Кроссплатформенный свитчборд (`seppia`, `vllm`, `llama.cpp`, `external`, поддержка `systemd_unit`): пиннинг GPU, проверка портов и путей, строгий бюджет `512K`, безопасный `stop()` по времени старта PID |
 | [`hub/`](hub/) | Панель моделей и GPU, версионированная история замеров в SQLite, автотесты моделей |
-| [`gateway/`](gateway/) | Единая точка входа (`:8775`) с префиксами `/hub`, `/agent`, `/`, изоляцией `Connection: close`, пробросом `X-Forwarded-For` и WebSocket |
+| [`gateway/`](gateway/) | Единая точка входа (`:8775`) с префиксами `/hub`, `/agent`, `/grafana`, `/`, изоляцией `Connection: close`, пробросом `X-Forwarded-For` и WebSocket |
 | [`traceproxy/`](traceproxy/) | Опциональный прокси замеров, добавляющий реальные `tok/s`, TTFT, prefill и счётчики токенов |
-| [`bin/`](bin/) | CLI `miyori-model.py` (`check`, `list`, `start`, `stop`, `autostart`, `test`), `miyori-bench.py` (`raw`/`agent`/`mcp`/`all` CLI-замеры, `T-4.2`) и `sync-mcp.sh` |
-| [`config/mcp/`](config/mcp/) | Docker Compose стек на `127.0.0.1` для `Obscura --slim` (`:9100`, схема ~940 токенов) и сайдкаров FastMCP |
+| [`bin/`](bin/) | `miyori-model.py`, `miyori-bench.py` (`T-4.2`), `miyori-device.py` (outbound-клиент с `--root` песочницей, `T-5.1`), `miyori-skills.py` (git/subtree история и откат) и `sync-mcp.sh` |
+| [`config/mcp/`](config/mcp/) | Изолированный (`read_only`, `cap_drop: ALL`, `no-new-privileges`, `tmpfs`) Docker Compose стек на `127.0.0.1` для `Obscura --slim` (`:9100`, pinned sha256) и сайдкаров FastMCP; а также `config/observability/` (Prometheus `:9091`, Jaeger `:4318/:16686`, Grafana `:3001`) |
 
-**Встроенные инструменты агента:** `shell`, `read_file`, `write_file`, `edit_file`, `list_dir`, `grep`, `http_fetch` (с SSRF-проверкой IP и редиректов), `web_search`, `model_list`, `gpu_status`, `skill_list`, `skill_read`, `ctx_search`, `ctx_index`, `ctx_stats` (локальное SQLite FTS5 BM25 хранилище по идее [`mksglu/context-mode`](https://github.com/mksglu/context-mode)), а также любые MCP-инструменты `mcp__<server>__<tool>` (картинки `type: "image"` от MCP автоматически сохраняются в `workspace/media/`, не засоряя историю base64-строками).
+**Встроенные инструменты агента:** `shell`, `read_file`, `write_file`, `edit_file`, `list_dir`, `grep`, `http_fetch` (с SSRF-проверкой IP и редиректов), `web_search`, `model_list`, `gpu_status`, `skill_list`, `skill_read`, `ctx_search` (гибрид BM25 + опциональные эмбеддинги/реранкер с постраничными и построчными цитатами), `ctx_index`, `ctx_stats`, `memory_graph_add`, `memory_graph_query`, `device_exec`, `ask_model` (`review` / `api:*`), `delegate_to_local_agent`, а также любые MCP-инструменты `mcp__<server>__<tool>` (картинки `type: "image"` сохраняются в `workspace/media/`, а декларативные виджеты MCP Apps отображаются в чате).
 
 ---
 

@@ -9,19 +9,20 @@
   <a href="CURRENT-STATE.md"><img src="https://img.shields.io/badge/Current%20State-Live-1D4ED8?style=for-the-badge&labelColor=0B152B" alt="Current State" /></a>
   <a href="docs/decisions/ADR-0009-streamable-http-mcp-and-single-gpu-vision.md"><img src="https://img.shields.io/badge/ADR--0009-MCP%20%2B%20Vision-0284C7?style=for-the-badge&labelColor=0B152B" alt="ADR-0009" /></a>
   <a href="https://github.com/sayomiyori/qwen4-35b-a3b-lab"><img src="https://img.shields.io/badge/Repo-qwen4--35b--a3b--lab-0369A1?style=for-the-badge&logo=github&labelColor=0B152B" alt="qwen4-35b-a3b-lab" /></a>
+  <a href="https://github.com/sayomiyori/rtx3090-videogen-lab"><img src="https://img.shields.io/badge/Repo-rtx3090--videogen--lab-0369A1?style=for-the-badge&logo=github&labelColor=0B152B" alt="rtx3090-videogen-lab" /></a>
   <a href="https://github.com/sayomiyori/3x3090-ai-lab"><img src="https://img.shields.io/badge/Repo-3x3090--ai--lab-0369A1?style=for-the-badge&logo=github&labelColor=0B152B" alt="3x3090-ai-lab" /></a>
 </p>
 
 <p>
-  <img src="https://img.shields.io/badge/Engine-seppia%20v0.6.4%20(644.6%20t%2Fs)-1D4ED8?style=flat-square&labelColor=0B152B" alt="Engine seppia v0.6.4" />
+  <img src="https://img.shields.io/badge/Engine-seppia%20cu135%20(680.0%20t%2Fs%20512K)-1D4ED8?style=flat-square&labelColor=0B152B" alt="Engine seppia cu135 680.0 tok/s" />
   <img src="https://img.shields.io/badge/Context-512K%20Default%20%7C%201M%20seal2-2563EB?style=flat-square&labelColor=0B152B" alt="Context 512K default / 1M opt-in" />
   <img src="https://img.shields.io/badge/MCP-stdio%20%2B%20Streamable--HTTP-0284C7?style=flat-square&labelColor=0B152B" alt="MCP stdio and Streamable-HTTP" />
-  <img src="https://img.shields.io/badge/Tests-204%20Win%20%7C%20206%20Linux-0EA5E9?style=flat-square&labelColor=0B152B" alt="204 Win / 206 Linux tests pass" />
+  <img src="https://img.shields.io/badge/Tests-240%20Win%20Pass%20(244%20Total)-0EA5E9?style=flat-square&labelColor=0B152B" alt="240 Win tests pass" />
   <img src="https://img.shields.io/badge/License-Apache--2.0-1E40AF?style=flat-square&labelColor=0B152B" alt="Apache-2.0 License" />
 </p>
 
 <p>
-  <a href="assets/dashboard/badge-decode.svg"><img src="assets/dashboard/badge-decode.svg" alt="644.6 tok/s single-GPU 512K decode on seppia v0.6.4" width="260" /></a>
+  <a href="assets/dashboard/badge-decode.svg"><img src="assets/dashboard/badge-decode.svg" alt="680.0 tok/s single-GPU 512K decode on seppia cu135 (691.2 int8, 807.2 hybrid)" width="260" /></a>
   <a href="assets/dashboard/badge-context.svg"><img src="assets/dashboard/badge-context.svg" alt="512K / 1M zero silent truncation policy" width="260" /></a>
   <a href="assets/dashboard/badge-vision.svg"><img src="assets/dashboard/badge-vision.svg" alt="+0 MiB VRAM single-GPU native Vision via seppia --vision" width="260" /></a>
 </p>
@@ -29,7 +30,7 @@
 <p>
   <a href="assets/dashboard/badge-mcp.svg"><img src="assets/dashboard/badge-mcp.svg" alt="0.46 ms Streamable-HTTP MCP with TCP_NODELAY vs 0.044 ms stdio" width="260" /></a>
   <a href="assets/dashboard/badge-browser.svg"><img src="assets/dashboard/badge-browser.svg" alt="~940 tokens schema for Obscura --slim browser" width="260" /></a>
-  <a href="assets/dashboard/badge-tests.svg"><img src="assets/dashboard/badge-tests.svg" alt="204 Win / 206 Linux cross-platform tests verified" width="260" /></a>
+  <a href="assets/dashboard/badge-tests.svg"><img src="assets/dashboard/badge-tests.svg" alt="240/244 cross-platform tests verified on Windows" width="260" /></a>
 </p>
 
 <p>
@@ -91,12 +92,12 @@ flowchart LR
 
 ## <a id="benchmarks"></a><img src="assets/icons/chart.svg" width="22" align="absmiddle" /> Measured Benchmarks
 
-Every chart below reflects real measured numbers from `hardpro-llm` (`benchmarks/0.2/` and `sayomiyori/qwen4-35b-a3b-lab`). Unverified configurations are never claimed as active capabilities.
+Every chart below reflects real measured numbers from `hardpro-llm` (`benchmarks/0.2/`, [`sayomiyori/qwen4-35b-a3b-lab`](https://github.com/sayomiyori/qwen4-35b-a3b-lab), and [`sayomiyori/rtx3090-videogen-lab`](https://github.com/sayomiyori/rtx3090-videogen-lab)). Lab peak figures (`seppia main cu135`: **691.2 tok/s** `int8` 262K, **680.0 tok/s** `seal2` 512K, **807.2 tok/s** `--drafter hybrid`) are noted alongside the live `hardpro-llm` `GPU 0` service (`seppia v0.6.4`, `644.6 tok/s` baseline). Unverified configurations are never claimed as active capabilities.
 
 ### 1. Why `seppia` is the Engine of Record on `GPU 0`
 
 <p align="center">
-  <a href="assets/dashboard/chart-single-gpu-engines.svg"><img src="assets/dashboard/chart-single-gpu-engines.svg" alt="Bar chart: 1x RTX 3090 decode throughput across seppia, QEngine, Strata, llama.cpp, and Maya" width="100%" /></a>
+  <a href="assets/dashboard/chart-single-gpu-engines.svg"><img src="assets/dashboard/chart-single-gpu-engines.svg" alt="Bar chart: 1x RTX 3090 decode throughput across seppia main cu135 (691.2/680.0), SC117 (652.8), QEngine 2.2.0 B/A-KF, Strata, llama.cpp, and Maya" width="100%" /></a>
 </p>
 
 ### 2. Agent Overhead & Prompt Tuning (`T-1.5` & `T-1.9`)
@@ -132,7 +133,7 @@ On `3× RTX 3090` (`hardpro-llm`), Miyori enforces strict card isolation via `CU
 | :--- | :--- | :--- | :--- | :--- |
 | **GPU 0** | **Miyori Agent Brain** | `seppia v0.6.4 cu134` (`qwen4-35b-a3b`, 512K default / 1M opt-in) | Weights + `DFlash2` + `kv=seal2` in VRAM; `--embed-host` & `--vision` (`BF16`, `861 MiB`) in **Pinned Host RAM (`+0 MiB` permanent VRAM)** | Exclusive agent card; `512K` & `1M` profiles share GPU 0 cleanly |
 | **GPU 1** | **Website AI Assistant** | External production service | Managed outside Miyori | **NEVER declared, touched, queried, or evicted by Miyori** |
-| **GPU 2** | **Content Generator** | Unified `media_router` (`:8180`, `health_path: /health`, orchestrating `Flux2-Klein`, `MiniMax-H3`, `Pulse2x`, and `ComfyUI :8199`) | Declared `external` with `{default: 0, max: 0}` non-LLM context | Exposed on `/hub/` & Studio Create view; never evicted as an LLM |
+| **GPU 2** | **Content Generator** | Unified `media_router` (`:8180`, `health_path: /health`, orchestrating `ed-server` `FLUX.2-Klein` **2.51 s / 2.64 s**, `tela v0.5.20` `MiniMax-H3` **40.11 s** `5.83×`, `PULSE 2x` **0.10 s** / `RelayVSR` **4.38 s**, `Wan 2.2 A14B` **44.66 s** `7.78×` via `ComfyUI :8199`; `variants: 1..4`) | Declared `external` with `{default: 0, max: 0}` non-LLM context | Exposed on `/hub/` & Studio Create view (`rtx3090-videogen-lab`); never evicted as an LLM |
 
 ---
 
@@ -140,16 +141,16 @@ On `3× RTX 3090` (`hardpro-llm`), Miyori enforces strict card isolation via `CU
 
 | Component | Purpose |
 | :--- | :--- |
-| [`agent/`](agent/) | FastAPI loop: durable SQLite `turns` & cooperative cancellation (`T-2.1`/`T-2.2`), interactive per-tool approvals (`permission_mode="ask"`, `T-3.1`), streaming tool calls, per-user cookie auth & strict tenant/media isolation, brute-force `AuthRateLimiter`, local + remote SSH projects, autonomous project files/preview/ZIP routes, SQLite FTS5 BM25 Context Vault (`ctx_index.py`, inspired by [`mksglu/context-mode`](https://github.com/mksglu/context-mode)), live telemetry + Prometheus `/metrics`, external API orchestrator, two-tier auto-compaction, `SKILL.md` CRUD, `stdio` + `Streamable-HTTP` MCP client with circuit breaker, `health_probe()`, and redacted call log (`T-3.2`) |
-| [`web/`](web/) | **Miyori Studio** mobile-first PWA (Next.js 15 + `@assistant-ui/react` + Tailwind v4, tokens in [DESIGN.md](DESIGN.md)): 10-section Settings Center (including MCP Health `Probe`/`Reset`/`Call log`), **Rudex Studio** (+6 presets), **GPU 2 Media Router Studio** (`image`/`video`/`upscale`), **ApprovalDialog** (`ask` mode), interactive **Recharts** & **Mermaid** charts/diagrams, docked & draggable **Seppia Telemetry HUD** + standalone `/?view=telemetry`, Incognito Chat, TTS/STT, local/remote projects & `/build` HTML preview + `.zip` export |
-| [`models/`](models/) | Cross-platform switchboard (`seppia`, `vllm`, `llama.cpp`, `external`): GPU pinning, port conflict checks, `512K` context budget enforcement, process-identity-safe `stop()` |
+| [`agent/`](agent/) | FastAPI loop: durable SQLite `turns` + `workflows.py` (`BoundedSubagentPool`) & cooperative cancellation (`T-2.1`/`T-2.2`), interactive approvals (`permission_mode="ask"`, `T-3.1`), Orchestrator & Auto-Review modes, office preview (`office_preview.py`), streaming `reasoning_delta`, per-user cookie auth & strict tenant/media isolation, `AuthRateLimiter`, outbound HTTP long-poll Device Agent (`devices.py`, `T-5.1`), W3C `traceparent` + OTLP/JSONL spans (`observability.py`, `T-4.1`), hybrid vector+BM25 Context Vault (`ctx_index.py`) & Temporal Knowledge Graph (`memory_graph.py`), live telemetry + Prometheus `/metrics`, OpenCode/cloud API presets (`providers.py`), two-tier auto-compaction, git/subtree-versioned `SKILL.md` CRUD, `stdio` + `Streamable-HTTP` MCP client with circuit breaker, `health_probe()`, redacted call log (`T-3.2`), and validated declarative MCP Apps widgets |
+| [`web/`](web/) | **Miyori Studio** mobile-first PWA (Next.js 15 + `@assistant-ui/react` + Tailwind v4, tokens in [DESIGN.md](DESIGN.md)): Orchestrator / Auto-Review mode switch, `HoloProgressBar` 3D particle orb, inline chat media + `OfficePreview` + resizable `ArtifactDrawer`, declarative `McpWidgetRenderer`, `ModelPicker` subgroups, white-label `BrandProvider`, 10-section Settings Center (including MCP Health & Review selector), **Rudex Studio**, **GPU 2 Media Router Studio** (`variants: 1..4`), **ApprovalDialog**, **MemoryView** category filters, **Recharts** & **Mermaid**, **TelemetryHud** + `/?view=telemetry`, `206` video streaming |
+| [`models/`](models/) | Cross-platform switchboard (`seppia`, `vllm`, `llama.cpp`, `external`, `systemd_unit` support): GPU pinning, port conflict checks, `512K` context budget enforcement, process-identity-safe `stop()` |
 | [`hub/`](hub/) | Live model board, GPU telemetry cards, schema-versioned SQLite benchmark history, automated model test panel |
-| [`gateway/`](gateway/) | Single TCP entry point (`:8775`) routing `/hub`, `/agent`, and `/` with `Connection: close` isolation, sanitized `X-Forwarded-For` propagation, and WebSocket pass-through |
+| [`gateway/`](gateway/) | Single TCP entry point (`:8775`) routing `/hub`, `/agent`, `/grafana`, and `/` with `Connection: close` isolation, sanitized `X-Forwarded-For` propagation, and WebSocket pass-through |
 | [`traceproxy/`](traceproxy/) | Optional SSE tap reporting real `tok/s`, TTFT, prefill, and token counts |
-| [`bin/`](bin/) | `miyori-model.py` (`check`, `list`, `start`, `stop`, `autostart`, `test`), `miyori-bench.py` (`raw`/`agent`/`mcp`/`all` median+p95 CLI, `T-4.2`), and `sync-mcp.sh` |
-| [`config/mcp/`](config/mcp/) | Loopback-bound (`127.0.0.1`) Docker Compose stack for `Obscura --slim` (`:9100`, ~940 tok schema) and FastMCP fleet |
+| [`bin/`](bin/) | `miyori-model.py`, `miyori-bench.py` (`T-4.2`), `miyori-device.py` (outbound `--root`-sandboxed device agent, `T-5.1`), `miyori-skills.py` (git/subtree history & rollback), and `sync-mcp.sh` |
+| [`config/mcp/`](config/mcp/) | Hardened (`read_only`, `cap_drop: ALL`, `no-new-privileges`, `tmpfs`) loopback-bound (`127.0.0.1`) Docker Compose stack for digest-pinned `Obscura --slim` (`:9100`) and FastMCP fleet; plus `config/observability/` (Prometheus `:9091`, Jaeger `:4318/:16686`, Grafana `:3001`) |
 
-**Built-in agent tools:** `shell`, `read_file`, `write_file`, `edit_file`, `list_dir`, `grep`, `http_fetch` (with SSRF destination pinning), `web_search`, `model_list`, `gpu_status`, `skill_list`, `skill_read`, `ctx_search`, `ctx_index`, `ctx_stats` (lossless local SQLite FTS5 BM25 vault inspired by [`mksglu/context-mode`](https://github.com/mksglu/context-mode)), plus any MCP tool exposed as `mcp__<server>__<tool>` (with binary `type: "image"` MCP payloads saved automatically to `workspace/media/` instead of bloating prompt history).
+**Built-in agent tools:** `shell`, `read_file`, `write_file`, `edit_file`, `list_dir`, `grep`, `http_fetch` (with SSRF destination pinning), `web_search`, `model_list`, `gpu_status`, `skill_list`, `skill_read`, `ctx_search` (hybrid BM25 + optional vector/reranker with page/line citations), `ctx_index`, `ctx_stats`, `memory_graph_add`, `memory_graph_query`, `device_exec`, `ask_model` (`review` / `api:*`), `delegate_to_local_agent`, plus any MCP tool exposed as `mcp__<server>__<tool>` (with binary `type: "image"` saved to `workspace/media/` and validated declarative MCP widgets rendered inline).
 
 ---
 
