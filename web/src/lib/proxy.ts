@@ -9,6 +9,10 @@ const PASSTHROUGH_HEADERS = [
   "accept",
   "cookie",
   "x-forwarded-for",
+  "range",
+  "if-range",
+  "if-none-match",
+  "if-modified-since",
 ];
 
 function checkOriginMatchesHost(req: Request): boolean {
@@ -78,6 +82,11 @@ export async function proxyToUpstream(
   const outHeaders = new Headers();
   for (const name of [
     "content-type",
+    "content-length",
+    "accept-ranges",
+    "content-range",
+    "etag",
+    "last-modified",
     "traceparent",
     "www-authenticate",
     "cache-control",

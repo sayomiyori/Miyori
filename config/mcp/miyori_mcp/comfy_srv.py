@@ -507,16 +507,20 @@ def gen_video(
                         f_cnt = _normalize_minimax_frames(int(frames) if frames > 0 else 39)
                         s_cnt = int(steps) if steps > 0 else 25
                         c_val = float(cfg) if cfg > 0 else 1.0
+                        req_w = max(256, (int(width) // 32) * 32)
+                        req_h = max(256, (int(height) // 32) * 32)
                     else:
                         f_cnt = int(frames) if frames > 0 else 49
                         is_5b = "5b" in low
                         s_cnt = int(steps) if steps > 0 else (20 if is_5b else 4)
                         c_val = float(cfg) if cfg > 0 else (5.0 if is_5b else 1.0)
+                        req_w = int(width)
+                        req_h = int(height)
                     payload: dict[str, Any] = {
                         "model": chosen,
                         "prompt": prompt,
-                        "width": int(width),
-                        "height": int(height),
+                        "width": req_w,
+                        "height": req_h,
                         "frames": f_cnt,
                         "steps": s_cnt,
                         "cfg": c_val,

@@ -7,9 +7,11 @@ import {
   Code2,
   Copy,
   Download,
+  ExternalLink,
   Eye,
   FileCode2,
   FolderArchive,
+  Globe,
   RefreshCw,
   Save,
   X,
@@ -57,7 +59,22 @@ export function ArtifactDrawer({
   const [fileContent, setFileContent] = useState("");
   const [dirty, setDirty] = useState(false);
   const [viewTab, setViewTab] = useState<"preview" | "code">("code");
+  const [previewNonce, setPreviewNonce] = useState(0);
   const [copied, setCopied] = useState(false);
+
+  const fileKind = (p: string): "image" | "video" | "audio" | "pdf" | "html" | "markdown" | "code" => {
+    const low = p.trim().toLowerCase();
+    if (/\.(png|jpe?g|webp|gif|bmp|avif)$/.test(low)) return "image";
+    if (/\.(mp4|webm|mov|m4v)$/.test(low)) return "video";
+    if (/\.(mp3|wav|ogg|m4a)$/.test(low)) return "audio";
+    if (/\.pdf$/.test(low)) return "pdf";
+    if (/\.(html?|svg)$/.test(low)) return "html";
+    if (/\.md$/.test(low)) return "markdown";
+    return "code";
+  };
+
+  const selectedKind = fileKind(selectedPath);
+  const isBinaryMedia = selectedKind === "image" || selectedKind === "video" || selectedKind === "audio" || selectedKind === "pdf";
 
   useEffect(() => {
     setSelectedPath("");
@@ -80,7 +97,9 @@ export function ArtifactDrawer({
         setSelectedPath(res.entry_html);
         setViewTab("preview");
       } else if (res.files?.length && !selectedPath) {
-        setSelectedPath(res.files[0].path);
+        const first = res.files[0].path;
+        setSelectedPath(first);
+        setViewTab(fileKind(first) !== "code" ? "preview" : "code");
       }
     } catch (err) {
       setFiles([]);
@@ -96,7 +115,13 @@ export function ArtifactDrawer({
   }, [open, mode, refreshSignal, refreshFiles]);
 
   useEffect(() => {
-    if (!open || mode !== "files" || !selectedPath) return;
+    if (!open || mode !== "files" || !selectedPath || isBinaryMedia) {
+      if (isBinaryMedia) {
+        setFileContent("");
+        setDirty(false);
+      }
+      return;
+    }
     let cancelled = false;
     api
       .readProjectFile(selectedPath, pid || undefined)
@@ -112,7 +137,7 @@ export function ArtifactDrawer({
     return () => {
       cancelled = true;
     };
-  }, [open, mode, selectedPath, pid, refreshSignal]);
+  }, [open, mode, selectedPath, isBinaryMedia, pid, refreshSignal]);
 
   if (!open) return null;
 
@@ -126,14 +151,8 @@ export function ArtifactDrawer({
     artifact && /^mermaid$/i.test(artifact.language.trim()),
   );
 
-  const selectedIsHtml = Boolean(
-    selectedPath && /\.(html?|svg)$/i.test(selectedPath.trim()),
-  );
-
-  const previewUrl = (() => {
-    if (!previewToken) return "";
-    const target = selectedIsHtml ? selectedPath : entryHtml;
-    if (!target) return "";
+  const buildPreviewUrl = (target: string) => {
+    if (!previewToken || !target) return "";
     const encodedTarget = target.split("/").map(encodeURIComponent).join("/");
     if (pid) {
       return `/agent/api/projects/${encodeURIComponent(pid)}/preview/${encodeURIComponent(previewToken)}/${encodedTarget}`;
@@ -142,7 +161,18 @@ export function ArtifactDrawer({
       return `/agent/api/workspace/preview/${encodeURIComponent(previewUser)}/${encodeURIComponent(previewToken)}/${encodedTarget}`;
     }
     return "";
+  };
+
+  const selectedPreviewUrl = selectedPath ? buildPreviewUrl(selectedPath) : "";
+  const previewUrl = (() => {
+    if (selectedKind === "html" || isBinaryMedia) return selectedPreviewUrl;
+    if (entryHtml) return buildPreviewUrl(entryHtml);
+    return "";
   })();
+  const canPreview = Boolean(previewUrl || selectedKind === "markdown");
+  const displayBrowserPath = selectedPath || entryHtml || "";
+  const fullBrowserUrl =
+    typeof window !== "undefined" && previewUrl ? `${window.location.origin}${previewUrl}` : previewUrl;
 
   const zipUrl = pid ? `/agent/api/projects/${encodeURIComponent(pid)}/archive.zip` : "/agent/api/workspace/archive.zip";
 
@@ -280,8 +310,7 @@ export function ArtifactDrawer({
                     type="button"
                     onClick={() => {
                       setSelectedPath(f.path);
-                      if (/\.(html?|svg)$/i.test(f.path)) setViewTab("preview");
-                      else setViewTab("code");
+                      setViewTab(fileKind(f.path) !== "code" ? "preview" : "code");
                     }}
                     className={`inline-flex cursor-pointer items-center gap-1 rounded-lg border px-2 py-1 font-mono text-xs ${
                       selectedPath === f.path
@@ -297,7 +326,7 @@ export function ArtifactDrawer({
               {/* View mode switch + Download/Save */}
               <div className="flex items-center justify-between border-b border-[var(--border)] px-3 py-1.5 text-xs">
                 <div className="flex items-center gap-1">
-                  {previewUrl && (
+                  {canPreview && (
                     <button
                       type="button"
                       onClick={() => setViewTab("preview")}
@@ -306,23 +335,25 @@ export function ArtifactDrawer({
                       }`}
                     >
                       <Eye className="h-3.5 w-3.5" />
-                      <span>{ru ? "Живое превью" : "Live Preview"}</span>
+                      <span>{ru ? "Предпросмотр" : "Preview"}</span>
                     </button>
                   )}
-                  <button
-                    type="button"
-                    onClick={() => setViewTab("code")}
-                    className={`inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-1 font-medium ${
-                      viewTab === "code" || !previewUrl ? "bg-[var(--accent-soft)] text-[var(--accent)]" : "text-[var(--muted)]"
-                    }`}
-                  >
-                    <Code2 className="h-3.5 w-3.5" />
-                    <span>{ru ? "Код файла" : "Source"}</span>
-                  </button>
+                  {!isBinaryMedia && (
+                    <button
+                      type="button"
+                      onClick={() => setViewTab("code")}
+                      className={`inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-1 font-medium ${
+                        viewTab === "code" || !canPreview ? "bg-[var(--accent-soft)] text-[var(--accent)]" : "text-[var(--muted)]"
+                      }`}
+                    >
+                      <Code2 className="h-3.5 w-3.5" />
+                      <span>{ru ? "Код файла" : "Source"}</span>
+                    </button>
+                  )}
                 </div>
 
                 <div className="flex items-center gap-1.5">
-                  {dirty && (
+                  {dirty && !isBinaryMedia && (
                     <button
                       type="button"
                       onClick={handleSaveEditedFile}
@@ -332,6 +363,17 @@ export function ArtifactDrawer({
                       <span>{ru ? "Сохранить" : "Save"}</span>
                     </button>
                   )}
+                  {previewUrl && (
+                    <a
+                      href={previewUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      title={ru ? "Открыть в новой вкладке браузера" : "Open in browser tab"}
+                      className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 py-1 text-[var(--text-2)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                    >
+                      <ExternalLink className="h-3.5 w-3.5" />
+                    </a>
+                  )}
                   {selectedPath && (
                     <a
                       href={downloadFileUrl(selectedPath)}
@@ -339,16 +381,84 @@ export function ArtifactDrawer({
                       className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 py-1 text-[var(--text-2)] hover:border-[var(--accent)]"
                     >
                       <Download className="h-3.5 w-3.5" />
-                      <span>{selectedPath.split("/").pop()}</span>
+                      <span className="max-w-[140px] truncate">{selectedPath.split("/").pop()}</span>
                     </a>
                   )}
                 </div>
               </div>
 
+              {/* Mini browser address bar when previewing a URL */}
+              {viewTab === "preview" && previewUrl && (
+                <div className="flex items-center gap-1.5 border-b border-[var(--border)] bg-[var(--surface-2)]/75 px-3 py-1.5 text-[11px]">
+                  <Globe className="h-3.5 w-3.5 shrink-0 text-[var(--muted)]" />
+                  <div
+                    className="min-w-0 flex-1 truncate rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-0.5 font-mono text-[11px] text-[var(--text-2)]"
+                    title={fullBrowserUrl}
+                  >
+                    {displayBrowserPath}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setPreviewNonce((n) => n + 1)}
+                    title={ru ? "Перезагрузить превью" : "Reload preview"}
+                    className="cursor-pointer rounded-md p-1 text-[var(--muted)] hover:bg-[var(--surface)] hover:text-[var(--text)]"
+                  >
+                    <RefreshCw className="h-3 w-3" />
+                  </button>
+                  <a
+                    href={previewUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    title={ru ? "Открыть в браузере" : "Open in browser"}
+                    className="inline-flex items-center gap-1 rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-0.5 text-[11px] text-[var(--text-2)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                  >
+                    <ExternalLink className="h-3 w-3" />
+                    <span>{ru ? "Браузер" : "Open"}</span>
+                  </a>
+                </div>
+              )}
+
               {/* Content area */}
               <div className="min-h-0 flex-1 overflow-hidden">
-                {viewTab === "preview" && previewUrl ? (
+                {viewTab === "preview" && selectedKind === "image" && previewUrl ? (
+                  <div className="flex h-full w-full items-center justify-center overflow-auto bg-black/15 p-4">
+                    <img
+                      key={`${previewUrl}-${previewNonce}`}
+                      src={previewUrl}
+                      alt={selectedPath}
+                      className="max-h-full max-w-full rounded-xl border border-[var(--border)] object-contain shadow-sm"
+                    />
+                  </div>
+                ) : viewTab === "preview" && selectedKind === "video" && previewUrl ? (
+                  <div className="flex h-full w-full items-center justify-center bg-black p-3">
+                    <video
+                      key={`${previewUrl}-${previewNonce}`}
+                      src={previewUrl}
+                      controls
+                      playsInline
+                      preload="metadata"
+                      className="max-h-full max-w-full rounded-lg"
+                    />
+                  </div>
+                ) : viewTab === "preview" && selectedKind === "audio" && previewUrl ? (
+                  <div className="flex h-full w-full flex-col items-center justify-center gap-3 p-6">
+                    <div className="font-mono text-xs text-[var(--muted)]">{selectedPath}</div>
+                    <audio key={`${previewUrl}-${previewNonce}`} src={previewUrl} controls className="w-full max-w-md" />
+                  </div>
+                ) : viewTab === "preview" && selectedKind === "pdf" && previewUrl ? (
                   <iframe
+                    key={`${previewUrl}-${previewNonce}`}
+                    title={selectedPath}
+                    src={previewUrl}
+                    className="h-full w-full border-0 bg-white"
+                  />
+                ) : viewTab === "preview" && selectedKind === "markdown" ? (
+                  <div className="h-full overflow-y-auto p-4">
+                    <MarkdownView text={fileContent} lang={lang} />
+                  </div>
+                ) : viewTab === "preview" && previewUrl ? (
+                  <iframe
+                    key={`${previewUrl}-${previewNonce}`}
                     title="Project Sandbox Preview"
                     src={previewUrl}
                     sandbox="allow-scripts allow-forms"

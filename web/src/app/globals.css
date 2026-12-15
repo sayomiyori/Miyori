@@ -1,6 +1,8 @@
 @import "tailwindcss";
 
 :root {
+  color-scheme: light;
+  accent-color: var(--accent);
   --bg: #faf9f7;
   --surface: #ffffff;
   --surface-2: #f4f1ef;
@@ -16,6 +18,9 @@
   --ok: #1f7a53;
   --warn: #a66914;
   --danger: #b91c1c;
+  --scrollbar-thumb: var(--muted);
+  --scrollbar-thumb-hover: var(--accent);
+  --scrollbar-track: transparent;
   --miyori-radius: 16px;
   --miyori-blur: 0px;
   --miyori-bg-image: none;
@@ -23,6 +28,7 @@
 }
 
 html.dark {
+  color-scheme: dark;
   --bg: #121011;
   --surface: #1a1718;
   --surface-2: #221e20;
@@ -38,10 +44,216 @@ html.dark {
   --ok: #4ade80;
   --warn: #f59e0b;
   --danger: #f87171;
+  --scrollbar-thumb: var(--muted);
+  --scrollbar-thumb-hover: var(--accent);
+  --scrollbar-track: transparent;
 }
 
 * {
   box-sizing: border-box;
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+  scrollbar-width: thin;
+}
+
+::selection {
+  background: var(--accent-soft);
+  color: var(--text);
+}
+
+/* Legacy fallback for older WebKit/Safari without standard scrollbar-color */
+@supports not (scrollbar-color: auto) {
+  *::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+
+  *::-webkit-scrollbar-track {
+    background: var(--scrollbar-track);
+  }
+
+  *::-webkit-scrollbar-thumb {
+    background: var(--scrollbar-thumb);
+    border-radius: 9999px;
+    border: 2px solid transparent;
+    background-clip: content-box;
+  }
+
+  *::-webkit-scrollbar-thumb:hover {
+    background: var(--scrollbar-thumb-hover);
+    background-clip: content-box;
+  }
+}
+
+@media (prefers-contrast: more) {
+  * {
+    scrollbar-width: auto;
+    --scrollbar-thumb: var(--text-2);
+    --scrollbar-track: var(--surface-2);
+  }
+}
+
+/* Unified branded dropdown pickers across the entire UI (Chrome 135+, Edge 135+, Safari 27+) */
+select,
+select::picker(select) {
+  appearance: base-select;
+}
+
+select {
+  align-items: center;
+  gap: 0.35rem;
+  transition: border-color 150ms var(--ease-out), background-color 150ms var(--ease-out), color 150ms var(--ease-out);
+}
+
+select::picker-icon {
+  color: var(--muted);
+  transition: transform 180ms var(--ease-out), color 150ms var(--ease-out);
+}
+
+select:hover::picker-icon,
+select:open::picker-icon {
+  color: var(--text);
+}
+
+select:open::picker-icon {
+  transform: rotate(180deg);
+}
+
+select::picker(select) {
+  background-color: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  padding: 4px;
+  margin-block: 6px;
+  min-width: max(anchor-size(width), 9.5rem);
+  max-height: 18rem;
+  overflow-y: auto;
+  box-shadow: 0 12px 32px -8px rgba(0, 0, 0, 0.38), 0 2px 6px rgba(0, 0, 0, 0.14);
+  opacity: 1;
+  transform: translateY(0);
+  transition: opacity 150ms var(--ease-out), transform 150ms var(--ease-out), overlay 150ms allow-discrete, display 150ms allow-discrete;
+}
+
+@starting-style {
+  select:open::picker(select) {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+}
+
+select option {
+  background-color: transparent;
+  color: var(--text-2);
+  border-radius: 8px;
+  padding: 0.42rem 0.65rem;
+  gap: 0.5rem;
+  font-size: 0.8125rem;
+  line-height: 1.3;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+select option:hover,
+select option:focus-visible {
+  background-color: var(--surface-2);
+  color: var(--text);
+}
+
+select option:checked {
+  background-color: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 500;
+}
+
+select option::checkmark {
+  color: var(--accent);
+  font-size: 0.75rem;
+}
+
+/* Graceful dark/light fallback for browsers without base-select (e.g. Firefox) */
+@supports not (appearance: base-select) {
+  select option {
+    background-color: var(--surface);
+    color: var(--text);
+  }
+}
+
+/* Live agent breathing halo & shimmer text */
+@keyframes miyoriBreatheCore {
+  0%,
+  100% {
+    transform: scale(0.85);
+    opacity: 0.72;
+  }
+  50% {
+    transform: scale(1.12);
+    opacity: 1;
+  }
+}
+
+@keyframes miyoriBreatheHalo {
+  0% {
+    transform: scale(0.8);
+    opacity: 0.65;
+  }
+  70%,
+  100% {
+    transform: scale(2.35);
+    opacity: 0;
+  }
+}
+
+@keyframes miyoriShimmer {
+  0% {
+    background-position: 120% 0;
+  }
+  100% {
+    background-position: -120% 0;
+  }
+}
+
+.miyori-breathe-dot {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 10px;
+  height: 10px;
+  flex-shrink: 0;
+}
+
+.miyori-breathe-dot::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 9999px;
+  background: var(--accent);
+  animation: miyoriBreatheHalo 1.9s var(--ease-out) infinite;
+}
+
+.miyori-breathe-dot::after {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 9999px;
+  background: var(--accent);
+  animation: miyoriBreatheCore 1.9s ease-in-out infinite;
+}
+
+.miyori-shimmer-text {
+  background: linear-gradient(
+    90deg,
+    var(--muted) 0%,
+    var(--muted) 36%,
+    var(--text) 50%,
+    var(--muted) 64%,
+    var(--muted) 100%
+  );
+  background-size: 240% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: miyoriShimmer 2.1s linear infinite;
 }
 
 html,
@@ -146,5 +358,9 @@ html[data-ui-style="opencode"] .miyori-composer-box {
   }
   .miyori-snowflake {
     display: none;
+  }
+  .miyori-shimmer-text {
+    background: none;
+    color: var(--text-2);
   }
 }

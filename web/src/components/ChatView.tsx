@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
 import {
   AssistantRuntimeProvider,
   ComposerPrimitive,
@@ -16,10 +16,11 @@ import {
   ArrowUp,
   BookmarkPlus,
   Brain,
-  ChevronDown,
   ChevronRight,
   Code2,
   Copy,
+  Download,
+  ExternalLink,
   FolderArchive,
   Ghost,
   History,
@@ -53,6 +54,7 @@ import type {
   UiChatMessage,
   UiLang,
 } from "@/lib/types";
+import { HoloProgressBar } from "./HoloProgressBar";
 import { ImageAnnotatorModal } from "./ImageAnnotatorModal";
 import { MarkdownView } from "./MarkdownView";
 
@@ -95,6 +97,41 @@ interface ChatViewProps {
   onOpenArtifact: (art: ArtifactItem) => void;
   onOpenProjectFiles: () => void;
   onSlashCommand: (cmd: string) => void;
+}
+
+function extractSavedMedia(raw?: string): { name: string; url: string; kind: "image" | "video" }[] {
+  if (!raw) return [];
+  // Skip failed inner tool payloads (e.g. media router HTTP 500 returning {"ok": false})
+  if (/\\"ok\\":\s*false|"ok":\s*false/i.test(raw) && !/workspace_path|saved:/i.test(raw)) {
+    return [];
+  }
+  const seen = new Set<string>();
+  const out: { name: string; url: string; kind: "image" | "video" }[] = [];
+  const patterns = [
+    /(?:image|video)\s+saved:\s*(?:media\/)?([A-Za-z0-9._-]+\.(?:png|jpe?g|webp|gif|mp4|webm|mov))/gi,
+    /media\/([A-Za-z0-9._-]+\.(?:png|jpe?g|webp|gif|mp4|webm|mov))/gi,
+  ];
+  for (const re of patterns) {
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(raw)) !== null) {
+      const name = m[1];
+      if (!name || seen.has(name)) continue;
+      seen.add(name);
+      out.push({
+        name,
+        url: `/agent/api/media/file/${encodeURIComponent(name)}`,
+        kind: /\.(mp4|webm|mov)$/i.test(name) ? "video" : "image",
+      });
+    }
+  }
+  return out;
+}
+
+function isInnerToolError(raw?: string): string | null {
+  if (!raw) return null;
+  if (!/\\"ok\\":\s*false|"ok":\s*false/i.test(raw)) return null;
+  const msgMatch = raw.match(/\\*"message\\*":\s*\\*"([^"\\]+)\\*"/i) || raw.match(/\\*"error\\*":\s*\\*"([^"\\]+)\\*"/i);
+  return msgMatch ? msgMatch[1] : null;
 }
 
 function formatUsage(m: UiChatMessage, ru: boolean): string {
@@ -143,9 +180,19 @@ function MiyoriAssistantMessage({
   const t = dict(lang);
   const ru = lang !== "en";
   const [thinkOpen, setThinkOpen] = useState(autoExpandThinking);
+  const [thinkUserToggled, setThinkUserToggled] = useState(false);
   const [toolsOpen, setToolsOpen] = useState(autoExpandTools);
   const [memOpen, setMemOpen] = useState(false);
   const [speaking, setSpeaking] = useState(false);
+  const thinkPreRef = useRef<HTMLPreElement>(null);
+
+  const showThinkBody = thinkUserToggled ? thinkOpen : autoExpandThinking || isStreaming;
+
+  useEffect(() => {
+    if (isStreaming && showThinkBody && thinkPreRef.current) {
+      thinkPreRef.current.scrollTop = thinkPreRef.current.scrollHeight;
+    }
+  }, [msg.reasoning, isStreaming, showThinkBody]);
 
   useEffect(() => {
     return () => {
@@ -181,6 +228,7 @@ function MiyoriAssistantMessage({
 
   const regularTools = (msg.tools || []).filter((tool) => !tool.pinned);
   const pinnedTools = (msg.tools || []).filter((tool) => tool.pinned);
+  const hasRunningTool = isStreaming && regularTools.some((tool) => tool.resultText === undefined);
   const builtFiles = (msg.tools || []).some((tool) => /^(write_file|edit_file)$/.test(tool.name));
   const usageText = showTelemetry ? formatUsage(msg, ru) : "";
 
@@ -196,75 +244,159 @@ function MiyoriAssistantMessage({
       )}
 
       {msg.reasoning && (
-        <div className="rounded-xl border border-dashed border-[var(--border-strong)] bg-[var(--surface-2)] px-3 py-2 text-xs">
+        <div className="text-xs">
           <button
             type="button"
-            onClick={() => setThinkOpen((v) => !v)}
-            className="flex w-full cursor-pointer items-center gap-1.5 font-mono text-[var(--muted)] hover:text-[var(--text)]"
+            aria-expanded={showThinkBody}
+            onClick={() => {
+              const next = !showThinkBody;
+              setThinkUserToggled(true);
+              setThinkOpen(next);
+            }}
+            className={`group flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[13px] transition-colors duration-150 ${
+              showThinkBody
+                ? "bg-[var(--surface-2)]/60 text-[var(--text-2)]"
+                : "text-[var(--muted)] hover:bg-[var(--surface-2)]/80 hover:text-[var(--text)]"
+            }`}
           >
-            {thinkOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
-            <span>
+            {isStreaming && <span className="miyori-breathe-dot" aria-hidden="true" />}
+            <span className={isStreaming ? "miyori-shimmer-text font-medium" : "font-normal"}>
               {t.thinkingChars} · {msg.reasoning.length.toLocaleString()} {ru ? "симв." : "chars"}
+              {isStreaming ? (ru ? " · в процессе" : " · live") : ""}
             </span>
+            <ChevronRight
+              className={`h-3.5 w-3.5 shrink-0 text-[var(--muted)] transition-transform duration-200 group-hover:text-[var(--text)] ${
+                showThinkBody ? "rotate-90" : ""
+              }`}
+            />
           </button>
-          {(thinkOpen || (isStreaming && !msg.text)) && (
-            <pre className="mt-2 max-h-28 overflow-y-auto whitespace-pre-wrap font-mono text-[12px] text-[var(--muted)]">
-              {msg.reasoning}
-            </pre>
-          )}
+          <div
+            className={`grid transition-[grid-template-rows,opacity] duration-200 ease-out ${
+              showThinkBody ? "grid-rows-[1fr] opacity-100" : "grid-rows-[0fr] opacity-0"
+            }`}
+          >
+            <div className="overflow-hidden">
+              <pre
+                ref={thinkPreRef}
+                className="ml-2 mt-1 max-h-44 overflow-y-auto whitespace-pre-wrap border-l border-[var(--border)] pl-3 py-1 font-mono text-[12px] leading-relaxed text-[var(--muted)]"
+              >
+                {msg.reasoning}
+              </pre>
+            </div>
+          </div>
         </div>
       )}
 
-      {regularTools.length > 0 && (
-        <div className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2 text-xs">
-          <button
-            type="button"
-            onClick={() => setToolsOpen((v) => !v)}
-            className="flex w-full cursor-pointer items-center gap-1.5 font-mono text-[var(--accent)]"
-          >
-            {toolsOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
-            <Wrench className="h-3.5 w-3.5" />
-            <span>
-              {regularTools.length} {pluralSteps(regularTools.length, lang)} · {t.toolLatest}:{" "}
-              {humanToolName(regularTools[regularTools.length - 1].name, lang)}
-            </span>
-          </button>
-          {toolsOpen && (
-            <div className="mt-2 space-y-1.5">
-              {regularTools.map((tool) => (
-                <div
-                  key={tool.id}
-                  className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-2 font-mono text-xs"
-                >
-                  <div className="font-semibold text-[var(--text)]" title={tool.name}>
-                    {humanToolName(tool.name, lang)}
-                  </div>
-                  {tool.argsText && <pre className="mt-1 overflow-x-auto text-[var(--muted)]">{tool.argsText}</pre>}
+      {pinnedTools.map((tool) => {
+        const mediaItems = tool.ok === false ? [] : extractSavedMedia(tool.resultText);
+        if (mediaItems.length > 0) {
+          return (
+            <div
+              key={tool.id}
+              className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3 text-xs"
+            >
+              <div className="mb-2 flex items-center justify-between gap-2">
+                <span className="font-mono text-[11px] font-medium text-[var(--muted)]">
+                  {humanToolName(tool.name, lang)} · {mediaItems.length}
+                </span>
+                <details className="text-[11px] text-[var(--muted)]">
+                  <summary className="cursor-pointer select-none hover:text-[var(--text)]">
+                    {ru ? "Детали" : "Details"}
+                  </summary>
                   {tool.resultText && (
-                    <pre className="mt-1 max-h-40 overflow-auto border-t border-[var(--border)] pt-1 text-[var(--text-2)]">
+                    <pre className="mt-1.5 max-h-40 overflow-auto whitespace-pre-wrap rounded-lg bg-[var(--surface-2)] p-2 font-mono text-[11px] text-[var(--text-2)]">
                       {tool.resultText}
                     </pre>
                   )}
-                </div>
-              ))}
+                </details>
+              </div>
+              <div className={`grid gap-2.5 ${mediaItems.length > 1 ? "grid-cols-1 sm:grid-cols-2" : "grid-cols-1"}`}>
+                {mediaItems.map((item) => (
+                  <div
+                    key={item.name}
+                    className="overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--surface-2)]"
+                  >
+                    {item.kind === "video" ? (
+                      <video
+                        src={item.url}
+                        controls
+                        playsInline
+                        preload="metadata"
+                        className="max-h-[420px] w-full bg-black object-contain"
+                      />
+                    ) : (
+                      <a href={item.url} target="_blank" rel="noopener noreferrer" className="block">
+                        <img
+                          src={item.url}
+                          alt={item.name}
+                          className="max-h-[420px] w-full bg-black/15 object-contain transition-opacity hover:opacity-95"
+                        />
+                      </a>
+                    )}
+                    <div className="flex items-center justify-between gap-2 border-t border-[var(--border)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--muted)]">
+                      <span className="truncate" title={item.name}>
+                        {item.name}
+                      </span>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <a
+                          href={item.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          title={ru ? "Открыть в браузере" : "Open in browser"}
+                          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[var(--text-2)] hover:bg-[var(--surface)] hover:text-[var(--accent)]"
+                        >
+                          <ExternalLink className="h-3 w-3" />
+                        </a>
+                        <a
+                          href={item.url}
+                          download={item.name}
+                          title={ru ? "Скачать" : "Download"}
+                          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[var(--text-2)] hover:bg-[var(--surface)] hover:text-[var(--accent)]"
+                        >
+                          <Download className="h-3 w-3" />
+                        </a>
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
             </div>
-          )}
-        </div>
-      )}
-
-      {pinnedTools.map((tool) => (
-        <div
-          key={tool.id}
-          className={`rounded-xl border p-3 font-mono text-xs ${
-            tool.ok === false
-              ? "border-[var(--danger)] bg-[var(--accent-soft)] text-[var(--danger)]"
-              : "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--text)]"
-          }`}
-        >
-          <div className="font-semibold">{humanToolName(tool.name, lang)}</div>
-          {tool.resultText && <pre className="mt-1 max-h-56 overflow-auto whitespace-pre-wrap">{tool.resultText}</pre>}
-        </div>
-      ))}
+          );
+        }
+        const innerErr = isInnerToolError(tool.resultText);
+        if (innerErr) {
+          return (
+            <div key={tool.id} className="text-xs">
+              <details className="rounded-lg border border-[var(--warn)]/40 bg-[var(--surface-2)]/60 px-3 py-2 text-[var(--text-2)]">
+                <summary className="cursor-pointer list-none font-mono text-[11px] text-[var(--warn)]">
+                  {humanToolName(tool.name, lang)} · {innerErr}
+                </summary>
+                {tool.resultText && (
+                  <pre className="mt-2 max-h-40 overflow-auto whitespace-pre-wrap border-t border-[var(--border)] pt-2 font-mono text-[11px] text-[var(--muted)]">
+                    {tool.resultText}
+                  </pre>
+                )}
+              </details>
+            </div>
+          );
+        }
+        return (
+          <div
+            key={tool.id}
+            className={`rounded-xl border p-3 font-mono text-xs ${
+              tool.ok === false
+                ? "border-[var(--danger)] bg-[var(--accent-soft)] text-[var(--danger)]"
+                : "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--text)]"
+            }`}
+          >
+            <div className="flex items-center gap-2 font-semibold">
+              {isStreaming && tool.resultText === undefined && <span className="miyori-breathe-dot" aria-hidden="true" />}
+              <span>{humanToolName(tool.name, lang)}</span>
+            </div>
+            {tool.resultText && <pre className="mt-1 max-h-56 overflow-auto whitespace-pre-wrap">{tool.resultText}</pre>}
+          </div>
+        );
+      })}
 
       {msg.compaction && (
         <div className="rounded-xl border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3 py-2 text-xs text-[var(--text-2)]">
@@ -301,6 +433,70 @@ function MiyoriAssistantMessage({
         )
       )}
 
+      {regularTools.length > 0 && (
+        <div className="text-xs">
+          <button
+            type="button"
+            aria-expanded={toolsOpen}
+            onClick={() => setToolsOpen((v) => !v)}
+            className={`group flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[13px] transition-colors duration-150 ${
+              toolsOpen
+                ? "bg-[var(--surface-2)]/65 text-[var(--text)]"
+                : "text-[var(--muted)] hover:bg-[var(--surface-2)]/80 hover:text-[var(--text)]"
+            }`}
+          >
+            {hasRunningTool && <span className="miyori-breathe-dot" aria-hidden="true" />}
+            <span className={hasRunningTool ? "miyori-shimmer-text font-medium" : ""}>
+              {regularTools.length} {pluralSteps(regularTools.length, lang)} · {t.toolLatest}:{" "}
+              {humanToolName(regularTools[regularTools.length - 1].name, lang)}
+            </span>
+            <ChevronRight
+              className={`h-3.5 w-3.5 shrink-0 text-[var(--muted)] transition-transform duration-200 group-hover:text-[var(--text)] ${
+                toolsOpen ? "rotate-90" : ""
+              }`}
+            />
+          </button>
+          <div
+            className={`grid transition-[grid-template-rows,opacity] duration-200 ease-out ${
+              toolsOpen ? "grid-rows-[1fr] opacity-100" : "grid-rows-[0fr] opacity-0"
+            }`}
+          >
+            <div className="overflow-hidden">
+              <div className="ml-2 mt-1 space-y-2 border-l border-[var(--border)] pl-3 py-1">
+                {regularTools.map((tool, idx) => {
+                  const running = isStreaming && tool.resultText === undefined;
+                  return (
+                    <div
+                      key={tool.id}
+                      className="rounded-lg bg-[var(--surface-2)]/45 px-2.5 py-2 font-mono text-xs transition-colors hover:bg-[var(--surface-2)]/80"
+                    >
+                      <div className="flex items-center gap-2 font-medium text-[var(--text)]" title={tool.name}>
+                        {running ? (
+                          <span className="miyori-breathe-dot" aria-hidden="true" />
+                        ) : (
+                          <Wrench className="h-3 w-3 shrink-0 text-[var(--muted)]" />
+                        )}
+                        <span className={running ? "miyori-shimmer-text" : ""}>
+                          {idx + 1}. {humanToolName(tool.name, lang)}
+                        </span>
+                      </div>
+                      {tool.argsText && (
+                        <pre className="mt-1 overflow-x-auto text-[11px] text-[var(--muted)]">{tool.argsText}</pre>
+                      )}
+                      {tool.resultText && (
+                        <pre className="mt-1.5 max-h-40 overflow-auto border-t border-[var(--border)]/70 pt-1.5 text-[11px] text-[var(--text-2)]">
+                          {tool.resultText}
+                        </pre>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {builtFiles && !isStreaming && (
         <button
           type="button"
@@ -312,10 +508,12 @@ function MiyoriAssistantMessage({
         </button>
       )}
 
-      {isStreaming && !msg.text && !msg.error && (
-        <div className="flex items-center gap-2 px-1 font-mono text-xs text-[var(--muted)]">
-          <span className="inline-block h-2 w-2 animate-pulse motion-reduce:animate-none rounded-full bg-[var(--accent)]" />
-          <span>{msg.statusNote || t.workingStatus}</span>
+      {isStreaming && !msg.error && (
+        <div className="flex items-center gap-2.5 px-2 py-1 text-xs">
+          <span className="miyori-breathe-dot" aria-hidden="true" />
+          <span className="miyori-shimmer-text font-mono text-[12px] font-medium">
+            {msg.statusNote || t.workingStatus}
+          </span>
         </div>
       )}
 
@@ -415,6 +613,135 @@ function MiyoriAssistantMessage({
   );
 }
 
+interface ChatMessagesContextValue {
+  msgMap: Map<string, UiChatMessage>;
+  messages: UiChatMessage[];
+  isRunning: boolean;
+  lang: UiLang;
+  t: ReturnType<typeof dict>;
+  showTelemetry: boolean;
+  autoExpandThinking: boolean;
+  autoExpandTools: boolean;
+  ttsEnabled: boolean;
+  ttsRate: number;
+  ttsVoice: string;
+  updateDraft: (val: string) => void;
+  onEditResend: (userText: string) => void;
+  onRegenerate: (assistantMsgId: string) => void;
+  onPinMemory: (text: string) => void;
+  onOpenArtifact: (art: ArtifactItem) => void;
+  onOpenProjectFiles: () => void;
+  textareaRef: React.RefObject<HTMLTextAreaElement | null>;
+}
+
+const ChatMessagesContext = createContext<ChatMessagesContextValue | null>(null);
+
+function StableUserMessage() {
+  const ctx = useContext(ChatMessagesContext);
+  const id = useAuiState((s) => s.message.id);
+  if (!ctx) return null;
+  const raw = ctx.msgMap.get(id);
+  const cleanText = raw?.text || "";
+  return (
+    <MessagePrimitive.Root className="group mb-4 flex flex-col items-end gap-1">
+      <div className="miyori-card max-w-[85%] border border-[var(--accent-border)] bg-[var(--accent-soft)] px-4 py-2.5 text-[var(--text)]">
+        {raw?.images && raw.images.length > 0 && (
+          <div className="mb-2 flex flex-wrap gap-2">
+            {raw.images.map((src, idx) => (
+              <img
+                key={idx}
+                src={src}
+                alt="user upload"
+                className="max-h-32 rounded-lg border border-[var(--border)] object-cover"
+              />
+            ))}
+          </div>
+        )}
+        <div className="miyori-chat-prose whitespace-pre-wrap break-words text-[15px]">
+          <MessagePrimitive.Parts />
+        </div>
+      </div>
+      <div className="flex items-center gap-1 opacity-100 transition-opacity lg:opacity-0 lg:group-hover:opacity-100">
+        <button
+          type="button"
+          onClick={() => {
+            navigator.clipboard?.writeText(cleanText);
+            toast.success(String(ctx.t.copied));
+          }}
+          className="inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-[var(--muted)] hover:text-[var(--text)]"
+        >
+          <Copy className="h-3 w-3" />
+          <span>{ctx.t.copy}</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            ctx.updateDraft(cleanText);
+            ctx.onEditResend(cleanText);
+            requestAnimationFrame(() => ctx.textareaRef.current?.focus());
+          }}
+          className="inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-[var(--muted)] hover:text-[var(--text)]"
+        >
+          <Pencil className="h-3 w-3" />
+          <span>{ctx.t.editResend}</span>
+        </button>
+      </div>
+    </MessagePrimitive.Root>
+  );
+}
+
+function StableAssistantMessage() {
+  const ctx = useContext(ChatMessagesContext);
+  const id = useAuiState((s) => s.message.id);
+  if (!ctx) return null;
+  const raw = ctx.msgMap.get(id);
+  const isLast = ctx.messages.length > 0 && ctx.messages[ctx.messages.length - 1]?.id === id;
+  if (!raw) {
+    return (
+      <MessagePrimitive.Root className="mb-4">
+        <div className="miyori-card border border-[var(--border)] border-l-2 border-l-[var(--accent)] bg-[var(--surface)] px-4 py-3">
+          <MessagePrimitive.Parts
+            components={{
+              Text: ({ text }) => (
+                <MarkdownView
+                  text={text}
+                  streaming={ctx.isRunning && isLast}
+                  lang={ctx.lang}
+                  onOpenArtifact={ctx.onOpenArtifact}
+                />
+              ),
+            }}
+          />
+        </div>
+      </MessagePrimitive.Root>
+    );
+  }
+  return (
+    <MessagePrimitive.Root className="mb-4">
+      <MiyoriAssistantMessage
+        msg={raw}
+        lang={ctx.lang}
+        isStreaming={ctx.isRunning && isLast}
+        showTelemetry={ctx.showTelemetry}
+        autoExpandThinking={ctx.autoExpandThinking}
+        autoExpandTools={ctx.autoExpandTools}
+        ttsEnabled={ctx.ttsEnabled}
+        ttsRate={ctx.ttsRate}
+        ttsVoice={ctx.ttsVoice}
+        onRegenerate={() => ctx.onRegenerate(raw.id)}
+        onPinMemory={ctx.onPinMemory}
+        onOpenArtifact={ctx.onOpenArtifact}
+        onOpenProjectFiles={ctx.onOpenProjectFiles}
+      />
+    </MessagePrimitive.Root>
+  );
+}
+
+const THREAD_MESSAGE_COMPONENTS = {
+  UserMessage: StableUserMessage,
+  AssistantMessage: StableAssistantMessage,
+};
+
 export function ChatView(props: ChatViewProps) {
   const {
     sessionKey,
@@ -470,6 +797,8 @@ export function ChatView(props: ChatViewProps) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
   const draftRef = useRef("");
+  const isNearBottomRef = useRef(true);
+  const prevMsgCountRef = useRef(messages.length);
 
   const draftStorageKey = `miyori-draft:${sessionKey || "new"}`;
 
@@ -650,15 +979,62 @@ export function ChatView(props: ChatViewProps) {
   };
 
   useEffect(() => {
+    const prevCount = prevMsgCountRef.current;
+    prevMsgCountRef.current = messages.length;
     if (!autoScroll || !viewportRef.current) return;
+    const addedMessage = messages.length > prevCount;
+    if (!addedMessage && !(isRunning && isNearBottomRef.current)) return;
     const el = viewportRef.current;
     el.scrollTo({ top: el.scrollHeight, behavior: isRunning ? "auto" : "smooth" });
   }, [messages, autoScroll, isRunning]);
+
+  const chatMessagesCtxValue = useMemo<ChatMessagesContextValue>(
+    () => ({
+      msgMap,
+      messages,
+      isRunning,
+      lang,
+      t,
+      showTelemetry,
+      autoExpandThinking,
+      autoExpandTools,
+      ttsEnabled,
+      ttsRate,
+      ttsVoice,
+      updateDraft,
+      onEditResend,
+      onRegenerate,
+      onPinMemory,
+      onOpenArtifact,
+      onOpenProjectFiles,
+      textareaRef,
+    }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [
+      msgMap,
+      messages,
+      isRunning,
+      lang,
+      t,
+      showTelemetry,
+      autoExpandThinking,
+      autoExpandTools,
+      ttsEnabled,
+      ttsRate,
+      ttsVoice,
+      onEditResend,
+      onRegenerate,
+      onPinMemory,
+      onOpenArtifact,
+      onOpenProjectFiles,
+    ],
+  );
 
   const selectedOnline = Boolean(models.find((m) => m.id === selectedModel)?.online);
 
   return (
     <AssistantRuntimeProvider runtime={runtime}>
+      <ChatMessagesContext.Provider value={chatMessagesCtxValue}>
       <ThreadPrimitive.Root
         className="flex h-full min-h-0 flex-col bg-transparent"
         onDragOver={(e) => e.preventDefault()}
@@ -667,7 +1043,15 @@ export function ChatView(props: ChatViewProps) {
           handleFiles(e.dataTransfer?.files ?? null);
         }}
       >
-        <ThreadPrimitive.Viewport ref={viewportRef} className="flex-1 overflow-y-auto px-3 pt-4 pb-8 sm:px-6 sm:pt-5 sm:pb-10">
+        <ThreadPrimitive.Viewport
+          ref={viewportRef}
+          autoScroll={false}
+          onScroll={(e) => {
+            const el = e.currentTarget;
+            isNearBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 160;
+          }}
+          className="flex-1 overflow-y-auto px-3 pt-4 pb-14 sm:px-6 sm:pt-5 sm:pb-14"
+        >
           <div className="mx-auto w-full" style={{ maxWidth: `${chatWidth}px` }}>
             <ThreadPrimitive.Empty>
               <div className="flex min-h-[34vh] flex-col items-center justify-center py-4 text-center sm:min-h-[46vh] sm:py-8">
@@ -702,123 +1086,31 @@ export function ChatView(props: ChatViewProps) {
               </div>
             </ThreadPrimitive.Empty>
 
-            <ThreadPrimitive.Messages
-              components={{
-                UserMessage: () => {
-                  const id = useAuiState((s) => s.message.id);
-                  const raw = msgMap.get(id);
-                  const cleanText = raw?.text || "";
-                  return (
-                    <MessagePrimitive.Root className="group mb-4 flex flex-col items-end gap-1">
-                      <div className="miyori-card max-w-[85%] border border-[var(--accent-border)] bg-[var(--accent-soft)] px-4 py-2.5 text-[var(--text)]">
-                        {raw?.images && raw.images.length > 0 && (
-                          <div className="mb-2 flex flex-wrap gap-2">
-                            {raw.images.map((src, idx) => (
-                              <img
-                                key={idx}
-                                src={src}
-                                alt="user upload"
-                                className="max-h-32 rounded-lg border border-[var(--border)] object-cover"
-                              />
-                            ))}
-                          </div>
-                        )}
-                        <div className="miyori-chat-prose whitespace-pre-wrap break-words text-[15px]">
-                          <MessagePrimitive.Parts />
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-1 opacity-100 transition-opacity lg:opacity-0 lg:group-hover:opacity-100">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            navigator.clipboard?.writeText(cleanText);
-                            toast.success(String(t.copied));
-                          }}
-                          className="inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-[var(--muted)] hover:text-[var(--text)]"
-                        >
-                          <Copy className="h-3 w-3" />
-                          <span>{t.copy}</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            updateDraft(cleanText);
-                            onEditResend(cleanText);
-                            requestAnimationFrame(() => textareaRef.current?.focus());
-                          }}
-                          className="inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-[var(--muted)] hover:text-[var(--text)]"
-                        >
-                          <Pencil className="h-3 w-3" />
-                          <span>{t.editResend}</span>
-                        </button>
-                      </div>
-                    </MessagePrimitive.Root>
-                  );
-                },
-                AssistantMessage: () => {
-                  const id = useAuiState((s) => s.message.id);
-                  const raw = msgMap.get(id);
-                  const isLast = messages.length > 0 && messages[messages.length - 1]?.id === id;
-                  if (!raw) {
-                    return (
-                      <MessagePrimitive.Root className="mb-4">
-                        <div className="miyori-card border border-[var(--border)] border-l-2 border-l-[var(--accent)] bg-[var(--surface)] px-4 py-3">
-                          <MessagePrimitive.Parts
-                            components={{
-                              Text: ({ text }) => (
-                                <MarkdownView
-                                  text={text}
-                                  streaming={isRunning && isLast}
-                                  lang={lang}
-                                  onOpenArtifact={onOpenArtifact}
-                                />
-                              ),
-                            }}
-                          />
-                        </div>
-                      </MessagePrimitive.Root>
-                    );
-                  }
-                  return (
-                    <MessagePrimitive.Root className="mb-4">
-                      <MiyoriAssistantMessage
-                        msg={raw}
-                        lang={lang}
-                        isStreaming={isRunning && isLast}
-                        showTelemetry={showTelemetry}
-                        autoExpandThinking={autoExpandThinking}
-                        autoExpandTools={autoExpandTools}
-                        ttsEnabled={ttsEnabled}
-                        ttsRate={ttsRate}
-                        ttsVoice={ttsVoice}
-                        onRegenerate={() => onRegenerate(raw.id)}
-                        onPinMemory={onPinMemory}
-                        onOpenArtifact={onOpenArtifact}
-                        onOpenProjectFiles={onOpenProjectFiles}
-                      />
-                    </MessagePrimitive.Root>
-                  );
-                },
-              }}
-            />
+            <ThreadPrimitive.Messages components={THREAD_MESSAGE_COMPONENTS} />
           </div>
         </ThreadPrimitive.Viewport>
 
-        {/* Scroll-to-bottom floating pill */}
-        <ThreadPrimitive.ScrollToBottom asChild>
-          <button
-            type="button"
-            aria-label={String(t.scrollLatest)}
-            className="mx-auto -mt-8 mb-2 inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-[var(--accent-border)] bg-[var(--surface)] px-3 py-1 text-xs font-medium text-[var(--accent)] shadow-sm transition-colors hover:border-[var(--accent)] disabled:hidden"
-          >
-            <ArrowDown className="h-3.5 w-3.5" />
-            <span>{isRunning ? t.workingStatus : t.scrollLatest}</span>
-          </button>
-        </ThreadPrimitive.ScrollToBottom>
-
         {/* Unified Composer */}
-        <div className="px-3 pb-[calc(12px+env(safe-area-inset-bottom))] pt-1 sm:px-6">
+        <div className="relative px-3 pb-[calc(12px+env(safe-area-inset-bottom))] pt-2 sm:px-6">
+          {/* Scroll-to-bottom floating pill (cleanly above composer, never overlaps telemetry) */}
+          <ThreadPrimitive.ScrollToBottom asChild>
+            <button
+              type="button"
+              aria-label={String(t.scrollLatest)}
+              className="absolute -top-9 left-1/2 z-20 inline-flex -translate-x-1/2 cursor-pointer items-center gap-1.5 rounded-full border border-[var(--accent-border)] bg-[var(--surface)]/95 px-3 py-1 text-xs font-medium text-[var(--accent)] shadow-md backdrop-blur-sm transition-colors hover:border-[var(--accent)] disabled:hidden"
+            >
+              <ArrowDown className="h-3.5 w-3.5" />
+              <span>{isRunning ? t.workingStatus : t.scrollLatest}</span>
+            </button>
+          </ThreadPrimitive.ScrollToBottom>
+
           <div className="relative mx-auto w-full" style={{ maxWidth: `${chatWidth}px` }}>
+            {/* Hologram execution progress bar (always visible while agent is working) */}
+            <HoloProgressBar
+              activeMsg={messages.length > 0 && messages[messages.length - 1]?.role === "assistant" ? messages[messages.length - 1] : null}
+              lang={lang}
+              isRunning={isRunning}
+            />
             {/* Queued follow-up pill */}
             {queuedFollowUp && (
               <div className="mb-2 flex items-center justify-between gap-2 rounded-xl border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3 py-1.5 text-xs">
@@ -1201,6 +1493,7 @@ export function ChatView(props: ChatViewProps) {
           setPendingImages((prev) => prev.map((item, idx) => (idx === annotateIndex ? editedUrl : item)));
         }}
       />
+      </ChatMessagesContext.Provider>
     </AssistantRuntimeProvider>
   );
 }

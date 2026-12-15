@@ -1262,14 +1262,18 @@ def _preview_response(raw: bytes, relpath: str) -> Response:
         mime = "text/html; charset=utf-8"
     elif mime.startswith("text/") or relpath.lower().endswith((".js", ".mjs", ".css", ".json", ".svg")):
         mime = f"{mime}; charset=utf-8" if ";" not in mime else mime
+    headers = {
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+    }
+    if mime.startswith("text/html") or mime.startswith("image/svg") or mime.startswith("application/xhtml"):
+        headers["Content-Security-Policy"] = (
+            "sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob: https:;"
+        )
     return Response(
         content=raw,
         media_type=mime,
-        headers={
-            "Content-Security-Policy": "sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob: https:;",
-            "Cache-Control": "no-store",
-            "X-Content-Type-Options": "nosniff",
-        },
+        headers=headers,
     )
 
 

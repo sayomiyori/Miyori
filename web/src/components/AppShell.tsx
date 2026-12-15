@@ -727,6 +727,7 @@ export function AppShell() {
     const ac = new AbortController();
     abortRef.current = ac;
     let touchedFiles = false;
+    let needReasoningBreak = false;
 
     const patchAssistant = (fn: (cur: UiChatMessage) => UiChatMessage) => {
       if (runIdRef.current !== myRun) return;
@@ -862,8 +863,28 @@ export function AppShell() {
                 void refreshMemories();
               }
             } else if (kind === "status") {
+              needReasoningBreak = true;
               patchAssistant((cur) => ({ ...cur, statusNote: String(ev.text || "") }));
+            } else if (kind === "reasoning_delta") {
+              const chunk = String(ev.text || "");
+              if (chunk) {
+                bumpStreamStats(chunk.length);
+                const addBreak = needReasoningBreak;
+                needReasoningBreak = false;
+                patchAssistant((cur) => ({
+                  ...cur,
+                  reasoning: cur.reasoning
+                    ? addBreak
+                      ? `${cur.reasoning}\n\n${chunk}`
+                      : `${cur.reasoning}${chunk}`
+                    : chunk,
+                }));
+              }
             } else if (kind === "reasoning") {
+              needReasoningBreak = true;
+              if (ev.streamed === true) {
+                continue;
+              }
               const next = String(ev.text || "").trim();
               if (next) {
                 bumpStreamStats(next.length);
@@ -885,6 +906,7 @@ export function AppShell() {
                 statusNote: undefined,
               }));
             } else if (kind === "tool") {
+              needReasoningBreak = true;
               const tname = String(ev.name || "tool");
               if (tname === "write_file" || tname === "edit_file") touchedFiles = true;
               const targs = ev.args ? JSON.stringify(ev.args) : "";

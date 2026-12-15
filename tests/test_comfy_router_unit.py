@@ -216,9 +216,11 @@ def test_comfy_srv_router_endpoints(monkeypatch: pytest.MonkeyPatch, tmp_path: P
         img2 = mod.gen_image("espresso cup", model="z-image-turbo", steps=8, seed=42)
         assert isinstance(img2, list) and img2[0].data == PNG_BYTES
 
-        vid1 = json.loads(mod.gen_video("steam rising", model="minimax-h3", frames=40, seed=42))
+        vid1 = json.loads(mod.gen_video("steam rising", model="minimax-h3", frames=40, width=1280, height=720, seed=42))
         assert vid1["ok"] is True and vid1["frames"] == 39
         assert (ws / "media" / "minimax-h3_vid-42.mp4").read_bytes() == MP4_BYTES
+        minimax_req = next(body for path, body in state["requests"] if path == "/v1/videos" and body.get("model") == "minimax-h3")
+        assert minimax_req["width"] == 1280 and minimax_req["height"] == 704
 
         vid2 = json.loads(mod.gen_video("steam rising", model="wan2.2-a14b", frames=49, seed=42))
         assert vid2["ok"] is True and vid2["files"][0]["workspace_path"] == "media/wan_001.mp4"

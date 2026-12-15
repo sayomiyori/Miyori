@@ -733,7 +733,8 @@ async def _chat_stream(messages: list[dict], schema: list[dict],
                        max_tokens: int | None = None,
                        thinking: bool | None = None,
                        effort: str | None = None,
-                       protocol: str | None = None) -> tuple[str, str, list[dict], dict]:
+                       protocol: str | None = None,
+                       on_reasoning: Callable[[str], Awaitable[None]] | None = None) -> tuple[str, str, list[dict], dict]:
     """One model round. Returns (content, reasoning, tool_calls, usage)."""
     opts = _TURN_OPTS.get()
     eff_thinking = opts.get("thinking") if thinking is None else thinking
@@ -741,6 +742,7 @@ async def _chat_stream(messages: list[dict], schema: list[dict],
     eff_protocol = protocol or opts.get("protocol") or "local"
     eff_max_tokens = MAX_TOKENS if max_tokens is None else int(max_tokens)
     cancel_ev: asyncio.Event | None = opts.get("cancel_event")
+    eff_on_reasoning = on_reasoning if on_reasoning is not None else opts.get("_on_reasoning")
     if cancel_ev is not None and cancel_ev.is_set():
         raise asyncio.CancelledError()
 
@@ -748,7 +750,7 @@ async def _chat_stream(messages: list[dict], schema: list[dict],
         return await providers_mod.stream_anthropic(
             messages, schema, base, name, token, eff_max_tokens,
             thinking=bool(eff_thinking), effort=str(eff_effort or "medium"),
-            cancel_event=cancel_ev,
+            cancel_event=cancel_ev, on_reasoning=eff_on_reasoning,
         )
 
     opt_temp = opts.get("temperature")
@@ -783,6 +785,9 @@ async def _chat_stream(messages: list[dict], schema: list[dict],
         body["tool_choice"] = "auto"
     content: list[str] = []
     reasoning: list[str] = []
+    reasoning_buf: list[str] = []
+    reasoning_buf_len = 0
+    last_r_flush = time.perf_counter()
     calls: list[dict] = []
     usage: dict[str, Any] = {}
     t_req = time.perf_counter()
@@ -820,6 +825,15 @@ async def _chat_stream(messages: list[dict], schema: list[dict],
                         first_chunk_t = time.perf_counter()
                     if think:
                         reasoning.append(think)
+                        if eff_on_reasoning is not None:
+                            reasoning_buf.append(think)
+                            reasoning_buf_len += len(think)
+                            now_r = time.perf_counter()
+                            if reasoning_buf_len >= 48 or (now_r - last_r_flush) >= 0.08:
+                                await eff_on_reasoning("".join(reasoning_buf))
+                                reasoning_buf.clear()
+                                reasoning_buf_len = 0
+                                last_r_flush = now_r
                     if piece:
                         content.append(piece)
                     for tc in delta.get("tool_calls") or []:
@@ -835,6 +849,9 @@ async def _chat_stream(messages: list[dict], schema: list[dict],
                             slot["function"]["name"] += fn["name"]
                         if fn.get("arguments"):
                             slot["function"]["arguments"] += fn["arguments"]
+    if eff_on_reasoning is not None and reasoning_buf:
+        await eff_on_reasoning("".join(reasoning_buf))
+        reasoning_buf.clear()
     end_t = time.perf_counter()
     if isinstance(opts, dict):
         ttft_ms = round((first_chunk_t - t_req) * 1000.0, 2) if first_chunk_t is not None else None
@@ -1537,6 +1554,16 @@ async def _run_turn_inner(
                 await emit({"type": "error", "text": budget_error})
                 return "failed", budget_error
             await emit({"type": "status", "text": f"step {step + 1}: {model_name} thinking"})
+            streamed_reasoning = [False]
+
+            async def _on_reasoning_delta(chunk: str) -> None:
+                if chunk:
+                    streamed_reasoning[0] = True
+                    await emit({"type": "reasoning_delta", "text": chunk})
+
+            cur_opts = _TURN_OPTS.get()
+            if isinstance(cur_opts, dict):
+                cur_opts["_on_reasoning"] = _on_reasoning_delta
             try:
                 content, reasoning, calls, usage = await _chat_stream(
                     messages, schema, base, model_name, token, max_tokens=budget
@@ -1545,6 +1572,9 @@ async def _run_turn_inner(
                 err_msg = f"{model_name} did not answer: {exc}"
                 await emit({"type": "error", "text": err_msg})
                 return "failed", err_msg
+            finally:
+                if isinstance(cur_opts, dict):
+                    cur_opts.pop("_on_reasoning", None)
             if metrics_box is not None:
                 last_m = (_TURN_OPTS.get() or {}).get("_last_metrics") or {}
                 if last_m.get("ttft_ms") is not None and metrics_box.get("ttft_ms") is None:
@@ -1554,7 +1584,10 @@ async def _run_turn_inner(
                 if usage:
                     metrics_box["usage"] = usage
             if reasoning:
-                await emit({"type": "reasoning", "text": reasoning[-4000:]})
+                ev_r: dict[str, Any] = {"type": "reasoning", "text": reasoning[-4000:]}
+                if streamed_reasoning[0]:
+                    ev_r["streamed"] = True
+                await emit(ev_r)
             if content:
                 await emit({"type": "assistant", "text": content})
             if usage:

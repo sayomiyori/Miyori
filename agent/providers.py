@@ -11,8 +11,9 @@ import json
 import os
 import re
 import threading
+import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 import httpx
 
@@ -556,6 +557,7 @@ async def stream_anthropic(
     thinking: bool = False,
     effort: str = "medium",
     cancel_event: asyncio.Event | None = None,
+    on_reasoning: Callable[[str], Awaitable[None]] | None = None,
 ) -> tuple[str, str, list[dict], dict]:
     """Call Anthropic native /v1/messages SSE stream and return OpenAI-compatible 4-tuple."""
     if cancel_event is not None and cancel_event.is_set():
@@ -585,6 +587,9 @@ async def stream_anthropic(
     }
     content: list[str] = []
     reasoning: list[str] = []
+    reasoning_buf: list[str] = []
+    reasoning_buf_len = 0
+    last_r_flush = time.perf_counter()
     tool_blocks: dict[int, dict] = {}
     usage: dict[str, Any] = {}
 
@@ -630,9 +635,24 @@ async def stream_anthropic(
                     if dtype == "text_delta":
                         content.append(str(delta.get("text") or ""))
                     elif dtype == "thinking_delta":
-                        reasoning.append(str(delta.get("thinking") or ""))
+                        tpiece = str(delta.get("thinking") or "")
+                        if tpiece:
+                            reasoning.append(tpiece)
+                            if on_reasoning is not None:
+                                reasoning_buf.append(tpiece)
+                                reasoning_buf_len += len(tpiece)
+                                now_r = time.perf_counter()
+                                if reasoning_buf_len >= 48 or (now_r - last_r_flush) >= 0.08:
+                                    await on_reasoning("".join(reasoning_buf))
+                                    reasoning_buf.clear()
+                                    reasoning_buf_len = 0
+                                    last_r_flush = now_r
                     elif dtype == "input_json_delta" and idx in tool_blocks:
                         tool_blocks[idx]["function"]["arguments"] += str(delta.get("partial_json") or "")
+
+    if on_reasoning is not None and reasoning_buf:
+        await on_reasoning("".join(reasoning_buf))
+        reasoning_buf.clear()
 
     calls = [tool_blocks[k] for k in sorted(tool_blocks)]
     if "prompt_tokens" in usage or "completion_tokens" in usage:
