@@ -108,7 +108,22 @@ def _init_schema(con: sqlite3.Connection) -> None:
         error TEXT NOT NULL DEFAULT '',
         started REAL NOT NULL,
         updated REAL NOT NULL,
-        finished REAL)""")
+        finished REAL,
+        trace_id TEXT NOT NULL DEFAULT '',
+        ttft_ms REAL,
+        decode_tok_s REAL,
+        wall_ms REAL)""")
+    existing_turn_cols = {
+        r[1] for r in con.execute("PRAGMA table_info(turns)").fetchall()
+    }
+    for col, ddl in (
+        ("trace_id", "TEXT NOT NULL DEFAULT ''"),
+        ("ttft_ms", "REAL"),
+        ("decode_tok_s", "REAL"),
+        ("wall_ms", "REAL"),
+    ):
+        if col not in existing_turn_cols:
+            con.execute(f"ALTER TABLE turns ADD COLUMN {col} {ddl}")
     con.execute("CREATE INDEX IF NOT EXISTS turns_session ON turns(session_id, started DESC)")
     con.execute("CREATE INDEX IF NOT EXISTS turns_status ON turns(status)")
     con.commit()
@@ -824,16 +839,22 @@ def _turn_dict(row: sqlite3.Row) -> dict[str, Any]:
     return dict(row)
 
 
-def create_turn(turn_id: str, session_id: str, owner: str = "", model: str = "") -> dict[str, Any]:
+def create_turn(
+    turn_id: str,
+    session_id: str,
+    owner: str = "",
+    model: str = "",
+    trace_id: str = "",
+) -> dict[str, Any]:
     now = time.time()
     tid = (turn_id or "").strip() or f"turn_{uuid.uuid4().hex[:12]}"
     eff_owner = owner or ""
     with closing(_con()) as con:
         con.execute("BEGIN IMMEDIATE")
         con.execute(
-            "insert into turns(id, session_id, owner, model, status, steps, error, started, updated, finished) "
-            "values(?,?,?,?,?,?,?,?,?,?)",
-            (tid, session_id, eff_owner, model or "", "working", 0, "", now, now, None),
+            "insert into turns(id, session_id, owner, model, status, steps, error, started, updated, finished, trace_id) "
+            "values(?,?,?,?,?,?,?,?,?,?,?)",
+            (tid, session_id, eff_owner, model or "", "working", 0, "", now, now, None, (trace_id or "").strip()),
         )
         con.commit()
         row = con.execute("select * from turns where id=?", (tid,)).fetchone()
@@ -847,6 +868,10 @@ def update_turn(
     steps: int | None = None,
     error: str | None = None,
     finished: float | None = None,
+    trace_id: str | None = None,
+    ttft_ms: float | None = None,
+    decode_tok_s: float | None = None,
+    wall_ms: float | None = None,
 ) -> dict[str, Any] | None:
     now = time.time()
     with closing(_con()) as con:
@@ -873,6 +898,18 @@ def update_turn(
         if finished is not None:
             sets.append("finished=?")
             vals.append(float(finished))
+        if trace_id is not None:
+            sets.append("trace_id=?")
+            vals.append(str(trace_id))
+        if ttft_ms is not None:
+            sets.append("ttft_ms=?")
+            vals.append(float(ttft_ms))
+        if decode_tok_s is not None:
+            sets.append("decode_tok_s=?")
+            vals.append(float(decode_tok_s))
+        if wall_ms is not None:
+            sets.append("wall_ms=?")
+            vals.append(float(wall_ms))
         vals.append(turn_id)
         con.execute(f"update turns set {', '.join(sets)} where id=? and status='working'", vals)
         con.commit()

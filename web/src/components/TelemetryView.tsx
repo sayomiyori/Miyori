@@ -175,6 +175,25 @@ export function TelemetryView({
           </div>
         </div>
 
+        {/* Regression alert banner (>3% drop vs MIYORI_BASELINE_DECODE_TPS) */}
+        {snapshot?.regression?.alert && (
+          <div
+            role="alert"
+            className="miyori-card flex flex-wrap items-center justify-between gap-2 border border-rose-500/40 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-700 dark:text-rose-200"
+          >
+            <div>
+              <span className="font-semibold">
+                {ru ? "Деградация скорости Decode > 3%:" : "Decode throughput regression > 3%:"}
+              </span>{" "}
+              <span className="font-mono">
+                {snapshot.regression.current_tps.toFixed(1)} vs {snapshot.regression.baseline_tps.toFixed(1)} tok/s (-
+                {snapshot.regression.regression_pct.toFixed(2)}%)
+              </span>
+            </div>
+            <span className="font-mono text-[11px] opacity-80">miyori_direct_regression_alert=1</span>
+          </div>
+        )}
+
         {/* KPI cards */}
         <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
           <div className="miyori-card border border-[var(--border)] bg-[var(--surface)] p-3.5">

@@ -4,6 +4,7 @@ const PASSTHROUGH_HEADERS = [
   "authorization",
   "x-miyori-request",
   "x-miyori-session-id",
+  "traceparent",
   "content-type",
   "accept",
   "cookie",
@@ -77,6 +78,7 @@ export async function proxyToUpstream(
   const outHeaders = new Headers();
   for (const name of [
     "content-type",
+    "traceparent",
     "www-authenticate",
     "cache-control",
     "content-disposition",

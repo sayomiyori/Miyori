@@ -20,9 +20,24 @@ import type {
   WorkspaceFilesResult,
 } from "./types";
 
+function hexTrace(bytesLen: number): string {
+  const bytes = new Uint8Array(bytesLen);
+  if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytesLen; i++) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+export function createTraceparent(): string {
+  return `00-${hexTrace(16)}-${hexTrace(8)}-01`;
+}
+
 function authHeaders(extra: Record<string, string> = {}): Record<string, string> {
   return {
     "X-Miyori-Request": "1",
+    traceparent: createTraceparent(),
     ...extra,
   };
 }

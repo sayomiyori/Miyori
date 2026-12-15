@@ -29,7 +29,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Streamin
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel, Field
 
-from . import core, ctx_index as ctx_index_mod, mcp as mcp_mod, providers as providers_mod, status_report, store, telemetry as telemetry_mod
+from . import core, ctx_index as ctx_index_mod, mcp as mcp_mod, observability, providers as providers_mod, status_report, store, telemetry as telemetry_mod
 from .security import auth_limiter, check_csrf
 
 try:
@@ -65,6 +65,17 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 security = HTTPBasic(auto_error=False)
+
+
+@app.middleware("http")
+async def _traceparent_middleware(request: Request, call_next):
+    tok, ctx = observability.set_trace_context(request.headers.get("traceparent"))
+    try:
+        response = await call_next(request)
+    finally:
+        observability.reset_trace_context(tok)
+    response.headers.setdefault("traceparent", ctx["traceparent"])
+    return response
 
 
 def _is_https(request: Request) -> bool:

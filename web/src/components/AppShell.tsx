@@ -36,7 +36,7 @@ import {
   User,
   X,
 } from "lucide-react";
-import { api } from "@/lib/api";
+import { api, createTraceparent } from "@/lib/api";
 import { dict } from "@/lib/i18n";
 import { applyRudexDomTheme } from "@/lib/rudex-themes";
 import type {
@@ -741,6 +741,7 @@ export function AppShell() {
         headers: {
           "Content-Type": "application/json",
           "X-Miyori-Request": "1",
+          traceparent: createTraceparent(),
         },
         body: JSON.stringify({
           text,

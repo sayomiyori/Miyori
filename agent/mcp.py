@@ -23,6 +23,8 @@ from typing import Any
 
 import httpx
 
+from . import observability
+
 WORKSPACE = Path(os.environ.get("MIYORI_WORKSPACE", Path.home() / "miyori" / "workspace"))
 
 
@@ -405,6 +407,9 @@ class McpServer:
         }
         if self._session_id:
             hdrs["Mcp-Session-Id"] = self._session_id
+        tp = observability.current_traceparent()
+        if tp:
+            hdrs["traceparent"] = tp
         return hdrs
 
     def _parse_sse_result(self, text: str, rid: int) -> dict[str, Any]:

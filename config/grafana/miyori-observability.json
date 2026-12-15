@@ -1,0 +1,116 @@
+{
+  "title": "Miyori Platform & Inference Observability",
+  "uid": "miyori-observability-v1",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "10s",
+  "tags": ["miyori", "inference", "gpu", "seppia"],
+  "templating": {
+    "list": [
+      {
+        "name": "DS_PROMETHEUS",
+        "type": "datasource",
+        "query": "prometheus",
+        "current": { "text": "Prometheus", "value": "Prometheus" }
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Engine Online",
+      "gridPos": { "h": 4, "w": 4, "x": 0, "y": 0 },
+      "datasource": "${DS_PROMETHEUS}",
+      "targets": [{ "expr": "miyori_engine_online", "legendFormat": "online" }]
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Decode Speed (tok/s)",
+      "gridPos": { "h": 4, "w": 5, "x": 4, "y": 0 },
+      "datasource": "${DS_PROMETHEUS}",
+      "targets": [{ "expr": "miyori_engine_decode_tps", "legendFormat": "decode tok/s" }]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Direct Decode Regression (%)",
+      "gridPos": { "h": 4, "w": 5, "x": 9, "y": 0 },
+      "datasource": "${DS_PROMETHEUS}",
+      "targets": [{ "expr": "miyori_direct_decode_regression_pct", "legendFormat": "regression %" }],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "red", "value": 3 }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": ">3% Regression Alert",
+      "gridPos": { "h": 4, "w": 4, "x": 14, "y": 0 },
+      "datasource": "${DS_PROMETHEUS}",
+      "targets": [{ "expr": "miyori_direct_regression_alert", "legendFormat": "alert" }]
+    },
+    {
+      "id": 5,
+      "type": "stat",
+      "title": "TTFT (seconds)",
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 },
+      "datasource": "${DS_PROMETHEUS}",
+      "targets": [{ "expr": "miyori_engine_ttft_seconds", "legendFormat": "ttft_s" }]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Decode & Prefill Throughput (tok/s)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+      "datasource": "${DS_PROMETHEUS}",
+      "targets": [
+        { "expr": "miyori_engine_decode_tps", "legendFormat": "Decode tok/s" },
+        { "expr": "miyori_engine_prefill_tps", "legendFormat": "Prefill tok/s" }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "KV Cache Used vs 524K Capacity",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+      "datasource": "${DS_PROMETHEUS}",
+      "targets": [
+        { "expr": "miyori_engine_kv_used_tokens", "legendFormat": "KV used" },
+        { "expr": "miyori_engine_kv_max_tokens", "legendFormat": "KV max" }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "GPU VRAM Usage (MiB) & Temperature (C)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 12 },
+      "datasource": "${DS_PROMETHEUS}",
+      "targets": [
+        { "expr": "miyori_gpu_vram_used_mib", "legendFormat": "GPU {{gpu}} VRAM" },
+        { "expr": "miyori_gpu_temp_celsius", "legendFormat": "GPU {{gpu}} Temp C" }
+      ]
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "Context Vault Saved Bytes & Host RAM",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 12 },
+      "datasource": "${DS_PROMETHEUS}",
+      "targets": [
+        { "expr": "miyori_ctx_vault_saved_bytes", "legendFormat": "Vault saved bytes" },
+        { "expr": "miyori_host_ram_used_bytes", "legendFormat": "Host RAM used" }
+      ]
+    }
+  ]
+}

@@ -33,10 +33,7 @@ Execute one bounded slice at a time with tests + adversarial checks:
 
 1. ~~**Live UI Smoke + `O-3` Obscura Digest Pin:**~~ (**done 2026-12-15**) — `config/mcp/docker-compose.yml` pinned to `h4ckf0r0day/obscura@sha256:75d13c945fd13596575cc26ac256944650834d7dea343a1a0b4f94d2098afe0d`, rig `/agent/api/mcp/status?probe=1` + `:8180` + Playwright Chromium QA passed (`0` console errors).
 2. ~~**`T-3.6` Review Lane (`ask_model` + `agent/providers.py`) & Rough Edge `#4` (`/v1/chat/completions` `include_usage`):**~~ (**done 2026-12-15**) — `ask_model` routes `review` / `qwen4-review` / `api:...` through `providers.py` (`review_model` + admin `POST /api/providers/review` + Settings selector), checks `assert_fits` 524K, returns explicit error if unconfigured; `v1_chat` emits non-stream `usage` and SSE `stream_options.include_usage`.
-3. **`T-4.1` Structured Turn Observability, W3C `traceparent` & `>3%` Regression Alert (`Phase 4`):**
-   - Propagate W3C `traceparent` across `web/src/lib/api.ts` -> `proxy.ts` -> `agent/app.py` -> `agent/core.py` -> `seppia`/MCP; add `trace_id`, `ttft_ms`, `decode_tok_s` columns to `turns`.
-   - Emit secret-redacted JSONL turn spans (`MIYORI_TURN_LOG`) + optional background `MIYORI_OTLP_ENDPOINT` exporter.
-   - Add `miyori_direct_decode_regression_pct` and `miyori_direct_regression_alert` (`>3%`) to `agent/telemetry.py`, surface alert in `TelemetryView.tsx`, and add `config/grafana/miyori-observability.json`.
+3. ~~**`T-4.1` Structured Turn Observability, W3C `traceparent` & `>3%` Regression Alert (`Phase 4`):**~~ (**done 2026-12-15**) — `agent/observability.py`, `traceparent` propagation end-to-end, `turns` metrics columns, `MIYORI_TURN_LOG`/`MIYORI_OTLP_ENDPOINT`, `>3%` decode regression metrics + UI alert, and `config/grafana/miyori-observability.json`.
 4. **`T-5.1` Outbound Device Agent (`Phase 5`):**
    - **Important constraint:** `~/miyori-repo/.venv` on `hardpro-llm` does NOT have `websockets` or `wsproto` installed (`NO_WS`).
    - Implement `agent/devices.py` + `bin/miyori-device.py` over **HTTP long-polling** using existing `httpx` (`POST /api/devices/pair`, `GET /api/devices/poll`, `POST /api/devices/reply/{req_id}`) with zero extra dependencies, zero inbound device ports, SHA-256 per-device tokens, capability manifest, and path-sandboxed file/shell relay.

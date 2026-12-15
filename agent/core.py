@@ -23,6 +23,7 @@ import httpx
 
 from . import ctx_index as ctx_index_mod
 from . import mcp as mcp_mod
+from . import observability
 from . import providers as providers_mod
 from . import skills as skills_mod
 from . import store
@@ -778,8 +779,13 @@ async def _chat_stream(messages: list[dict], schema: list[dict],
     reasoning: list[str] = []
     calls: list[dict] = []
     usage: dict[str, Any] = {}
+    t_req = time.perf_counter()
+    first_chunk_t: float | None = None
     async with httpx.AsyncClient(timeout=httpx.Timeout(20, read=900), trust_env=not providers_mod._is_local_url(url)) as cli:
         headers = {"Authorization": f"Bearer {token}"} if token else {}
+        tp = observability.current_traceparent()
+        if tp:
+            headers["traceparent"] = tp
         async with cli.stream("POST", url, json=body, headers=headers) as resp:
             if resp.status_code != 200:
                 raw = (await resp.aread())[:400].decode("utf-8", "replace").strip()
@@ -804,6 +810,8 @@ async def _chat_stream(messages: list[dict], schema: list[dict],
                     delta = ch.get("delta") or {}
                     piece = delta.get("content") or ""
                     think = delta.get("reasoning_content") or ""
+                    if first_chunk_t is None and (piece or think or delta.get("tool_calls")):
+                        first_chunk_t = time.perf_counter()
                     if think:
                         reasoning.append(think)
                     if piece:
@@ -821,6 +829,16 @@ async def _chat_stream(messages: list[dict], schema: list[dict],
                             slot["function"]["name"] += fn["name"]
                         if fn.get("arguments"):
                             slot["function"]["arguments"] += fn["arguments"]
+    end_t = time.perf_counter()
+    if isinstance(opts, dict):
+        ttft_ms = round((first_chunk_t - t_req) * 1000.0, 2) if first_chunk_t is not None else None
+        gen_tok = int((usage or {}).get("completion_tokens") or 0)
+        if gen_tok > 0:
+            dec_s = (end_t - first_chunk_t) if first_chunk_t is not None and (end_t - first_chunk_t) > 0.005 else max(end_t - t_req, 0.01)
+            dec_tps = round(gen_tok / dec_s, 2)
+        else:
+            dec_tps = None
+        opts["_last_metrics"] = {"ttft_ms": ttft_ms, "decode_tok_s": dec_tps}
     return "".join(content), "".join(reasoning), calls, usage
 
 
@@ -1178,7 +1196,8 @@ async def run_turn(session_id: str, text: str, emit: Emit, model: str | None = N
                    disabled_tools: list[str] | None = None,
                    ephemeral: bool = False,
                    turn_id: str | None = None,
-                   cancel_event: asyncio.Event | None = None) -> None:
+                   cancel_event: asyncio.Event | None = None,
+                   trace_id: str | None = None) -> None:
     worker_id = (model or "").strip() or default_model()
     orch_cfg = providers_mod.get_orchestrator()
     eff_orch_id = (orchestrator_model or "").strip() or (
@@ -1186,6 +1205,8 @@ async def run_turn(session_id: str, text: str, emit: Emit, model: str | None = N
     )
     active_id = eff_orch_id if (eff_orch_id and eff_orch_id != worker_id) else worker_id
 
+    trace_ctx = observability.current_trace_context()
+    eff_trace_id = (trace_id or "").strip() or trace_ctx.get("trace_id") or observability.new_trace_id()
     eff_owner: str | None = owner.strip() if owner else None
     tid = (turn_id or "").strip() or f"turn_{uuid.uuid4().hex[:12]}"
     active_entry = _active_turns.get(tid)
@@ -1200,17 +1221,45 @@ async def run_turn(session_id: str, text: str, emit: Emit, model: str | None = N
         eff_cancel = cancel_event or active_entry["cancel_event"]
 
     if not ephemeral:
-        await asyncio.to_thread(store.create_turn, tid, session_id, eff_owner or "", active_id)
+        await asyncio.to_thread(
+            store.create_turn, tid, session_id, eff_owner or "", active_id, eff_trace_id
+        )
 
     steps_box = [0]
+    metrics_box: dict[str, Any] = {
+        "started_epoch": time.time(),
+        "started_perf": time.perf_counter(),
+        "ttft_ms": None,
+        "decode_tok_s": None,
+        "usage": {},
+    }
+
+    def _finish_span(status_val: str, err_val: str, wall_ms_val: float) -> None:
+        observability.record_turn_span(
+            turn_id=tid,
+            session_id=session_id,
+            owner=eff_owner or "",
+            model=active_id,
+            status=status_val,
+            steps=steps_box[0],
+            wall_ms=wall_ms_val,
+            ttft_ms=metrics_box.get("ttft_ms"),
+            decode_tok_s=metrics_box.get("decode_tok_s"),
+            usage=metrics_box.get("usage"),
+            error=err_val,
+            started_epoch=metrics_box["started_epoch"],
+            trace_ctx={**trace_ctx, "trace_id": eff_trace_id},
+        )
+
     try:
         if eff_cancel.is_set():
             raise asyncio.CancelledError()
-        await emit({"type": "turn", "id": tid, "status": "working"})
+        await emit({"type": "turn", "id": tid, "status": "working", "trace_id": eff_trace_id})
         final_status, final_error = await _run_turn_inner(
             session_id, text, emit, worker_id=worker_id, active_id=active_id,
             orchestrating=bool(eff_orch_id and eff_orch_id != worker_id),
             eff_owner=eff_owner, tid=tid, eff_cancel=eff_cancel, steps_box=steps_box,
+            metrics_box=metrics_box,
             history=history, user_content=user_content, user_extra=user_extra,
             project_id=project_id, tone=tone, custom_tone=custom_tone,
             auto_compact=auto_compact, thinking=thinking, effort=effort,
@@ -1221,6 +1270,7 @@ async def run_turn(session_id: str, text: str, emit: Emit, model: str | None = N
             ctx_externalize_chars=ctx_externalize_chars, permission_mode=permission_mode,
             disabled_tools=disabled_tools, ephemeral=ephemeral,
         )
+        wall_ms_val = round((time.perf_counter() - metrics_box["started_perf"]) * 1000.0, 2)
         if not ephemeral:
             await asyncio.to_thread(
                 store.update_turn,
@@ -1229,8 +1279,14 @@ async def run_turn(session_id: str, text: str, emit: Emit, model: str | None = N
                 steps=steps_box[0],
                 error=final_error,
                 finished=time.time(),
+                trace_id=eff_trace_id,
+                ttft_ms=metrics_box.get("ttft_ms"),
+                decode_tok_s=metrics_box.get("decode_tok_s"),
+                wall_ms=wall_ms_val,
             )
+        _finish_span(final_status, final_error, wall_ms_val)
     except asyncio.CancelledError:
+        wall_ms_val = round((time.perf_counter() - metrics_box["started_perf"]) * 1000.0, 2)
         if not ephemeral:
             shutting_down = bool((_active_turns.get(tid) or {}).get("shutdown"))
             cancel_status = "interrupted" if shutting_down else "cancelled"
@@ -1243,6 +1299,10 @@ async def run_turn(session_id: str, text: str, emit: Emit, model: str | None = N
                     steps=steps_box[0],
                     error=cancel_err,
                     finished=time.time(),
+                    trace_id=eff_trace_id,
+                    ttft_ms=metrics_box.get("ttft_ms"),
+                    decode_tok_s=metrics_box.get("decode_tok_s"),
+                    wall_ms=wall_ms_val,
                 )
             except asyncio.CancelledError:
                 store.update_turn(
@@ -1251,13 +1311,21 @@ async def run_turn(session_id: str, text: str, emit: Emit, model: str | None = N
                     steps=steps_box[0],
                     error=cancel_err,
                     finished=time.time(),
+                    trace_id=eff_trace_id,
+                    ttft_ms=metrics_box.get("ttft_ms"),
+                    decode_tok_s=metrics_box.get("decode_tok_s"),
+                    wall_ms=wall_ms_val,
                 )
+            _finish_span(cancel_status, cancel_err, wall_ms_val)
+        else:
+            _finish_span("cancelled", "cancelled by client", wall_ms_val)
         try:
             await emit({"type": "cancelled", "turn_id": tid})
         except Exception:
             pass
         raise
     except Exception as exc:
+        wall_ms_val = round((time.perf_counter() - metrics_box["started_perf"]) * 1000.0, 2)
         if not ephemeral:
             await asyncio.to_thread(
                 store.update_turn,
@@ -1266,7 +1334,12 @@ async def run_turn(session_id: str, text: str, emit: Emit, model: str | None = N
                 steps=steps_box[0],
                 error=f"{type(exc).__name__}: {exc}",
                 finished=time.time(),
+                trace_id=eff_trace_id,
+                ttft_ms=metrics_box.get("ttft_ms"),
+                decode_tok_s=metrics_box.get("decode_tok_s"),
+                wall_ms=wall_ms_val,
             )
+        _finish_span("failed", f"{type(exc).__name__}: {exc}", wall_ms_val)
         raise
     finally:
         cancel_approvals_for_turn(tid)
@@ -1286,6 +1359,7 @@ async def _run_turn_inner(
     tid: str,
     eff_cancel: asyncio.Event,
     steps_box: list[int],
+    metrics_box: dict[str, Any] | None = None,
     history: list[dict] | None = None,
     user_content: str | list[dict[str, Any]] | None = None,
     user_extra: dict[str, Any] | None = None,
@@ -1465,6 +1539,14 @@ async def _run_turn_inner(
                 err_msg = f"{model_name} did not answer: {exc}"
                 await emit({"type": "error", "text": err_msg})
                 return "failed", err_msg
+            if metrics_box is not None:
+                last_m = (_TURN_OPTS.get() or {}).get("_last_metrics") or {}
+                if last_m.get("ttft_ms") is not None and metrics_box.get("ttft_ms") is None:
+                    metrics_box["ttft_ms"] = last_m["ttft_ms"]
+                if last_m.get("decode_tok_s") is not None:
+                    metrics_box["decode_tok_s"] = last_m["decode_tok_s"]
+                if usage:
+                    metrics_box["usage"] = usage
             if reasoning:
                 await emit({"type": "reasoning", "text": reasoning[-4000:]})
             if content:

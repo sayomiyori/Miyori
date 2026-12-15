@@ -285,6 +285,13 @@ export interface TelemetrySnapshot {
     disk: { path: string; used_bytes: number; total_bytes: number; free_bytes: number } | null;
   };
   ctx_vault: CtxVaultStats;
+  regression?: {
+    baseline_tps: number;
+    current_tps: number;
+    regression_pct: number;
+    threshold_pct: number;
+    alert: boolean;
+  };
 }
 
 export interface TelemetrySample {

@@ -330,6 +330,28 @@ def _probe_engine() -> tuple[dict[str, Any], dict[str, Any] | None]:
     return engine, raw_stats
 
 
+def _compute_regression(decode_tok_s: float) -> dict[str, Any]:
+    raw_base = (os.environ.get("MIYORI_BASELINE_DECODE_TPS") or "").strip()
+    try:
+        baseline = max(0.0, float(raw_base)) if raw_base else 0.0
+    except ValueError:
+        baseline = 0.0
+    cur = max(0.0, float(decode_tok_s or 0.0))
+    if baseline > 0.0 and cur > 0.0:
+        reg_pct = round(max(0.0, ((baseline - cur) / baseline) * 100.0), 2)
+        alert = reg_pct > 3.0
+    else:
+        reg_pct = 0.0
+        alert = False
+    return {
+        "baseline_tps": round(baseline, 2),
+        "current_tps": round(cur, 2),
+        "regression_pct": reg_pct,
+        "threshold_pct": 3.0,
+        "alert": alert,
+    }
+
+
 def collect_telemetry(owner: str = "", allow_legacy: bool = False) -> dict[str, Any]:
     engine, raw_stats = _probe_engine()
     gpus = _read_gpus_nvidia_smi()
@@ -347,6 +369,7 @@ def collect_telemetry(owner: str = "", allow_legacy: bool = False) -> dict[str, 
         }]
     system = _read_system_info((raw_stats or {}).get("system") if raw_stats else None)
     ctx_vault = ctx_index_mod.stats(owner=owner or None, allow_legacy=allow_legacy)
+    decode_tps = float((engine.get("last_request") or {}).get("decode_tok_s") or 0.0)
     return {
         "ts": time.time(),
         "hostname": platform.node(),
@@ -355,6 +378,7 @@ def collect_telemetry(owner: str = "", allow_legacy: bool = False) -> dict[str, 
         "gpus": gpus,
         "system": system,
         "ctx_vault": ctx_vault,
+        "regression": _compute_regression(decode_tps),
     }
 
 
@@ -421,5 +445,14 @@ def format_prometheus(snap: dict[str, Any]) -> str:
         "# HELP miyori_ctx_vault_saved_bytes Bytes saved via SQLite FTS5 Context Vault",
         "# TYPE miyori_ctx_vault_saved_bytes gauge",
         f"miyori_ctx_vault_saved_bytes {int(ctx.get('saved_bytes') or 0)}",
+    ])
+    reg = snap.get("regression") or {}
+    lines.extend([
+        "# HELP miyori_direct_decode_regression_pct Percent drop in direct decode tok/s below baseline",
+        "# TYPE miyori_direct_decode_regression_pct gauge",
+        f"miyori_direct_decode_regression_pct {float(reg.get('regression_pct') or 0.0):.2f}",
+        "# HELP miyori_direct_regression_alert 1 when direct decode tok/s regressed >3% below baseline",
+        "# TYPE miyori_direct_regression_alert gauge",
+        f"miyori_direct_regression_alert {1 if reg.get('alert') else 0}",
     ])
     return "\n".join(lines) + "\n"
