@@ -66,6 +66,8 @@ def test_mcp_compose_loopback_and_host_network_invariants() -> None:
             assert user_val not in {"0", "0:0", "root"}
         if name in ("mcp-comfy", "mcp-media"):
             continue
+        if name == "mcp-browser":
+            assert "@sha256:" in str(svc.get("image") or ""), "mcp-browser must stay digest-pinned"
         ports = svc.get("ports") or []
         assert ports, f"{name} must explicitly bind loopback ports"
         for binding in ports:

@@ -24,18 +24,14 @@ Updated: **2026-12-15**, Windows bench (`D:\Programming\Miyori`, `sayomiyori/Miy
 
 ## Not Verified Yet
 
-1. **Interactive browser click-through** on `Settings -> Tools/MCP (Probe/Reset/Call log)` and `CreateStudioView (:8180)`: home check on `http://127.0.0.1:18080/` returned `net::ERR_CONNECTION_REFUSED` because the local Windows SSH tunnel was closed (`:8080` and `:8775` returned `HTTP 200` on `hardpro-llm`).
-2. **Live `mcp-comfy` -> `gen_video` under a `member` user**: verified by unit/integration tests with RPC mocks after container rebuild, not via a live `GPU 2` video run.
-3. **Physical host reboot (`T-1.2` tail)** and maintainer ops (`O-1`, `O-2`).
+1. **Live `mcp-comfy` -> `gen_video` under a `member` user**: verified by unit/integration tests with RPC mocks after container rebuild, not via a live `GPU 2` video run.
+2. **Physical host reboot (`T-1.2` tail)** and maintainer ops (`O-1`, `O-2`).
 
 ## Ordered Backlog Blueprint (Continue From Here)
 
 Execute one bounded slice at a time with tests + adversarial checks:
 
-1. **Live UI Smoke + `O-3` Obscura Digest Pin:**
-   - Open `:8080` / `:8775` (or SSH tunnel) and inspect `Settings -> Tools/MCP` (`Probe` + redacted logs) and `CreateStudioView`.
-   - Pin `mcp-browser` in `config/mcp/docker-compose.yml` to the verified rig digest:
-     `h4ckf0r0day/obscura@sha256:75d13c945fd13596575cc26ac256944650834d7dea343a1a0b4f94d2098afe0d`.
+1. ~~**Live UI Smoke + `O-3` Obscura Digest Pin:**~~ (**done 2026-12-15**) — `config/mcp/docker-compose.yml` pinned to `h4ckf0r0day/obscura@sha256:75d13c945fd13596575cc26ac256944650834d7dea343a1a0b4f94d2098afe0d`, rig `/agent/api/mcp/status?probe=1` + `:8180` + Playwright Chromium QA passed (`0` console errors).
 2. **`T-3.6` Review Lane (`ask_model` + `agent/providers.py`) & Rough Edge `#4` (`/v1/chat/completions` `include_usage`):**
    - Route `ask_model` (`agent/tools.py:667-703`) through `agent/providers.py` when targeting `api:<provider>:<model>` (supporting native Anthropic `/v1/messages` + OpenAI-compatible presets) or configured `review_model` (`providers.json`, admin `POST /api/providers/review` + Settings selector).
    - Enforce `models_module.assert_fits` in `ask_model` for local profiles (524K strict ceiling) and return explicit error when `review` / `qwen4-review` is unconfigured (never silent fallback, per `AGENTS.md`).

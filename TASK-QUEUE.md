@@ -297,7 +297,7 @@ miyori-model check        -> on the rig: no problems; on this Windows box: names
 |---|---|---|
 | O-1 | Legacy credential rotation (`T-1.1h`) | Rotate external SSH-MCP host password (move to SSH key auth) and `gpustack` bootstrap password (`--env-file` mode 600); verify old credentials rejected |
 | O-2 | LAN firewall policy (`T-1.7`) | Decide explicitly whether `ufw` keeps `8003/8095/8013` open to the LAN subnet or restricts them to WireGuard only |
-| O-3 | Container digest pins | Pin `litellm:main-stable` and `h4ckf0r0day/obscura` by image digest in `config/` once verified on the rig |
+| O-3 | Container digest pins | `h4ckf0r0day/obscura` (`mcp-browser`) **pinned 2026-12-15** (`sha256:75d13c945fd13596575cc26ac256944650834d7dea343a1a0b4f94d2098afe0d`); optional `litellm:main-stable` profile remains tag-pinned |
 
 ### Next engineering backlog
 
