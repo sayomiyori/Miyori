@@ -301,6 +301,200 @@ def _rerank_hits(
     return reranked, True
 
 
+def _qdrant_url() -> str:
+    return os.environ.get("MIYORI_QDRANT_URL", "").strip().rstrip("/")
+
+
+def _qdrant_collection() -> str:
+    return os.environ.get("MIYORI_QDRANT_COLLECTION", "miyori_ctx").strip() or "miyori_ctx"
+
+
+def _qdrant_headers() -> dict[str, str]:
+    headers = {"content-type": "application/json"}
+    key = os.environ.get("MIYORI_QDRANT_API_KEY", "").strip()
+    if key:
+        headers["api-key"] = key
+    return headers
+
+
+def _qdrant_point_id(source_id: str, chunk_idx: int) -> str:
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"miyori:ctx:{source_id}:{chunk_idx}"))
+
+
+def _qdrant_ensure_collection(client: httpx.Client, base: str, col: str, dim: int, headers: dict[str, str]) -> bool:
+    resp = client.get(f"{base}/collections/{col}", headers=headers)
+    if resp.status_code == 200:
+        return True
+    if resp.status_code != 404:
+        return False
+    put_resp = client.put(
+        f"{base}/collections/{col}",
+        json={"vectors": {"size": int(dim), "distance": "Cosine"}},
+        headers=headers,
+    )
+    return put_resp.status_code < 400
+
+
+def _qdrant_filter(
+    *,
+    session_id: str = "",
+    owner: str | None = None,
+    allow_legacy: bool = False,
+    source_id: str = "",
+) -> dict[str, Any] | None:
+    must: list[dict[str, Any]] = []
+    if source_id and source_id.strip():
+        must.append({"key": "source_id", "match": {"value": source_id.strip()}})
+    if session_id and session_id.strip():
+        must.append({
+            "should": [
+                {"key": "session_id", "match": {"value": session_id.strip()}},
+                {"key": "session_id", "match": {"value": ""}},
+            ]
+        })
+    if owner is not None:
+        if allow_legacy:
+            must.append({
+                "should": [
+                    {"key": "owner", "match": {"value": owner}},
+                    {"key": "owner", "match": {"value": ""}},
+                ]
+            })
+        else:
+            must.append({"key": "owner", "match": {"value": owner}})
+    return {"must": must} if must else None
+
+
+def _qdrant_upsert(
+    sid: str,
+    session_id: str,
+    owner: str,
+    label: str,
+    chunks: list[dict[str, Any]],
+    vecs: list[list[float]],
+) -> bool:
+    base = _qdrant_url()
+    if not base or not vecs:
+        return False
+    first_dim = next((len(v) for v in vecs if v), 0)
+    if first_dim <= 0:
+        return False
+    col = _qdrant_collection()
+    headers = _qdrant_headers()
+    points = [
+        {
+            "id": _qdrant_point_id(sid, idx),
+            "vector": vec,
+            "payload": {
+                "source_id": sid,
+                "chunk_idx": idx,
+                "session_id": session_id or "",
+                "owner": owner or "",
+                "label": label,
+                "body": ch["body"],
+            },
+        }
+        for idx, (ch, vec) in enumerate(zip(chunks, vecs))
+        if vec
+    ]
+    if not points:
+        return False
+    try:
+        with httpx.Client(trust_env=not bool(_LOCAL_URL_RE.match(base)), timeout=15.0) as client:
+            if not _qdrant_ensure_collection(client, base, col, first_dim, headers):
+                return False
+            resp = client.put(
+                f"{base}/collections/{col}/points?wait=true",
+                json={"points": points},
+                headers=headers,
+            )
+            return resp.status_code < 400
+    except (httpx.HTTPError, ValueError):
+        return False
+
+
+def _qdrant_search(
+    q_vec: list[float],
+    *,
+    session_id: str = "",
+    owner: str | None = None,
+    allow_legacy: bool = False,
+    source_id: str = "",
+    limit: int = 15,
+) -> list[tuple[float, dict[str, Any]]] | None:
+    base = _qdrant_url()
+    if not base or not q_vec:
+        return None
+    col = _qdrant_collection()
+    headers = _qdrant_headers()
+    body: dict[str, Any] = {
+        "vector": q_vec,
+        "limit": max(1, int(limit)),
+        "with_payload": True,
+    }
+    q_filter = _qdrant_filter(
+        session_id=session_id,
+        owner=owner,
+        allow_legacy=allow_legacy,
+        source_id=source_id,
+    )
+    if q_filter is not None:
+        body["filter"] = q_filter
+    try:
+        with httpx.Client(trust_env=not bool(_LOCAL_URL_RE.match(base)), timeout=15.0) as client:
+            resp = client.post(
+                f"{base}/collections/{col}/points/search",
+                json=body,
+                headers=headers,
+            )
+            if resp.status_code == 404:
+                return []
+            if resp.status_code >= 400:
+                return None
+            payload = resp.json()
+    except (httpx.HTTPError, ValueError):
+        return None
+    results = payload.get("result") if isinstance(payload, dict) else None
+    if not isinstance(results, list):
+        return None
+    out: list[tuple[float, dict[str, Any]]] = []
+    for item in results:
+        if not isinstance(item, dict):
+            continue
+        pl = item.get("payload")
+        if not isinstance(pl, dict):
+            continue
+        if "source_id" not in pl or "chunk_idx" not in pl:
+            continue
+        out.append((float(item.get("score") or 0.0), pl))
+    return out
+
+
+def _qdrant_delete(
+    *,
+    session_id: str = "",
+    owner: str | None = None,
+    allow_legacy: bool = False,
+) -> bool:
+    base = _qdrant_url()
+    if not base:
+        return False
+    col = _qdrant_collection()
+    headers = _qdrant_headers()
+    q_filter = _qdrant_filter(session_id=session_id, owner=owner, allow_legacy=allow_legacy)
+    body: dict[str, Any] = {"filter": q_filter} if q_filter is not None else {"filter": {"must": []}}
+    try:
+        with httpx.Client(trust_env=not bool(_LOCAL_URL_RE.match(base)), timeout=15.0) as client:
+            resp = client.post(
+                f"{base}/collections/{col}/points/delete?wait=true",
+                json=body,
+                headers=headers,
+            )
+            return resp.status_code < 400
+    except (httpx.HTTPError, ValueError):
+        return False
+
+
 def index_text(
     text: str,
     label: str = "tool_output",
@@ -341,6 +535,9 @@ def index_text(
                 ],
             )
         con.commit()
+    qdrant_upserted = False
+    if emb_res is not None and _qdrant_url():
+        qdrant_upserted = _qdrant_upsert(sid, session_id or "", owner or "", clean_label, chunks, emb_res[1])
     return {
         "ok": True,
         "source_id": sid,
@@ -349,6 +546,7 @@ def index_text(
         "context_bytes": eff_ctx_bytes,
         "chunks": len(chunks),
         "embedded": emb_res is not None,
+        "qdrant_upserted": qdrant_upserted,
     }
 
 
@@ -470,36 +668,56 @@ def search(
                     [q_or, *fargs, pool_lim],
                 ).fetchall()
 
-        vec_filter_sql = (
-            filter_sql
-            .replace("source_id=?", "f.source_id=?")
-            .replace("session_id=?", "f.session_id=?")
-            .replace("owner=?", "f.owner=?")
-        )
-        vec_rows = con.execute(
-            f"SELECT v.source_id, v.chunk_idx, v.vec_json, f.label, f.body "
-            f"FROM ctx_chunk_vec v "
-            f"JOIN ctx_fts f ON f.source_id = v.source_id AND f.chunk_idx = v.chunk_idx "
-            f"WHERE {vec_filter_sql} LIMIT 2000",
-            fargs,
-        ).fetchall()
-
-        vec_scored: list[tuple[float, sqlite3.Row]] = []
+        vec_scored: list[tuple[float, Any]] = []
         mode = "bm25"
-        if vec_rows:
-            q_emb = _embed_texts([query], embed_fn=embed_fn)
-            if q_emb is not None and q_emb[1] and q_emb[1][0]:
-                q_vec = q_emb[1][0]
-                mode = "hybrid"
-                for vr in vec_rows:
-                    try:
-                        c_vec = json.loads(vr["vec_json"])
-                    except ValueError:
-                        continue
-                    sim = _cosine(q_vec, c_vec)
-                    vec_scored.append((sim, vr))
-                vec_scored.sort(key=lambda x: x[0], reverse=True)
-                vec_scored = vec_scored[:pool_lim]
+        vector_backend = "none"
+
+        q_emb = _embed_texts([query], embed_fn=embed_fn) if (_qdrant_url() or embed_fn is not None or os.environ.get("MIYORI_EMBED_BASE", "").strip()) else None
+        if q_emb is not None and q_emb[1] and q_emb[1][0] and _qdrant_url():
+            q_hits = _qdrant_search(
+                q_emb[1][0],
+                session_id=session_id,
+                owner=owner,
+                allow_legacy=allow_legacy,
+                source_id=source_id,
+                limit=pool_lim,
+            )
+            if q_hits is not None:
+                vector_backend = "qdrant"
+                if q_hits:
+                    mode = "hybrid"
+                    vec_scored = q_hits[:pool_lim]
+
+        if vector_backend == "none":
+            vec_filter_sql = (
+                filter_sql
+                .replace("source_id=?", "f.source_id=?")
+                .replace("session_id=?", "f.session_id=?")
+                .replace("owner=?", "f.owner=?")
+            )
+            vec_rows = con.execute(
+                f"SELECT v.source_id, v.chunk_idx, v.vec_json, f.label, f.body "
+                f"FROM ctx_chunk_vec v "
+                f"JOIN ctx_fts f ON f.source_id = v.source_id AND f.chunk_idx = v.chunk_idx "
+                f"WHERE {vec_filter_sql} LIMIT 2000",
+                fargs,
+            ).fetchall()
+            if vec_rows:
+                if q_emb is None:
+                    q_emb = _embed_texts([query], embed_fn=embed_fn)
+                if q_emb is not None and q_emb[1] and q_emb[1][0]:
+                    q_vec = q_emb[1][0]
+                    mode = "hybrid"
+                    vector_backend = "sqlite"
+                    for vr in vec_rows:
+                        try:
+                            c_vec = json.loads(vr["vec_json"])
+                        except ValueError:
+                            continue
+                        sim = _cosine(q_vec, c_vec)
+                        vec_scored.append((sim, vr))
+                    vec_scored.sort(key=lambda x: x[0], reverse=True)
+                    vec_scored = vec_scored[:pool_lim]
 
         if mode == "hybrid" and vec_scored:
             rrf_scores: dict[tuple[str, int], float] = {}
@@ -567,7 +785,15 @@ def search(
 
     hits, reranked = _rerank_hits(query, hits, rerank_fn=rerank_fn)
     hits = hits[:lim]
-    return {"ok": True, "query": query, "hits": hits, "count": len(hits), "mode": mode, "reranked": reranked}
+    return {
+        "ok": True,
+        "query": query,
+        "hits": hits,
+        "count": len(hits),
+        "mode": mode,
+        "vector_backend": vector_backend,
+        "reranked": reranked,
+    }
 
 
 def stats(
@@ -607,6 +833,9 @@ def stats(
         "context_bytes": ctx_b,
         "saved_bytes": saved,
         "saved_pct": pct,
+        "qdrant_configured": bool(_qdrant_url()),
+        "embed_configured": bool(os.environ.get("MIYORI_EMBED_BASE", "").strip()),
+        "rerank_configured": bool(os.environ.get("MIYORI_RERANK_BASE", "").strip()),
     }
 
 
@@ -629,4 +858,7 @@ def purge(
         cur = con.execute(f"DELETE FROM ctx_sources WHERE {src_filter}", args)
         con.execute(f"DELETE FROM ctx_fts WHERE {filter_sql}", args)
         con.commit()
-        return max(0, int(cur.rowcount or 0))
+        deleted = max(0, int(cur.rowcount or 0))
+    if _qdrant_url():
+        _qdrant_delete(session_id=session_id, owner=owner, allow_legacy=allow_legacy)
+    return deleted

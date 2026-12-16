@@ -1,0 +1,38 @@
+# Miyori U-3 Retrieval Stack — Qdrant + CPU-only FastEmbed/Rerank.
+# Loopback-only (127.0.0.1) so UFW LAN isolation is never bypassed; zero GPU VRAM used.
+
+name: miyori-retrieval
+
+services:
+  qdrant:
+    image: qdrant/qdrant:v1.13.4
+    container_name: miyori-qdrant
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - '127.0.0.1:6333:6333'
+      - '127.0.0.1:6334:6334'
+    volumes:
+      - ${MIYORI_QDRANT_DATA:-./data/qdrant}:/qdrant/storage
+
+  retrieval:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: miyori-retrieval
+    restart: unless-stopped
+    user: '${RETRIEVAL_UID:-1000}:${RETRIEVAL_GID:-1000}'
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - '127.0.0.1:9110:9110'
+    environment:
+      CUDA_VISIBLE_DEVICES: ''
+      FASTEMBED_CACHE_PATH: /cache
+      RETRIEVAL_EMBED_MODEL: ${RETRIEVAL_EMBED_MODEL:-intfloat/multilingual-e5-small}
+      RETRIEVAL_RERANK_MODEL: ${RETRIEVAL_RERANK_MODEL:-Xenova/ms-marco-MiniLM-L-6-v2}
+    volumes:
+      - ${MIYORI_RETRIEVAL_CACHE:-./data/cache}:/cache

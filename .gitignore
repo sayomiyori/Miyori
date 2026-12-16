@@ -10,6 +10,8 @@ config/observability/.env
 config/observability/prometheus.yml
 config/observability/miyori_scrape_pass
 config/observability/data/
+config/retrieval/.env
+config/retrieval/data/
 *.env
 !examples/*.example
 !**/*.env.example

@@ -2,13 +2,13 @@
 
 Living handoff, not an archive. Overwritten at the end of each session.
 
-Updated: **2026-12-16**, Windows bench (`E:\Work\Miyori`, `sayomiyori/Miyori` branch `main` including **Phase 8 `T-8.1`**, PDF inline preview & workspace media fixes, and **Phase 9 `T-9.1` Voice**).
+Updated: **2026-12-16**, Windows bench (`E:\Work\Miyori`, `sayomiyori/Miyori` branch `main` including **Phase 8 `T-8.1`**, PDF/media fixes, **Phase 9 `T-9.1` Voice**, and **`U-3` Qdrant + CPU Embed/Rerank**).
 
 ## Current Verified State (Where We Stopped)
 
 ### Windows Bench (`E:\Work\Miyori`, Python 3.14.8)
-- `.\.venv\Scripts\python.exe -m pytest -q` -> **`254 passed, 4 skipped`** (includes `tests/test_doc_ingest_phase8.py`, `tests/test_media_inline_and_pdf_preview.py`, and `tests/test_voice_phase9.py`)
-- `.\.venv\Scripts\python.exe -m compileall -q agent gateway models hub traceproxy bin config/mcp/miyori_mcp` -> **exit `0`**
+- `.\.venv\Scripts\python.exe -m pytest -q` -> **`256 passed, 4 skipped`** (includes `tests/test_u3_qdrant_retrieval.py`)
+- `.\.venv\Scripts\python.exe -m compileall -q agent gateway models hub traceproxy bin config/mcp/miyori_mcp config/retrieval` -> **exit `0`**
 - `cd web && npx.cmd tsc --noEmit --incremental false && npm.cmd run build` -> **exit `0`** (`Route /`: `461 kB`, `First Load JS 576 kB`)
 - **`T-6.5` Browser Visual QA (`2026-12-16`):**
   - Unauthenticated `LoginView` on live rig (`http://192.168.88.202:8775/`): **PASS** on Desktop (`1366x860`) and Mobile (`375x812`) — full-viewport `MorphOrb` canvas, `0` horizontal overflow, `0` console/page errors.
@@ -26,7 +26,7 @@ Updated: **2026-12-16**, Windows bench (`E:\Work\Miyori`, `sayomiyori/Miyori` br
 
 ## Not Verified Yet
 
-1. **Deferred heavy upgrades:** tracked in `TASK-QUEUE.md` ("Open Phases & Deferred Complex Upgrades") — **`U-1..U-5`** (`Temporal`, `ToolHive`/microVM, `Qdrant` + local embed/rerank, `Langfuse`, `vLLM`).
+1. **Remaining deferred heavy upgrades:** tracked in `TASK-QUEUE.md` ("Open Phases & Deferred Complex Upgrades") — **`U-1`, `U-2`, `U-4`, `U-5`** (`Temporal`, `ToolHive`/microVM, `Langfuse`, `vLLM`).
 
 ## Ordered Backlog Blueprint (Continue From Here)
 
@@ -35,8 +35,9 @@ Updated: **2026-12-16**, Windows bench (`E:\Work\Miyori`, `sayomiyori/Miyori` br
 3. ~~**Rig sync, hardened MCP runtime, Linux `pytest` & `E:\Work\Miyori` sync**~~ (**done 2026-12-16**)
 4. ~~**Phase 8 (`T-8.1` Document Intelligence & OCR)**~~ (**done 2026-12-16**)
 5. ~~**PDF inline preview, workspace inline media & anti-refusal prompt fixes**~~ (**done 2026-12-16**)
-6. ~~**Phase 9 (`T-9.1` Real-time Voice & Audio)**~~ (**done 2026-12-16**) — `agent/voice.py`, `/api/voice/{status,transcribe,speak,turn}` through `core.run_turn`, opt-in `qwen3-asr`/`qwen3-tts` profiles, frontend `MediaRecorder`/server-TTS/barge-in/`MorphOrb` reactivity.
-7. **Next:** Pick any optional scale-up upgrade **`U-1..U-5`** from `TASK-QUEUE.md` when needed.
+6. ~~**Phase 9 (`T-9.1` Real-time Voice & Audio)**~~ (**done 2026-12-16**)
+7. ~~**`U-3` Dedicated Qdrant + Local CPU Embed/Rerank Stack**~~ (**done 2026-12-16**) — `agent/ctx_index.py` Qdrant REST backend + `config/retrieval/` (`qdrant/qdrant:v1.13.4` `:6333` + FastEmbed/CrossEncoder `:9110`, zero GPU VRAM).
+8. **Next:** Pick any remaining upgrade **`U-1`, `U-2`, `U-4`, `U-5`** from `TASK-QUEUE.md` when needed.
 
 ## Two Machines
 
