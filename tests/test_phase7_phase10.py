@@ -62,6 +62,9 @@ def _setup(monkeypatch, tmp_path):
     monkeypatch.setenv("MIYORI_SESSIONS_DB", str(tmp_path / "sessions.sqlite"))
     monkeypatch.setenv("MIYORI_MCP_CONFIG", str(tmp_path / "missing-mcp.json"))
     monkeypatch.setenv("MIYORI_PROVIDERS_FILE", str(tmp_path / "providers.json"))
+    monkeypatch.delenv("MIYORI_EMBED_BASE", raising=False)
+    monkeypatch.delenv("MIYORI_RERANK_BASE", raising=False)
+    monkeypatch.delenv("MIYORI_QDRANT_URL", raising=False)
 
     from agent import app as agent_app, core, ctx_index, store, tools
 
