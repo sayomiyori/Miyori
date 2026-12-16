@@ -1,0 +1,30 @@
+# Miyori U-1 Temporal Server (dev/single-node SQLite-backed persistence).
+# Bound strictly to 127.0.0.1:7233 (gRPC) and 127.0.0.1:8233 (Web UI) per T-1.7.
+
+name: miyori-temporal
+
+services:
+  temporal:
+    image: temporalio/temporal:latest
+    container_name: miyori-temporal
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    command:
+      - server
+      - start-dev
+      - --ip
+      - 0.0.0.0
+      - --port
+      - '7233'
+      - --ui-port
+      - '8233'
+      - --db-filename
+      - /data/temporal.db
+      - --namespace
+      - ${MIYORI_TEMPORAL_NAMESPACE:-default}
+    ports:
+      - '127.0.0.1:7233:7233'
+      - '127.0.0.1:8233:8233'
+    volumes:
+      - ${TEMPORAL_DATA:-./data}:/data

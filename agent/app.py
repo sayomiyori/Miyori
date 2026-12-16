@@ -30,7 +30,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Streamin
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel, Field
 
-from . import core, ctx_index as ctx_index_mod, devices as devices_mod, doc_ingest as doc_ingest_mod, mcp as mcp_mod, memory_graph as memory_graph_mod, observability, office_preview, providers as providers_mod, status_report, store, telemetry as telemetry_mod, voice as voice_mod, workflows as workflows_mod
+from . import core, ctx_index as ctx_index_mod, devices as devices_mod, doc_ingest as doc_ingest_mod, mcp as mcp_mod, memory_graph as memory_graph_mod, observability, office_preview, providers as providers_mod, status_report, store, telemetry as telemetry_mod, temporal_bridge, voice as voice_mod, workflows as workflows_mod
 from .security import auth_limiter, check_csrf
 
 try:
@@ -2250,6 +2250,70 @@ async def api_workflow_resume(wf_id: str, user: str = Depends(auth)) -> JSONResp
     if wf is None:
         raise HTTPException(404, "workflow not found")
     return JSONResponse({"ok": True, "workflow": wf})
+
+
+@app.get("/api/workflows/temporal/status")
+async def api_temporal_status(user: str = Depends(auth)) -> JSONResponse:
+    return JSONResponse(temporal_bridge.temporal_status())
+
+
+@app.post("/api/workflows/{wf_id}/temporal/start")
+async def api_temporal_start(wf_id: str, request: Request, user: str = Depends(auth)) -> JSONResponse:
+    check_csrf(request)
+    wf = await asyncio.to_thread(
+        workflows_mod.get_workflow,
+        wf_id,
+        owner=user,
+        allow_legacy=_allow_legacy(user),
+    )
+    if wf is None:
+        raise HTTPException(404, "workflow not found")
+    res = await temporal_bridge.start_temporal_workflow(
+        wf_id,
+        str(wf.get("title") or "Workflow"),
+        list(wf.get("steps") or []),
+        owner=user,
+        session_id=str(wf.get("session_id") or ""),
+    )
+    if not res.get("ok"):
+        err = str(res.get("error") or "temporal start failed")
+        raise HTTPException(503 if "not configured" in err or "not installed" in err else 502, err)
+    return JSONResponse(res)
+
+
+@app.get("/api/workflows/{wf_id}/temporal/status")
+async def api_temporal_describe(wf_id: str, user: str = Depends(auth)) -> JSONResponse:
+    wf = await asyncio.to_thread(
+        workflows_mod.get_workflow,
+        wf_id,
+        owner=user,
+        allow_legacy=_allow_legacy(user),
+    )
+    if wf is None:
+        raise HTTPException(404, "workflow not found")
+    res = await temporal_bridge.describe_temporal_workflow(wf_id)
+    if not res.get("ok"):
+        err = str(res.get("error") or "temporal status failed")
+        raise HTTPException(503 if "not configured" in err or "not installed" in err else 502, err)
+    return JSONResponse(res)
+
+
+@app.post("/api/workflows/{wf_id}/temporal/cancel")
+async def api_temporal_cancel(wf_id: str, request: Request, user: str = Depends(auth)) -> JSONResponse:
+    check_csrf(request)
+    wf = await asyncio.to_thread(
+        workflows_mod.get_workflow,
+        wf_id,
+        owner=user,
+        allow_legacy=_allow_legacy(user),
+    )
+    if wf is None:
+        raise HTTPException(404, "workflow not found")
+    res = await temporal_bridge.cancel_temporal_workflow(wf_id)
+    if not res.get("ok"):
+        err = str(res.get("error") or "temporal cancel failed")
+        raise HTTPException(503 if "not configured" in err or "not installed" in err else 502, err)
+    return JSONResponse(res)
 
 
 @app.get("/api/approvals")
