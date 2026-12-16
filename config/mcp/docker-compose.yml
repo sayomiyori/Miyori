@@ -40,6 +40,7 @@ services:
       context: .
       dockerfile: Dockerfile
     container_name: miyori-mcp-comfy
+    runtime: ${MCP_HOST_SANDBOX_RUNTIME:-runc}
     restart: unless-stopped
     user: '${MCP_UID:-1000}:${MCP_GID:-1000}'
     read_only: true
@@ -90,6 +91,7 @@ services:
       context: .
       dockerfile: Dockerfile
     container_name: miyori-mcp-media
+    runtime: ${MCP_HOST_SANDBOX_RUNTIME:-runc}
     restart: unless-stopped
     user: '${MCP_UID:-1000}:${MCP_GID:-1000}'
     read_only: true

@@ -70,7 +70,55 @@ def test_mcp_server_sandbox_command_builders_and_fail_closed(tmp_path: Path, mon
     # ToolHive wraps cleanly when thv binary is present
     monkeypatch.setattr(mcp_mod.shutil, "which", lambda name: "/usr/local/bin/thv" if name == "thv" else None)
     thv_cmd, _, _ = srv_thv._build_stdio_command()
-    assert thv_cmd == ["/usr/local/bin/thv", "run", "--transport", "stdio", "fetch"]
+    assert thv_cmd[:2] == ["/usr/local/bin/thv", "run"]
+    assert "--proxy-mode" in thv_cmd and "streamable-http" in thv_cmd
+    assert "--read-only-rootfs" in thv_cmd
+    assert "--transport" in thv_cmd and "stdio" in thv_cmd
+    assert "--name" in thv_cmd
+    assert "--proxy-port" in thv_cmd
+    assert thv_cmd[-1] == "fetch"
+
+
+def test_toolhive_start_and_stop_lifecycle(tmp_path: Path, monkeypatch) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    monkeypatch.setattr(mcp_mod.shutil, "which", lambda name: "/usr/local/bin/thv" if name == "thv" else None)
+    monkeypatch.setattr(mcp_mod, "_pick_free_loopback_port", lambda: 19922)
+
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **_kwargs):
+        calls.append(list(cmd))
+        return mcp_mod.subprocess.CompletedProcess(cmd, 0, "", "")
+
+    class DummySock:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    monkeypatch.setattr(mcp_mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(mcp_mod.socket, "create_connection", lambda *_a, **_kw: DummySock())
+
+    srv = mcp_mod.McpServer(
+        name="oci_tool",
+        sandbox="toolhive",
+        image="alpine/mcp:1.0",
+        network="none",
+        cwd=str(ws),
+    )
+    srv.start()
+    assert srv._effective_url == "http://127.0.0.1:19922/mcp"
+    assert srv.snapshot()["transport"] == "http"
+    assert srv.snapshot()["endpoint"] == "alpine/mcp:1.0"
+    assert calls[0][:2] == ["/usr/local/bin/thv", "run"]
+    assert "--network" in calls[0] and "none" in calls[0]
+
+    srv.stop()
+    assert calls[-1][:2] == ["/usr/local/bin/thv", "rm"]
+    assert calls[-1][2] == calls[0][calls[0].index("--name") + 1]
+    assert srv._effective_url is None
 
 
 def test_load_servers_sandbox_fields_and_api_route(tmp_path: Path, monkeypatch) -> None:
@@ -111,9 +159,9 @@ def test_compose_gvisor_runtime_knob_and_temporal_worker_systemd_unit() -> None:
     services = compose["services"]
     for bridge_svc in ("mcp-docs", "mcp-onec", "mcp-shell", "mcp-browser"):
         assert services[bridge_svc].get("runtime") == "${MCP_SANDBOX_RUNTIME:-runc}"
-    # Host-networked loopback sidecars keep default runtime for 127.0.0.1 engine access
-    assert "runtime" not in services["mcp-comfy"]
-    assert "runtime" not in services["mcp-media"]
+    # Host-networked loopback sidecars use runc by default or runsc-host (gVisor hostinet)
+    assert services["mcp-comfy"].get("runtime") == "${MCP_HOST_SANDBOX_RUNTIME:-runc}"
+    assert services["mcp-media"].get("runtime") == "${MCP_HOST_SANDBOX_RUNTIME:-runc}"
 
     unit_txt = (HERE / "examples/systemd/miyori-temporal-worker.service").read_text(encoding="utf-8")
     assert "bin/miyori-temporal-worker.py" in unit_txt

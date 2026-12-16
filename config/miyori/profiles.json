@@ -35,6 +35,7 @@
       "vram_mib": 21100,
       "context": { "default": 524288, "max": 524288 },
       "autostart": true,
+      "systemd_unit": "hardpro-seppia-brain.service",
       "group": "stock",
       "badge": "512K · Сток",
       "label": "Qwen4-35B-A3B (seppia, 512K)",
@@ -106,6 +107,34 @@
       "badge": "Unbound · 536 t/s",
       "label": "Qwen4-35B-A3B Unbound (uncensored, 512K)",
       "note": "Unbound v1.1 UD-IQ4_XS uncensored GPU 0 profile (DFlash2 + seal2 512K + Vision)."
+    },
+    "qwen3.5-9b-vllm": {
+      "backend": "vllm",
+      "gpus": [0],
+      "port": 8043,
+      "bin": "/home/hp_local_llm/.local/share/hardpro/vllm/bin/vllm",
+      "model_path": "/srv/models/weights/Qwen3.5-9B-W4A16",
+      "alias": "qwen3.5-9b-vllm",
+      "chat_template": "/srv/models/weights/Qwen3.5-9B-W4A16/chat_template.jinja",
+      "n_ctx": 262144,
+      "gpu_util": 0.90,
+      "max_num_seqs": 16,
+      "vram_mib": 21500,
+      "args": [
+        "--language-model-only",
+        "--enable-prefix-caching",
+        "--max-num-batched-tokens",
+        "8192"
+      ],
+      "env": {
+        "VLLM_WORKER_MULTIPROC_METHOD": "spawn"
+      },
+      "context": { "default": 262144, "max": 262144 },
+      "autostart": false,
+      "group": "stock",
+      "badge": "vLLM · Batch @16",
+      "label": "Qwen3.5-9B W4A16 (vLLM multi-stream, 262K)",
+      "note": "Opt-in U-5 multi-stream continuous-batching profile on GPU 0 (vLLM 0.34.0, 16 concurrent sequences, 262K native context). Evicts seppia :8003 while active."
     },
     "comfyui": {
       "backend": "external",

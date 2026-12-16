@@ -63,6 +63,7 @@ p = Path("/etc/docker/daemon.json")
 cfg = json.loads(p.read_text(encoding="utf-8")) if p.is_file() and p.read_text(encoding="utf-8").strip() else {}
 runtimes = cfg.setdefault("runtimes", {})
 runtimes["runsc"] = {"path": "/usr/local/bin/runsc"}
+runtimes["runsc-host"] = {"path": "/usr/local/bin/runsc", "runtimeArgs": ["--network=host"]}
 p.parent.mkdir(parents=True, exist_ok=True)
 p.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
 PY

@@ -2,13 +2,13 @@
 
 Living handoff, not an archive. Overwritten at the end of each session.
 
-Updated: **2026-12-16**, Windows bench (`E:\Work\Miyori`, `sayomiyori/Miyori` branch `main` including **Phase 8 `T-8.1`**, PDF/media fixes, **Phase 9 `T-9.1` Voice**, **`U-1` Temporal + systemd worker**, **`U-2` gVisor/ToolHive MCP Isolation**, **`U-3` Qdrant**, and **`U-4` Langfuse**).
+Updated: **2026-12-16**, Windows bench (`E:\Work\Miyori`, `sayomiyori/Miyori` branch `main` including **Phase 8 `T-8.1`**, PDF/media fixes, **Phase 9 `T-9.1` Voice**, **`U-1` Temporal + systemd worker**, **`U-2` gVisor `runsc`/`runsc-host` + ToolHive `thv run`**, **`U-3` Qdrant**, **`U-4` Langfuse**, and **`U-5` vLLM multi-stream**).
 
 ## Current Verified State (Where We Stopped)
 
 ### Windows Bench (`E:\Work\Miyori`, Python 3.14.8)
-- `.\.venv\Scripts\python.exe -m pytest -q` -> **`265 passed, 4 skipped`** (full suite green on final tree including `tests/test_u2_mcp_sandbox_and_worker_unit.py`)
-- `.\.venv\Scripts\python.exe -m compileall -q agent gateway models hub traceproxy bin config/mcp/miyori_mcp config/retrieval` -> **exit `0`**
+- `.\.venv\Scripts\python.exe -m pytest -q` -> **`269 passed, 4 skipped`** (full suite green including `tests/test_u2_mcp_sandbox_and_worker_unit.py` and `tests/test_u5_vllm_multistream.py`)
+- `.\.venv\Scripts\python.exe -m compileall -q agent gateway models hub traceproxy bin config/mcp/miyori_mcp config/retrieval tests` -> **exit `0`**
 - `cd web && npx.cmd tsc --noEmit --incremental false && npm.cmd run build` -> **exit `0`** (`Route /`: `461 kB`, `First Load JS 576 kB`)
 - **`T-6.5` Browser Visual QA (`2026-12-16`):**
   - Unauthenticated `LoginView` on live rig (`http://192.168.88.202:8775/`): **PASS** on Desktop (`1366x860`) and Mobile (`375x812`) — full-viewport `MorphOrb` canvas, `0` horizontal overflow, `0` console/page errors.
@@ -16,17 +16,19 @@ Updated: **2026-12-16**, Windows bench (`E:\Work\Miyori`, `sayomiyori/Miyori` br
   - Live authenticated UI on `http://192.168.88.202:8775/` with `seppia`/MCP and physical smartphone touch-gestures: **PASS** (confirmed by maintainer `2026-12-16`).
 
 ### Live Rig (`hardpro-llm` / `192.168.88.202`, verified `2026-12-16`)
-- `~/miyori-repo` synced on `main` at **`60bee2f`** (clean tree aside from untracked `config/mcp/data/comfy`), `web/.next/BUILD_ID` built (`2026-12-15 18:36 UTC`), `miyori-agent` & `miyori-web` restarted (`2026-12-15 18:37 UTC`).
-- `.venv/bin/python -m pytest -q` -> **`242 passed, 2 skipped`** (`37.66s`)
-- `.venv/bin/python -m compileall -q agent gateway models hub traceproxy bin config/mcp/miyori_mcp` -> **exit `0`**
-- `systemd --user`: `miyori-{agent,hub,web,gateway}` all **`active (running)`**.
-- HTTP: `:9444/healthz`, `:9443/healthz`, `:8080/`, `:8775/`, `:8003/v1/models` (`seppia v0.6.4`), `:8180/health` — all `200 OK`.
-- Docker: 6/6 `miyori-mcp-*` containers running with **`ReadonlyRootfs=true`** (`ro=true`) and clean runtime logs; `miyori-jaeger`, `miyori-prometheus`, `miyori-grafana`, `hardpro-gpustack-pilot` all `Up`.
-- **GPU isolation:** `GPU 0` `20,515 / 24,576 MiB`, **`GPU 1` untouched at `4 / 24,576 MiB`**, `GPU 2` `18,868 / 24,576 MiB`.
+- `~/miyori-repo` synced on `main`; `.venv/bin/python -m pytest -q` -> **`271 passed, 2 skipped`** (`43.05s`)
+- `.venv/bin/python -m compileall -q agent gateway models hub traceproxy bin config/mcp/miyori_mcp config/retrieval tests` -> **exit `0`**
+- `MIYORI_MODELS_FILE=config/miyori/profiles.json .venv/bin/python bin/miyori-model.py check` -> **`ok: true, problems: []`**
+- `systemd --user`: `miyori-{agent,hub,web,gateway,temporal-worker}` all **`active (running)`**.
+- HTTP: `:9444/healthz`, `:9443/healthz`, `:8080/`, `:8775/`, `:8003/v1/models` (`seppia v0.6.4`), `:8180/health`, `/api/mcp/sandbox` (`gvisor_runsc: true`, `gvisor_runsc_host: true`, `toolhive_thv: true`) — all `200 OK`; `6/6` MCP `probe_ok=True`.
+- Docker: 6/6 `miyori-mcp-*` containers running with **`ReadonlyRootfs=true`** (`ro=true`) under gVisor (`runsc` for `docs`/`onec`/`shell`/`browser`, `runsc-host` for `comfy`/`media`); `miyori-temporal`, `miyori-langfuse`, `miyori-langfuse-db`, `miyori-retrieval`, `miyori-qdrant`, `miyori-jaeger`, `miyori-prometheus`, `miyori-grafana`, `hardpro-gpustack-pilot` all `Up`.
+- **Live ToolHive `thv run` (`v0.80.0`):** verified external `python:3.12-slim` OCI container via `McpServer(sandbox="toolhive")` (`initialize`, `health_probe`, `call("sandbox_uname")`, `thv list`, and `thv rm` on `stop()`).
+- **Live `U-5` `vLLM` benchmark (`benchmarks/0.2/u5-vllm-multistream.md`):** `qwen3.5-9b-vllm` (`:8043`, 262K, `20,117 MiB` VRAM, `45.22s` cold boot) scaled to `649.7 tok/s` `@8` (`0` errors, `130.4 ms` max TTFT) vs `seppia` `573.89 tok/s` (`3/8` `503` errors); `seppia :8003` restored automatically via `miyori-model.py start qwen4-35b-a3b`.
+- **GPU isolation:** `GPU 0` `20,225 / 24,576 MiB`, **`GPU 1` untouched at `4 / 24,576 MiB`**, `GPU 2` `18,868 / 24,576 MiB`.
 
 ## Not Verified Yet
 
-1. **Remaining deferred heavy upgrade:** tracked in `TASK-QUEUE.md` ("Open Phases & Deferred Complex Upgrades") — **`U-5`** (Multi-stream `vLLM` evaluation on `GPU 0`, opt-in so `seppia` default decode speed is preserved).
+None — Phases 0–10 and deferred upgrades `U-1` through `U-5` are implemented, built (`pytest` + `compileall` + `web` `tsc`/`next build`), and verified live on `hardpro-llm`.
 
 ## Ordered Backlog Blueprint (Continue From Here)
 
@@ -40,7 +42,7 @@ Updated: **2026-12-16**, Windows bench (`E:\Work\Miyori`, `sayomiyori/Miyori` br
 8. ~~**`U-4` Langfuse Prompt & Eval Stack (`config/langfuse/`)**~~ (**done 2026-12-16**)
 9. ~~**`U-1` Temporal Server (`config/temporal/` + `miyori-temporal-worker.service`)**~~ (**done 2026-12-16**)
 10. ~~**`U-2` gVisor (`runsc`) / ToolHive MCP Isolation**~~ (**done 2026-12-16**)
-11. **Next:** Optional **`U-5`** (`vLLM` multi-stream serving benchmark/profile on `GPU 0`) when concurrent multi-user load demands it.
+11. ~~**`U-5` Multi-stream `vLLM` benchmark/profile on `GPU 0`**~~ (**done 2026-12-16**)
 
 ## Two Machines
 

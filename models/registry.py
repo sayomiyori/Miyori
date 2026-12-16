@@ -600,7 +600,7 @@ def _binary_for(prof: dict) -> tuple[str, str, str]:
     if prof["backend"] == "seppia":
         return str(_expand(prof.get("bin")) or SEPPIA), "MIYORI_SEPPIA_BIN", "seppia"
     if prof["backend"] == "vllm":
-        return VLLM, "MIYORI_VLLM_BIN", "vllm"
+        return str(_expand(prof.get("bin")) or VLLM), "MIYORI_VLLM_BIN", "vllm"
     return str(_expand(prof.get("bin")) or LLAMA), "MIYORI_LLAMA_BIN", Path(LLAMA).name
 
 
@@ -612,16 +612,23 @@ def _cmd_vllm(prof: dict) -> list[str]:
     p = Path(path)
     if not (p.is_dir() or p.is_file()):
         raise RegistryError(f"model missing: {path}")
-    if not (Path(VLLM).is_file() or shutil.which(VLLM)):
-        raise RegistryError(f"no vllm binary: {VLLM} (MIYORI_VLLM_BIN)")
-    cmd = [VLLM, "serve", path]
+    vllm_bin = str(_expand(prof.get("bin")) or VLLM)
+    if not (Path(vllm_bin).is_file() or shutil.which(vllm_bin)):
+        raise RegistryError(f"no vllm binary: {vllm_bin} (MIYORI_VLLM_BIN)")
+    cmd = [vllm_bin, "serve", path]
     alias = prof.get("alias") or prof.get("served_name") or prof["id"]
     cmd += ["--served-model-name", str(alias),
             "--host", "127.0.0.1", "--port", str(int(prof["port"]))]
+    if prof.get("chat_template"):
+        ct = _expand(prof["chat_template"])
+        if ct:
+            cmd += ["--chat-template", ct]
     if prof.get("n_ctx"):
         cmd += ["--max-model-len", str(int(prof["n_ctx"]))]
     if prof.get("gpu_util"):
         cmd += ["--gpu-memory-utilization", str(float(prof["gpu_util"]))]
+    if prof.get("max_num_seqs"):
+        cmd += ["--max-num-seqs", str(int(prof["max_num_seqs"]))]
     token = token_for(prof["id"])
     if token:
         cmd += ["--api-key", token]
@@ -635,6 +642,18 @@ def _logfile(model: str) -> Path:
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     slug = re.sub(r"[^A-Za-z0-9._-]+", "-", model).strip("-") or "model"
     return LOG_DIR / f"model-{slug}.log"
+
+
+def _systemd_env(prof: dict) -> dict[str, str]:
+    """Return environment for systemctl, ensuring XDG_RUNTIME_DIR for user units."""
+    env = os.environ.copy()
+    if os.name != "nt":
+        scope = str(prof.get("systemd_scope") or "user").strip().lower()
+        if scope != "system" and "XDG_RUNTIME_DIR" not in env:
+            uid_dir = f"/run/user/{os.getuid()}"
+            if Path(uid_dir).is_dir():
+                env["XDG_RUNTIME_DIR"] = uid_dir
+    return env
 
 
 def _systemd_cmd(prof: dict, action: str) -> list[str] | None:
@@ -706,13 +725,20 @@ def launch(model: str, evict: bool | None = None, wait: bool = True) -> dict:
             time.sleep(2.0)
 
     memory = _vram_check(prof)
+    if not memory["ok"] and evicted:
+        for _ in range(16):
+            time.sleep(0.5)
+            memory = _vram_check(prof)
+            if memory["ok"]:
+                break
     if not memory["ok"]:
         raise RegistryError(memory["error"] +
                             (f" (evicted: {', '.join(evicted)})" if evicted else ""))
 
     if sys_start:
         try:
-            res = subprocess.run(sys_start, capture_output=True, text=True, timeout=30, check=False)
+            res = subprocess.run(sys_start, capture_output=True, text=True, timeout=30,
+                                 env=_systemd_env(prof), check=False)
         except OSError as exc:
             raise RegistryError(f"systemctl start failed for {model}: {exc}") from exc
         if res.returncode != 0:
@@ -733,6 +759,9 @@ def launch(model: str, evict: bool | None = None, wait: bool = True) -> dict:
 
     cmd = _cmd(prof)
     env = os.environ.copy()
+    if isinstance(prof.get("env"), dict):
+        for k, v in prof["env"].items():
+            env[str(k)] = str(_expand(str(v)) or v)
     gpu_ids = prof["gpus"]
     if gpu_ids:
         env["CUDA_VISIBLE_DEVICES"] = ",".join(str(int(g)) for g in gpu_ids)
@@ -857,7 +886,8 @@ def stop(model: str) -> dict:
         port = int(prof.get("port") or 0)
         was_up = _health(port) if port else False
         try:
-            res = subprocess.run(sys_stop, capture_output=True, text=True, timeout=20, check=False)
+            res = subprocess.run(sys_stop, capture_output=True, text=True, timeout=20,
+                                 env=_systemd_env(prof), check=False)
         except OSError as exc:
             return {"ok": False, "model": model, "stopped": False, "error": str(exc)}
         if res.returncode != 0:

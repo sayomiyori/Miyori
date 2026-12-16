@@ -353,12 +353,20 @@ def _safe_stdio_environ(explicit_env: dict[str, str] | None = None) -> dict[str,
     return out
 
 
+def _pick_free_loopback_port() -> int:
+    """Bind an ephemeral loopback port and return its port number."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
 def mcp_sandbox_capabilities() -> dict[str, Any]:
     """Probe available container/microVM MCP sandboxes (Docker, gVisor runsc, ToolHive thv)."""
     docker_bin = shutil.which("docker")
     runsc_bin = shutil.which("runsc")
     thv_bin = shutil.which("thv") or shutil.which("toolhive")
     docker_has_runsc = False
+    docker_has_runsc_host = False
     if docker_bin:
         try:
             proc = subprocess.run(
@@ -367,17 +375,29 @@ def mcp_sandbox_capabilities() -> dict[str, Any]:
                 text=True,
                 timeout=4.0,
             )
-            if proc.returncode == 0 and "runsc" in (proc.stdout or ""):
-                docker_has_runsc = True
+            if proc.returncode == 0:
+                raw_rt = proc.stdout or ""
+                try:
+                    rt_map = json.loads(raw_rt)
+                except ValueError:
+                    rt_map = {}
+                if isinstance(rt_map, dict) and rt_map:
+                    docker_has_runsc = "runsc" in rt_map
+                    docker_has_runsc_host = "runsc-host" in rt_map
+                else:
+                    docker_has_runsc = "runsc" in raw_rt
+                    docker_has_runsc_host = "runsc-host" in raw_rt
         except (OSError, subprocess.SubprocessError):
             pass
     return {
         "ok": True,
         "docker": bool(docker_bin),
         "gvisor_runsc": bool(runsc_bin) and docker_has_runsc,
+        "gvisor_runsc_host": bool(runsc_bin) and docker_has_runsc_host,
         "runsc_binary": bool(runsc_bin),
         "toolhive_thv": bool(thv_bin),
         "compose_runtime": (os.environ.get("MCP_SANDBOX_RUNTIME") or "runc").strip() or "runc",
+        "compose_host_runtime": (os.environ.get("MCP_HOST_SANDBOX_RUNTIME") or "runc").strip() or "runc",
         "stdio_env_scrubbing": True,
     }
 
@@ -408,6 +428,8 @@ class McpServer:
         self.proc: subprocess.Popen[str] | None = None
         self._http: httpx.Client | None = None
         self._session_id: str = ""
+        self._thv_url: str | None = None
+        self._thv_workload: str = ""
         self._waiters: dict[int, queue.Queue[dict[str, Any] | None]] = {}
         self._waiters_lock = threading.Lock()
         self._closed_eof = False
@@ -504,6 +526,10 @@ class McpServer:
             self._half_open_in_flight = False
             self._last_error = ""
 
+    @property
+    def _effective_url(self) -> str | None:
+        return self.url or self._thv_url
+
     def snapshot(self) -> dict[str, Any]:
         """Return safe non-secret health and circuit-breaker metrics."""
         with self._state_lock:
@@ -511,11 +537,16 @@ class McpServer:
             state = self._cb_state
             if state == "open":
                 retry_after = max(0.0, self.cb_cooldown - (time.monotonic() - self._opened_at))
+            eff_url = self._effective_url
+            if self.url:
+                endpoint = _safe_url_label(self.url)
+            else:
+                endpoint = self.image or Path(self.command).name
             return {
                 "name": self.name,
-                "transport": "http" if self.url else "stdio",
+                "transport": "http" if eff_url else "stdio",
                 "sandbox": self.sandbox or ("container" if self.url else "none"),
-                "endpoint": _safe_url_label(self.url) if self.url else (self.image or Path(self.command).name),
+                "endpoint": endpoint,
                 "initialized": self._initialized,
                 "tools_count": len(self._tools),
                 "circuit_state": state,
@@ -551,6 +582,74 @@ class McpServer:
                     timeout=httpx.Timeout(min(10.0, self.timeout), read=self.timeout),
                 )
                 return
+            if self.sandbox in ("toolhive", "thv"):
+                if self._http is not None and self._thv_url:
+                    return
+                port = _pick_free_loopback_port()
+                safe_slug = re.sub(r"[^a-z0-9-]+", "-", self.name.lower()).strip("-") or "mcp"
+                workload_name = f"miyori-{safe_slug}-{os.getpid()}"
+                cmd, environ, workdir = self._build_toolhive_command(port, workload_name)
+                thv_bin = cmd[0]
+                try:
+                    res = subprocess.run(
+                        cmd,
+                        env=environ,
+                        cwd=workdir,
+                        capture_output=True,
+                        text=True,
+                        timeout=min(60.0, max(15.0, self.timeout)),
+                        check=False,
+                    )
+                except (OSError, subprocess.SubprocessError) as exc:
+                    raise McpTransportError(f"{self.name}: thv run failed: {exc}") from exc
+                if res.returncode != 0:
+                    try:
+                        subprocess.run(
+                            [thv_bin, "rm", workload_name],
+                            env=environ,
+                            capture_output=True,
+                            timeout=10.0,
+                            check=False,
+                        )
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+                    detail = (res.stderr or res.stdout or "").strip()[:300]
+                    raise McpTransportError(f"{self.name}: thv run failed ({res.returncode}): {detail}")
+                deadline = time.monotonic() + min(15.0, max(3.0, self.timeout))
+                ready = False
+                while time.monotonic() < deadline:
+                    try:
+                        with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+                            ready = True
+                            break
+                    except OSError:
+                        time.sleep(0.1)
+                if not ready:
+                    try:
+                        subprocess.run(
+                            [thv_bin, "rm", workload_name],
+                            env=environ,
+                            capture_output=True,
+                            timeout=10.0,
+                            check=False,
+                        )
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+                    raise McpTransportError(f"{self.name}: ToolHive proxy did not open 127.0.0.1:{port}")
+                self._thv_workload = workload_name
+                self._thv_url = f"http://127.0.0.1:{port}/mcp"
+                try:
+                    transport = httpx.HTTPTransport(
+                        socket_options=[(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)]
+                    )
+                except TypeError:
+                    transport = httpx.HTTPTransport()
+                self._http = httpx.Client(
+                    transport=transport,
+                    trust_env=False,
+                    timeout=httpx.Timeout(min(10.0, self.timeout), read=self.timeout),
+                )
+                return
             if self.proc is not None and self.proc.poll() is None and not self._closed_eof:
                 return
             cmd, environ, workdir = self._build_stdio_command()
@@ -566,6 +665,40 @@ class McpServer:
                 self._closed_eof = False
             threading.Thread(target=self._reader, args=(self.proc,), daemon=True).start()
             threading.Thread(target=self._stderr, args=(self.proc,), daemon=True).start()
+
+    def _build_toolhive_command(self, port: int, workload_name: str) -> tuple[list[str], dict[str, str], str]:
+        thv = shutil.which("thv") or shutil.which("toolhive")
+        if not thv:
+            raise McpError(f"{self.name}: ToolHive ('thv') is not installed; refusing unsandboxed fallback")
+        target = self.image or self.command
+        if not target:
+            raise McpError(f"{self.name}: sandbox='toolhive' requires 'image' or 'command'")
+        workdir = _cwd(self.cwd)
+        cmd = [
+            thv, "run",
+            "--name", workload_name,
+            "--host", "127.0.0.1",
+            "--proxy-port", str(int(port)),
+            "--proxy-mode", "streamable-http",
+            "--read-only-rootfs",
+            "--transport", "stdio",
+        ]
+        if self.network in ("none", "host"):
+            cmd.extend(["--network", self.network])
+        if Path(workdir).is_dir():
+            cmd.extend(["-v", f"{workdir}:/workspace"])
+        for k, v in self.env.items():
+            cmd.extend(["-e", f"{k}={v}"])
+        if self.image:
+            cmd.append(self.image)
+            tail = ([self.command] if self.command else []) + list(self.args)
+            if tail:
+                cmd.extend(["--", *tail])
+        else:
+            cmd.append(self.command)
+            if self.args:
+                cmd.extend(["--", *self.args])
+        return cmd, _safe_stdio_environ({}), workdir
 
     def _build_stdio_command(self) -> tuple[list[str], dict[str, str], str]:
         mode = self.sandbox
@@ -599,13 +732,7 @@ class McpServer:
             return cmd, _safe_stdio_environ({}), workdir
 
         if mode in ("toolhive", "thv"):
-            thv = shutil.which("thv") or shutil.which("toolhive")
-            if not thv:
-                raise McpError(f"{self.name}: ToolHive ('thv') is not installed; refusing unsandboxed fallback")
-            target = self.image or self.command
-            if not target:
-                raise McpError(f"{self.name}: sandbox='toolhive' requires 'image' or 'command'")
-            return [thv, "run", "--transport", "stdio", target, *self.args], _safe_stdio_environ(self.env), workdir
+            return self._build_toolhive_command(0, f"miyori-{self.name}")
 
         raise McpError(f"{self.name}: unsupported sandbox mode {mode!r}")
 
@@ -640,10 +767,11 @@ class McpServer:
 
     def stop(self) -> None:
         with self._rpc_lock:
+            eff_url = self._effective_url
             if self._http is not None:
-                if self._session_id and self.url:
+                if self._session_id and eff_url:
                     try:
-                        self._http.delete(self.url, headers=self._http_headers(), timeout=5.0)
+                        self._http.delete(eff_url, headers=self._http_headers(), timeout=5.0)
                     except httpx.HTTPError:
                         pass
                 try:
@@ -651,6 +779,22 @@ class McpServer:
                 finally:
                     self._http = None
                     self._session_id = ""
+            if self._thv_workload:
+                thv = shutil.which("thv") or shutil.which("toolhive")
+                if thv:
+                    try:
+                        subprocess.run(
+                            [thv, "rm", self._thv_workload],
+                            env=_safe_stdio_environ({}),
+                            capture_output=True,
+                            text=True,
+                            timeout=15.0,
+                            check=False,
+                        )
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+                self._thv_workload = ""
+                self._thv_url = None
             if self.proc is not None:
                 if self.proc.poll() is None:
                     self.proc.terminate()
@@ -722,19 +866,33 @@ class McpServer:
         with self._rpc_lock:
             if self._http is None:
                 self.start()
-            if self._http is None or self.url is None:
+            eff_url = self._effective_url
+            if self._http is None or eff_url is None:
                 raise McpTransportError(f"{self.name}: http client not initialized")
             self._id += 1
             rid = self._id
             headers = self._http_headers()
             http_cli = self._http
         payload = {"jsonrpc": "2.0", "id": rid, "method": method, "params": params or {}}
-        try:
-            resp = http_cli.post(
-                self.url, json=payload, headers=headers, timeout=timeout
-            )
-        except httpx.HTTPError as exc:
-            raise McpTransportError(f"{self.name}: {type(exc).__name__}: {exc}") from exc
+        attempts = 9 if (self.sandbox in ("toolhive", "thv") and not self._initialized) else 1
+        resp: httpx.Response | None = None
+        for idx in range(attempts):
+            try:
+                resp = http_cli.post(
+                    eff_url, json=payload, headers=headers, timeout=timeout
+                )
+            except (httpx.ConnectError, httpx.ReadError) as exc:
+                if idx + 1 < attempts:
+                    time.sleep(0.25)
+                    continue
+                raise McpTransportError(f"{self.name}: {type(exc).__name__}: {exc}") from exc
+            except httpx.HTTPError as exc:
+                raise McpTransportError(f"{self.name}: {type(exc).__name__}: {exc}") from exc
+            if resp.status_code in (502, 503) and idx + 1 < attempts:
+                time.sleep(0.25)
+                continue
+            break
+        assert resp is not None
         sid = resp.headers.get("mcp-session-id")
         if sid:
             with self._rpc_lock:
@@ -758,14 +916,15 @@ class McpServer:
         with self._rpc_lock:
             if self._http is None:
                 self.start()
-            if self._http is None or self.url is None:
+            eff_url = self._effective_url
+            if self._http is None or eff_url is None:
                 raise McpTransportError(f"{self.name}: http client not initialized")
             headers = self._http_headers()
             http_cli = self._http
         payload = {"jsonrpc": "2.0", "method": method, "params": params or {}}
         try:
             resp = http_cli.post(
-                self.url, json=payload, headers=headers, timeout=15.0
+                eff_url, json=payload, headers=headers, timeout=15.0
             )
         except httpx.HTTPError as exc:
             raise McpTransportError(f"{self.name}: {type(exc).__name__}: {exc}") from exc
@@ -802,7 +961,7 @@ class McpServer:
 
     def request(self, method: str, params: dict[str, Any] | None = None,
                 timeout: float = 60) -> dict[str, Any]:
-        if self.url:
+        if self._effective_url:
             return self._http_request(method, params, timeout)
         waiter: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=1)
         with self._rpc_lock:
@@ -825,7 +984,7 @@ class McpServer:
                 self._waiters.pop(rid, None)
 
     def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
-        if self.url:
+        if self._effective_url:
             self._http_notify(method, params)
             return
         with self._rpc_lock:
