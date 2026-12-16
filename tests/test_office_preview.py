@@ -187,3 +187,41 @@ def test_api_ws_office_preview(tmp_path: Path, monkeypatch) -> None:
         assert data["slides"][0]["bg"] == "#EAF2F8"
     finally:
         agent_app.app.dependency_overrides.pop(agent_app.auth, None)
+
+
+def test_api_ws_download_cyrillic_filename(tmp_path: Path, monkeypatch) -> None:
+    payload = _build_sample_docx()
+    docx_path = tmp_path / "договор_купли_продажи.docx"
+    docx_path.write_bytes(payload)
+    monkeypatch.setattr(agent_app, "_user_default_workspace", lambda _user: tmp_path)
+    agent_app.app.dependency_overrides[agent_app.auth] = lambda: "qa_user"
+    try:
+        client = TestClient(agent_app.app)
+        resp = client.get(
+            "/api/workspace/file",
+            params={"path": "договор_купли_продажи.docx", "download": 1},
+        )
+        assert resp.status_code == 200
+        assert resp.content == payload
+        cd = resp.headers.get("content-disposition", "")
+        assert cd.isascii()
+        assert "filename*=UTF-8''" in cd
+    finally:
+        agent_app.app.dependency_overrides.pop(agent_app.auth, None)
+
+
+def test_user_default_workspace_admin_vs_member(tmp_path: Path, monkeypatch) -> None:
+    from agent import store as agent_store
+
+    monkeypatch.setattr(agent_app.core, "WORKSPACE", tmp_path)
+    monkeypatch.setattr(
+        agent_store,
+        "get_user_public",
+        lambda username, admin_user="": {
+            "username": username,
+            "role": "admin" if username == "team" else "member",
+        },
+    )
+    assert agent_app._user_default_workspace("team") == tmp_path.resolve()
+    member_ws = agent_app._user_default_workspace("alice")
+    assert member_ws == (tmp_path / "users" / "alice" / "scratch").resolve()
