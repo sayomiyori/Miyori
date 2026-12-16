@@ -100,6 +100,7 @@ def test_langfuse_batch_redaction_and_endpoints(monkeypatch) -> None:
     monkeypatch.setenv("MIYORI_LANGFUSE_HOST", "http://127.0.0.1:3002")
     monkeypatch.setenv("MIYORI_LANGFUSE_PUBLIC_KEY", "pk-lf-test")
     monkeypatch.setenv("MIYORI_LANGFUSE_SECRET_KEY", "sk-lf-test")
+    monkeypatch.delenv("MIYORI_OTLP_ENDPOINT", raising=False)
 
     posted: list[tuple[str, dict]] = []
 
@@ -147,7 +148,7 @@ def test_langfuse_batch_redaction_and_endpoints(monkeypatch) -> None:
         async_otlp=False,
     )
     assert any("/api/public/ingestion" in u for u, _ in posted)
-    batch = posted[0][1]["batch"]
+    batch = next(p for u, p in posted if "/api/public/ingestion" in u)["batch"]
     assert batch[0]["type"] == "trace-create" and batch[0]["body"]["id"] == span["trace_id"]
     assert batch[1]["type"] == "generation-create"
     assert "sk-secret-token-123456" not in json.dumps(batch)
