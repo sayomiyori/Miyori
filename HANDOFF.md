@@ -2,12 +2,12 @@
 
 Living handoff, not an archive. Overwritten at the end of each session.
 
-Updated: **2026-12-16**, Windows bench (`E:\Work\Miyori`, `sayomiyori/Miyori` branch `main` at `60bee2f` + 2 restored `tests/test_office_preview.py` tests from `a3c08d5`).
+Updated: **2026-12-16**, Windows bench (`E:\Work\Miyori`, `sayomiyori/Miyori` branch `main` including **Phase 8 `T-8.1`** Document Intelligence & OCR).
 
 ## Current Verified State (Where We Stopped)
 
 ### Windows Bench (`E:\Work\Miyori`, Python 3.14.8)
-- `.\.venv\Scripts\python.exe -m pytest -q` -> **`242 passed, 4 skipped`** (includes restored `test_api_ws_download_cyrillic_filename` and `test_user_default_workspace_admin_vs_member` in `tests/test_office_preview.py`)
+- `.\.venv\Scripts\python.exe -m pytest -q` -> **`248 passed, 4 skipped`** (includes `tests/test_doc_ingest_phase8.py` 300-page scan citation & `docs_srv.py` tests, plus restored `tests/test_office_preview.py` tests)
 - `.\.venv\Scripts\python.exe -m compileall -q agent gateway models hub traceproxy bin config/mcp/miyori_mcp` -> **exit `0`**
 - `cd web && npx.cmd tsc --noEmit --incremental false && npm.cmd run build` -> **exit `0`** (`Route /`: `460 kB`, `First Load JS 575 kB`; full-stage `920`-particle `MorphOrb`, `660ms` FLIP composer docking, full-page `LoginView` orb, `GlobalHoloSidebarCard`, created file cards + `ArtifactDrawer` navigation, mobile header/HUD fixes)
 - **`T-6.5` Browser Visual QA (`2026-12-16`):**
@@ -26,14 +26,15 @@ Updated: **2026-12-16**, Windows bench (`E:\Work\Miyori`, `sayomiyori/Miyori` br
 
 ## Not Verified Yet
 
-1. **Remaining open phases & deferred heavy upgrades:** tracked in `TASK-QUEUE.md` ("Open Phases & Deferred Complex Upgrades") — **Phase 8 (`T-8.1`)**, **Phase 9 (`T-9.1`)**, and **`U-1..U-5`** (`Temporal`, `ToolHive`/microVM, `Qdrant` + local embed/rerank, `Langfuse`, `vLLM`).
+1. **Remaining open phase & deferred heavy upgrades:** tracked in `TASK-QUEUE.md` ("Open Phases & Deferred Complex Upgrades") — **Phase 9 (`T-9.1` Voice)** and **`U-1..U-5`** (`Temporal`, `ToolHive`/microVM, `Qdrant` + local embed/rerank, `Langfuse`, `vLLM`).
 
 ## Ordered Backlog Blueprint (Continue From Here)
 
 1. ~~**`ADR-0011` Lean Closures for Phases 2, 3, 6, 7 & SVG/Doc Sync**~~ (**done 2026-12-15**)
 2. ~~**`T-6.5` Full-Stage 3D Hologram Companion + Merged Rig Fixes**~~ (**done 2026-12-15**, QA verified **2026-12-16**)
 3. ~~**Rig sync, hardened MCP runtime, Linux `pytest` & `E:\Work\Miyori` sync**~~ (**done 2026-12-16**)
-4. **Next:** Commit & push `tests/test_office_preview.py` + `HANDOFF.md` (and pull onto `hardpro-llm`), then pick the next dedicated sprint from `TASK-QUEUE.md`: **Phase 8 (`T-8.1` Documents/OCR)**, **Phase 9 (`T-9.1` Voice)**, or **`U-1..U-5`**.
+4. ~~**Phase 8 (`T-8.1` Document Intelligence & OCR)**~~ (**done 2026-12-16**) — `agent/doc_ingest.py`, `doc_ingest` tool + `ctx_index` rich-doc routing, `POST /api/docs/ingest`, `docs_srv.py` `doc_parse`/`doc_ocr`, 300-page scan citation exit criterion verified.
+5. **Next:** Pick the next sprint from `TASK-QUEUE.md`: **Phase 9 (`T-9.1` Voice)** or **`U-1..U-5`**.
 
 ## Two Machines
 

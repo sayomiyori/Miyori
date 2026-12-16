@@ -588,6 +588,16 @@ SCHEMA: list[dict[str, Any]] = [
         "description": "Report bytes and context savings from local SQLite FTS5 indexing.",
         "parameters": {"type": "object", "properties": {}}}},
     {"type": "function", "function": {
+        "name": "doc_ingest",
+        "description": "Parse a PDF, Office file (.docx/.pptx/.xlsx), or scanned image with page markers & optional OCR, and index it into Context Vault.",
+        "parameters": {"type": "object", "properties": {
+            "path": {"type": "string", "description": "file path inside workspace"},
+            "label": {"type": "string", "description": "optional citation label"},
+            "ocr": {"type": "string", "enum": ["auto", "force", "off"]},
+            "page_start": {"type": "integer"},
+            "page_end": {"type": "integer"}},
+            "required": ["path"]}}},
+    {"type": "function", "function": {
         "name": "device_exec",
         "description": "Run a sandboxed action on a paired remote Device Agent over outbound long-poll.",
         "parameters": {"type": "object", "properties": {
@@ -638,26 +648,62 @@ def ctx_search(query: str, source_id: str = "", limit: int = 5) -> dict:
 
 def ctx_index_tool(path_or_text: str, label: str = "") -> dict:
     from . import ctx_index as _ctx_idx
+    from . import doc_ingest as _doc_ingest
 
     scope = _ctx_idx.current_ctx_scope()
     raw = path_or_text or ""
     eff_label = label.strip()
     if "\n" not in raw and len(raw) < 400:
+        try:
+            p = _resolve(raw)
+        except Exception:
+            p = None
+        if p is not None and p.is_file() and _doc_ingest.is_rich_document(p):
+            return _doc_ingest.ingest_and_index(
+                p,
+                label=eff_label or p.name,
+                session_id=scope.get("session_id", ""),
+                owner=scope.get("owner", ""),
+            )
         rf = read_file(raw, offset=0, limit=20000)
         if rf.get("ok") and isinstance(rf.get("content"), str):
             raw = rf["content"]
             eff_label = eff_label or Path(path_or_text).name
-        else:
-            p = _resolve(raw)
-            if p.is_file():
-                raw = p.read_text(encoding="utf-8", errors="replace")
-                eff_label = eff_label or p.name
+        elif p is not None and p.is_file():
+            raw = p.read_text(encoding="utf-8", errors="replace")
+            eff_label = eff_label or p.name
     return _ctx_idx.index_text(
         raw,
         label=eff_label or "indexed_text",
         session_id=scope.get("session_id", ""),
         owner=scope.get("owner", ""),
         context_bytes=160,
+    )
+
+
+def doc_ingest_tool(
+    path: str,
+    label: str = "",
+    ocr: str = "auto",
+    page_start: int = 1,
+    page_end: int = 0,
+) -> dict:
+    from . import ctx_index as _ctx_idx
+    from . import doc_ingest as _doc_ingest
+
+    scope = _ctx_idx.current_ctx_scope()
+    try:
+        target = _resolve(path)
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    return _doc_ingest.ingest_and_index(
+        target,
+        label=label,
+        ocr=ocr,
+        page_start=page_start,
+        page_end=page_end,
+        session_id=scope.get("session_id", ""),
+        owner=scope.get("owner", ""),
     )
 
 
@@ -774,6 +820,7 @@ REGISTRY: dict[str, Callable[..., dict]] = {
     "ctx_search": ctx_search,
     "ctx_index": ctx_index_tool,
     "ctx_stats": ctx_stats_tool,
+    "doc_ingest": doc_ingest_tool,
     "device_exec": device_exec,
     "memory_graph_add": memory_graph_add,
     "memory_graph_query": memory_graph_query,

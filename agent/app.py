@@ -30,7 +30,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Streamin
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel, Field
 
-from . import core, ctx_index as ctx_index_mod, devices as devices_mod, mcp as mcp_mod, memory_graph as memory_graph_mod, observability, office_preview, providers as providers_mod, status_report, store, telemetry as telemetry_mod, workflows as workflows_mod
+from . import core, ctx_index as ctx_index_mod, devices as devices_mod, doc_ingest as doc_ingest_mod, mcp as mcp_mod, memory_graph as memory_graph_mod, observability, office_preview, providers as providers_mod, status_report, store, telemetry as telemetry_mod, workflows as workflows_mod
 from .security import auth_limiter, check_csrf
 
 try:
@@ -1005,6 +1005,45 @@ async def api_ctx_stats_account(user: str = Depends(auth)) -> JSONResponse:
 async def api_ctx_purge(user: str = Depends(auth)) -> JSONResponse:
     purged = ctx_index_mod.purge(owner=user, allow_legacy=_allow_legacy(user))
     return JSONResponse({"ok": True, "purged": purged})
+
+
+@app.post("/api/docs/ingest")
+async def api_docs_ingest(request: Request, user: str = Depends(auth)) -> JSONResponse:
+    check_csrf(request)
+    body = await request.json()
+    rel_path = str(body.get("path") or "").strip()
+    if not rel_path:
+        raise HTTPException(400, "path is required")
+    project_id = str(body.get("project_id") or "").strip()
+    if project_id:
+        proj = store.get_project(project_id, owner=user, allow_legacy=_allow_legacy(user))
+        if not proj:
+            raise HTTPException(404, "project not found")
+        if proj.get("kind") == "remote":
+            raise HTTPException(400, "remote project ingestion is not supported")
+        wpath = (proj.get("workspace_path") or "").strip()
+        root = Path(wpath).expanduser().resolve() if wpath else _user_default_workspace(user)
+    else:
+        root = _user_default_workspace(user)
+    candidate = Path(rel_path)
+    target = (candidate if candidate.is_absolute() else (root / candidate)).resolve()
+    try:
+        target.relative_to(root.resolve())
+    except ValueError:
+        raise HTTPException(403, "path escapes workspace") from None
+    res = await asyncio.to_thread(
+        doc_ingest_mod.ingest_and_index,
+        target,
+        label=str(body.get("label") or ""),
+        ocr=str(body.get("ocr") or "auto"),
+        page_start=int(body.get("page_start") or 1),
+        page_end=int(body.get("page_end") or 0),
+        session_id=str(body.get("session_id") or ""),
+        owner=user,
+    )
+    if not res.get("ok"):
+        raise HTTPException(400, str(res.get("error") or "ingest failed"))
+    return JSONResponse(res)
 
 
 @app.get("/api/account/export")

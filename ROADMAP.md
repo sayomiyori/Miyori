@@ -80,13 +80,13 @@ tool policy on both.
 Exit criterion: an answer cites the exact file and page it came from, and the same
 question a week later does not need the file pasted again. *(Verified across BM25, zero-overlap vector retrieval, and temporal graph superseding.)*
 
-## PHASE 8 — Documents *(MinerU + PaddleOCR + Docling)*
+## PHASE 8 — Documents *(done 2026-12-16: `T-8.1` `agent/doc_ingest.py` + `docs_srv.py`)*
 
-1. PDF and office ingestion with page references; MinerU primary, Docling as the check.
-2. OCR and layout for scans; PaddleOCR.
-3. The `docs` MCP sidecar becomes a FastMCP wrapper over these, not a converter library.
+1. **Done (`T-8.1`):** `agent/doc_ingest.py` parses PDFs (`pypdf`/`fitz`/`pdftotext` + optional `MIYORI_DOC_PARSER_URL` for MinerU/Docling), `.docx` (page breaks & tables), `.pptx` (slides), `.xlsx` (sheets), and scanned images with canonical `--- Page N ---` markers into `ctx_index` (`<label>:p.<page>:L<start>-L<end>`), plus `doc_ingest` agent tool, `ctx_index` rich-doc auto-routing, and `POST /api/docs/ingest`.
+2. **Done:** OCR pipeline supports `MIYORI_OCR_URL` (PaddleOCR HTTP), `MIYORI_OCR_VISION_BASE` (`seppia :8003` Vision-OCR fallback), and local `rapidocr`/`tesseract` with explicit non-silent markers when unconfigured.
+3. **Done:** `config/mcp/miyori_mcp/docs_srv.py` adds `doc_parse` and `doc_ocr` FastMCP wrappers over `DOCS_PARSER_URL` / `DOCS_OCR_URL` / `MEDIA_BASE` + `pypdf` / `MarkItDown`.
 
-Exit criterion: a 300-page scan is searchable with page-accurate citations.
+Exit criterion: a 300-page scan is searchable with page-accurate citations. *(Verified in `tests/test_doc_ingest_phase8.py`.)*
 
 ## PHASE 9 — Voice *(Pipecat + Qwen3-ASR/TTS)*
 

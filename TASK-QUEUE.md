@@ -328,7 +328,7 @@ miyori-model check        -> on the rig: no problems; on this Windows box: names
 
 | # | Item | Scope / Trigger to Build |
 |---|---|---|
-| **T-8.1** | **Phase 8: Document Intelligence & OCR** | Dedicated MinerU / PaddleOCR / Docling sidecar for scanned PDFs, complex tables, formulas, and layout-aware parsing into `ctx_index` with page/line citations. |
+| **T-8.1** | ~~**Phase 8: Document Intelligence & OCR**~~ | **done 2026-12-16** — `agent/doc_ingest.py` (`--- Page N ---` PDF/DOCX/PPTX/XLSX/image ingestion, `MIYORI_DOC_PARSER_URL` MinerU/Docling adapter, `MIYORI_OCR_URL` PaddleOCR + `seppia` Vision-OCR fallback), `doc_ingest` tool + `ctx_index` rich-doc routing, `POST /api/docs/ingest`, `docs_srv.py` `doc_parse`/`doc_ocr`, 300-page scan citation test (`tests/test_doc_ingest_phase8.py`) |
 | **T-9.1** | **Phase 9: Real-time Voice & Audio** | Full-duplex voice pipeline (Pipecat / local Qwen3-ASR or Whisper + low-latency TTS such as Kokoro / Chatterbox) wired into Miyori Studio and voice-reactive `MorphOrb` states. |
 | **U-1** | **Temporal Server (`ADR-0008` scale-up)** | Back or upgrade SQLite WAL `agent/workflows.py` with a Temporal worker/server when multi-node or multi-day durable workflows are required. |
 | **U-2** | **ToolHive / microVM MCP Isolation** | Upgrade beyond hardened read-only Docker sidecars (`cap_drop: ALL`, `no-new-privileges`) to ToolHive or Firecracker/gVisor sandboxing for untrusted third-party MCP servers. |

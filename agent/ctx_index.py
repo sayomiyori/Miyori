@@ -134,6 +134,12 @@ def chunk_text_with_meta(text: str, max_chars: int = 1600) -> list[dict[str, Any
         pm = _PAGE_MARKER_RE.match(line.strip())
         if pm:
             cur_page = int(pm.group(1))
+            if cur:
+                _flush(lineno - 1)
+                cur = []
+                cur_len = 0
+                cur_line_start = lineno
+                chunk_page = cur_page
 
         is_heading = line.lstrip().startswith("#") and cur_len >= 400
         if (cur_len + len(line) > max_chars and cur) or is_heading:

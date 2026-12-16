@@ -6,9 +6,12 @@ MarkItDown on the way in, and out as markdown unless the user asked for a specif
 
 from __future__ import annotations
 
+import base64
 import html
+import mimetypes
 from pathlib import Path
 
+import httpx
 from mcp.server.fastmcp import FastMCP
 
 from .common import clip, env, env_int, fail, ok, resolve_path
@@ -25,6 +28,83 @@ _READABLE = {
     ".html", ".htm", ".txt", ".md", ".rst", ".xml", ".epub", ".msg", ".ipynb",
     ".yaml", ".yml", ".log", ".ini", ".toml",
 }
+_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
+
+
+def _ocr_bytes(blob: bytes, mime: str, page_num: int = 1) -> tuple[str, str]:
+    ocr_url = env("DOCS_OCR_URL")
+    if ocr_url:
+        headers = {"Authorization": f"Bearer {env('DOCS_OCR_KEY')}"} if env("DOCS_OCR_KEY") else {}
+        ext = mimetypes.guess_extension(mime) or ".png"
+        with httpx.Client(timeout=env_int("DOCS_OCR_TIMEOUT", 120)) as client:
+            resp = client.post(ocr_url, files={"file": (f"p{page_num}{ext}", blob, mime)}, data={"page": str(page_num)}, headers=headers)
+            if resp.status_code >= 400:
+                raise RuntimeError(f"DOCS_OCR_URL HTTP {resp.status_code}: {resp.text[:300]}")
+            data = resp.json()
+        txt = str(data.get("markdown") or data.get("text") or data.get("content") or "").strip() if isinstance(data, dict) else str(data or "").strip()
+        return (txt, "paddleocr-http")
+
+    vision_base = env("MEDIA_BASE")
+    if vision_base:
+        endpoint = vision_base.rstrip("/")
+        if not endpoint.endswith("/chat/completions"):
+            endpoint = f"{endpoint}/chat/completions" if endpoint.endswith("/v1") else f"{endpoint}/v1/chat/completions"
+        headers = {"Content-Type": "application/json"}
+        if env("MEDIA_KEY"):
+            headers["Authorization"] = f"Bearer {env('MEDIA_KEY')}"
+        payload = {
+            "model": env("MEDIA_MODEL", "qwen4-35b-a3b"),
+            "stream": False,
+            "temperature": 0.0,
+            "max_tokens": env_int("DOCS_OCR_MAX_TOKENS", 2048),
+            "chat_template_kwargs": {"enable_thinking": False},
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": f"Transcribe page {page_num} faithfully as clean Markdown. Output only the document text."},
+                    {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{base64.b64encode(blob).decode('ascii')}"}},
+                ],
+            }],
+        }
+        with httpx.Client(timeout=env_int("DOCS_OCR_TIMEOUT", 120)) as client:
+            resp = client.post(endpoint, json=payload, headers=headers)
+            if resp.status_code >= 400:
+                raise RuntimeError(f"vision OCR HTTP {resp.status_code}: {resp.text[:300]}")
+            body = resp.json()
+        txt = str(((body.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+        return (txt, "vision-ocr")
+
+    return (f"[OCR unavailable on page {page_num}: set DOCS_OCR_URL or MEDIA_BASE]", "none")
+
+
+def _call_parser_service(target: Path, page_start: int, page_end: int, ocr: str) -> str | None:
+    parser_url = env("DOCS_PARSER_URL")
+    if not parser_url:
+        return None
+    mime = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+    headers = {"Authorization": f"Bearer {env('DOCS_PARSER_KEY')}"} if env("DOCS_PARSER_KEY") else {}
+    with httpx.Client(timeout=env_int("DOCS_PARSER_TIMEOUT", 180)) as client:
+        resp = client.post(
+            parser_url,
+            files={"file": (target.name, target.read_bytes(), mime)},
+            data={"page_start": str(page_start), "page_end": str(page_end), "ocr": ocr},
+            headers=headers,
+        )
+        if resp.status_code >= 400:
+            raise RuntimeError(f"DOCS_PARSER_URL HTTP {resp.status_code}: {resp.text[:300]}")
+        data = resp.json()
+    if isinstance(data, dict) and isinstance(data.get("pages"), list):
+        blocks = []
+        for idx, item in enumerate(data["pages"], start=1):
+            pno = int(item.get("page") or idx) if isinstance(item, dict) else idx
+            if pno < page_start or (page_end > 0 and pno > page_end):
+                continue
+            txt = str(item.get("markdown") or item.get("text") or item.get("content") or "") if isinstance(item, dict) else str(item or "")
+            blocks.append(f"--- Page {pno} ---\n{txt.strip()}")
+        return "\n\n".join(blocks)
+    if isinstance(data, dict):
+        return str(data.get("markdown") or data.get("text") or data.get("content") or "")
+    return str(data or "")
 
 
 def _converter():
@@ -215,6 +295,69 @@ def doc_convert(source: str, destination: str, overwrite: bool = False) -> str:
         return ok(source=str(src), path=str(dst), bytes=dst.stat().st_size)
     except Exception as exc:  # noqa: BLE001
         return fail(f"{type(exc).__name__}: {exc}", source=source)
+
+
+@mcp.tool()
+def doc_parse(
+    path: str,
+    page_start: int = 1,
+    page_end: int = 0,
+    ocr: str = "auto",
+    max_chars: int = 0,
+) -> str:
+    """Parse a PDF, Office document, or image with ``--- Page N ---`` markers and optional OCR."""
+    try:
+        target = resolve_path(path, must_exist=True)
+        if target.is_dir():
+            return fail("path is a directory, use doc_list", path=str(target))
+        ext = target.suffix.lower()
+        if ext not in (_READABLE | _IMAGE_EXTS):
+            return fail(f"unsupported extension {ext!r}", path=str(target))
+
+        parsed = _call_parser_service(target, max(1, page_start), page_end, ocr)
+        if parsed is not None:
+            return clip(f"# {target.name}\n\n{parsed}", max_chars or None)
+
+        if ext in _IMAGE_EXTS:
+            mime = mimetypes.guess_type(target.name)[0] or "image/png"
+            txt = "[OCR skipped on page 1 (ocr=off)]" if ocr == "off" else _ocr_bytes(target.read_bytes(), mime, 1)[0]
+            return clip(f"# {target.name}\n\n--- Page 1 ---\n{txt}", max_chars or None)
+
+        if ext == ".pdf":
+            try:
+                import pypdf  # type: ignore
+
+                reader = pypdf.PdfReader(str(target))
+                total = len(reader.pages)
+                start = max(1, page_start)
+                last = min(total, page_end) if page_end > 0 else total
+                blocks = []
+                for pno in range(start, last + 1):
+                    page = reader.pages[pno - 1]
+                    txt = (page.extract_text() or "").strip()
+                    if (ocr == "force") or (ocr == "auto" and len(txt) < 40):
+                        imgs = list(getattr(page, "images", []) or [])
+                        if imgs:
+                            ocr_txt, backend = _ocr_bytes(bytes(imgs[0].data), "image/png", pno)
+                            if backend != "none":
+                                txt = f"{txt}\n\n{ocr_txt}".strip() if txt and ocr_txt else (ocr_txt or txt)
+                            elif not txt:
+                                txt = ocr_txt
+                    blocks.append(f"--- Page {pno} ---\n{txt}")
+                return clip(f"# {target.name}\n\n" + "\n\n".join(blocks), max_chars or None)
+            except ImportError:
+                pass
+
+        text = _converter().convert(str(target)).text_content or ""
+        return clip(f"# {target.name}\n\n--- Page 1 ---\n{text}", max_chars or None)
+    except Exception as exc:  # noqa: BLE001
+        return fail(f"{type(exc).__name__}: {exc}", path=path)
+
+
+@mcp.tool()
+def doc_ocr(path: str, page_start: int = 1, page_end: int = 0, max_chars: int = 0) -> str:
+    """Run OCR on a scanned image or PDF pages via DOCS_OCR_URL (PaddleOCR) or MEDIA_BASE Vision."""
+    return doc_parse(path=path, page_start=page_start, page_end=page_end, ocr="force", max_chars=max_chars)
 
 
 if __name__ == "__main__":
