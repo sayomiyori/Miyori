@@ -131,29 +131,28 @@ async def cancel_temporal_workflow(
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
 
-def build_temporal_definitions():
-    """Return ``(MiyoriWorkflow, run_miyori_step)`` when ``temporalio`` is installed."""
-    from temporalio import activity, workflow  # type: ignore
-    from temporalio.common import RetryPolicy  # type: ignore
+if sdk_installed():
+    from temporalio import activity as _t_activity, workflow as _t_workflow  # type: ignore
+    from temporalio.common import RetryPolicy as _T_RetryPolicy  # type: ignore
 
-    @activity.defn
+    @_t_activity.defn
     async def run_miyori_step(payload: dict[str, Any]) -> dict[str, Any]:
         step_name = str(payload.get("name") or "step")
         step_input = payload.get("input") or {}
         return {"ok": True, "step": step_name, "input": step_input}
 
-    @workflow.defn
+    @_t_workflow.defn
     class MiyoriWorkflow:
-        @workflow.run
+        @_t_workflow.run
         async def run(self, payload: dict[str, Any]) -> dict[str, Any]:
             wf_id = str(payload.get("workflow_id") or "")
             steps = list(payload.get("steps") or [])
             results: list[dict[str, Any]] = []
-            policy = RetryPolicy(maximum_attempts=3)
+            policy = _T_RetryPolicy(maximum_attempts=3)
             for idx, st in enumerate(steps):
                 step_payload = st if isinstance(st, dict) else {"name": str(st)}
                 step_payload = {"step_idx": idx, **step_payload}
-                res = await workflow.execute_activity(
+                res = await _t_workflow.execute_activity(
                     run_miyori_step,
                     step_payload,
                     start_to_close_timeout=timedelta(minutes=5),
@@ -161,5 +160,13 @@ def build_temporal_definitions():
                 )
                 results.append(res)
             return {"ok": True, "workflow_id": wf_id, "results": results}
+else:
+    run_miyori_step = None
+    MiyoriWorkflow = None
 
+
+def build_temporal_definitions():
+    """Return ``(MiyoriWorkflow, run_miyori_step)`` when ``temporalio`` is installed."""
+    if MiyoriWorkflow is None or run_miyori_step is None:
+        raise RuntimeError("temporalio SDK is not installed")
     return MiyoriWorkflow, run_miyori_step
