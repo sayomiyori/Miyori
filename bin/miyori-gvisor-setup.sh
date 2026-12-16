@@ -22,7 +22,7 @@ THV_VER="${THV_VER:-0.80.0}"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
-if ! command -v runsc >/dev/null 2>&1; then
+if ! command -v runsc >/dev/null 2>&1 || [[ ! -d /usr/local/bin/gvisor-bin ]]; then
   GV_BASE="https://github.com/gvisor/gvisor/releases/download/${GVISOR_TAG}"
   TAR="gvisor-${GV_ARCH}.tar.bz2"
   curl -fsSL "${GV_BASE}/${TAR}" -o "${TMP}/${TAR}"
@@ -32,8 +32,14 @@ if ! command -v runsc >/dev/null 2>&1; then
   tar -xjf "${TMP}/${TAR}" -C "${TMP}/gv"
   RUNSC_BIN="$(find "${TMP}/gv" -type f -name runsc | head -n 1)"
   SHIM_BIN="$(find "${TMP}/gv" -type f -name containerd-shim-runsc-v1 | head -n 1)"
+  GV_SIDECAR_DIR="$(find "${TMP}/gv" -type d -name gvisor-bin | head -n 1 || true)"
   chmod a+rx "$RUNSC_BIN" "$SHIM_BIN"
-  sudo mv "$RUNSC_BIN" "$SHIM_BIN" /usr/local/bin/
+  sudo cp -f "$RUNSC_BIN" "$SHIM_BIN" /usr/local/bin/
+  if [[ -n "$GV_SIDECAR_DIR" && -d "$GV_SIDECAR_DIR" ]]; then
+    chmod -R a+rx "$GV_SIDECAR_DIR"
+    sudo rm -rf /usr/local/bin/gvisor-bin
+    sudo cp -r "$GV_SIDECAR_DIR" /usr/local/bin/gvisor-bin
+  fi
 fi
 
 if ! command -v thv >/dev/null 2>&1; then
