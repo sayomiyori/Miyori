@@ -333,7 +333,7 @@ miyori-model check        -> on the rig: no problems; on this Windows box: names
 | **U-1** | **Temporal Server (`ADR-0008` scale-up)** | Back or upgrade SQLite WAL `agent/workflows.py` with a Temporal worker/server when multi-node or multi-day durable workflows are required. |
 | **U-2** | **ToolHive / microVM MCP Isolation** | Upgrade beyond hardened read-only Docker sidecars (`cap_drop: ALL`, `no-new-privileges`) to ToolHive or Firecracker/gVisor sandboxing for untrusted third-party MCP servers. |
 | **U-3** | ~~**Dedicated Qdrant + Local Embed/Rerank Service**~~ | **done 2026-12-16** — `agent/ctx_index.py` Qdrant REST backend (`MIYORI_QDRANT_URL`/`MIYORI_QDRANT_COLLECTION`, owner-isolated filters, RRF + `ctx_chunk_meta` citations, purge, SQLite fallback) + `config/retrieval/` (`qdrant/qdrant:v1.13.4` `:6333/:6334` + CPU-only FastEmbed/Rerank `:9110`, loopback-only, zero GPU VRAM) (`tests/test_u3_qdrant_retrieval.py`) |
-| **U-4** | **Langfuse Prompt & Eval Platform** | Optional opt-in LLM evaluation and prompt versioning layered on top of existing OTLP/Jaeger + Prometheus + Grafana telemetry. |
+| **U-4** | ~~**Langfuse Prompt & Eval Platform**~~ | **done 2026-12-16** — `agent/observability.py` (`build_langfuse_batch`, `/api/public/ingestion` async export, `langfuse_score`, `langfuse_get_prompt`), `/api/observability/langfuse*` routes in `agent/app.py`, `config/langfuse/` (`langfuse/langfuse:2.95.11` + `postgres:16-alpine` on `127.0.0.1:3002`), plus `bin/miyori-reindex.py` Qdrant backfill (`tests/test_u4_langfuse_and_reindex.py`) |
 | **U-5** | **Multi-stream Serving (`vLLM` on `GPU 0`)** | Evaluate/deploy `vLLM` if concurrent multi-user load outweighs single-stream `seppia` decode latency. |
 
 ## Open questions

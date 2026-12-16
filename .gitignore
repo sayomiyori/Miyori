@@ -12,6 +12,8 @@ config/observability/miyori_scrape_pass
 config/observability/data/
 config/retrieval/.env
 config/retrieval/data/
+config/langfuse/.env
+config/langfuse/data/
 *.env
 !examples/*.example
 !**/*.env.example

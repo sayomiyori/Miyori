@@ -1,0 +1,42 @@
+# Miyori U-4 Langfuse Stack — Prompt Management, Trace Ingestion & Eval Scoring.
+# Bound strictly to 127.0.0.1:3002 per T-1.7; Postgres stays on internal Docker network.
+
+name: miyori-langfuse
+
+services:
+  langfuse-db:
+    image: postgres:16-alpine
+    container_name: miyori-langfuse-db
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-langfuse}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-langfuse}
+    volumes:
+      - ${LANGFUSE_PG_DATA:-./data/postgres}:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U $${POSTGRES_USER:-langfuse}']
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  langfuse:
+    image: langfuse/langfuse:2.95.11
+    container_name: miyori-langfuse
+    restart: unless-stopped
+    depends_on:
+      langfuse-db:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - '127.0.0.1:3002:3000'
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-langfuse}:${POSTGRES_PASSWORD}@langfuse-db:5432/${POSTGRES_DB:-langfuse}
+      NEXTAUTH_URL: ${NEXTAUTH_URL:-http://127.0.0.1:3002}
+      TELEMETRY_ENABLED: 'false'
+      LANGFUSE_ENABLE_EXPERIMENTAL_FEATURES: 'false'

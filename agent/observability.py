@@ -242,4 +242,156 @@ def record_turn_span(
         else:
             _post_otlp_sync(otlp_endpoint, payload)
 
+    lf = _langfuse_auth()
+    if lf is not None:
+        lf_host, lf_pk, lf_sk = lf
+        lf_batch = build_langfuse_batch(span)
+        if async_otlp:
+            t_lf = threading.Thread(
+                target=_post_langfuse_sync,
+                args=(lf_host, lf_pk, lf_sk, lf_batch),
+                daemon=True,
+            )
+            t_lf.start()
+        else:
+            _post_langfuse_sync(lf_host, lf_pk, lf_sk, lf_batch)
+
     return span
+
+
+def _langfuse_auth() -> tuple[str, str, str] | None:
+    host = (os.environ.get("MIYORI_LANGFUSE_HOST") or "").strip().rstrip("/")
+    pk = (os.environ.get("MIYORI_LANGFUSE_PUBLIC_KEY") or "").strip()
+    sk = (os.environ.get("MIYORI_LANGFUSE_SECRET_KEY") or "").strip()
+    if host and pk and sk:
+        return host, pk, sk
+    return None
+
+
+def langfuse_status() -> dict[str, Any]:
+    host = (os.environ.get("MIYORI_LANGFUSE_HOST") or "").strip().rstrip("/")
+    return {
+        "ok": True,
+        "configured": _langfuse_auth() is not None,
+        "host": host,
+    }
+
+
+def _iso_utc(epoch: float) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(epoch))
+
+
+def build_langfuse_batch(span: dict[str, Any]) -> dict[str, Any]:
+    """Build secret-redacted Langfuse ``/api/public/ingestion`` batch payload."""
+    started = float(span.get("started_epoch") or time.time())
+    wall_ms = float(span.get("wall_ms") or 0.0)
+    ended = started + max(0.001, wall_ms / 1000.0)
+    trace_id = str(span.get("trace_id") or new_trace_id())
+    gen_id = str(span.get("span_id") or new_span_id())
+    turn_id = str(span.get("turn_id") or "")
+    meta = {
+        "turn_id": turn_id,
+        "status": span.get("status"),
+        "steps": span.get("steps"),
+        "ttft_ms": span.get("ttft_ms"),
+        "decode_tok_s": span.get("decode_tok_s"),
+        "wall_ms": span.get("wall_ms"),
+        "error": redact_text(str(span.get("error") or ""))[:500],
+    }
+    return {
+        "batch": [
+            {
+                "id": f"tr-{trace_id[:16]}-{turn_id[:12]}",
+                "type": "trace-create",
+                "timestamp": _iso_utc(started),
+                "body": {
+                    "id": trace_id,
+                    "name": "miyori.turn",
+                    "sessionId": str(span.get("session_id") or ""),
+                    "userId": redact_text(str(span.get("owner") or "")),
+                    "metadata": meta,
+                },
+            },
+            {
+                "id": f"gen-{gen_id}-{turn_id[:12]}",
+                "type": "generation-create",
+                "timestamp": _iso_utc(started),
+                "body": {
+                    "id": gen_id,
+                    "traceId": trace_id,
+                    "name": "miyori.llm",
+                    "startTime": _iso_utc(started),
+                    "endTime": _iso_utc(ended),
+                    "model": redact_text(str(span.get("model") or "")),
+                    "usage": {
+                        "input": int(span.get("prompt_tokens") or 0),
+                        "output": int(span.get("completion_tokens") or 0),
+                        "total": int(span.get("total_tokens") or 0),
+                    },
+                    "metadata": meta,
+                    "level": "ERROR" if span.get("status") == "failed" else "DEFAULT",
+                },
+            },
+        ]
+    }
+
+
+def _post_langfuse_sync(host: str, pk: str, sk: str, payload: dict[str, Any]) -> None:
+    url = f"{host.rstrip('/')}/api/public/ingestion"
+    try:
+        is_local = url.startswith(("http://127.0.0.1", "http://localhost"))
+        with httpx.Client(timeout=3.0, trust_env=not is_local, auth=(pk, sk)) as cli:
+            cli.post(url, json=payload, headers={"content-type": "application/json"})
+    except Exception:  # noqa: BLE001 - Langfuse outage must never affect user turns
+        pass
+
+
+def langfuse_score(
+    trace_id: str,
+    name: str,
+    value: float,
+    *,
+    comment: str = "",
+) -> dict[str, Any]:
+    lf = _langfuse_auth()
+    if lf is None:
+        return {"ok": False, "error": "Langfuse is not configured"}
+    tid = (trace_id or "").strip()
+    sname = (name or "").strip()
+    if not tid or not sname:
+        return {"ok": False, "error": "trace_id and name are required"}
+    host, pk, sk = lf
+    url = f"{host}/api/public/scores"
+    is_local = url.startswith(("http://127.0.0.1", "http://localhost"))
+    body: dict[str, Any] = {
+        "traceId": tid,
+        "name": sname,
+        "value": float(value),
+    }
+    if comment.strip():
+        body["comment"] = redact_text(comment)[:500]
+    with httpx.Client(timeout=5.0, trust_env=not is_local, auth=(pk, sk)) as cli:
+        resp = cli.post(url, json=body, headers={"content-type": "application/json"})
+        if resp.status_code >= 400:
+            return {"ok": False, "error": f"Langfuse HTTP {resp.status_code}: {resp.text[:300]}"}
+        data = resp.json() if resp.content else {}
+    return {"ok": True, "score": data}
+
+
+def langfuse_get_prompt(name: str, *, label: str = "production") -> dict[str, Any]:
+    lf = _langfuse_auth()
+    if lf is None:
+        return {"ok": False, "error": "Langfuse is not configured"}
+    pname = (name or "").strip()
+    if not pname:
+        return {"ok": False, "error": "prompt name is required"}
+    host, pk, sk = lf
+    url = f"{host}/api/public/v2/prompts/{pname}"
+    is_local = url.startswith(("http://127.0.0.1", "http://localhost"))
+    params = {"label": label.strip()} if label.strip() else {}
+    with httpx.Client(timeout=5.0, trust_env=not is_local, auth=(pk, sk)) as cli:
+        resp = cli.get(url, params=params)
+        if resp.status_code >= 400:
+            return {"ok": False, "error": f"Langfuse HTTP {resp.status_code}: {resp.text[:300]}"}
+        data = resp.json() if resp.content else {}
+    return {"ok": True, "prompt": data}

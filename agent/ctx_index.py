@@ -862,3 +862,93 @@ def purge(
     if _qdrant_url():
         _qdrant_delete(session_id=session_id, owner=owner, allow_legacy=allow_legacy)
     return deleted
+
+
+def backfill_qdrant(
+    batch_size: int = 64,
+    embed_fn: Callable[[list[str]], list[list[float]]] | None = None,
+) -> dict[str, Any]:
+    """Embed and upsert all existing SQLite ctx_sources/ctx_fts chunks into Qdrant."""
+    if not _qdrant_url():
+        return {"ok": False, "error": "MIYORI_QDRANT_URL is not configured"}
+
+    bsz = max(1, min(int(batch_size or 64), 256))
+    with closing(_con()) as con:
+        sources = con.execute(
+            "SELECT id, session_id, owner, label FROM ctx_sources ORDER BY created ASC"
+        ).fetchall()
+        n_sources = len(sources)
+        n_chunks = 0
+        n_upserted = 0
+        for src in sources:
+            sid = str(src["id"])
+            rows = con.execute(
+                "SELECT chunk_idx, body FROM ctx_fts WHERE source_id=? ORDER BY chunk_idx ASC",
+                (sid,),
+            ).fetchall()
+            if not rows:
+                continue
+            n_chunks += len(rows)
+            for off in range(0, len(rows), bsz):
+                batch = rows[off : off + bsz]
+                texts = [str(r["body"]) for r in batch]
+                emb_res = _embed_texts(texts, embed_fn=embed_fn)
+                if emb_res is None:
+                    return {
+                        "ok": False,
+                        "error": "embedding backend unavailable (configure MIYORI_EMBED_BASE)",
+                        "sources": n_sources,
+                        "chunks_total": n_chunks,
+                        "chunks_upserted": n_upserted,
+                    }
+                model_name, vecs = emb_res
+                con.executemany(
+                    "INSERT OR REPLACE INTO ctx_chunk_vec(source_id, chunk_idx, model, dim, vec_json) VALUES(?,?,?,?,?)",
+                    [
+                        (sid, int(r["chunk_idx"]), model_name, len(vec), json.dumps(vec))
+                        for r, vec in zip(batch, vecs)
+                        if vec
+                    ],
+                )
+                con.commit()
+                chunks_payload = [{"body": str(r["body"])} for r in batch]
+                # Preserve exact chunk_idx for Qdrant point IDs & payload
+                base = _qdrant_url()
+                first_dim = next((len(v) for v in vecs if v), 0)
+                if base and first_dim > 0:
+                    col = _qdrant_collection()
+                    headers = _qdrant_headers()
+                    points = [
+                        {
+                            "id": _qdrant_point_id(sid, int(r["chunk_idx"])),
+                            "vector": vec,
+                            "payload": {
+                                "source_id": sid,
+                                "chunk_idx": int(r["chunk_idx"]),
+                                "session_id": str(src["session_id"] or ""),
+                                "owner": str(src["owner"] or ""),
+                                "label": str(src["label"] or ""),
+                                "body": str(r["body"]),
+                            },
+                        }
+                        for r, vec in zip(batch, vecs)
+                        if vec
+                    ]
+                    if points:
+                        with httpx.Client(trust_env=not bool(_LOCAL_URL_RE.match(base)), timeout=30.0) as client:
+                            if not _qdrant_ensure_collection(client, base, col, first_dim, headers):
+                                return {"ok": False, "error": "failed to ensure Qdrant collection"}
+                            resp = client.put(
+                                f"{base}/collections/{col}/points?wait=true",
+                                json={"points": points},
+                                headers=headers,
+                            )
+                            if resp.status_code >= 400:
+                                return {"ok": False, "error": f"Qdrant HTTP {resp.status_code}"}
+                        n_upserted += len(points)
+    return {
+        "ok": True,
+        "sources": n_sources,
+        "chunks_total": n_chunks,
+        "chunks_upserted": n_upserted,
+    }

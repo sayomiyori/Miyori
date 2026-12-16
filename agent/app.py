@@ -996,6 +996,37 @@ async def api_telemetry_prometheus(user: str = Depends(_auth_telemetry_prom)) ->
     )
 
 
+@app.get("/api/observability/langfuse")
+async def api_langfuse_status(user: str = Depends(auth)) -> JSONResponse:
+    return JSONResponse(observability.langfuse_status())
+
+
+@app.post("/api/observability/langfuse/score")
+async def api_langfuse_score(request: Request, user: str = Depends(auth)) -> JSONResponse:
+    check_csrf(request)
+    body = await request.json()
+    res = await asyncio.to_thread(
+        observability.langfuse_score,
+        str(body.get("trace_id") or ""),
+        str(body.get("name") or ""),
+        float(body.get("value") if body.get("value") is not None else 0.0),
+        comment=str(body.get("comment") or ""),
+    )
+    if not res.get("ok"):
+        err = str(res.get("error") or "score failed")
+        raise HTTPException(503 if "not configured" in err else 400, err)
+    return JSONResponse(res)
+
+
+@app.get("/api/observability/langfuse/prompt/{name}")
+async def api_langfuse_prompt(name: str, label: str = "production", user: str = Depends(auth)) -> JSONResponse:
+    res = await asyncio.to_thread(observability.langfuse_get_prompt, name, label=label)
+    if not res.get("ok"):
+        err = str(res.get("error") or "prompt lookup failed")
+        raise HTTPException(503 if "not configured" in err else 404, err)
+    return JSONResponse(res)
+
+
 @app.get("/api/ctx-stats")
 async def api_ctx_stats_account(user: str = Depends(auth)) -> JSONResponse:
     return JSONResponse(ctx_index_mod.stats(owner=user, allow_legacy=_allow_legacy(user)))
