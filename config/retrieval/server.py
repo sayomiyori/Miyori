@@ -9,7 +9,7 @@ from typing import Any
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
-EMBED_MODEL = os.environ.get("RETRIEVAL_EMBED_MODEL", "intfloat/multilingual-e5-small").strip()
+EMBED_MODEL = os.environ.get("RETRIEVAL_EMBED_MODEL", "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2").strip()
 RERANK_MODEL = os.environ.get("RETRIEVAL_RERANK_MODEL", "Xenova/ms-marco-MiniLM-L-6-v2").strip()
 CACHE_DIR = os.environ.get("FASTEMBED_CACHE_PATH", "/cache").strip() or "/cache"
 

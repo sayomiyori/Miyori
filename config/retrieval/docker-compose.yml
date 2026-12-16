@@ -32,7 +32,7 @@ services:
     environment:
       CUDA_VISIBLE_DEVICES: ''
       FASTEMBED_CACHE_PATH: /cache
-      RETRIEVAL_EMBED_MODEL: ${RETRIEVAL_EMBED_MODEL:-intfloat/multilingual-e5-small}
+      RETRIEVAL_EMBED_MODEL: ${RETRIEVAL_EMBED_MODEL:-sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2}
       RETRIEVAL_RERANK_MODEL: ${RETRIEVAL_RERANK_MODEL:-Xenova/ms-marco-MiniLM-L-6-v2}
     volumes:
       - ${MIYORI_RETRIEVAL_CACHE:-./data/cache}:/cache
