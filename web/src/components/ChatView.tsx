@@ -226,6 +226,58 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+function extractWorkspaceMedia(
+  msg: UiChatMessage,
+  activeProjectId: string | undefined,
+  skipMediaNames: Set<string>
+): { name: string; path: string; url: string; downloadUrl: string; kind: "image" | "video" }[] {
+  const seen = new Set<string>();
+  const out: { name: string; path: string; url: string; downloadUrl: string; kind: "image" | "video" }[] = [];
+  const MEDIA_FILE_RE = /(?:^|[\s`"'(])([A-Za-z0-9_./-]+\.(?:png|jpe?g|webp|gif|mp4|webm|mov))(?=$|[\s`"',)])/gi;
+  const pushMedia = (rawPath: string) => {
+    const clean = normalizeWorkspacePath(rawPath);
+    if (!clean || seen.has(clean)) return;
+    const name = clean.split("/").pop() || clean;
+    if (!name || skipMediaNames.has(name)) return;
+    seen.add(clean);
+    const enc = encodeURIComponent(clean);
+    const base = activeProjectId
+      ? `/agent/api/projects/${encodeURIComponent(activeProjectId)}/file?path=${enc}`
+      : `/agent/api/workspace/file?path=${enc}`;
+    out.push({
+      name,
+      path: clean,
+      url: `${base}&inline=1`,
+      downloadUrl: `${base}&download=1`,
+      kind: /\.(mp4|webm|mov)$/i.test(name) ? "video" : "image",
+    });
+  };
+
+  let hadTool = false;
+  for (const tool of msg.tools || []) {
+    if (tool.ok === false) continue;
+    hadTool = true;
+    const resTxt = tool.resultText || "";
+    if (!resTxt) continue;
+    let m: RegExpExecArray | null;
+    MEDIA_FILE_RE.lastIndex = 0;
+    while ((m = MEDIA_FILE_RE.exec(resTxt)) !== null) {
+      pushMedia(m[1]);
+    }
+  }
+  if (hadTool && msg.text) {
+    const codeRe = /`([^`\n]{2,180})`/g;
+    let m: RegExpExecArray | null;
+    while ((m = codeRe.exec(msg.text)) !== null) {
+      const cand = m[1].trim();
+      if (/\.(png|jpe?g|webp|gif|mp4|webm|mov)$/i.test(cand) && !cand.includes(" ")) {
+        pushMedia(cand);
+      }
+    }
+  }
+  return out;
+}
+
 function extractSavedMedia(raw?: string): { name: string; url: string; kind: "image" | "video" }[] {
   if (!raw) return [];
   // Skip failed inner tool payloads (e.g. media router HTTP 500 returning {"ok": false})
@@ -314,6 +366,7 @@ function MiyoriAssistantMessage({
   const [toolsOpen, setToolsOpen] = useState(autoExpandTools);
   const [memOpen, setMemOpen] = useState(false);
   const [speaking, setSpeaking] = useState(false);
+  const speakAudioRef = useRef<HTMLAudioElement | null>(null);
   const thinkPreRef = useRef<HTMLPreElement>(null);
 
   const showThinkBody = thinkUserToggled ? thinkOpen : autoExpandThinking || isStreaming;
@@ -326,25 +379,69 @@ function MiyoriAssistantMessage({
 
   useEffect(() => {
     return () => {
+      if (speakAudioRef.current) {
+        speakAudioRef.current.pause();
+        speakAudioRef.current = null;
+      }
       if (typeof window !== "undefined" && "speechSynthesis" in window) {
         window.speechSynthesis.cancel();
       }
     };
   }, []);
 
-  const toggleSpeak = () => {
-    if (typeof window === "undefined" || !("speechSynthesis" in window)) {
-      toast.error(ru ? "Озвучивание не поддерживается браузером" : "TTS unsupported");
-      return;
-    }
+  const toggleSpeak = async () => {
     if (speaking) {
-      window.speechSynthesis.cancel();
+      if (speakAudioRef.current) {
+        speakAudioRef.current.pause();
+        speakAudioRef.current = null;
+      }
+      if (typeof window !== "undefined" && "speechSynthesis" in window) {
+        window.speechSynthesis.cancel();
+      }
       setSpeaking(false);
       return;
     }
-    window.speechSynthesis.cancel();
+    if (typeof window !== "undefined" && "speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+    }
     const clean = msg.text.replace(/```[\s\S]*?```/g, " ").replace(/[#*_`>|]/g, " ").trim().slice(0, 3500);
     if (!clean) return;
+
+    setSpeaking(true);
+    try {
+      const resp = await fetch("/agent/api/voice/speak", {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json", "X-Miyori-Request": "1" },
+        body: JSON.stringify({ text: clean, voice: ttsVoice || undefined }),
+      });
+      if (resp.ok) {
+        const blob = await resp.blob();
+        const url = URL.createObjectURL(blob);
+        const audio = new Audio(url);
+        speakAudioRef.current = audio;
+        audio.onended = () => {
+          URL.revokeObjectURL(url);
+          speakAudioRef.current = null;
+          setSpeaking(false);
+        };
+        audio.onerror = () => {
+          URL.revokeObjectURL(url);
+          speakAudioRef.current = null;
+          setSpeaking(false);
+        };
+        await audio.play();
+        return;
+      }
+    } catch {
+      // Fall back to browser Web Speech API when server TTS is not configured
+    }
+
+    if (typeof window === "undefined" || !("speechSynthesis" in window)) {
+      setSpeaking(false);
+      toast.error(ru ? "Озвучивание не поддерживается браузером" : "TTS unsupported");
+      return;
+    }
     const u = new SpeechSynthesisUtterance(clean);
     u.rate = ttsRate || 1.0;
     u.lang = ru ? "ru-RU" : "en-US";
@@ -352,7 +449,6 @@ function MiyoriAssistantMessage({
     if (found) u.voice = found;
     u.onend = () => setSpeaking(false);
     u.onerror = () => setSpeaking(false);
-    setSpeaking(true);
     window.speechSynthesis.speak(u);
   };
 
@@ -376,6 +472,10 @@ function MiyoriAssistantMessage({
     return s;
   }, [pinnedTools]);
   const createdFiles = useMemo(() => extractCreatedFiles(msg, pinnedMediaNames), [msg, pinnedMediaNames]);
+  const workspaceMedia = useMemo(
+    () => extractWorkspaceMedia(msg, activeProjectId, pinnedMediaNames),
+    [msg, activeProjectId, pinnedMediaNames]
+  );
   const createdFilePaths = useMemo(() => createdFiles.map((f) => f.path), [createdFiles]);
   const usageText = showTelemetry ? formatUsage(msg, ru) : "";
   const buildDownloadUrl = (filePath: string) =>
@@ -550,6 +650,42 @@ function MiyoriAssistantMessage({
       })}
 
       {mcpWidgets.length > 0 && <McpWidgetRenderer widgets={mcpWidgets} lang={lang} />}
+
+      {workspaceMedia.length > 0 && !isStreaming && (
+        <div className={`grid gap-2.5 ${workspaceMedia.length > 1 ? "sm:grid-cols-2" : "grid-cols-1"}`}>
+          {workspaceMedia.map((m) => (
+            <div
+              key={m.path}
+              className="overflow-hidden rounded-xl border border-[var(--accent-border)] bg-[var(--surface)]"
+            >
+              {m.kind === "video" ? (
+                <video src={m.url} controls playsInline preload="metadata" className="max-h-96 w-full bg-black object-contain" />
+              ) : (
+                <a href={m.url} target="_blank" rel="noopener noreferrer" className="block bg-black/5">
+                  <img src={m.url} alt={m.name} className="max-h-96 w-full object-contain" />
+                </a>
+              )}
+              <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 font-mono text-[11px] text-[var(--muted)]">
+                <button
+                  type="button"
+                  onClick={() => onOpenProjectFiles(m.path)}
+                  className="truncate text-left hover:text-[var(--accent)]"
+                >
+                  {m.path}
+                </button>
+                <a
+                  href={m.downloadUrl}
+                  download={m.name}
+                  className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[var(--text-2)] hover:bg-[var(--surface-2)] hover:text-[var(--accent)]"
+                  title={ru ? "Скачать" : "Download"}
+                >
+                  <Download className="h-3 w-3" />
+                </a>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
 
       {msg.compaction && (
         <div className="rounded-xl border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3 py-2 text-xs text-[var(--text-2)]">
@@ -1437,11 +1573,62 @@ export function ChatView(props: ChatViewProps) {
     }
   };
 
-  const toggleVoice = () => {
+  const toggleVoice = async () => {
+    // Barge-in: starting mic or stopping mic cancels any active speech synthesis
+    if (typeof window !== "undefined" && "speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+    }
     if (listening && recognitionRef.current) {
       recognitionRef.current.stop();
       setListening(false);
       return;
+    }
+    try {
+      const st = await fetch("/agent/api/voice/status", { credentials: "include" });
+      if (st.ok) {
+        const info = (await st.json()) as { asr_configured?: boolean };
+        if (info.asr_configured && typeof MediaRecorder !== "undefined" && navigator.mediaDevices?.getUserMedia) {
+          const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+          const rec = new MediaRecorder(stream);
+          const chunks: BlobPart[] = [];
+          rec.ondataavailable = (ev) => {
+            if (ev.data.size > 0) chunks.push(ev.data);
+          };
+          rec.onstop = async () => {
+            stream.getTracks().forEach((tr) => tr.stop());
+            setListening(false);
+            const blob = new Blob(chunks, { type: rec.mimeType || "audio/webm" });
+            if (blob.size === 0) return;
+            try {
+              const res = await fetch(`/agent/api/voice/transcribe?filename=voice.webm&language=${ru ? "ru" : "en"}`, {
+                method: "POST",
+                credentials: "include",
+                headers: {
+                  "Content-Type": blob.type || "audio/webm",
+                  "X-Miyori-Request": "1",
+                },
+                body: blob,
+              });
+              if (res.ok) {
+                const body = (await res.json()) as { text?: string };
+                const said = (body.text || "").trim();
+                if (said) {
+                  if (sttAutoSend && !isRunning) void triggerSend(said);
+                  else updateDraft((draftRef.current ? `${draftRef.current} ` : "") + said);
+                }
+              }
+            } catch {
+              toast.error(String(t.voiceUnsupported));
+            }
+          };
+          recognitionRef.current = { stop: () => rec.stop() };
+          setListening(true);
+          rec.start();
+          return;
+        }
+      }
+    } catch {
+      // Fall back to Web Speech API
     }
     const w = window as unknown as {
       SpeechRecognition?: new () => {

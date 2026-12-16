@@ -2,14 +2,14 @@
 
 Living handoff, not an archive. Overwritten at the end of each session.
 
-Updated: **2026-12-16**, Windows bench (`E:\Work\Miyori`, `sayomiyori/Miyori` branch `main` including **Phase 8 `T-8.1`** Document Intelligence & OCR).
+Updated: **2026-12-16**, Windows bench (`E:\Work\Miyori`, `sayomiyori/Miyori` branch `main` including **Phase 8 `T-8.1`**, PDF inline preview & workspace media fixes, and **Phase 9 `T-9.1` Voice**).
 
 ## Current Verified State (Where We Stopped)
 
 ### Windows Bench (`E:\Work\Miyori`, Python 3.14.8)
-- `.\.venv\Scripts\python.exe -m pytest -q` -> **`248 passed, 4 skipped`** (includes `tests/test_doc_ingest_phase8.py` 300-page scan citation & `docs_srv.py` tests, plus restored `tests/test_office_preview.py` tests)
+- `.\.venv\Scripts\python.exe -m pytest -q` -> **`254 passed, 4 skipped`** (includes `tests/test_doc_ingest_phase8.py`, `tests/test_media_inline_and_pdf_preview.py`, and `tests/test_voice_phase9.py`)
 - `.\.venv\Scripts\python.exe -m compileall -q agent gateway models hub traceproxy bin config/mcp/miyori_mcp` -> **exit `0`**
-- `cd web && npx.cmd tsc --noEmit --incremental false && npm.cmd run build` -> **exit `0`** (`Route /`: `460 kB`, `First Load JS 575 kB`; full-stage `920`-particle `MorphOrb`, `660ms` FLIP composer docking, full-page `LoginView` orb, `GlobalHoloSidebarCard`, created file cards + `ArtifactDrawer` navigation, mobile header/HUD fixes)
+- `cd web && npx.cmd tsc --noEmit --incremental false && npm.cmd run build` -> **exit `0`** (`Route /`: `461 kB`, `First Load JS 576 kB`)
 - **`T-6.5` Browser Visual QA (`2026-12-16`):**
   - Unauthenticated `LoginView` on live rig (`http://192.168.88.202:8775/`): **PASS** on Desktop (`1366x860`) and Mobile (`375x812`) — full-viewport `MorphOrb` canvas, `0` horizontal overflow, `0` console/page errors.
   - Authenticated workspace on local `next start` (`http://127.0.0.1:18080/` -> throwaway `agent` `:19444`): **PASS** on Desktop (`1366x860`: empty hero `MorphOrb`, `GlobalHoloSidebarCard`, composer submit + bottom dock transition, Zen Mode toggle, Settings + Rudex `Hardcore Dev` theme switch, `Медиа-студия`/`Память`/`Модели и GPU`/`Мониторинг`/`Чат` views) and Mobile (`375x812`: simplified header, no floating `TelemetryHud` overlap, clean composer), with `0` horizontal overflow and `0` uncaught JS/console/page errors. *(Note: when `TelemetryHud` is docked inside the `272px` sidebar and `Недавние чаты (24)` is expanded above it, the recent-chats viewport above the HUD is tight until scrolled/collapsed.)*
@@ -26,15 +26,17 @@ Updated: **2026-12-16**, Windows bench (`E:\Work\Miyori`, `sayomiyori/Miyori` br
 
 ## Not Verified Yet
 
-1. **Remaining open phase & deferred heavy upgrades:** tracked in `TASK-QUEUE.md` ("Open Phases & Deferred Complex Upgrades") — **Phase 9 (`T-9.1` Voice)** and **`U-1..U-5`** (`Temporal`, `ToolHive`/microVM, `Qdrant` + local embed/rerank, `Langfuse`, `vLLM`).
+1. **Deferred heavy upgrades:** tracked in `TASK-QUEUE.md` ("Open Phases & Deferred Complex Upgrades") — **`U-1..U-5`** (`Temporal`, `ToolHive`/microVM, `Qdrant` + local embed/rerank, `Langfuse`, `vLLM`).
 
 ## Ordered Backlog Blueprint (Continue From Here)
 
 1. ~~**`ADR-0011` Lean Closures for Phases 2, 3, 6, 7 & SVG/Doc Sync**~~ (**done 2026-12-15**)
 2. ~~**`T-6.5` Full-Stage 3D Hologram Companion + Merged Rig Fixes**~~ (**done 2026-12-15**, QA verified **2026-12-16**)
 3. ~~**Rig sync, hardened MCP runtime, Linux `pytest` & `E:\Work\Miyori` sync**~~ (**done 2026-12-16**)
-4. ~~**Phase 8 (`T-8.1` Document Intelligence & OCR)**~~ (**done 2026-12-16**) — `agent/doc_ingest.py`, `doc_ingest` tool + `ctx_index` rich-doc routing, `POST /api/docs/ingest`, `docs_srv.py` `doc_parse`/`doc_ocr`, 300-page scan citation exit criterion verified.
-5. **Next:** Pick the next sprint from `TASK-QUEUE.md`: **Phase 9 (`T-9.1` Voice)** or **`U-1..U-5`**.
+4. ~~**Phase 8 (`T-8.1` Document Intelligence & OCR)**~~ (**done 2026-12-16**)
+5. ~~**PDF inline preview, workspace inline media & anti-refusal prompt fixes**~~ (**done 2026-12-16**)
+6. ~~**Phase 9 (`T-9.1` Real-time Voice & Audio)**~~ (**done 2026-12-16**) — `agent/voice.py`, `/api/voice/{status,transcribe,speak,turn}` through `core.run_turn`, opt-in `qwen3-asr`/`qwen3-tts` profiles, frontend `MediaRecorder`/server-TTS/barge-in/`MorphOrb` reactivity.
+7. **Next:** Pick any optional scale-up upgrade **`U-1..U-5`** from `TASK-QUEUE.md` when needed.
 
 ## Two Machines
 

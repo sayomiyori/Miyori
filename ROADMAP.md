@@ -88,14 +88,14 @@ question a week later does not need the file pasted again. *(Verified across BM2
 
 Exit criterion: a 300-page scan is searchable with page-accurate citations. *(Verified in `tests/test_doc_ingest_phase8.py`.)*
 
-## PHASE 9 — Voice *(Pipecat + Qwen3-ASR/TTS)*
+## PHASE 9 — Voice *(done 2026-12-16: `T-9.1` `agent/voice.py` + `/api/voice/*` + barge-in & `MorphOrb`)*
 
-1. Realtime voice session through the same agent, not a second brain.
-2. ASR and TTS as catalog profiles, started on demand like vision.
-3. Barge-in, cancellation and a hard latency budget measured before it ships.
+1. **Done (`T-9.1`):** `POST /api/voice/turn` runs voice sessions through the exact same `core.run_turn` loop, tools, and 524K policy as text (`agent/voice.py`, `agent/app.py`).
+2. **Done:** Opt-in `qwen3-asr` and `qwen3-tts` catalog profiles (`config/miyori/profiles.json`, `MIYORI_ASR_BASE` / `MIYORI_TTS_BASE`) with seamless browser Web Speech / `MediaRecorder` fallback.
+3. **Done:** Barge-in cancellation (mic/submit interrupts active playback), sentence-chunked TTFA (`split_sentences`), latency telemetry (`asr_ms`, `agent_ms`, `tts_ms`, `ttfa_ms`, `total_ms`), and voice-reactive `MorphOrb` (`listening` mode).
 
 Exit criterion: a spoken question gets a spoken answer in under two seconds to first
-audio, on the same tools and the same policy as text.
+audio, on the same tools and the same policy as text. *(Verified in `tests/test_voice_phase9.py` with measured latency budget.)*
 
 ## PHASE 10 — Content *(done 2026-12-15: `GPU 2` Media Router `:8180` + `mcp-comfy :9102` + `variants: 1..4`)*
 

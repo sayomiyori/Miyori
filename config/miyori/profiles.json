@@ -117,6 +117,30 @@
       "autostart": false,
       "label": "GPU 2 Media Router (:8180)",
       "note": "Not a language model. Declared so the board shows GPU 2 (media_router -> ed-server/tela/upscaler/ComfyUI) and nothing evicts it."
+    },
+    "qwen3-asr": {
+      "backend": "external",
+      "base": "http://127.0.0.1:8190",
+      "gpus": [2],
+      "port": 8190,
+      "health_path": "/health",
+      "context": { "default": 0, "max": 0 },
+      "autostart": false,
+      "group": "voice",
+      "label": "Qwen3-ASR (on-demand voice STT)",
+      "note": "Opt-in on-demand ASR endpoint (OpenAI /v1/audio/transcriptions). Activated via MIYORI_ASR_BASE."
+    },
+    "qwen3-tts": {
+      "backend": "external",
+      "base": "http://127.0.0.1:8191",
+      "gpus": [2],
+      "port": 8191,
+      "health_path": "/health",
+      "context": { "default": 0, "max": 0 },
+      "autostart": false,
+      "group": "voice",
+      "label": "Qwen3-TTS (on-demand voice synthesis)",
+      "note": "Opt-in on-demand TTS endpoint (OpenAI /v1/audio/speech). Activated via MIYORI_TTS_BASE."
     }
   },
   "roles": {

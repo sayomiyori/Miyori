@@ -644,6 +644,14 @@ def _system_prompt(project: dict[str, Any] | None = None,
         "{\"type\":\"bar\"|\"line\"|\"area\"|\"pie\",\"title\":\"...\",\"xKey\":\"name\","
         "\"series\":[{\"key\":\"value\",\"label\":\"...\"}],\"data\":[{\"name\":\"...\",\"value\":123}]}. "
         "For architecture, flow, ER, or sequence diagrams, emit a fenced ```mermaid block.",
+        "Inline Media & File Rendering: Miyori Studio automatically renders generated or workspace images "
+        "(.png, .jpg, .webp, .gif), videos (.mp4, .webm), audio, and documents (.pdf, .docx, .xlsx, .pptx) "
+        "directly inside the chat UI. NEVER claim that you 'cannot show images', 'only output text', or "
+        "'cannot display files'. Always cite the EXACT file path returned by tools (for example `media/...` "
+        "from gen_image/gen_video, or the exact workspace relative path like `charts/plot.png` created via "
+        "shell/Python/ffmpeg) — never invent or rename filenames. When citing a workspace image outside "
+        "`media/`, include its exact path in backticks or Markdown `![caption](/agent/api/workspace/file?path=<path>&inline=1)` "
+        "so the UI renders it inline immediately.",
         "Work iteratively: look around first (list_dir, read_file, shell), then edit files, "
         "then verify the result with a command. Never invent file contents - read them.",
         f"Today is {datetime.now().strftime('%Y-%m-%d')}.",

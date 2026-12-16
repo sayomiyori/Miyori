@@ -30,7 +30,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Streamin
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel, Field
 
-from . import core, ctx_index as ctx_index_mod, devices as devices_mod, doc_ingest as doc_ingest_mod, mcp as mcp_mod, memory_graph as memory_graph_mod, observability, office_preview, providers as providers_mod, status_report, store, telemetry as telemetry_mod, workflows as workflows_mod
+from . import core, ctx_index as ctx_index_mod, devices as devices_mod, doc_ingest as doc_ingest_mod, mcp as mcp_mod, memory_graph as memory_graph_mod, observability, office_preview, providers as providers_mod, status_report, store, telemetry as telemetry_mod, voice as voice_mod, workflows as workflows_mod
 from .security import auth_limiter, check_csrf
 
 try:
@@ -1046,6 +1046,159 @@ async def api_docs_ingest(request: Request, user: str = Depends(auth)) -> JSONRe
     return JSONResponse(res)
 
 
+# ---------------------------------------------------------------- voice (T-9.1)
+
+@app.get("/api/voice/status")
+async def api_voice_status(user: str = Depends(auth)) -> JSONResponse:
+    return JSONResponse(voice_mod.voice_status())
+
+
+@app.post("/api/voice/transcribe")
+async def api_voice_transcribe(
+    request: Request,
+    filename: str = "audio.webm",
+    language: str = "",
+    user: str = Depends(auth),
+) -> JSONResponse:
+    check_csrf(request)
+    ctype = (request.headers.get("content-type") or "").lower()
+    if "application/json" in ctype:
+        body = await request.json()
+        try:
+            raw = base64.b64decode(str(body.get("audio_b64") or ""), validate=True)
+        except Exception:
+            raise HTTPException(400, "invalid audio_b64") from None
+        filename = str(body.get("filename") or filename or "audio.webm")
+        language = str(body.get("language") or language or "")
+    else:
+        raw = await request.body()
+    if len(raw) > 25 * 1024 * 1024:
+        raise HTTPException(413, "audio exceeds 25 MB limit")
+    res = await asyncio.to_thread(
+        voice_mod.transcribe_audio,
+        raw,
+        filename or "audio.webm",
+        language=language,
+    )
+    if not res.get("ok"):
+        err = str(res.get("error") or "transcription failed")
+        raise HTTPException(503 if "not configured" in err else 400, err)
+    return JSONResponse(res)
+
+
+@app.post("/api/voice/speak")
+async def api_voice_speak(request: Request, user: str = Depends(auth)) -> Response:
+    check_csrf(request)
+    body = await request.json()
+    res = await asyncio.to_thread(
+        voice_mod.synthesize_speech,
+        str(body.get("text") or ""),
+        voice=str(body.get("voice") or ""),
+        response_format=str(body.get("format") or "mp3"),
+        speed=float(body.get("speed") or 1.0),
+    )
+    if not res.get("ok"):
+        err = str(res.get("error") or "speech synthesis failed")
+        raise HTTPException(503 if "not configured" in err else 400, err)
+    return Response(
+        content=res["audio"],
+        media_type=res["media_type"],
+        headers={"X-Miyori-TTS-Ms": str(res["tts_ms"]), "Cache-Control": "no-store"},
+    )
+
+
+@app.post("/api/voice/turn")
+async def api_voice_turn(request: Request, user: str = Depends(auth)) -> JSONResponse:
+    check_csrf(request)
+    body = await request.json()
+    t_total = time.perf_counter()
+    asr_ms = 0.0
+    transcript = str(body.get("text") or "").strip()
+    if not transcript and body.get("audio_b64"):
+        try:
+            blob = base64.b64decode(str(body.get("audio_b64") or ""), validate=True)
+        except Exception:
+            raise HTTPException(400, "invalid audio_b64") from None
+        asr_res = await asyncio.to_thread(
+            voice_mod.transcribe_audio,
+            blob,
+            str(body.get("filename") or "audio.webm"),
+            language=str(body.get("language") or ""),
+        )
+        if not asr_res.get("ok"):
+            err = str(asr_res.get("error") or "transcription failed")
+            raise HTTPException(503 if "not configured" in err else 400, err)
+        transcript = str(asr_res.get("text") or "").strip()
+        asr_ms = float(asr_res.get("asr_ms") or 0.0)
+    if not transcript:
+        raise HTTPException(400, "text or audio_b64 is required")
+
+    sid = str(body.get("session_id") or "").strip()
+    if not sid:
+        sid = store.new_session(default_model(), title=transcript[:60], owner=user)
+    else:
+        sess = store.get_session(sid, owner=user, allow_legacy=_allow_legacy(user))
+        if not sess:
+            raise HTTPException(404, "session not found")
+
+    chunks: list[str] = []
+    err_text = ""
+
+    async def _emit(ev: dict[str, Any]) -> None:
+        nonlocal err_text
+        et = ev.get("type")
+        if et == "delta" and ev.get("text"):
+            chunks.append(str(ev["text"]))
+        elif et == "error" and ev.get("text"):
+            err_text = str(ev["text"])
+
+    t_agent = time.perf_counter()
+    tok = ctx_index_mod.set_ctx_scope(session_id=sid, owner=user, allow_legacy=_allow_legacy(user))
+    try:
+        await core.run_turn(sid, transcript, _emit, owner=user, allow_legacy=_allow_legacy(user))
+    finally:
+        ctx_index_mod.reset_ctx_scope(tok)
+    agent_ms = round((time.perf_counter() - t_agent) * 1000.0, 2)
+    if err_text:
+        raise HTTPException(502, err_text)
+    reply = "".join(chunks).strip()
+
+    tts_ms = 0.0
+    audio_b64 = ""
+    media_type = ""
+    if body.get("speak") and reply and voice_mod.voice_status()["tts_configured"]:
+        first_chunk = (voice_mod.split_sentences(reply) or [reply])[0]
+        tts_res = await asyncio.to_thread(
+            voice_mod.synthesize_speech,
+            first_chunk,
+            voice=str(body.get("voice") or ""),
+        )
+        if tts_res.get("ok"):
+            tts_ms = float(tts_res.get("tts_ms") or 0.0)
+            audio_b64 = base64.b64encode(tts_res["audio"]).decode("ascii")
+            media_type = str(tts_res.get("media_type") or "audio/mpeg")
+
+    total_ms = round((time.perf_counter() - t_total) * 1000.0, 2)
+    ttfa_ms = round(asr_ms + agent_ms + tts_ms, 2) if tts_ms > 0 else round(asr_ms + agent_ms, 2)
+    out: dict[str, Any] = {
+        "ok": True,
+        "session_id": sid,
+        "transcript": transcript,
+        "reply": reply,
+        "metrics": {
+            "asr_ms": asr_ms,
+            "agent_ms": agent_ms,
+            "tts_ms": tts_ms,
+            "ttfa_ms": ttfa_ms,
+            "total_ms": total_ms,
+        },
+    }
+    if audio_b64:
+        out["audio_b64"] = audio_b64
+        out["media_type"] = media_type
+    return JSONResponse(out)
+
+
 @app.get("/api/account/export")
 async def api_account_export(user: str = Depends(auth)) -> Response:
     data = await asyncio.to_thread(store.export_account_data, user, _allow_legacy(user))
@@ -1325,8 +1478,33 @@ async def api_project_files(pid: str, user: str = Depends(auth)) -> JSONResponse
     return JSONResponse({**res, "preview_token": ptok, "project_id": pid})
 
 
+def _raw_file_response(raw: bytes, path: str, *, download: int = 0, inline: int = 0) -> Response:
+    fname = Path(path).name or "file.txt"
+    mime = mimetypes.guess_type(fname)[0] or "application/octet-stream"
+    if fname.lower().endswith(".pdf"):
+        mime = "application/pdf"
+    if download:
+        return Response(
+            content=raw,
+            media_type=mime,
+            headers={"Content-Disposition": _attachment_disposition(fname), "Cache-Control": "no-store"},
+        )
+    if inline:
+        headers = {
+            "Content-Disposition": "inline",
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+        }
+        if mime.startswith("text/html") or mime.startswith("image/svg") or mime.startswith("application/xhtml"):
+            headers["Content-Security-Policy"] = (
+                "sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob: https:;"
+            )
+        return Response(content=raw, media_type=mime, headers=headers)
+    return JSONResponse({"ok": True, "path": path, "content": raw.decode("utf-8", errors="replace"), "size": len(raw)})
+
+
 @app.get("/api/projects/{pid}/file")
-async def api_project_file_read(pid: str, path: str, download: int = 0, user: str = Depends(auth)) -> Response:
+async def api_project_file_read(pid: str, path: str, download: int = 0, inline: int = 0, user: str = Depends(auth)) -> Response:
     _, root, kind, host = _project_root_for_user(pid, user)
     try:
         raw = await asyncio.to_thread(core.tools.read_workspace_bytes, root, path, kind, host)
@@ -1334,15 +1512,7 @@ async def api_project_file_read(pid: str, path: str, download: int = 0, user: st
         raise HTTPException(404, "file not found") from None
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
-    if download:
-        fname = Path(path).name or "file.txt"
-        mime = mimetypes.guess_type(fname)[0] or "application/octet-stream"
-        return Response(
-            content=raw,
-            media_type=mime,
-            headers={"Content-Disposition": _attachment_disposition(fname), "Cache-Control": "no-store"},
-        )
-    return JSONResponse({"ok": True, "path": path, "content": raw.decode("utf-8", errors="replace"), "size": len(raw)})
+    return _raw_file_response(raw, path, download=download, inline=inline)
 
 
 @app.put("/api/projects/{pid}/file")
@@ -1376,7 +1546,9 @@ async def api_project_zip(pid: str, user: str = Depends(auth)) -> Response:
 
 def _preview_response(raw: bytes, relpath: str) -> Response:
     mime = mimetypes.guess_type(relpath)[0] or "application/octet-stream"
-    if relpath.lower().endswith((".html", ".htm")):
+    if relpath.lower().endswith(".pdf"):
+        mime = "application/pdf"
+    elif relpath.lower().endswith((".html", ".htm")):
         mime = "text/html; charset=utf-8"
     elif mime.startswith("text/") or relpath.lower().endswith((".js", ".mjs", ".css", ".json", ".svg")):
         mime = f"{mime}; charset=utf-8" if ";" not in mime else mime
@@ -1384,6 +1556,8 @@ def _preview_response(raw: bytes, relpath: str) -> Response:
         "Cache-Control": "no-store",
         "X-Content-Type-Options": "nosniff",
     }
+    if mime == "application/pdf":
+        headers["Content-Disposition"] = "inline"
     if mime.startswith("text/html") or mime.startswith("image/svg") or mime.startswith("application/xhtml"):
         headers["Content-Security-Policy"] = (
             "sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob: https:;"
@@ -1426,7 +1600,7 @@ async def api_ws_files(user: str = Depends(auth)) -> JSONResponse:
 
 
 @app.get("/api/workspace/file")
-async def api_ws_file_read(path: str, download: int = 0, user: str = Depends(auth)) -> Response:
+async def api_ws_file_read(path: str, download: int = 0, inline: int = 0, user: str = Depends(auth)) -> Response:
     root = _user_default_workspace(user)
     try:
         raw = await asyncio.to_thread(core.tools.read_workspace_bytes, root, path, "local", "")
@@ -1434,15 +1608,7 @@ async def api_ws_file_read(path: str, download: int = 0, user: str = Depends(aut
         raise HTTPException(404, "file not found") from None
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
-    if download:
-        fname = Path(path).name or "file.txt"
-        mime = mimetypes.guess_type(fname)[0] or "application/octet-stream"
-        return Response(
-            content=raw,
-            media_type=mime,
-            headers={"Content-Disposition": _attachment_disposition(fname), "Cache-Control": "no-store"},
-        )
-    return JSONResponse({"ok": True, "path": path, "content": raw.decode("utf-8", errors="replace"), "size": len(raw)})
+    return _raw_file_response(raw, path, download=download, inline=inline)
 
 
 @app.put("/api/workspace/file")
