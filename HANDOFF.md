@@ -2,12 +2,12 @@
 
 Living handoff, not an archive. Overwritten at the end of each session.
 
-Updated: **2026-12-16**, Windows bench (`E:\Work\Miyori`, `sayomiyori/Miyori` branch `main` including **Phase 8 `T-8.1`**, PDF/media fixes, **Phase 9 `T-9.1` Voice**, **`U-3` Qdrant**, **`U-4` Langfuse**, and **`U-1` Temporal**).
+Updated: **2026-12-16**, Windows bench (`E:\Work\Miyori`, `sayomiyori/Miyori` branch `main` including **Phase 8 `T-8.1`**, PDF/media fixes, **Phase 9 `T-9.1` Voice**, **`U-1` Temporal + systemd worker**, **`U-2` gVisor/ToolHive MCP Isolation**, **`U-3` Qdrant**, and **`U-4` Langfuse**).
 
 ## Current Verified State (Where We Stopped)
 
 ### Windows Bench (`E:\Work\Miyori`, Python 3.14.8)
-- `.\.venv\Scripts\python.exe -m pytest -q` -> **`261 passed, 4 skipped`** (full suite green including `tests/test_u1_temporal.py`)
+- `.\.venv\Scripts\python.exe -m pytest -q` -> **`265 passed, 4 skipped`** (full suite green on final tree including `tests/test_u2_mcp_sandbox_and_worker_unit.py`)
 - `.\.venv\Scripts\python.exe -m compileall -q agent gateway models hub traceproxy bin config/mcp/miyori_mcp config/retrieval` -> **exit `0`**
 - `cd web && npx.cmd tsc --noEmit --incremental false && npm.cmd run build` -> **exit `0`** (`Route /`: `461 kB`, `First Load JS 576 kB`)
 - **`T-6.5` Browser Visual QA (`2026-12-16`):**
@@ -26,7 +26,7 @@ Updated: **2026-12-16**, Windows bench (`E:\Work\Miyori`, `sayomiyori/Miyori` br
 
 ## Not Verified Yet
 
-1. **Remaining deferred heavy upgrades:** tracked in `TASK-QUEUE.md` ("Open Phases & Deferred Complex Upgrades") — **`U-2`** (`ToolHive`/microVM) and **`U-5`** (`vLLM` on `GPU 0`).
+1. **Remaining deferred heavy upgrade:** tracked in `TASK-QUEUE.md` ("Open Phases & Deferred Complex Upgrades") — **`U-5`** (Multi-stream `vLLM` evaluation on `GPU 0`, opt-in so `seppia` default decode speed is preserved).
 
 ## Ordered Backlog Blueprint (Continue From Here)
 
@@ -38,8 +38,9 @@ Updated: **2026-12-16**, Windows bench (`E:\Work\Miyori`, `sayomiyori/Miyori` br
 6. ~~**Phase 9 (`T-9.1` Real-time Voice & Audio)**~~ (**done 2026-12-16**)
 7. ~~**`U-3` Dedicated Qdrant + Local CPU Embed/Rerank Stack + `miyori-reindex.py`**~~ (**done 2026-12-16**)
 8. ~~**`U-4` Langfuse Prompt & Eval Stack (`config/langfuse/`)**~~ (**done 2026-12-16**)
-9. ~~**`U-1` Temporal Server (`config/temporal/` + `agent/temporal_bridge.py`)**~~ (**done 2026-12-16**)
-10. **Next:** Pick any remaining upgrade **`U-2`** (`ToolHive`/gVisor) or **`U-5`** (`vLLM`) from `TASK-QUEUE.md` when needed.
+9. ~~**`U-1` Temporal Server (`config/temporal/` + `miyori-temporal-worker.service`)**~~ (**done 2026-12-16**)
+10. ~~**`U-2` gVisor (`runsc`) / ToolHive MCP Isolation**~~ (**done 2026-12-16**)
+11. **Next:** Optional **`U-5`** (`vLLM` multi-stream serving benchmark/profile on `GPU 0`) when concurrent multi-user load demands it.
 
 ## Two Machines
 

@@ -1,0 +1,120 @@
+"""U-2 tests: MCP gVisor/ToolHive sandbox isolation, stdio secret scrubbing, and Temporal worker unit."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+import pytest
+import yaml
+
+from agent import app as agent_app
+from agent import mcp as mcp_mod
+
+HERE = Path(__file__).resolve().parent.parent
+
+
+def test_stdio_env_scrubbing_blocks_host_secrets(monkeypatch) -> None:
+    monkeypatch.setenv("MIYORI_PASS", "super-secret-admin-pass")
+    monkeypatch.setenv("MIYORI_LANGFUSE_SECRET_KEY", "sk-lf-secret")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-secret")
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+
+    env = mcp_mod._safe_stdio_environ({"CUSTOM_MCP_FLAG": "1"})
+    assert env.get("PATH") == "/usr/bin:/bin"
+    assert env.get("CUSTOM_MCP_FLAG") == "1"
+    assert "MIYORI_PASS" not in env
+    assert "MIYORI_LANGFUSE_SECRET_KEY" not in env
+    assert "OPENAI_API_KEY" not in env
+
+
+def test_mcp_server_sandbox_command_builders_and_fail_closed(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("MIYORI_PASS", "do-not-leak")
+    ws = tmp_path / "ws"
+    ws.mkdir()
+
+    # gVisor (runsc) sandbox command
+    srv_gv = mcp_mod.McpServer(
+        name="untrusted_gv",
+        sandbox="gvisor",
+        image="ghcr.io/example/mcp-tool:sha256-pinned",
+        command="node",
+        args=["server.js"],
+        env={"ALLOWED_VAR": "ok"},
+        cwd=str(ws),
+    )
+    cmd, env, workdir = srv_gv._build_stdio_command()
+    assert cmd[:4] == ["docker", "run", "--rm", "-i"]
+    assert "--runtime=runsc" in cmd
+    assert "--read-only" in cmd
+    assert "--cap-drop=ALL" in cmd
+    assert "--security-opt=no-new-privileges" in cmd
+    assert "--network=none" in cmd
+    assert "ALLOWED_VAR=ok" in cmd
+    assert "MIYORI_PASS" not in env
+    assert Path(workdir) == ws
+    assert srv_gv.snapshot()["sandbox"] == "gvisor"
+
+    # Missing image fails closed
+    srv_no_img = mcp_mod.McpServer(name="bad_gv", sandbox="gvisor", command="node")
+    with pytest.raises(mcp_mod.McpError, match="requires 'image'"):
+        srv_no_img._build_stdio_command()
+
+    # ToolHive fails closed (no silent unsandboxed fallback!) when thv is absent
+    monkeypatch.setattr(mcp_mod.shutil, "which", lambda _name: None)
+    srv_thv = mcp_mod.McpServer(name="untrusted_thv", sandbox="toolhive", image="fetch")
+    with pytest.raises(mcp_mod.McpError, match="refusing unsandboxed fallback"):
+        srv_thv._build_stdio_command()
+
+    # ToolHive wraps cleanly when thv binary is present
+    monkeypatch.setattr(mcp_mod.shutil, "which", lambda name: "/usr/local/bin/thv" if name == "thv" else None)
+    thv_cmd, _, _ = srv_thv._build_stdio_command()
+    assert thv_cmd == ["/usr/local/bin/thv", "run", "--transport", "stdio", "fetch"]
+
+
+def test_load_servers_sandbox_fields_and_api_route(tmp_path: Path, monkeypatch) -> None:
+    cfg = tmp_path / "mcp.json"
+    cfg.write_text(
+        json.dumps({
+            "servers": {
+                "thirdparty": {
+                    "sandbox": "gvisor",
+                    "image": "alpine/mcp:1.0",
+                    "args": ["--stdio"],
+                    "network": "none",
+                }
+            }
+        }),
+        encoding="utf-8",
+    )
+    loaded = mcp_mod.load_servers(cfg)
+    assert len(loaded) == 1
+    assert loaded[0].sandbox == "gvisor"
+    assert loaded[0].image == "alpine/mcp:1.0"
+    assert loaded[0].network == "none"
+
+    agent_app.app.dependency_overrides[agent_app.auth] = lambda: "qa_u2"
+    try:
+        client = TestClient(agent_app.app)
+        resp = client.get("/api/mcp/sandbox")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["ok"] is True
+        assert body["stdio_env_scrubbing"] is True
+    finally:
+        agent_app.app.dependency_overrides.pop(agent_app.auth, None)
+
+
+def test_compose_gvisor_runtime_knob_and_temporal_worker_systemd_unit() -> None:
+    compose = yaml.safe_load((HERE / "config/mcp/docker-compose.yml").read_text(encoding="utf-8"))
+    services = compose["services"]
+    for bridge_svc in ("mcp-docs", "mcp-onec", "mcp-shell", "mcp-browser"):
+        assert services[bridge_svc].get("runtime") == "${MCP_SANDBOX_RUNTIME:-runc}"
+    # Host-networked loopback sidecars keep default runtime for 127.0.0.1 engine access
+    assert "runtime" not in services["mcp-comfy"]
+    assert "runtime" not in services["mcp-media"]
+
+    unit_txt = (HERE / "examples/systemd/miyori-temporal-worker.service").read_text(encoding="utf-8")
+    assert "bin/miyori-temporal-worker.py" in unit_txt
+    assert "Restart=always" in unit_txt

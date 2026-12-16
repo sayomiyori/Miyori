@@ -752,6 +752,11 @@ async def api_mcp_status(probe: bool = False, _: str = Depends(auth)) -> JSONRes
     return JSONResponse(await core.mcp_status(probe=bool(probe)))
 
 
+@app.get("/api/mcp/sandbox")
+async def api_mcp_sandbox(_: str = Depends(auth)) -> JSONResponse:
+    return JSONResponse(await asyncio.to_thread(mcp_mod.mcp_sandbox_capabilities))
+
+
 @app.get("/api/mcp/logs")
 async def api_mcp_logs(
     server: str | None = None,

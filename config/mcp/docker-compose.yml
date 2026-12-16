@@ -17,6 +17,7 @@ services:
       context: .
       dockerfile: Dockerfile
     container_name: miyori-mcp-docs
+    runtime: ${MCP_SANDBOX_RUNTIME:-runc}
     restart: unless-stopped
     user: '${MCP_UID:-1000}:${MCP_GID:-1000}'
     read_only: true
@@ -68,6 +69,7 @@ services:
       context: .
       dockerfile: Dockerfile
     container_name: miyori-mcp-onec
+    runtime: ${MCP_SANDBOX_RUNTIME:-runc}
     restart: unless-stopped
     user: '${MCP_UID:-1000}:${MCP_GID:-1000}'
     read_only: true
@@ -111,6 +113,7 @@ services:
       context: .
       dockerfile: Dockerfile
     container_name: miyori-mcp-shell
+    runtime: ${MCP_SANDBOX_RUNTIME:-runc}
     restart: unless-stopped
     user: '${MCP_UID:-1000}:${MCP_GID:-1000}'
     read_only: true
@@ -136,6 +139,7 @@ services:
   mcp-browser:
     image: h4ckf0r0day/obscura@sha256:75d13c945fd13596575cc26ac256944650834d7dea343a1a0b4f94d2098afe0d
     container_name: miyori-mcp-browser
+    runtime: ${MCP_SANDBOX_RUNTIME:-runc}
     restart: unless-stopped
     read_only: true
     cap_drop:

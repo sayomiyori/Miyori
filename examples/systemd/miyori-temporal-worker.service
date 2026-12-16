@@ -1,0 +1,15 @@
+[Unit]
+Description=Miyori Temporal durable workflow worker (U-1)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/miyori
+EnvironmentFile=%h/miyori/config/miyori.env
+Environment=PATH=%h/miyori/tools/node/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/miyori/.venv/bin/python %h/miyori/bin/miyori-temporal-worker.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

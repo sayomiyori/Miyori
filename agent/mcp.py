@@ -338,11 +338,56 @@ class McpCircuitOpenError(McpError):
     """Raised immediately while a server's transport circuit breaker is open."""
 
 
+_SAFE_STDIO_ENV_KEYS = frozenset({
+    "PATH", "HOME", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL", "LC_CTYPE",
+    "TERM", "USER", "USERNAME", "SYSTEMROOT", "COMSPEC", "PATHEXT",
+    "APPDATA", "LOCALAPPDATA", "USERPROFILE", "VIRTUAL_ENV", "PYTHONPATH",
+})
+
+
+def _safe_stdio_environ(explicit_env: dict[str, str] | None = None) -> dict[str, str]:
+    """Filter inherited os.environ so stdio MCP child processes never receive host secrets."""
+    out = {k: v for k, v in os.environ.items() if k in _SAFE_STDIO_ENV_KEYS}
+    for k, v in (explicit_env or {}).items():
+        out[str(k)] = str(v)
+    return out
+
+
+def mcp_sandbox_capabilities() -> dict[str, Any]:
+    """Probe available container/microVM MCP sandboxes (Docker, gVisor runsc, ToolHive thv)."""
+    docker_bin = shutil.which("docker")
+    runsc_bin = shutil.which("runsc")
+    thv_bin = shutil.which("thv") or shutil.which("toolhive")
+    docker_has_runsc = False
+    if docker_bin:
+        try:
+            proc = subprocess.run(
+                [docker_bin, "info", "--format", "{{json .Runtimes}}"],
+                capture_output=True,
+                text=True,
+                timeout=4.0,
+            )
+            if proc.returncode == 0 and "runsc" in (proc.stdout or ""):
+                docker_has_runsc = True
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return {
+        "ok": True,
+        "docker": bool(docker_bin),
+        "gvisor_runsc": bool(runsc_bin) and docker_has_runsc,
+        "runsc_binary": bool(runsc_bin),
+        "toolhive_thv": bool(thv_bin),
+        "compose_runtime": (os.environ.get("MCP_SANDBOX_RUNTIME") or "runc").strip() or "runc",
+        "stdio_env_scrubbing": True,
+    }
+
+
 class McpServer:
     def __init__(self, name: str, command: str = "", args: list[str] | None = None,
                  env: dict[str, str] | None = None, cwd: str | None = None,
                  url: str | None = None, headers: dict[str, str] | None = None,
-                 auth: str | None = None, timeout: float = 60.0) -> None:
+                 auth: str | None = None, timeout: float = 60.0,
+                 sandbox: str = "", image: str = "", network: str = "none") -> None:
         self.name = name
         self.command = command
         self.args = args or []
@@ -350,6 +395,9 @@ class McpServer:
         self.cwd = cwd
         self.url = url.strip() if isinstance(url, str) and url.strip() else None
         self.timeout = float(timeout)
+        self.sandbox = (sandbox or "").strip().lower()
+        self.image = (image or "").strip()
+        self.network = (network or "none").strip() or "none"
         self.headers: dict[str, str] = {}
         for k, v in (headers or {}).items():
             self.headers[str(k)] = _expand_vars(str(v), self.env)
@@ -466,7 +514,8 @@ class McpServer:
             return {
                 "name": self.name,
                 "transport": "http" if self.url else "stdio",
-                "endpoint": _safe_url_label(self.url) if self.url else Path(self.command).name,
+                "sandbox": self.sandbox or ("container" if self.url else "none"),
+                "endpoint": _safe_url_label(self.url) if self.url else (self.image or Path(self.command).name),
                 "initialized": self._initialized,
                 "tools_count": len(self._tools),
                 "circuit_state": state,
@@ -504,15 +553,12 @@ class McpServer:
                 return
             if self.proc is not None and self.proc.poll() is None and not self._closed_eof:
                 return
-            if not self.command:
-                raise McpError(f"{self.name}: neither command nor url is configured")
-            environ = dict(os.environ)
-            environ.update(self.env)
+            cmd, environ, workdir = self._build_stdio_command()
             try:
                 self.proc = subprocess.Popen(
-                    [self.command, *self.args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                    cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE, text=True, bufsize=1, env=environ,
-                    cwd=_cwd(self.cwd),
+                    cwd=workdir,
                 )
             except OSError as exc:
                 raise McpTransportError(f"{self.name}: {exc}") from exc
@@ -520,6 +566,48 @@ class McpServer:
                 self._closed_eof = False
             threading.Thread(target=self._reader, args=(self.proc,), daemon=True).start()
             threading.Thread(target=self._stderr, args=(self.proc,), daemon=True).start()
+
+    def _build_stdio_command(self) -> tuple[list[str], dict[str, str], str]:
+        mode = self.sandbox
+        workdir = _cwd(self.cwd)
+        if mode in ("", "none"):
+            if not self.command:
+                raise McpError(f"{self.name}: neither command nor url is configured")
+            return [self.command, *self.args], _safe_stdio_environ(self.env), workdir
+
+        if mode in ("docker", "gvisor", "runsc"):
+            if not self.image:
+                raise McpError(f"{self.name}: sandbox={mode!r} requires 'image'")
+            cmd = [
+                "docker", "run", "--rm", "-i",
+                "--read-only",
+                "--cap-drop=ALL",
+                "--security-opt=no-new-privileges",
+                "--tmpfs", "/tmp:rw,nosuid,noexec,size=64m",
+                f"--network={self.network}",
+                "-v", f"{workdir}:/workspace",
+                "-w", "/workspace",
+            ]
+            if mode in ("gvisor", "runsc"):
+                cmd.append("--runtime=runsc")
+            for k, v in self.env.items():
+                cmd.extend(["-e", f"{k}={v}"])
+            cmd.append(self.image)
+            if self.command:
+                cmd.append(self.command)
+            cmd.extend(self.args)
+            return cmd, _safe_stdio_environ({}), workdir
+
+        if mode in ("toolhive", "thv"):
+            thv = shutil.which("thv") or shutil.which("toolhive")
+            if not thv:
+                raise McpError(f"{self.name}: ToolHive ('thv') is not installed; refusing unsandboxed fallback")
+            target = self.image or self.command
+            if not target:
+                raise McpError(f"{self.name}: sandbox='toolhive' requires 'image' or 'command'")
+            return [thv, "run", "--transport", "stdio", target, *self.args], _safe_stdio_environ(self.env), workdir
+
+        raise McpError(f"{self.name}: unsupported sandbox mode {mode!r}")
 
     def _reader(self, proc: subprocess.Popen[str]) -> None:
         assert proc.stdout is not None
@@ -995,8 +1083,10 @@ def load_servers(path: Path) -> list[McpServer]:
         if not isinstance(spec, dict) or spec.get("disabled"):
             continue
         command = spec.get("command") or ""
+        image = spec.get("image") or ""
+        sandbox = spec.get("sandbox") or ""
         url = spec.get("url")
-        if not command and not url:
+        if not command and not url and not (sandbox and image):
             continue
         timeout_s = float(spec["timeout_ms"]) / 1000.0 if spec.get("timeout_ms") else 60.0
         servers.append(McpServer(
@@ -1009,5 +1099,8 @@ def load_servers(path: Path) -> list[McpServer]:
             headers=dict(spec.get("headers") or {}),
             auth=spec.get("auth"),
             timeout=timeout_s,
+            sandbox=str(sandbox),
+            image=str(image),
+            network=str(spec.get("network") or "none"),
         ))
     return servers
