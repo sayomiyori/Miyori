@@ -1,26 +1,52 @@
 #!/usr/bin/env bash
-# Idempotent gVisor (runsc) installer & Docker runtime registration for Miyori MCP isolation (U-2).
-# Preserves existing /etc/docker/daemon.json entries (such as nvidia-container-runtime)
-# and reloads dockerd via SIGHUP (zero downtime for running containers).
+# Idempotent gVisor (runsc) + ToolHive (thv) installer & Docker runtime setup for Miyori MCP isolation (U-2).
+# Pulls SHA-256 verified releases from GitHub Releases, preserves existing /etc/docker/daemon.json
+# entries (such as nvidia-container-runtime), and reloads dockerd via SIGHUP (zero container downtime).
 set -euo pipefail
 
 ARCH="$(uname -m)"
-if [[ "$ARCH" != "x86_64" && "$ARCH" != "aarch64" ]]; then
+if [[ "$ARCH" == "x86_64" ]]; then
+  GV_ARCH="x86_64"
+  THV_ARCH="amd64"
+elif [[ "$ARCH" == "aarch64" ]]; then
+  GV_ARCH="aarch64"
+  THV_ARCH="arm64"
+else
   echo "Unsupported architecture: $ARCH" >&2
   exit 1
 fi
 
+GVISOR_TAG="${GVISOR_TAG:-release-20261207.4}"
+THV_VER="${THV_VER:-0.80.0}"
+
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+
 if ! command -v runsc >/dev/null 2>&1; then
-  URL="https://storage.googleapis.com/gvisor/releases/release/latest/${ARCH}"
-  TMP="$(mktemp -d)"
-  trap 'rm -rf "$TMP"' EXIT
-  curl -fsSL "${URL}/runsc" -o "${TMP}/runsc"
-  curl -fsSL "${URL}/runsc.sha512" -o "${TMP}/runsc.sha512"
-  curl -fsSL "${URL}/containerd-shim-runsc-v1" -o "${TMP}/containerd-shim-runsc-v1"
-  curl -fsSL "${URL}/containerd-shim-runsc-v1.sha512" -o "${TMP}/containerd-shim-runsc-v1.sha512"
-  (cd "$TMP" && sha512sum -c runsc.sha512 && sha512sum -c containerd-shim-runsc-v1.sha512)
-  chmod a+rx "${TMP}/runsc" "${TMP}/containerd-shim-runsc-v1"
-  sudo mv "${TMP}/runsc" "${TMP}/containerd-shim-runsc-v1" /usr/local/bin/
+  GV_BASE="https://github.com/gvisor/gvisor/releases/download/${GVISOR_TAG}"
+  TAR="gvisor-${GV_ARCH}.tar.bz2"
+  curl -fsSL "${GV_BASE}/${TAR}" -o "${TMP}/${TAR}"
+  curl -fsSL "${GV_BASE}/SHA256SUMS" -o "${TMP}/SHA256SUMS"
+  (cd "$TMP" && grep "  ${TAR}\$" SHA256SUMS | sha256sum -c -)
+  mkdir -p "${TMP}/gv"
+  tar -xjf "${TMP}/${TAR}" -C "${TMP}/gv"
+  RUNSC_BIN="$(find "${TMP}/gv" -type f -name runsc | head -n 1)"
+  SHIM_BIN="$(find "${TMP}/gv" -type f -name containerd-shim-runsc-v1 | head -n 1)"
+  chmod a+rx "$RUNSC_BIN" "$SHIM_BIN"
+  sudo mv "$RUNSC_BIN" "$SHIM_BIN" /usr/local/bin/
+fi
+
+if ! command -v thv >/dev/null 2>&1; then
+  THV_BASE="https://github.com/stacklok/toolhive/releases/download/v${THV_VER}"
+  THV_TAR="toolhive_${THV_VER}_linux_${THV_ARCH}.tar.gz"
+  curl -fsSL "${THV_BASE}/${THV_TAR}" -o "${TMP}/${THV_TAR}"
+  curl -fsSL "${THV_BASE}/toolhive_${THV_VER}_checksums.txt" -o "${TMP}/thv_sums.txt"
+  (cd "$TMP" && grep "  ${THV_TAR}\$" thv_sums.txt | sha256sum -c -)
+  mkdir -p "${TMP}/thv"
+  tar -xzf "${TMP}/${THV_TAR}" -C "${TMP}/thv"
+  THV_BIN="$(find "${TMP}/thv" -type f -name thv | head -n 1)"
+  chmod a+rx "$THV_BIN"
+  sudo mv "$THV_BIN" /usr/local/bin/
 fi
 
 sudo python3 - <<'PY'
@@ -37,4 +63,5 @@ PY
 
 sudo systemctl reload docker
 runsc --version
+thv version
 docker info --format '{{json .Runtimes}}'
