@@ -258,11 +258,35 @@ def test_onec_search_offers_report_order_and_strict_no_silent_fallback(
     err = json.loads(srv.onec_offers(products="00-00000004", allow_snapshot=False))
     assert err["ok"] is False
     assert "live 1C offers unavailable" in err["error"]
+    assert err["snapshot_available"] is True
+    assert err["snapshot_moment"] == "16.12.2026 12:00 МСК"
 
     snap_fb = json.loads(srv.onec_offers(products="00-00000004", allow_snapshot=True))
     assert snap_fb["ok"] is True
     assert snap_fb["source"] == "offline_snapshot"
     assert snap_fb["items"][0]["warehouses"]["Симферополь"]["free"] == 2
+
+    # 7. mTLS reader://odata routing + warehouse name hydration
+    monkeypatch.setattr(srv, "BASE", "reader://odata")
+    monkeypatch.setattr(srv, "ALLOWED", set())
+
+    def fake_request_raw(route: str, params=None, timeout: float = 20.0):
+        if route == "/odata/$metadata":
+            return 200, '<Edmx><EntitySet Name="Catalog_Склады"/><EntitySet Name="Catalog_Номенклатура"/></Edmx>'
+        if route == "/odata/Catalog_Склады":
+            return 200, json.dumps({"value": [{"Ref_Key": WH_SIMF, "Description": "<Объект не найден> (1:2)", "DeletionMark": False}]})
+        if route == "/odata/Catalog_Номенклатура('00-00000004')":
+            return 200, json.dumps({"Code": "00-00000004", "Description": "Боксерские перчатки"})
+        raise AssertionError(f"unexpected raw route {route}")
+
+    monkeypatch.setattr(srv.READER, "request_raw", fake_request_raw)
+    m_ents = json.loads(srv.onec_entities())
+    assert m_ents["ok"] is True and m_ents["transport"] == "mtls_reader"
+    assert "Catalog_Склады" in m_ents["entities"]
+    m_wh = json.loads(srv.onec_query("Catalog_Склады"))
+    assert m_wh["ok"] is True and m_wh["data"][0]["Description"] == "Симферополь"
+    m_item = json.loads(srv.onec_get("Catalog_Номенклатура", "00-00000004"))
+    assert m_item["Code"] == "00-00000004"
 
 
 def test_onec_odata_tools_http_roundtrip_and_write_gate(

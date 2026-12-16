@@ -172,17 +172,18 @@ class OnecReaderBridge:
             self._load_config()
         return dict(self._stores)
 
-    def _request_once(self, route: str, params: dict[str, Any], timeout: float = 20.0) -> dict[str, Any]:
+    def _request_raw_once(self, route: str, params: dict[str, Any] | None = None, timeout: float = 20.0) -> tuple[int, str]:
         cfg = self._load_config()
         assert self._ssl_ctx is not None
         connect_host = "127.0.0.1" if cfg.get("ssh_relay") else str(cfg["host"])
         port = int(cfg["port"])
         server_name = str(cfg.get("server_name") or cfg["host"])
+        safe_route = quote(route, safe="/()'-_.$")
         qs = ("?" + urlencode(params)) if params else ""
         req = (
-            f"GET {route}{qs} HTTP/1.1\r\n"
+            f"GET {safe_route}{qs} HTTP/1.1\r\n"
             f"Host: {server_name}\r\n"
-            "Accept: application/json\r\n"
+            "Accept: application/json, application/xml;q=0.9\r\n"
             "Connection: close\r\n\r\n"
         ).encode("utf-8")
         try:
@@ -210,10 +211,27 @@ class OnecReaderBridge:
         first_line = head.splitlines()[0].decode("utf-8", "replace")
         parts = first_line.split(" ", 2)
         status = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
+        return status, body.decode("utf-8", "replace")
+
+    def request_raw(self, route: str, params: dict[str, Any] | None = None, timeout: float = 20.0) -> tuple[int, str]:
+        try:
+            st, text = self._request_raw_once(route, params, timeout=timeout)
+            if st == 503:
+                time.sleep(0.4)
+                st, text = self._request_raw_once(route, params, timeout=timeout)
+            return st, text
+        except RuntimeError as exc:
+            if any(name in str(exc) for name in ("ConnectionResetError", "BrokenPipeError", "SSLEOFError", "EOFError")):
+                time.sleep(0.4)
+                return self._request_raw_once(route, params, timeout=timeout)
+            raise
+
+    def _request_once(self, route: str, params: dict[str, Any], timeout: float = 20.0) -> dict[str, Any]:
+        status, text = self._request_raw_once(route, params, timeout=timeout)
         if status != 200:
             raise RuntimeError(f"1C reader HTTP {status} on {route}")
         try:
-            return json.loads(body.decode("utf-8"))
+            return json.loads(text)
         except ValueError as exc:
             raise RuntimeError(f"1C reader returned invalid JSON on {route}") from exc
 
@@ -619,7 +637,12 @@ def onec_search(
                 source = "live_1c"
             except Exception as exc:  # noqa: BLE001
                 if not allow_snapshot:
-                    return fail(f"live 1C offers unavailable: {exc}")
+                    stats = READER.catalog_stats()
+                    return fail(
+                        f"live 1C offers unavailable: {exc}",
+                        snapshot_available=bool(stats["catalog_variants"]),
+                        snapshot_moment=stats["snapshot_moment"] or None,
+                    )
                 offers_info = READER.fetch_snapshot_offers(pids)
                 source = "offline_snapshot"
 
@@ -707,14 +730,24 @@ def onec_offers(products: str, variant: str = "", allow_snapshot: bool = False) 
                 )
             except Exception as exc:  # noqa: BLE001
                 if not allow_snapshot:
-                    return fail(f"live 1C stock unavailable: {exc}")
+                    stats = READER.catalog_stats()
+                    return fail(
+                        f"live 1C stock unavailable: {exc}",
+                        snapshot_available=bool(stats["catalog_variants"]),
+                        snapshot_moment=stats["snapshot_moment"] or None,
+                    )
 
         try:
             offers_info = READER.fetch_live_offers(pids[:24])
             source = "live_1c"
         except Exception as exc:  # noqa: BLE001
             if not allow_snapshot:
-                return fail(f"live 1C offers unavailable: {exc}")
+                stats = READER.catalog_stats()
+                return fail(
+                    f"live 1C offers unavailable: {exc}",
+                    snapshot_available=bool(stats["catalog_variants"]),
+                    snapshot_moment=stats["snapshot_moment"] or None,
+                )
             offers_info = READER.fetch_snapshot_offers(pids[:24])
             source = "offline_snapshot"
 
@@ -846,8 +879,48 @@ def onec_order(number: str, year: str = "") -> str:
         return fail(f"{type(exc).__name__}: {exc}")
 
 
+_DEFAULT_READER_ENTITIES = {
+    "Catalog_Номенклатура",
+    "Catalog_ХарактеристикиНоменклатуры",
+    "Catalog_Склады",
+    "Catalog_ВидыЦен",
+    "Document_ЗаказПокупателя",
+    "AccumulationRegister_ТоварыНаСкладах",
+}
+
+
+def _use_reader_odata() -> bool:
+    return BASE == "reader://odata" or (not BASE and READER.is_configured())
+
+
+def _odata_allowed() -> set[str]:
+    if ALLOWED:
+        return ALLOWED
+    if _use_reader_odata():
+        return set(_DEFAULT_READER_ENTITIES)
+    return set()
+
+
+def _hydrate_warehouse_rows(entity: str, rows: Any) -> Any:
+    if entity != "Catalog_Склады" or not _use_reader_odata():
+        return rows
+    store_names = {uid.lower(): name for name, uid in READER.stores_map().items()}
+    if isinstance(rows, dict):
+        rk = str(rows.get("Ref_Key") or "").lower()
+        if rk in store_names and (not rows.get("Description") or str(rows.get("Description", "")).startswith("<Объект не найден>")):
+            rows["Description"] = store_names[rk]
+        return rows
+    if isinstance(rows, list):
+        for r in rows:
+            if isinstance(r, dict):
+                rk = str(r.get("Ref_Key") or "").lower()
+                if rk in store_names and (not r.get("Description") or str(r.get("Description", "")).startswith("<Объект не найден>")):
+                    r["Description"] = store_names[rk]
+    return rows
+
+
 def _client() -> httpx.Client:
-    if not BASE:
+    if not BASE or BASE == "reader://odata":
         raise RuntimeError("ONEC_BASE is not set")
     auth = (USER, PASSWORD) if USER else None
     return httpx.Client(
@@ -862,13 +935,14 @@ def _entity(name: str) -> str:
     entity = (name or "").strip()
     if not entity:
         raise ValueError("entity is required")
-    if not ALLOWED:
+    allowed = _odata_allowed()
+    if not allowed:
         raise PermissionError(
             "ONEC_ENTITIES is empty; the server refuses every entity until an allowlist is set"
         )
-    if entity not in ALLOWED:
+    if entity not in allowed:
         raise PermissionError(
-            f"entity {entity!r} is not in ONEC_ENTITIES; allowed: {sorted(ALLOWED)}"
+            f"entity {entity!r} is not in ONEC_ENTITIES; allowed: {sorted(allowed)}"
         )
     if not re.fullmatch(r"[A-Za-zА-Яа-я0-9_]+", entity):
         raise ValueError(f"entity name rejected: {entity!r}")
@@ -879,16 +953,23 @@ def _entity(name: str) -> str:
 def onec_entities() -> str:
     """List the OData entity sets this server exposes to the model."""
     try:
-        with _client() as client:
-            response = client.get("/$metadata")
-            response.raise_for_status()
-            xml = response.text
+        if _use_reader_odata():
+            st, xml = READER.request_raw("/odata/$metadata", timeout=20.0)
+            if st >= 400:
+                return fail(f"HTTP {st}", body=clip(xml, 1000))
+        else:
+            with _client() as client:
+                response = client.get("/$metadata")
+                response.raise_for_status()
+                xml = response.text
         found = sorted(set(re.findall(r'EntitySet\s+Name="([^"]+)"', xml)))
-        visible = [e for e in found if not ALLOWED or e in ALLOWED]
+        allowed = _odata_allowed()
+        visible = [e for e in found if not allowed or e in allowed]
         return ok(
             total=len(found),
-            allowed=sorted(ALLOWED) if ALLOWED else "all",
+            allowed=sorted(allowed) if allowed else "all",
             entities=visible[:400],
+            transport="mtls_reader" if _use_reader_odata() else "odata_http",
             note="empty allowed list means the server refuses every entity",
         )
     except Exception as exc:  # noqa: BLE001
@@ -927,17 +1008,23 @@ def onec_query(
         if expand:
             params["$expand"] = expand
 
-        with _client() as client:
-            response = client.get(f"/{name}", params=params)
-            if response.status_code >= 400:
-                return fail(
-                    f"HTTP {response.status_code}",
-                    entity=name,
-                    body=clip(response.text, 2000),
-                )
-            payload = response.json()
+        if _use_reader_odata():
+            st, body_text = READER.request_raw(f"/odata/{name}", params=params, timeout=25.0)
+            if st >= 400:
+                return fail(f"HTTP {st}", entity=name, body=clip(body_text, 2000))
+            payload = json.loads(body_text)
+        else:
+            with _client() as client:
+                response = client.get(f"/{name}", params=params)
+                if response.status_code >= 400:
+                    return fail(
+                        f"HTTP {response.status_code}",
+                        entity=name,
+                        body=clip(response.text, 2000),
+                    )
+                payload = response.json()
 
-        rows = payload.get("value", payload)
+        rows = _hydrate_warehouse_rows(name, payload.get("value", payload))
         return clip(
             json.dumps(
                 {
@@ -987,6 +1074,15 @@ def onec_get(entity: str, key: str) -> str:
         if not raw_key:
             return fail("key is required")
         suffix = _odata_key_suffix(raw_key)
+        if _use_reader_odata():
+            st, body_text = READER.request_raw(f"/odata/{name}{suffix}", params={"$format": "json"}, timeout=20.0)
+            if st == 404:
+                return fail("not found", entity=name, key=raw_key)
+            if st >= 400:
+                return fail(f"HTTP {st}", body=clip(body_text, 2000))
+            item = _hydrate_warehouse_rows(name, json.loads(body_text))
+            return clip(json.dumps(item, ensure_ascii=False, default=str))
+
         with _client() as client:
             response = client.get(f"/{name}{suffix}", params={"$format": "json"})
             if response.status_code == 404:
