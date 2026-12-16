@@ -3,7 +3,7 @@
 # Nothing secret lives here: credentials belong in the env file, not in JSON.
 set -euo pipefail
 ROOT="${MIYORI_ROOT:-$HOME/miyori}"
-WS="$ROOT/workspace"
+WS="${MIYORI_WORKSPACE:-$ROOT/workspace}"
 DST="$ROOT/agent/mcp.json"
 
 # The source list is the rig's single source of truth when it is deployed next to
@@ -23,7 +23,7 @@ if [ ! -f "$SRC" ]; then
 fi
 PY="${PY:-$(command -v python3)}"
 
-export PATH="$ROOT/tools/node/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
+export PATH="$WS/mcp/node_modules/.bin:$HOME/.local/bin:$HOME/hardpro/tools/node/bin:$ROOT/tools/node/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
 
 "$PY" - "$SRC" "$DST" "$WS" <<'PYEOF'
 import json, os, shutil, sys
@@ -44,7 +44,7 @@ for name, spec in servers.items():
     url = spec.get("url")
     if url:
         entry = {"transport": spec.get("transport") or "streamable-http", "url": url}
-        for key in ("auth", "headers", "timeout_ms", "env"):
+        for key in ("auth", "headers", "timeout_ms", "env", "sandbox", "image", "network"):
             if spec.get(key):
                 entry[key] = spec[key]
         out["servers"][name] = entry
@@ -58,7 +58,7 @@ for name, spec in servers.items():
         continue
     raw_args = [ws if str(a) == "/workspace" else str(a) for a in (spec.get("args") or [])]
     entry = {"command": cmd, "args": raw_args, "env": spec.get("env") or {}}
-    for key in ("timeout_ms", "cwd"):
+    for key in ("timeout_ms", "cwd", "sandbox", "image", "network"):
         if spec.get(key):
             entry[key] = spec[key]
     out["servers"][name] = entry

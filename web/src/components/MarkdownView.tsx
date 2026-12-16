@@ -4,7 +4,7 @@ import React, { useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Check, Code2, Copy, ExternalLink, FileText, ImageOff } from "lucide-react";
-import { closeOpenMarkdown, isAllowedImageSrc } from "@/lib/streaming-markdown";
+import { closeOpenMarkdown, resolveChatImageSrc } from "@/lib/streaming-markdown";
 import type { ArtifactItem, UiLang } from "@/lib/types";
 import { ChartBlock } from "./ChartBlock";
 import { MermaidBlock } from "./MermaidBlock";
@@ -117,6 +117,7 @@ export function MarkdownView({
   onOpenArtifact,
   onOpenWorkspaceFile,
   workspaceFilePaths,
+  activeProjectId,
 }: {
   text: string;
   streaming?: boolean;
@@ -124,6 +125,7 @@ export function MarkdownView({
   onOpenArtifact?: (art: ArtifactItem) => void;
   onOpenWorkspaceFile?: (path: string) => void;
   workspaceFilePaths?: string[];
+  activeProjectId?: string;
 }) {
   const prepared = streaming ? closeOpenMarkdown(text) : text;
   return (
@@ -185,7 +187,8 @@ export function MarkdownView({
           },
           img: ({ src, alt }) => {
             const s = typeof src === "string" ? src : "";
-            if (!isAllowedImageSrc(s)) {
+            const resolved = resolveChatImageSrc(s, activeProjectId);
+            if (!resolved) {
               return (
                 <span className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-1 text-xs text-[var(--muted)]">
                   <ImageOff className="h-3.5 w-3.5" />
@@ -193,7 +196,6 @@ export function MarkdownView({
                 </span>
               );
             }
-            const resolved = s.startsWith("api/media/") ? `/agent/${s}` : s;
             return (
               <img
                 src={resolved}

@@ -8,9 +8,12 @@ import type {
   GpuInfo,
   MediaItem,
   MemoryItem,
+  McpCatalogEntry,
   ModelCard,
   PendingApproval,
+  PluginEntry,
   ProjectItem,
+  PromptCatalogResponse,
   ProviderItem,
   ProvidersState,
   SessionSummary,
@@ -331,6 +334,27 @@ export const api = {
     reqJson<{ skill: SkillEntry }>("/agent/api/skills", { method: "POST", body: JSON.stringify(body) }),
   deleteSkill: (name: string) =>
     reqJson<{ ok: boolean }>(`/agent/api/skills/${encodeURIComponent(name)}`, { method: "DELETE" }),
+  getPlugins: () => reqJson<{ ok: boolean; plugins: PluginEntry[] }>("/agent/api/plugins"),
+  togglePlugin: (pluginId: string, enabled: boolean) =>
+    reqJson<{ ok: boolean; plugin_id: string; enabled: boolean }>(
+      `/agent/api/plugins/${encodeURIComponent(pluginId)}/toggle`,
+      { method: "POST", body: JSON.stringify({ enabled }) },
+    ),
+  getMcpCatalog: () => reqJson<{ ok: boolean; source: string; servers: McpCatalogEntry[] }>("/agent/api/mcp/catalog"),
+  toggleMcpCatalog: (name: string, enabled: boolean) =>
+    reqJson<{ ok: boolean; name: string; enabled: boolean; configured: string[] }>(
+      `/agent/api/mcp/catalog/${encodeURIComponent(name)}/toggle`,
+      { method: "POST", body: JSON.stringify({ enabled }) },
+    ),
+  getPromptsCatalog: () => reqJson<PromptCatalogResponse>("/agent/api/prompts"),
+  savePromptDefaults: (body: {
+    account_prompts?: Record<string, string>;
+    model_prompts?: Record<string, string>;
+  }) =>
+    reqJson<{ ok: boolean; server_defaults: PromptCatalogResponse["server_defaults"] }>(
+      "/agent/api/prompts/defaults",
+      { method: "POST", body: JSON.stringify(body) },
+    ),
   getCtxStats: () => reqJson<CtxVaultStats>("/agent/api/ctx-stats"),
   purgeCtxIndex: () => reqJson<{ ok: boolean; purged: number }>("/agent/api/ctx-index", { method: "DELETE" }),
   dropAllSessions: () => reqJson<{ ok: boolean; deleted: number }>("/agent/api/sessions?confirm=1", { method: "DELETE" }),

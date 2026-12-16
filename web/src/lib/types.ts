@@ -3,6 +3,7 @@ export type ThemeMode = "light" | "dark" | "system";
 export type AccentTone = "crimson" | "rose" | "terracotta" | "graphite";
 export type FontChoice = "ibm" | "inter" | "system" | "mono";
 export type EffortLevel = "low" | "medium" | "high" | "max";
+export type AccountPromptProfile = "auto" | "team" | "engineering";
 export type UiStyleId = "antigravity" | "claude" | "codex" | "opencode";
 export type BgGradientId = "none" | "warm-glow" | "northern-mist" | "crimson-aurora" | "midnight-grid";
 export type TonePreset =
@@ -407,8 +408,51 @@ export interface SkillEntry {
   name: string;
   slug: string;
   description: string;
+  plugin?: string;
+  enabled?: boolean;
   body: string;
   editable: boolean;
+}
+
+export interface PluginEntry {
+  id: string;
+  name: string;
+  description: string;
+  enabled: boolean;
+  skills_count: number;
+  mcp_servers?: string[];
+}
+
+export interface McpCatalogEntry {
+  name: string;
+  transport: string;
+  purpose: string;
+  plugin?: string;
+  enabled: boolean;
+  available: boolean;
+  unsupported_platform?: string;
+  env_required?: string[];
+  active: boolean;
+  tools_count: number;
+  circuit_state?: string;
+}
+
+export interface PromptCatalogResponse {
+  ok: boolean;
+  account_profiles: Record<
+    string,
+    { id: string; label_ru: string; label_en: string; prompt: string; server_override: string }
+  >;
+  builtin_adapters: Record<string, { label: string; prompt: string }>;
+  server_defaults: {
+    account_prompts: Record<string, string>;
+    model_prompts: Record<string, string>;
+  };
+  resolved: Record<
+    string,
+    { adapter_key: string; label: string; builtin_prompt: string; server_override: string }
+  >;
+  preview?: string;
 }
 
 export interface SavedRudexPreset {

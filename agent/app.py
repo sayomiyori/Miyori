@@ -19,6 +19,7 @@ import logging
 import mimetypes
 import os
 import re
+import shutil
 import time
 from pathlib import Path
 from typing import Any
@@ -30,7 +31,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Streamin
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel, Field
 
-from . import core, ctx_index as ctx_index_mod, devices as devices_mod, doc_ingest as doc_ingest_mod, mcp as mcp_mod, memory_graph as memory_graph_mod, observability, office_preview, providers as providers_mod, status_report, store, telemetry as telemetry_mod, temporal_bridge, voice as voice_mod, workflows as workflows_mod
+from . import core, ctx_index as ctx_index_mod, devices as devices_mod, doc_ingest as doc_ingest_mod, mcp as mcp_mod, memory_graph as memory_graph_mod, observability, office_preview, prompts as prompts_mod, providers as providers_mod, status_report, store, telemetry as telemetry_mod, temporal_bridge, voice as voice_mod, workflows as workflows_mod
 from .security import auth_limiter, check_csrf
 
 try:
@@ -186,6 +187,17 @@ class ChatIn(BaseModel):
     ctx_externalize_chars: int | None = None
     permission_mode: str = "auto"
     disabled_tools: list[str] = Field(default_factory=list)
+    account_profile: str = "auto"
+    model_prompts: dict[str, str] = Field(default_factory=dict)
+
+
+class PromptDefaultsIn(BaseModel):
+    account_prompts: dict[str, str] | None = None
+    model_prompts: dict[str, str] | None = None
+
+
+class ToggleIn(BaseModel):
+    enabled: bool = True
 
 
 class SkillIn(BaseModel):
@@ -951,6 +963,205 @@ async def api_skills_delete(name: str, info: dict[str, Any] = Depends(auth_info)
         raise HTTPException(404, "skill not found")
     core.tools.register_skills(core.skills_mod)
     return JSONResponse({"ok": True})
+
+
+def _all_known_model_ids() -> list[str]:
+    ids: list[str] = []
+    if core.model_registry is not None:
+        try:
+            for mid, prof in core.model_registry.profiles().items():
+                if prof.get("backend") == "external" and (prof.get("context") or {}).get("max") == 0:
+                    continue
+                ids.append(str(mid))
+        except Exception:
+            pass
+    try:
+        for card in providers_mod.as_model_cards():
+            cid = str(card.get("id") or "").strip()
+            if cid and cid not in ids:
+                ids.append(cid)
+    except Exception:
+        pass
+    return ids
+
+
+def _extended_tool_path() -> str:
+    ws_bin = str((core.WORKSPACE / "mcp" / "node_modules" / ".bin").resolve())
+    local_bin = str((Path.home() / ".local" / "bin").resolve())
+    hp_node = str((Path.home() / "hardpro" / "tools" / "node" / "bin").resolve())
+    cur = os.environ.get("PATH", "")
+    return os.pathsep.join([ws_bin, local_bin, hp_node, cur])
+
+
+def _mcp_catalog_source() -> Path:
+    ws_cfg = core.WORKSPACE / "mcp" / "servers.json"
+    if ws_cfg.is_file():
+        return ws_cfg
+    return core.ROOT / "config" / "mcp" / "servers.json"
+
+
+def _sync_mcp_config_from_catalog(catalog_path: Path, dst_path: Path) -> list[str]:
+    try:
+        servers = (json.loads(catalog_path.read_text(encoding="utf-8")).get("servers") or {})
+    except (OSError, ValueError):
+        servers = {}
+    out: dict[str, Any] = {"servers": {}}
+    ext_path = _extended_tool_path()
+    ws_str = str(core.WORKSPACE)
+    for name, spec in servers.items():
+        if not isinstance(spec, dict) or spec.get("disabled") or spec.get("unsupported_platform"):
+            continue
+        url = spec.get("url")
+        if url:
+            entry: dict[str, Any] = {"transport": spec.get("transport") or "streamable-http", "url": url}
+            for key in ("auth", "headers", "timeout_ms", "env", "sandbox", "image", "network"):
+                if spec.get(key):
+                    entry[key] = spec[key]
+            out["servers"][name] = entry
+            continue
+        cmd = str(spec.get("command") or "").strip()
+        if not cmd:
+            continue
+        resolved = shutil.which(cmd, path=ext_path)
+        if not resolved and not Path(cmd).is_file():
+            continue
+        raw_args = [ws_str if str(a) == "/workspace" else str(a) for a in (spec.get("args") or [])]
+        entry = {"command": resolved or cmd, "args": raw_args, "env": spec.get("env") or {}}
+        for key in ("timeout_ms", "cwd", "sandbox", "image", "network"):
+            if spec.get(key):
+                entry[key] = spec[key]
+        out["servers"][name] = entry
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst_path.with_name(f".{dst_path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(out, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    if os.name != "nt":
+        os.chmod(tmp, 0o600)
+    os.replace(tmp, dst_path)
+    return list(out["servers"].keys())
+
+
+@app.get("/api/prompts")
+async def api_prompts_catalog(
+    model: str = "",
+    account_profile: str = "auto",
+    user: str = Depends(auth),
+) -> JSONResponse:
+    cat = prompts_mod.list_prompt_catalog(_all_known_model_ids())
+    if model or account_profile != "auto":
+        user_pub = store.get_user_public(user, admin_user=USER)
+        stored_prefs = store.get_user_prefs(user)
+        user_mp = stored_prefs.get("modelPrompts") if isinstance(stored_prefs.get("modelPrompts"), dict) else None
+        eff_prof = (
+            account_profile
+            if account_profile != "auto"
+            else str(stored_prefs.get("accountProfile") or "auto")
+        )
+        cat["preview"] = core._system_prompt(
+            model_id=model,
+            owner=user,
+            user_role=str(user_pub.get("role") or ""),
+            admin_user=USER,
+            account_profile=eff_prof,
+            model_prompts=user_mp,
+        )
+    return JSONResponse(cat)
+
+
+@app.post("/api/prompts/defaults")
+async def api_prompts_defaults_save(
+    body: PromptDefaultsIn,
+    info: dict[str, Any] = Depends(auth_info),
+) -> JSONResponse:
+    _require_admin(info)
+    saved = prompts_mod.save_server_prompts(body.account_prompts, body.model_prompts)
+    return JSONResponse({"ok": True, "server_defaults": saved})
+
+
+@app.get("/api/plugins")
+async def api_plugins_list(_: str = Depends(auth)) -> JSONResponse:
+    return JSONResponse({"ok": True, "plugins": core.skills_mod.list_plugins()})
+
+
+@app.post("/api/plugins/{plugin_id}/toggle")
+async def api_plugins_toggle(
+    plugin_id: str,
+    body: ToggleIn,
+    info: dict[str, Any] = Depends(auth_info),
+) -> JSONResponse:
+    _require_admin(info)
+    try:
+        res = core.skills_mod.set_plugin_enabled(plugin_id, body.enabled)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    core.tools.register_skills(core.skills_mod)
+    return JSONResponse(res)
+
+
+@app.get("/api/mcp/catalog")
+async def api_mcp_catalog(_: str = Depends(auth)) -> JSONResponse:
+    src = _mcp_catalog_source()
+    try:
+        servers = (json.loads(src.read_text(encoding="utf-8")).get("servers") or {}) if src.is_file() else {}
+    except (OSError, ValueError):
+        servers = {}
+    ext_path = _extended_tool_path()
+    snaps = {s.name: s.snapshot() for s in core._mcp_servers}
+    items: list[dict[str, Any]] = []
+    for name, spec in servers.items():
+        if not isinstance(spec, dict):
+            continue
+        url = str(spec.get("url") or "").strip()
+        cmd = str(spec.get("command") or "").strip()
+        unsupported = str(spec.get("unsupported_platform") or "").strip()
+        bin_ok = bool(url) or bool(cmd and (shutil.which(cmd, path=ext_path) or Path(cmd).is_file()))
+        snap = snaps.get(name)
+        items.append({
+            "name": name,
+            "transport": spec.get("transport") or ("streamable-http" if url else "stdio"),
+            "purpose": str(spec.get("purpose") or spec.get("reason") or ""),
+            "plugin": str(spec.get("plugin") or ""),
+            "enabled": not bool(spec.get("disabled")),
+            "available": bin_ok and not unsupported,
+            "unsupported_platform": unsupported,
+            "env_required": list(spec.get("env_required") or []),
+            "active": snap is not None and bool(snap.get("initialized")),
+            "tools_count": int(snap.get("tools_count") or 0) if snap else 0,
+            "circuit_state": str(snap.get("circuit_state") or "") if snap else "",
+        })
+    return JSONResponse({"ok": True, "source": str(src), "servers": items})
+
+
+@app.post("/api/mcp/catalog/{name}/toggle")
+async def api_mcp_catalog_toggle(
+    name: str,
+    body: ToggleIn,
+    info: dict[str, Any] = Depends(auth_info),
+) -> JSONResponse:
+    _require_admin(info)
+    ws_cfg = core.WORKSPACE / "mcp" / "servers.json"
+    src = _mcp_catalog_source()
+    if not src.is_file():
+        raise HTTPException(404, "mcp catalog not found")
+    try:
+        data = json.loads(src.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise HTTPException(500, f"failed to read mcp catalog: {exc}") from exc
+    servers = data.get("servers") or {}
+    spec = servers.get(name)
+    if not isinstance(spec, dict):
+        raise HTTPException(404, f"unknown mcp server: {name}")
+    if body.enabled and spec.get("unsupported_platform"):
+        raise HTTPException(400, f"{name} requires {spec['unsupported_platform']} (not supported on this host)")
+    spec["disabled"] = not body.enabled
+    ws_cfg.parent.mkdir(parents=True, exist_ok=True)
+    tmp = ws_cfg.with_name(f".{ws_cfg.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    if os.name != "nt":
+        os.chmod(tmp, 0o600)
+    os.replace(tmp, ws_cfg)
+    enabled_names = _sync_mcp_config_from_catalog(ws_cfg, core.MCP_CONFIG)
+    mcp_info = await core.reload_mcp()
+    return JSONResponse({"ok": True, "name": name, "enabled": body.enabled, "configured": enabled_names, "mcp": mcp_info})
 
 
 @app.get("/api/brand")
@@ -2531,6 +2742,8 @@ async def api_chat(request: Request, body: ChatIn, user: str = Depends(auth)) ->
                 permission_mode=body.permission_mode,
                 disabled_tools=body.disabled_tools,
                 ephemeral=is_ephemeral,
+                account_profile=body.account_profile,
+                model_prompts=body.model_prompts,
                 **extra_kw,
             )
         except asyncio.CancelledError:

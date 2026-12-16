@@ -799,6 +799,8 @@ export function AppShell() {
           tone: prefs.defaultTone,
           custom_tone: prefs.customTone || "",
           about_user: prefs.aboutUser || "",
+          account_profile: prefs.accountProfile || "auto",
+          model_prompts: prefs.modelPrompts || {},
           traits: prefs.traits,
           memory_enabled: prefs.memoryEnabled,
           auto_extract_memory: prefs.autoExtractMemory,

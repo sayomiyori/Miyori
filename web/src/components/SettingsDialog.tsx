@@ -43,14 +43,18 @@ import {
 } from "@/lib/rudex-themes";
 import type {
   AccountEntry,
+  AccountPromptProfile,
   AuthUser,
   BgGradientId,
   CtxVaultStats,
   FontChoice,
   McpCallLogEntry,
+  McpCatalogEntry,
   McpServerSnapshot,
   ModelCard,
   PermissionMode,
+  PluginEntry,
+  PromptCatalogResponse,
   ProviderItem,
   ProviderPreset,
   SkillEntry,
@@ -132,6 +136,16 @@ export function SettingsDialog({
   const [skillDesc, setSkillDesc] = useState("");
   const [skillBody, setSkillBody] = useState("");
   const [expandedSkill, setExpandedSkill] = useState("");
+  const [skillQuery, setSkillQuery] = useState("");
+  const [skillPluginFilter, setSkillPluginFilter] = useState("");
+  const [showAllSkills, setShowAllSkills] = useState(false);
+  const [plugins, setPlugins] = useState<PluginEntry[]>([]);
+  const [pluginBusyId, setPluginBusyId] = useState("");
+  const [mcpCatalog, setMcpCatalog] = useState<McpCatalogEntry[]>([]);
+  const [mcpCatalogBusy, setMcpCatalogBusy] = useState("");
+  const [promptCatalog, setPromptCatalog] = useState<PromptCatalogResponse | null>(null);
+  const [promptModelId, setPromptModelId] = useState("qwen4-35b-a3b");
+  const [promptSaveBusy, setPromptSaveBusy] = useState(false);
   const isAdmin = user?.role === "admin";
   const brand = useBrand();
 
@@ -182,13 +196,30 @@ export function SettingsDialog({
 
   const loadToolsAndSkills = useCallback(async () => {
     try {
-      const [tr, sr, cr] = await Promise.all([api.getTools(), api.getSkills(), api.getCtxStats()]);
+      const [tr, sr, cr, pr, mr] = await Promise.all([
+        api.getTools(),
+        api.getSkills(),
+        api.getCtxStats(),
+        api.getPlugins().catch(() => ({ plugins: [] as PluginEntry[] })),
+        api.getMcpCatalog().catch(() => ({ servers: [] as McpCatalogEntry[] })),
+      ]);
       setToolsList(tr.tools || []);
       setMcpServers(tr.mcp?.servers || []);
       setMcpConfigured(tr.mcp?.configured || []);
       setMcpHealth(tr.mcp_health || []);
       setSkills(sr.skills || []);
       setCtxStats(cr);
+      setPlugins(pr.plugins || []);
+      setMcpCatalog(mr.servers || []);
+    } catch {
+      // ignore offline races
+    }
+  }, []);
+
+  const loadPromptsCatalog = useCallback(async () => {
+    try {
+      const res = await api.getPromptsCatalog();
+      setPromptCatalog(res);
     } catch {
       // ignore offline races
     }
@@ -243,6 +274,7 @@ export function SettingsDialog({
     if (!open) return;
     void loadProviders();
     void loadToolsAndSkills();
+    void loadPromptsCatalog();
     void loadUsers();
     if (typeof window !== "undefined" && "speechSynthesis" in window) {
       const updateVoices = () => {
@@ -760,6 +792,128 @@ export function SettingsDialog({
             {/* 2. PERSONALIZATION & MEMORY */}
             {tab === "demeanor" && (
               <div className="space-y-5">
+                {/* Account & Per-Model System Prompts (T-6.6) */}
+                <div className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-4 space-y-3">
+                  <div>
+                    <div className="text-xs font-semibold text-[var(--text)]">
+                      {ru ? "Профиль системного промпта аккаунта" : "Account System Prompt Profile"}
+                    </div>
+                    <p className="mt-0.5 text-[11px] text-[var(--muted)]">
+                      {ru
+                        ? "Аккаунты team/member автоматически получают бизнес-профиль HARD-PRO Studio без технических правил репозитория."
+                        : "team/member accounts automatically receive the HARD-PRO Studio business profile."}
+                    </p>
+                  </div>
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                    {([
+                      { id: "auto", title: ru ? "Авто (по роли)" : "Auto (by role)", desc: ru ? "team/member -> Команда, admin -> Инженер" : "team/member -> Team, admin -> Eng" },
+                      { id: "team", title: ru ? "Команда (team)" : "Team", desc: ru ? "Документы, 1С, дизайн, медиа, чистый русский" : "Docs, 1C, design, media" },
+                      { id: "engineering", title: ru ? "Инженерный" : "Engineering", desc: ru ? "Код, сервер, тесты, AGENTS.md" : "Code, ops, tests, AGENTS.md" },
+                    ] as { id: AccountPromptProfile; title: string; desc: string }[]).map((ap) => (
+                      <button
+                        key={ap.id}
+                        type="button"
+                        onClick={() => prefs.setPref("accountProfile", ap.id)}
+                        className={`cursor-pointer rounded-xl border p-2.5 text-left ${
+                          prefs.accountProfile === ap.id
+                            ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--text)]"
+                            : "border-[var(--border)] bg-[var(--surface)] text-[var(--text-2)]"
+                        }`}
+                      >
+                        <div className="text-xs font-semibold">{ap.title}</div>
+                        <div className="mt-0.5 text-[10px] opacity-80">{ap.desc}</div>
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="border-t border-[var(--border)] pt-3 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <label htmlFor="settings-model-prompt-select" className="text-xs font-semibold text-[var(--text)]">
+                        {ru ? "Системный промпт под модель" : "Per-Model System Prompt"}
+                      </label>
+                      <select
+                        id="settings-model-prompt-select"
+                        value={promptModelId}
+                        onChange={(e) => setPromptModelId(e.target.value)}
+                        className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1 text-xs text-[var(--text)]"
+                      >
+                        {models
+                          .filter((m) => !(m.backend === "external" && (m.context?.max ?? 0) === 0))
+                          .map((m) => (
+                            <option key={m.id} value={m.id}>
+                              {m.label || m.id}
+                            </option>
+                          ))}
+                      </select>
+                    </div>
+                    {promptCatalog?.resolved?.[promptModelId] && (
+                      <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-2 text-[11px] text-[var(--text-2)]">
+                        <span className="font-mono font-semibold text-[var(--accent)]">
+                          [{promptCatalog.resolved[promptModelId].adapter_key}]
+                        </span>{" "}
+                        {promptCatalog.resolved[promptModelId].builtin_prompt}
+                      </div>
+                    )}
+                    <textarea
+                      aria-label={ru ? "Дополнительный системный промпт для выбранной модели" : "Custom prompt for selected model"}
+                      rows={3}
+                      value={prefs.modelPrompts[promptModelId] || ""}
+                      onChange={(e) =>
+                        prefs.setPref("modelPrompts", {
+                          ...prefs.modelPrompts,
+                          [promptModelId]: e.target.value,
+                        })
+                      }
+                      placeholder={
+                        ru
+                          ? "Дополнительные инструкции именно для этой модели (стиль, формат вывода, ограничения)..."
+                          : "Extra instructions specifically for this model..."
+                      }
+                      className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] p-2.5 text-xs text-[var(--text)] focus:border-[var(--accent)] focus:outline-none"
+                    />
+                    <div className="flex flex-wrap items-center gap-2">
+                      {(prefs.modelPrompts[promptModelId] || "").trim() && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const next = { ...prefs.modelPrompts };
+                            delete next[promptModelId];
+                            prefs.setPref("modelPrompts", next);
+                          }}
+                          className="cursor-pointer rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1 text-[11px] text-[var(--text-2)] hover:border-[var(--accent)]"
+                        >
+                          {ru ? "Очистить для модели" : "Clear model override"}
+                        </button>
+                      )}
+                      {isAdmin && (
+                        <button
+                          type="button"
+                          disabled={promptSaveBusy}
+                          onClick={async () => {
+                            setPromptSaveBusy(true);
+                            try {
+                              const nextSrv = {
+                                ...(promptCatalog?.server_defaults?.model_prompts || {}),
+                                ...prefs.modelPrompts,
+                              };
+                              await api.savePromptDefaults({ model_prompts: nextSrv });
+                              await loadPromptsCatalog();
+                              toast.success(ru ? "Серверные промпты моделей сохранены (вкл. team)" : "Server model prompts saved");
+                            } catch (e) {
+                              toast.error(e instanceof Error ? e.message : String(e));
+                            } finally {
+                              setPromptSaveBusy(false);
+                            }
+                          }}
+                          className="cursor-pointer rounded-lg border border-[var(--accent)]/50 bg-[var(--accent-soft)] px-2.5 py-1 text-[11px] font-medium text-[var(--accent)] hover:bg-[var(--accent)] hover:text-white disabled:opacity-50"
+                        >
+                          {ru ? "Сохранить как серверный дефолт (вкл. team)" : "Save as server default"}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
                 <div className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-4 space-y-2">
                   <label htmlFor="settings-about-user" className="block text-xs font-medium text-[var(--muted)]">
                     {ru ? "О вас, компании и вашей роли (Custom Instructions)" : "About You & Your Role"}
@@ -1264,16 +1418,174 @@ export function SettingsDialog({
                   </div>
                 </div>
 
+                {/* Imported Plugins & MCP Library Catalog (T-6.6) */}
+                {plugins.length > 0 && (
+                  <div className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-4 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2 text-xs font-semibold text-[var(--text)]">
+                      <span>{ru ? `Импортированные плагины (${plugins.length})` : `Imported Plugins (${plugins.length})`}</span>
+                    </div>
+                    <div className="grid max-h-56 grid-cols-1 gap-1.5 overflow-y-auto pr-1 sm:grid-cols-2">
+                      {plugins.map((pl) => (
+                        <div
+                          key={pl.id}
+                          className="flex items-center justify-between gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-xs"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1.5">
+                              <span className="truncate font-mono font-semibold text-[var(--text)]">{pl.id}</span>
+                              <span className="rounded-full border border-[var(--border)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--muted)]">
+                                {pl.skills_count} skills
+                              </span>
+                            </div>
+                            <div className="truncate text-[10px] text-[var(--muted)]">{pl.description || pl.name}</div>
+                          </div>
+                          {isAdmin && (
+                            <button
+                              type="button"
+                              disabled={pluginBusyId === pl.id}
+                              onClick={async () => {
+                                setPluginBusyId(pl.id);
+                                try {
+                                  await api.togglePlugin(pl.id, !pl.enabled);
+                                  await loadToolsAndSkills();
+                                  toast.success(
+                                    ru
+                                      ? `Плагин ${pl.id} ${!pl.enabled ? "включён" : "выключен"}`
+                                      : `Plugin ${pl.id} ${!pl.enabled ? "enabled" : "disabled"}`,
+                                  );
+                                } catch (e) {
+                                  toast.error(e instanceof Error ? e.message : String(e));
+                                } finally {
+                                  setPluginBusyId("");
+                                }
+                              }}
+                              className={`cursor-pointer rounded-lg border px-2 py-1 text-[11px] font-medium ${
+                                pl.enabled
+                                  ? "border-[var(--ok)]/50 bg-[var(--ok)]/10 text-[var(--ok)]"
+                                  : "border-[var(--border)] bg-[var(--surface-2)] text-[var(--muted)]"
+                              }`}
+                            >
+                              {pl.enabled ? (ru ? "Вкл" : "On") : ru ? "Выкл" : "Off"}
+                            </button>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {mcpCatalog.length > 0 && (
+                  <div className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-4 space-y-2.5">
+                    <div className="text-xs font-semibold text-[var(--text)]">
+                      {ru ? `Библиотека MCP-коннекторов (${mcpCatalog.length})` : `MCP Connector Library (${mcpCatalog.length})`}
+                    </div>
+                    <div className="grid max-h-60 grid-cols-1 gap-1.5 overflow-y-auto pr-1 sm:grid-cols-2">
+                      {mcpCatalog.map((srv) => (
+                        <div
+                          key={srv.name}
+                          className="flex items-center justify-between gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-xs"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1.5">
+                              <span className="truncate font-mono font-semibold text-[var(--text)]">{srv.name}</span>
+                              <span className="rounded border border-[var(--border)] px-1 py-0.5 font-mono text-[10px] text-[var(--muted)]">
+                                {srv.transport}
+                              </span>
+                            </div>
+                            <div className="truncate text-[10px] text-[var(--muted)]">
+                              {srv.unsupported_platform ? `[${srv.unsupported_platform}] ` : ""}
+                              {srv.purpose}
+                            </div>
+                          </div>
+                          {isAdmin && (
+                            <button
+                              type="button"
+                              disabled={mcpCatalogBusy === srv.name || Boolean(srv.unsupported_platform)}
+                              onClick={async () => {
+                                setMcpCatalogBusy(srv.name);
+                                try {
+                                  await api.toggleMcpCatalog(srv.name, !srv.enabled);
+                                  await loadToolsAndSkills();
+                                  toast.success(
+                                    ru
+                                      ? `MCP ${srv.name} ${!srv.enabled ? "подключён" : "отключён"}`
+                                      : `MCP ${srv.name} ${!srv.enabled ? "enabled" : "disabled"}`,
+                                  );
+                                } catch (e) {
+                                  toast.error(e instanceof Error ? e.message : String(e));
+                                } finally {
+                                  setMcpCatalogBusy("");
+                                }
+                              }}
+                              className={`cursor-pointer rounded-lg border px-2 py-1 text-[11px] font-medium disabled:opacity-40 ${
+                                srv.enabled
+                                  ? "border-[var(--ok)]/50 bg-[var(--ok)]/10 text-[var(--ok)]"
+                                  : "border-[var(--border)] bg-[var(--surface-2)] text-[var(--muted)]"
+                              }`}
+                            >
+                              {srv.enabled ? (ru ? "Вкл" : "On") : ru ? "Выкл" : "Off"}
+                            </button>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
                 {/* Skills Manager (SKILL.md CRUD) */}
                 <div className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-4 space-y-3">
-                  <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text)]">
-                    <Bot className="h-3.5 w-3.5 text-[var(--accent)]" />
-                    <span>{ru ? "Навыки агента (SKILL.md в workspace/skills)" : "Agent Skills (workspace/skills)"}</span>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text)]">
+                      <Bot className="h-3.5 w-3.5 text-[var(--accent)]" />
+                      <span>
+                        {ru
+                          ? `Навыки агента (${skills.length} в workspace/skills)`
+                          : `Agent Skills (${skills.length} in workspace/skills)`}
+                      </span>
+                    </div>
+                    {skills.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <input
+                          aria-label={ru ? "Поиск навыка" : "Search skills"}
+                          value={skillQuery}
+                          onChange={(e) => setSkillQuery(e.target.value)}
+                          placeholder={ru ? "Поиск по навыкам..." : "Filter skills..."}
+                          className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1 text-xs"
+                        />
+                        {plugins.length > 0 && (
+                          <select
+                            aria-label={ru ? "Фильтр по плагину" : "Filter by plugin"}
+                            value={skillPluginFilter}
+                            onChange={(e) => setSkillPluginFilter(e.target.value)}
+                            className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-xs"
+                          >
+                            <option value="">{ru ? "Все плагины" : "All plugins"}</option>
+                            {plugins.map((pl) => (
+                              <option key={pl.id} value={pl.id}>
+                                {pl.id} ({pl.skills_count})
+                              </option>
+                            ))}
+                          </select>
+                        )}
+                      </div>
+                    )}
                   </div>
 
-                  {skills.length > 0 && (
+                  {skills.length > 0 && (() => {
+                    const q = skillQuery.trim().toLowerCase();
+                    const filteredSkills = skills.filter((sk) => {
+                      if (skillPluginFilter && (sk.plugin || "") !== skillPluginFilter) return false;
+                      if (!q) return true;
+                      return (
+                        sk.name.toLowerCase().includes(q) ||
+                        sk.description.toLowerCase().includes(q) ||
+                        (sk.plugin || "").toLowerCase().includes(q)
+                      );
+                    });
+                    const visibleSkills = showAllSkills ? filteredSkills : filteredSkills.slice(0, 40);
+                    return (
                     <div className="space-y-1.5">
-                      {skills.map((sk) => (
+                      {visibleSkills.map((sk) => (
                         <div key={sk.name} className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-2.5 text-xs">
                           <div className="flex items-center justify-between gap-2">
                             <button
@@ -1282,6 +1594,11 @@ export function SettingsDialog({
                               className="min-w-0 flex-1 cursor-pointer text-left"
                             >
                               <span className="font-mono font-semibold text-[var(--accent)]">{sk.name}</span>
+                              {sk.plugin && (
+                                <span className="ml-1.5 rounded border border-[var(--border)] px-1 py-0.5 font-mono text-[10px] text-[var(--muted)]">
+                                  {sk.plugin}
+                                </span>
+                              )}
                               <span className="ml-2 text-[var(--text-2)]">{sk.description}</span>
                             </button>
                             {sk.editable && isAdmin && (
@@ -1310,8 +1627,20 @@ export function SettingsDialog({
                           )}
                         </div>
                       ))}
+                      {filteredSkills.length > 40 && (
+                        <button
+                          type="button"
+                          onClick={() => setShowAllSkills((v) => !v)}
+                          className="cursor-pointer rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-1 text-xs text-[var(--text-2)] hover:border-[var(--accent)]"
+                        >
+                          {showAllSkills
+                            ? ru ? "Свернуть список" : "Show fewer"
+                            : ru ? `Показать все (${filteredSkills.length})` : `Show all (${filteredSkills.length})`}
+                        </button>
+                      )}
                     </div>
-                  )}
+                    );
+                  })()}
 
                   {isAdmin ? (
                     <div className="grid grid-cols-1 gap-2 border-t border-[var(--border)] pt-3 sm:grid-cols-2">

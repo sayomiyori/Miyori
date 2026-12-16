@@ -3,7 +3,7 @@
 One bounded task at a time. A task is done when its check is demonstrated, not when
 the code exists.
 
-## Order of work (updated 2026-12-15)
+## Order of work (updated 2026-12-16)
 
 | # | Task | Status / Why it is here |
 |---|---|---|
@@ -29,6 +29,8 @@ the code exists.
 | 20 | ~~**T-6.4** Typed declarative MCP Apps widgets (`Phase 6`)~~ | **done 2026-12-15 (`ADR-0011`)** — `validate_mcp_widget` / `extract_mcp_widgets` (`agent/mcp.py`) + `McpWidgetRenderer.tsx` in `ChatView.tsx` (zero model JS/HTML) |
 | 21 | ~~**T-7.1** Hybrid vector+BM25 retrieval & SQLite Temporal Knowledge Graph (`Phase 7`)~~ | **done 2026-12-15 (`ADR-0011`)** — `ctx_chunk_vec` RRF + optional reranker (`agent/ctx_index.py`) & `agent/memory_graph.py` (`kg_entities`, `kg_facts`, `as_of`, `memory_graph_add`/`memory_graph_query`, `/api/memory/graph*`) |
 | 22 | ~~**T-6.5** Global Signature 3D Hologram Companion (`web/`)~~ | **done 2026-12-15** — upgraded `MorphOrb` (`HoloProgressBar.tsx`), created `GlobalHoloCompanion.tsx` (sidebar stage + global header/Zen pill + mobile bottom-sheet / desktop popover), added Hero orbs in `ChatView.tsx` & `LoginView.tsx`; `tsc` + `next build` + `240 pytest` passed (live desktop/mobile browser visual QA pending) |
+| 23 | ~~**T-6.6** Role/account & per-model system prompts, inline image fix & Skills/Plugins/MCP library import (`studio.hard-pro.ru`)~~ | **done 2026-12-16** — `team`/`member` vs `engineering` + 11 per-model prompt adapters & server/user overrides (`agent/prompts.py`, `/api/prompts*`), inline `/agent/api/workspace/file` & `/agent/api/projects/*/file` image rendering (`web/`), multiline YAML + plugin packs (`agent/skills.py`, `/api/plugins*`), live MCP catalog toggle (`/api/mcp/catalog*`), and `bin/miyori-library-import.py` deployed live to `hardpro-llm` (`160` skills, `17` plugin packs, `134` `DESIGN.md` brand systems, `20` MCP catalog connectors, `272 Win / 274 Linux` pass) |
+| 24 | ~~**T-3.8** Live 1C:Retail (`hardpro-onec-reader` mTLS `:18771`) MCP bridge for `studio.hard-pro.ru`~~ | **done 2026-12-16** — `OnecReaderBridge` (`onec_status`, `onec_search`, `onec_offers`, `onec_report`, `onec_order`) in `config/mcp/miyori_mcp/onec_srv.py`, `mcp-onec` host-loopback + `:ro` mTLS certs & snapshots (`config/mcp/docker-compose.yml`), `agent/prompts.py` 1C guidance, `tests/test_onec_reader_mcp.py`, and live E2E verification on `hardpro-llm` (`273 Win / 275 Linux` pass, `22,588` live 1C variants, live `team` chat turn via `mcp__onec__onec_search`) |
 
 *(Pre-`ADR-0005`/`ADR-0010` freeze rule on UI/transport decisions retired after `T-1.5`, `T-1.6`, `ADR-0009`, and `T-6.1`–`T-6.3` shipped.)*
 

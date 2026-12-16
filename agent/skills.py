@@ -10,9 +10,34 @@ from pathlib import Path
 
 WORKSPACE = Path(os.environ.get("MIYORI_WORKSPACE", Path.home() / "miyori" / "workspace"))
 SKILLS_DIR = Path(os.environ.get("MIYORI_SKILLS_DIR", WORKSPACE / "skills"))
+PLUGINS_DIR = Path(os.environ.get("MIYORI_PLUGINS_DIR", WORKSPACE / "plugins"))
 MAX_BODY = 24000
 PROMPT_LIMIT = int(os.environ.get("MIYORI_SKILL_PROMPT_LIMIT", "30"))
 PROMPT_DESC_MAX = int(os.environ.get("MIYORI_SKILL_DESC_MAX", "100"))
+PRIORITY_SKILLS = (
+    "documents",
+    "presentations",
+    "spreadsheets",
+    "pdf",
+    "frontend-design-core",
+    "frontend-ui-engineering",
+    "ui-ux-pro-max",
+    "ponytail",
+    "code-reviewer",
+    "debugger",
+    "prompt-engineer",
+    "api-design",
+    "backend-dev",
+    "fastapi",
+    "seo-audit",
+    "web-quality-audit",
+    "awesome-design-md",
+    "recreate",
+    "playwright-visual-qa",
+    "three-js",
+    "animate",
+    "security-review",
+)
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,48}$")
 _REV_RE = re.compile(r"^[0-9a-f]{7,40}$")
 _REF_RE = re.compile(r"^[A-Za-z0-9._/-]{1,80}$")
@@ -85,11 +110,122 @@ def _front_matter(text: str) -> tuple[dict[str, str], str]:
     head = text[3:end]
     body = text[end + 4:]
     meta: dict[str, str] = {}
-    for line in head.splitlines():
-        if ":" in line and not line.strip().startswith("#"):
-            k, _, v = line.partition(":")
-            meta[k.strip()] = v.strip().strip("'\"")
+    lines = head.splitlines()
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            i += 1
+            continue
+        if not line[0].isspace() and ":" in line:
+            k, _, raw_v = line.partition(":")
+            key = k.strip()
+            val = raw_v.strip()
+            if val in (">", "|", ">-", "|-"):
+                block_lines: list[str] = []
+                i += 1
+                while i < len(lines):
+                    nxt = lines[i]
+                    if nxt.strip() == "":
+                        block_lines.append("")
+                        i += 1
+                        continue
+                    if nxt[0].isspace():
+                        block_lines.append(nxt.strip())
+                        i += 1
+                        continue
+                    break
+                joiner = " " if val.startswith(">") else "\n"
+                meta[key] = joiner.join(part for part in block_lines if part).strip()
+                continue
+            meta[key] = val.strip("'\"")
+        i += 1
     return meta, body.lstrip("\n")
+
+
+def _plugins_dir() -> Path:
+    env = (os.environ.get("MIYORI_PLUGINS_DIR") or "").strip()
+    if env:
+        return Path(env).expanduser()
+    if PLUGINS_DIR != (WORKSPACE / "plugins"):
+        return PLUGINS_DIR
+    return SKILLS_DIR.parent / "plugins"
+
+
+def disabled_plugins() -> set[str]:
+    state_file = _plugins_dir() / "state.json"
+    if not state_file.is_file():
+        return set()
+    try:
+        data = json.loads(state_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return set()
+    items = data.get("disabled") if isinstance(data, dict) else []
+    if not isinstance(items, list):
+        return set()
+    return {str(x).strip().lower() for x in items if str(x).strip()}
+
+
+def set_plugin_enabled(plugin_id: str, enabled: bool) -> dict[str, object]:
+    pid = (plugin_id or "").strip().lower()
+    if not pid:
+        raise ValueError("plugin_id is required")
+    cur = disabled_plugins()
+    if enabled:
+        cur.discard(pid)
+    else:
+        cur.add(pid)
+    pdir = _plugins_dir()
+    pdir.mkdir(parents=True, exist_ok=True)
+    state_file = pdir / "state.json"
+    state_file.write_text(json.dumps({"disabled": sorted(cur)}, indent=2) + "\n", encoding="utf-8")
+    return {"ok": True, "plugin_id": pid, "enabled": enabled, "disabled": sorted(cur)}
+
+
+def list_plugins() -> list[dict[str, object]]:
+    ensure()
+    dis = disabled_plugins()
+    counts: dict[str, int] = {}
+    for v in _cache.values():
+        p = (v.get("plugin") or "").strip().lower()
+        if p:
+            counts[p] = counts.get(p, 0) + 1
+    cat_file = _plugins_dir() / "catalog.json"
+    catalog_items: list[dict[str, object]] = []
+    seen: set[str] = set()
+    if cat_file.is_file():
+        try:
+            raw = json.loads(cat_file.read_text(encoding="utf-8"))
+            entries = raw.get("plugins") if isinstance(raw, dict) else []
+            if isinstance(entries, list):
+                for entry in entries:
+                    if not isinstance(entry, dict):
+                        continue
+                    pid = str(entry.get("id") or "").strip().lower()
+                    if not pid:
+                        continue
+                    seen.add(pid)
+                    catalog_items.append({
+                        **entry,
+                        "id": pid,
+                        "enabled": pid not in dis,
+                        "skills_count": counts.get(pid, int(entry.get("skills_count") or 0)),
+                    })
+        except (OSError, ValueError):
+            pass
+    for pid, cnt in sorted(counts.items()):
+        if pid not in seen:
+            catalog_items.append({
+                "id": pid,
+                "name": pid,
+                "description": "",
+                "enabled": pid not in dis,
+                "skills_count": cnt,
+                "mcp_servers": [],
+            })
+    catalog_items.sort(key=lambda x: str(x.get("id") or ""))
+    return catalog_items
 
 
 def load() -> None:
@@ -110,8 +246,14 @@ def load() -> None:
         if not desc:
             m = re.search(r"^#\s+(.+)$", body, re.M)
             desc = m.group(1).strip() if m else ""
-        _cache[name] = {"name": name, "description": desc[:400],
-                        "path": str(path), "body": body[:MAX_BODY]}
+        plugin = (meta.get("plugin") or meta.get("pack") or "").strip().lower()
+        _cache[name] = {
+            "name": name,
+            "description": desc[:400],
+            "plugin": plugin,
+            "path": str(path),
+            "body": body[:MAX_BODY],
+        }
 
 
 def ensure() -> None:
@@ -119,24 +261,46 @@ def ensure() -> None:
         load()
 
 
-def index() -> list[dict[str, str]]:
+def index(query: str = "", plugin: str = "") -> list[dict[str, str]]:
     ensure()
-    return sorted(({"name": v["name"], "description": v["description"]}
-                   for v in _cache.values()), key=lambda x: x["name"])
+    dis = disabled_plugins()
+    q = (query or "").strip().lower()
+    p_filter = (plugin or "").strip().lower()
+    out: list[dict[str, str]] = []
+    for v in _cache.values():
+        vp = (v.get("plugin") or "").strip().lower()
+        if vp and vp in dis:
+            continue
+        if p_filter and vp != p_filter:
+            continue
+        if q:
+            hay = f"{v['name']} {v['description']} {vp}".lower()
+            if q not in hay:
+                continue
+        entry: dict[str, str] = {"name": v["name"], "description": v["description"]}
+        if vp:
+            entry["plugin"] = vp
+        out.append(entry)
+    out.sort(key=lambda x: x["name"])
+    return out
 
 
 def list_detailed() -> list[dict[str, object]]:
     load()
+    dis = disabled_plugins()
     root_resolved = SKILLS_DIR.resolve()
     items: list[dict[str, object]] = []
     for v in _cache.values():
         p = Path(v["path"]).resolve()
         editable = root_resolved in p.parents
         slug = p.parent.name if p.name == "SKILL.md" else p.stem
+        vp = (v.get("plugin") or "").strip().lower()
         items.append({
             "name": v["name"],
             "slug": slug,
             "description": v["description"],
+            "plugin": vp,
+            "enabled": not (vp and vp in dis),
             "body": v["body"],
             "editable": editable,
         })
@@ -344,7 +508,18 @@ def prompt_block(limit: int | None = None) -> str:
         return ""
     cap = max(1, _prompt_limit() if limit is None else int(limit))
     desc_max = max(20, _prompt_desc_max())
-    items = all_items[:cap]
+    by_name = {it["name"]: it for it in all_items}
+    prioritized: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for pname in PRIORITY_SKILLS:
+        if pname in by_name and pname not in seen:
+            prioritized.append(by_name[pname])
+            seen.add(pname)
+    for it in all_items:
+        if it["name"] not in seen:
+            prioritized.append(it)
+            seen.add(it["name"])
+    items = prioritized[:cap]
     lines = ["Available skills (read the body with skill_read when needed):"]
     for it in items:
         desc = " ".join((it["description"] or "").split())
@@ -352,7 +527,17 @@ def prompt_block(limit: int | None = None) -> str:
             desc = desc[: desc_max - 1].rstrip() + "…"
         lines.append(f"- {it['name']}: {desc}" if desc else f"- {it['name']}")
     if len(all_items) > len(items):
-        lines.append(f"... (+{len(all_items) - len(items)} more skills; call skill_list to browse)")
+        lines.append(
+            f"... (+{len(all_items) - len(items)} more skills; call skill_list to browse) — filter via query='...' or plugin='...'"
+        )
+    pack_counts: dict[str, int] = {}
+    for it in all_items:
+        p = (it.get("plugin") or "").strip()
+        if p:
+            pack_counts[p] = pack_counts.get(p, 0) + 1
+    if pack_counts:
+        summary = ", ".join(f"{k} ({v})" for k, v in sorted(pack_counts.items()))
+        lines.append(f"Plugin packs: {summary}")
     return "\n".join(lines)
 
 

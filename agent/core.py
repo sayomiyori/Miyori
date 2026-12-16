@@ -25,6 +25,7 @@ import httpx
 from . import ctx_index as ctx_index_mod
 from . import mcp as mcp_mod
 from . import observability
+from . import prompts as prompts_mod
 from . import providers as providers_mod
 from . import skills as skills_mod
 from . import store
@@ -615,75 +616,35 @@ def _system_prompt(project: dict[str, Any] | None = None,
                    custom_tone: str = "",
                    traits: dict[str, str] | None = None,
                    active_workspace: Path | str | None = None,
-                   about_user: str = "") -> str:
-    ws_label = str(active_workspace or WORKSPACE)
-    if project and project.get("workspace_path"):
-        if project.get("kind") == "remote" and project.get("ssh_host"):
-            ws_label = f"SSH {project['ssh_host']}:{project['workspace_path']}"
-        else:
-            ws_label = str(project["workspace_path"])
-    b = brand_info()
-    if b["brand_name"] != "Miyori Studio" or b["agent_name_ru"] != "Miyori" or b["agent_name_en"] != "Miyori":
-        intro = (
-            f"You are {b['agent_name_ru']} ({b['agent_name_en']}), the AI engineering and operations assistant "
-            f"of {b['brand_name']}, running on a self-hosted server."
-        )
-    else:
-        intro = "You are an engineering agent running on a self-hosted server."
-    parts = [
-        intro,
-        f"Active project workspace: {ws_label}. Relative file paths resolve inside this workspace. "
-        "You have full access to shell, file tools, the web, and MCP servers.",
-        "Autonomous Project Building: when the user asks you to build a website, .html page, mini-app, script, "
-        "or multi-file project, do NOT only paste snippets in chat — create complete, ready-to-run files directly "
-        "in the active workspace via write_file/edit_file (use index.html as entrypoint for web apps), verify "
-        "syntax or execution via shell/list_dir, and clearly list the created file paths so the user can open "
-        "the live preview or download .html / .zip.",
-        "Interactive Visuals: when presenting quantitative metrics, comparisons, 1C analytics, or benchmarks, "
-        "render live interactive charts by emitting a fenced ```chart JSON block: "
-        "{\"type\":\"bar\"|\"line\"|\"area\"|\"pie\",\"title\":\"...\",\"xKey\":\"name\","
-        "\"series\":[{\"key\":\"value\",\"label\":\"...\"}],\"data\":[{\"name\":\"...\",\"value\":123}]}. "
-        "For architecture, flow, ER, or sequence diagrams, emit a fenced ```mermaid block.",
-        "Inline Media & File Rendering: Miyori Studio automatically renders generated or workspace images "
-        "(.png, .jpg, .webp, .gif), videos (.mp4, .webm), audio, and documents (.pdf, .docx, .xlsx, .pptx) "
-        "directly inside the chat UI. NEVER claim that you 'cannot show images', 'only output text', or "
-        "'cannot display files'. Always cite the EXACT file path returned by tools (for example `media/...` "
-        "from gen_image/gen_video, or the exact workspace relative path like `charts/plot.png` created via "
-        "shell/Python/ffmpeg) — never invent or rename filenames. When citing a workspace image outside "
-        "`media/`, include its exact path in backticks or Markdown `![caption](/agent/api/workspace/file?path=<path>&inline=1)` "
-        "so the UI renders it inline immediately.",
-        "Work iteratively: look around first (list_dir, read_file, shell), then edit files, "
-        "then verify the result with a command. Never invent file contents - read them.",
-        f"Today is {datetime.now().strftime('%Y-%m-%d')}.",
-    ]
-    if about_user and about_user.strip():
-        parts.append("User & role profile:\n" + about_user.strip()[:1200])
-    eff_tone = (tone or (project.get("tone") if project else "") or "balanced").strip().lower()
-    tone_note = TONE_PRESETS.get(eff_tone, "")
-    trait_note = _compile_traits(traits)
-    if trait_note:
-        tone_note = (tone_note + " " if tone_note else "") + trait_note
-    if custom_tone and custom_tone.strip():
-        tone_note = (tone_note + "\n" if tone_note else "") + "Custom demeanor: " + custom_tone.strip()[:600]
-    if tone_note:
-        parts.append(tone_note)
-    if project and project.get("instructions"):
-        parts.append(f"Project instructions ({project.get('name', project.get('id', 'project'))}):\n{project['instructions'][:4000]}")
-    if memories:
-        mem_lines = "\n".join(f"- [{m['scope']}] {m['content']}" for m in memories)
-        parts.append("User memory (explicit facts enabled by the operator):\n" + mem_lines)
-    if AGENTS_MD.is_file():
-        try:
-            limit = int(os.environ.get("MIYORI_AGENTS_MD_MAX_CHARS", str(AGENTS_MD_MAX_CHARS)))
-            body = AGENTS_MD.read_text(encoding="utf-8", errors="replace")[:max(0, limit)]
-        except OSError:
-            body = ""
-        if body:
-            parts.append("Project context (AGENTS.md):\n" + body)
-    block = skills_mod.prompt_block()
-    if block:
-        parts.append(block)
-    return "\n\n".join(parts)
+                   about_user: str = "",
+                   model_id: str = "",
+                   owner: str = "",
+                   user_role: str = "",
+                   admin_user: str = "",
+                   account_profile: str = "auto",
+                   model_prompts: dict[str, str] | None = None) -> str:
+    limit = int(os.environ.get("MIYORI_AGENTS_MD_MAX_CHARS", str(AGENTS_MD_MAX_CHARS)))
+    return prompts_mod.build_system_prompt(
+        brand=brand_info(),
+        workspace=WORKSPACE,
+        agents_md=AGENTS_MD,
+        agents_md_max_chars=limit,
+        tone_presets=TONE_PRESETS,
+        trait_note=_compile_traits(traits),
+        skills_block=skills_mod.prompt_block(),
+        project=project,
+        memories=memories,
+        tone=tone,
+        custom_tone=custom_tone,
+        active_workspace=active_workspace,
+        about_user=about_user,
+        model_id=model_id,
+        owner=owner,
+        user_role=user_role,
+        admin_user=admin_user,
+        account_profile=account_profile,
+        model_prompts=model_prompts,
+    )
 
 
 def _register_mcp_server_tools(srv: mcp_mod.McpServer, listed: list[dict[str, Any]]) -> dict[str, Callable[..., dict]]:
@@ -792,6 +753,28 @@ def mcp_logs(server: str | None = None, limit: int = 50) -> list[dict[str, Any]]
 def shutdown_mcp() -> None:
     for srv in _mcp_servers:
         srv.stop()
+
+
+async def reload_mcp() -> dict[str, Any]:
+    """Stop active MCP servers, clear mcp__* tools, and reload MCP_CONFIG live."""
+    global _mcp_ready
+    async with _mcp_init_lock:
+        for srv in list(_mcp_servers):
+            try:
+                await asyncio.to_thread(srv.stop)
+            except Exception:
+                pass
+        _mcp_servers.clear()
+        _mcp_init_errors.clear()
+        _mcp_ready = False
+        for name in [k for k in list(tools.REGISTRY.keys()) if k.startswith("mcp__")]:
+            tools.REGISTRY.pop(name, None)
+        tools.SCHEMA[:] = [
+            item
+            for item in tools.SCHEMA
+            if not str((item.get("function") or {}).get("name") or "").startswith("mcp__")
+        ]
+    return await init_mcp()
 
 
 def _chat_template_kwargs(thinking: bool | None = None) -> dict[str, Any]:
@@ -1781,6 +1764,8 @@ async def run_turn(session_id: str, text: str, emit: Emit, model: str | None = N
                    permission_mode: str = "auto",
                    disabled_tools: list[str] | None = None,
                    ephemeral: bool = False,
+                   account_profile: str = "auto",
+                   model_prompts: dict[str, str] | None = None,
                    turn_id: str | None = None,
                    cancel_event: asyncio.Event | None = None,
                    trace_id: str | None = None) -> None:
@@ -1893,6 +1878,7 @@ async def run_turn(session_id: str, text: str, emit: Emit, model: str | None = N
                 cache_prompt=cache_prompt, auto_compact_threshold=auto_compact_threshold,
                 ctx_externalize_chars=ctx_externalize_chars, permission_mode=permission_mode,
                 disabled_tools=disabled_tools, ephemeral=ephemeral,
+                account_profile=account_profile, model_prompts=model_prompts,
             )
         wall_ms_val = round((time.perf_counter() - metrics_box["started_perf"]) * 1000.0, 2)
         if not ephemeral:
@@ -2011,6 +1997,8 @@ async def _run_turn_inner(
     permission_mode: str = "auto",
     disabled_tools: list[str] | None = None,
     ephemeral: bool = False,
+    account_profile: str = "auto",
+    model_prompts: dict[str, str] | None = None,
 ) -> tuple[str, str]:
     try:
         base, model_name, token, protocol, api_ctx_max = endpoint_info(active_id)
@@ -2066,13 +2054,33 @@ async def _run_turn_inner(
         store.append(session_id, "user", text, user_extra)
         store.touch(session_id, text.strip().splitlines()[0][:90] if text.strip() else None)
 
+    user_pub = (
+        store.get_user_public(eff_owner, admin_user=admin_user)
+        if eff_owner
+        else {}
+    )
+    stored_prefs = (
+        store.get_user_prefs(eff_owner)
+        if eff_owner and (not account_profile or account_profile == "auto" or not model_prompts)
+        else {}
+    )
+    eff_account_profile = (
+        account_profile
+        if account_profile and account_profile != "auto"
+        else str(stored_prefs.get("accountProfile") or "auto")
+    )
+    eff_model_prompts = (
+        model_prompts
+        if model_prompts
+        else (stored_prefs.get("modelPrompts") if isinstance(stored_prefs.get("modelPrompts"), dict) else None)
+    )
     eff_proj_ctx: dict[str, Any] | None = dict(project) if project else None
     active_ws: Path | str = WORKSPACE
     if eff_proj_ctx and eff_proj_ctx.get("workspace_path"):
         active_ws = eff_proj_ctx["workspace_path"]
         if eff_proj_ctx.get("kind") != "remote":
             Path(str(active_ws)).expanduser().mkdir(parents=True, exist_ok=True)
-    elif eff_owner and eff_owner != admin_user and store.get_user_public(eff_owner, admin_user=admin_user).get("role") != "admin":
+    elif eff_owner and eff_owner != admin_user and user_pub.get("role") != "admin":
         u_ws = (WORKSPACE / "users" / eff_owner / "scratch").resolve()
         u_ws.mkdir(parents=True, exist_ok=True)
         eff_proj_ctx = {"kind": "local", "_user_root": str(u_ws)}
@@ -2095,6 +2103,12 @@ async def _run_turn_inner(
         "content": _system_prompt(
             project, memories, eff_tone, custom_tone,
             traits=traits, active_workspace=active_ws, about_user=about_user,
+            model_id=active_id,
+            owner=eff_owner or "",
+            user_role=str(user_pub.get("role") or ""),
+            admin_user=admin_user,
+            account_profile=eff_account_profile,
+            model_prompts=eff_model_prompts,
         ),
     }]
     if eff_perm == "safe_read":

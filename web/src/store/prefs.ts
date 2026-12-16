@@ -3,6 +3,7 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
 import type {
+  AccountPromptProfile,
   AgentMode,
   AgentTraits,
   AutoReviewTrigger,
@@ -52,6 +53,8 @@ export interface PrefsData {
   grafanaEmbedUrl: string;
   // Personalization & Memory
   aboutUser: string;
+  accountProfile: AccountPromptProfile;
+  modelPrompts: Record<string, string>;
   defaultTone: TonePreset;
   traits: AgentTraits;
   customTone: string;
@@ -120,6 +123,8 @@ export const DEFAULT_PREFS: PrefsData = {
   telemetryHudPos: { x: 24, y: 84 },
   grafanaEmbedUrl: "",
   aboutUser: "",
+  accountProfile: "auto",
+  modelPrompts: {},
   defaultTone: "balanced",
   traits: {
     warmth: "default",
@@ -197,6 +202,8 @@ export function extractSyncablePrefs(state: PrefsData): Partial<PrefsData> {
     telemetryHudPos: state.telemetryHudPos,
     grafanaEmbedUrl: state.grafanaEmbedUrl,
     aboutUser: state.aboutUser,
+    accountProfile: state.accountProfile,
+    modelPrompts: state.modelPrompts,
     defaultTone: state.defaultTone,
     traits: state.traits,
     customTone: state.customTone,

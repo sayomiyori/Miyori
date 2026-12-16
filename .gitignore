@@ -3,6 +3,8 @@
 config/librechat/.env
 config/miyori/miyori.env
 config/miyori/providers.json
+config/miyori/prompts.json
+config/mcp/data/
 config/miyori/profiles.local.json
 agent/providers.json
 config/mcp/.env

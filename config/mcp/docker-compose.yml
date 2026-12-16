@@ -70,7 +70,7 @@ services:
       context: .
       dockerfile: Dockerfile
     container_name: miyori-mcp-onec
-    runtime: ${MCP_SANDBOX_RUNTIME:-runc}
+    runtime: ${MCP_HOST_SANDBOX_RUNTIME:-runc}
     restart: unless-stopped
     user: '${MCP_UID:-1000}:${MCP_GID:-1000}'
     read_only: true
@@ -81,10 +81,18 @@ services:
     tmpfs:
       - /tmp:rw,nosuid,noexec,size=256m
     command: ['python', '-m', 'miyori_mcp.onec_srv']
-    ports:
-      - '127.0.0.1:9103:9103'
+    network_mode: host
     env_file:
       - .env
+    environment:
+      MCP_HOST: '127.0.0.1'
+      ONEC_READER_CONFIG: '${ONEC_READER_CONFIG:-/onec-link/reader.json}'
+      ONEC_CERTS_DIR: '/onec-certs'
+      ONEC_SNAPSHOT_DIR: '/onec-snapshots'
+    volumes:
+      - ${ONEC_LINK_HOST_DIR:-./data/onec-link}:/onec-link:ro
+      - ${ONEC_CERTS_HOST_DIR:-./data/onec-certs}:/onec-certs:ro
+      - ${ONEC_SNAPSHOT_HOST_DIR:-./data/onec-snapshots}:/onec-snapshots:ro
 
   mcp-media:
     build:

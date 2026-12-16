@@ -2,22 +2,25 @@
 
 Living handoff, not an archive. Overwritten at the end of each session.
 
-Updated: **2026-12-16**, Windows bench (`E:\Work\Miyori`, `sayomiyori/Miyori` branch `main` including **Phase 8 `T-8.1`**, PDF/media fixes, **Phase 9 `T-9.1` Voice**, **`U-1` Temporal + systemd worker**, **`U-2` gVisor `runsc`/`runsc-host` + ToolHive `thv run`**, **`U-3` Qdrant**, **`U-4` Langfuse**, and **`U-5` vLLM multi-stream**).
+Updated: **2026-12-16**, Windows bench (`E:\Work\Miyori`, `sayomiyori/Miyori` branch `main` including **Phase 8 `T-8.1`**, PDF/media fixes, **Phase 9 `T-9.1` Voice**, **`U-1` Temporal + systemd worker**, **`U-2` gVisor `runsc`/`runsc-host` + ToolHive `thv run`**, **`U-3` Qdrant**, **`U-4` Langfuse**, **`U-5` vLLM multi-stream**, and **`T-6.6` account/per-model system prompts + inline workspace images + Skills/Plugins/MCP library import**).
 
 ## Current Verified State (Where We Stopped)
 
 ### Windows Bench (`E:\Work\Miyori`, Python 3.14.8)
-- `.\.venv\Scripts\python.exe -m pytest -q` -> **`269 passed, 4 skipped`** (full suite green including `tests/test_u2_mcp_sandbox_and_worker_unit.py` and `tests/test_u5_vllm_multistream.py`)
+- `.\.venv\Scripts\python.exe -m pytest -q` -> **`274 passed, 4 skipped`** (full suite green including `tests/test_u2_mcp_sandbox_and_worker_unit.py`, `tests/test_u5_vllm_multistream.py`, `tests/test_prompts_and_library_t66.py`, and `tests/test_onec_reader_mcp.py` with loopback OData HTTP test)
 - `.\.venv\Scripts\python.exe -m compileall -q agent gateway models hub traceproxy bin config/mcp/miyori_mcp config/retrieval tests` -> **exit `0`**
-- `cd web && npx.cmd tsc --noEmit --incremental false && npm.cmd run build` -> **exit `0`** (`Route /`: `461 kB`, `First Load JS 576 kB`)
+- `cd web && npx.cmd tsc --noEmit --incremental false && npm.cmd run build` -> **exit `0`** (`Route /`: `464 kB`, `First Load JS 578 kB`)
 - **`T-6.5` Browser Visual QA (`2026-12-16`):**
   - Unauthenticated `LoginView` on live rig (`http://192.168.88.202:8775/`): **PASS** on Desktop (`1366x860`) and Mobile (`375x812`) — full-viewport `MorphOrb` canvas, `0` horizontal overflow, `0` console/page errors.
   - Authenticated workspace on local `next start` (`http://127.0.0.1:18080/` -> throwaway `agent` `:19444`): **PASS** on Desktop (`1366x860`: empty hero `MorphOrb`, `GlobalHoloSidebarCard`, composer submit + bottom dock transition, Zen Mode toggle, Settings + Rudex `Hardcore Dev` theme switch, `Медиа-студия`/`Память`/`Модели и GPU`/`Мониторинг`/`Чат` views) and Mobile (`375x812`: simplified header, no floating `TelemetryHud` overlap, clean composer), with `0` horizontal overflow and `0` uncaught JS/console/page errors. *(Note: when `TelemetryHud` is docked inside the `272px` sidebar and `Недавние чаты (24)` is expanded above it, the recent-chats viewport above the HUD is tight until scrolled/collapsed.)*
   - Live authenticated UI on `http://192.168.88.202:8775/` with `seppia`/MCP and physical smartphone touch-gestures: **PASS** (confirmed by maintainer `2026-12-16`).
 
 ### Live Rig (`hardpro-llm` / `192.168.88.202`, verified `2026-12-16`)
-- `~/miyori-repo` synced on `main`; `.venv/bin/python -m pytest -q` -> **`271 passed, 2 skipped`** (`43.05s`)
+- `~/miyori-repo` synced on `main`; `.venv/bin/python -m pytest -q` -> **`276 passed, 2 skipped`** (`44.50s`)
 - `.venv/bin/python -m compileall -q agent gateway models hub traceproxy bin config/mcp/miyori_mcp config/retrieval tests` -> **exit `0`**
+- `cd ~/miyori-repo/web && npx tsc --noEmit --incremental false && npm run build` -> **exit `0`** (`Route /: 464 kB`)
+- **`T-3.8` Live 1C:Retail (`hardpro-onec-reader` mTLS `:18771`, `2026-12-16`):** `miyori-mcp-onec` rebuilt under `runsc-host` (`Readonly=true`, `Network=host`), mounting `:ro` certs & snapshots; `GET /api/mcp/status?probe=1` -> `6/6` `probe_ok=True` (`onec` `10` tools); direct `onec_status` (`live_1c_connected=True`, `22,588` variants), `onec_search`, `onec_report`, live `onec_order("0000-000550", "2026")` (`7,850 ₽`), and live `team` chat turns (`mcp__onec__onec_search` + `mcp__onec__onec_order`) verified. Verified `http://192.168.1.195/retail/odata/standard.odata/` publishes `0` EntitySets in 1С:Розница (`value: []`).
+- **External `https://studio.hard-pro.ru/` E2E & Browser QA (`2026-12-16`):** Browser QA confirmed clean `LoginView` (`HTTP 200`, `MorphOrb` `<canvas>` `1280x800`, `0` console/5xx errors, `0` horizontal overflow); external HTTPS API & SSE chat verified (`GET /`, `/agent/api/skills` `160`, `/agent/api/plugins` `17`, `/agent/api/workspace/file?path=docs/dogovor_kupli_prodazhi_page.png&inline=1` `200 image/png`, and `POST /agent/api/chat` calling `mcp__onec__onec_report`).
 - `MIYORI_MODELS_FILE=config/miyori/profiles.json .venv/bin/python bin/miyori-model.py check` -> **`ok: true, problems: []`**
 - `systemd --user`: `miyori-{agent,hub,web,gateway,temporal-worker}` all **`active (running)`**.
 - HTTP: `:9444/healthz`, `:9443/healthz`, `:8080/`, `:8775/`, `:8003/v1/models` (`seppia v0.6.4`), `:8180/health`, `/api/mcp/sandbox` (`gvisor_runsc: true`, `gvisor_runsc_host: true`, `toolhive_thv: true`) — all `200 OK`; `6/6` MCP `probe_ok=True`.
@@ -43,6 +46,8 @@ None — Phases 0–10 and deferred upgrades `U-1` through `U-5` are implemented
 9. ~~**`U-1` Temporal Server (`config/temporal/` + `miyori-temporal-worker.service`)**~~ (**done 2026-12-16**)
 10. ~~**`U-2` gVisor (`runsc`) / ToolHive MCP Isolation**~~ (**done 2026-12-16**)
 11. ~~**`U-5` Multi-stream `vLLM` benchmark/profile on `GPU 0`**~~ (**done 2026-12-16**)
+12. ~~**`T-6.6` Account/Per-Model System Prompts, Inline Workspace Images & Library Import on `studio.hard-pro.ru`**~~ (**done 2026-12-16**)
+13. ~~**`T-3.8` Live 1C:Retail (`hardpro-onec-reader` mTLS `:18771`) MCP Bridge on `studio.hard-pro.ru`**~~ (**done 2026-12-16**)
 
 ## Two Machines
 

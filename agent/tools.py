@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import contextvars
 import html
+import inspect
 import json
 import os
 import re
@@ -92,7 +93,7 @@ def browse_dirs(path: str = "", kind: str = "local", ssh_host: str = "") -> dict
         host = validate_ssh_host(ssh_host or "hardpro-llm")
         target = (path or "/home/hp_local_llm/miyori-workspaces").strip()
         py_script = (
-            "import json, os, pathlib, sys; "
+            "import inspect, os, pathlib, sys; "
             "p = pathlib.Path(sys.argv[1]).expanduser(); "
             "p.mkdir(parents=True, exist_ok=True); "
             "cur = p.resolve(); "
@@ -217,7 +218,7 @@ def read_file(path: str, offset: int = 0, limit: int = 400) -> dict:
         host, rroot = rc
         rpath = _resolve_remote_path(rroot, path)
         py = (
-            "import json, pathlib, sys; p = pathlib.Path(sys.argv[1]); "
+            "import inspect, pathlib, sys; p = pathlib.Path(sys.argv[1]); "
             "off, lim = int(sys.argv[2]), int(sys.argv[3]); "
             "print(json.dumps({'ok': False, 'error': f'no such file: {p}'}) if not p.is_file() else "
             "{'ok': True, 'path': str(p), 'total_lines': len(ls := p.read_text(errors='replace').splitlines()), "
@@ -250,7 +251,7 @@ def write_file(path: str, content: str) -> dict:
         host, rroot = rc
         rpath = _resolve_remote_path(rroot, path)
         py = (
-            "import json, pathlib, sys; p = pathlib.Path(sys.argv[1]); "
+            "import inspect, pathlib, sys; p = pathlib.Path(sys.argv[1]); "
             "data = sys.stdin.read(); p.parent.mkdir(parents=True, exist_ok=True); "
             "p.write_text(data, encoding='utf-8'); "
             "print(json.dumps({'ok': True, 'path': str(p), 'bytes': len(data.encode())}))"
@@ -277,7 +278,7 @@ def edit_file(path: str, old: str, new: str, replace_all: bool = False) -> dict:
         rpath = _resolve_remote_path(rroot, path)
         payload = json.dumps({"old": old, "new": new, "replace_all": bool(replace_all)}, ensure_ascii=False)
         py = (
-            "import json, pathlib, sys; p = pathlib.Path(sys.argv[1]); req = json.loads(sys.stdin.read()); "
+            "import inspect, pathlib, sys; p = pathlib.Path(sys.argv[1]); req = json.loads(sys.stdin.read()); "
             "if not p.is_file(): print(json.dumps({'ok': False, 'error': f'no such file: {p}'})); sys.exit(0); "
             "t = p.read_text(encoding='utf-8', errors='replace'); o, n, ra = req['old'], req['new'], req['replace_all']; "
             "if o not in t: print(json.dumps({'ok': False, 'error': 'fragment not found'})); sys.exit(0); "
@@ -309,7 +310,7 @@ def list_dir(path: str = ".", depth: int = 1) -> dict:
         host, rroot = rc
         rpath = _resolve_remote_path(rroot, path)
         py = (
-            "import json, os, pathlib, sys; base = pathlib.Path(sys.argv[1]); depth = max(1, min(int(sys.argv[2]), 3)); "
+            "import inspect, os, pathlib, sys; base = pathlib.Path(sys.argv[1]); depth = max(1, min(int(sys.argv[2]), 3)); "
             "if not base.is_dir(): print(json.dumps({'ok': False, 'error': f'no such directory: {base}'})); sys.exit(0); "
             "out = []; skip = {'.git','node_modules','__pycache__','.venv','venv','.cache'}; rp = len(base.parts); "
             "for cur, dirs, files in os.walk(base):\n"
@@ -549,8 +550,11 @@ SCHEMA: list[dict[str, Any]] = [
         "parameters": {"type": "object", "properties": {}}}},
     {"type": "function", "function": {
         "name": "skill_list",
-        "description": "Skills loaded from workspace/skills.",
-        "parameters": {"type": "object", "properties": {}}}},
+        "description": "Search or list skills loaded from workspace/skills (supports optional query and plugin pack filter).",
+        "parameters": {"type": "object", "properties": {
+            "query": {"type": "string", "description": "Optional keyword to filter skills by name or topic"},
+            "plugin": {"type": "string", "description": "Optional plugin pack id filter"},
+        }}}},
     {"type": "function", "function": {
         "name": "skill_read",
         "description": "Read the full body of a skill by name.",
@@ -928,8 +932,17 @@ def register_models(models_module) -> None:
 
 
 def register_skills(skills_module) -> None:
-    def _list() -> dict:
-        return {"ok": True, "skills": skills_module.index()}
+    def _list(query: str = "", plugin: str = "") -> dict:
+        fn = skills_module.index
+        try:
+            params = inspect.signature(fn).parameters
+            accepts_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()) or (
+                "query" in params and "plugin" in params
+            )
+        except (TypeError, ValueError):
+            accepts_kw = False
+        items = fn(query=query, plugin=plugin) if accepts_kw else fn()
+        return {"ok": True, "skills": items}
 
     def _read(name: str) -> dict:
         body = skills_module.read(name)
@@ -980,7 +993,7 @@ def safe_workspace_file(root: Path, relpath: str) -> Path:
 def list_workspace_files(root: Path | str, kind: str = "local", ssh_host: str = "") -> dict[str, Any]:
     if kind == "remote" and ssh_host:
         py = (
-            "import json, os, pathlib, sys; base = pathlib.Path(sys.argv[1]); "
+            "import inspect, os, pathlib, sys; base = pathlib.Path(sys.argv[1]); "
             "skip = {'.git','node_modules','__pycache__','.venv','venv','.cache'}; items = []; "
             "if base.is_dir():\n"
             "  for cur, dirs, files in os.walk(base):\n"

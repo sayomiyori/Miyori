@@ -19,12 +19,55 @@ export function closeOpenMarkdown(raw: string): string {
   return out;
 }
 
-export function isAllowedImageSrc(src?: string): boolean {
-  if (!src) return false;
-  return (
-    src.startsWith("/agent/api/media/") ||
-    src.startsWith("api/media/") ||
-    src.startsWith("data:image/") ||
-    src.startsWith("blob:")
-  );
+const WORKSPACE_IMAGE_RE = /^[A-Za-z0-9_\u0400-\u04FF./ -]+\.(?:png|jpe?g|webp|gif|svg)$/i;
+
+export function resolveChatImageSrc(src?: string, activeProjectId?: string): string | null {
+  const raw = (src || "").trim();
+  if (!raw) return null;
+  if (/^(?:https?:|\/\/|javascript:|vbscript:|file:)/i.test(raw)) {
+    return null;
+  }
+  if (raw.startsWith("data:image/") || raw.startsWith("blob:")) {
+    return raw;
+  }
+  let s = raw;
+  if (s.startsWith("api/media/") || s.startsWith("api/workspace/file?") || s.startsWith("api/projects/")) {
+    s = `/agent/${s}`;
+  }
+  if (s.startsWith("/agent/api/media/")) {
+    return s;
+  }
+  if (s.startsWith("/agent/api/workspace/file?") || /^\/agent\/api\/projects\/[^/?#]+\/file\?/.test(s)) {
+    const qIdx = s.indexOf("?");
+    const query = qIdx >= 0 ? s.slice(qIdx + 1) : "";
+    let decoded = query;
+    try {
+      decoded = decodeURIComponent(query);
+    } catch {
+      return null;
+    }
+    if (decoded.includes("..")) {
+      return null;
+    }
+    if (!/(?:^|&)(?:inline|download)=/.test(query)) {
+      return `${s}&inline=1`;
+    }
+    return s;
+  }
+  let clean = s.replace(/^\.\//, "");
+  if (clean.startsWith("/workspace/")) {
+    clean = clean.slice("/workspace/".length);
+  }
+  clean = clean.replace(/^\/+/, "");
+  if (!clean || clean.includes("..") || !WORKSPACE_IMAGE_RE.test(clean)) {
+    return null;
+  }
+  const enc = encodeURIComponent(clean);
+  return activeProjectId
+    ? `/agent/api/projects/${encodeURIComponent(activeProjectId)}/file?path=${enc}&inline=1`
+    : `/agent/api/workspace/file?path=${enc}&inline=1`;
+}
+
+export function isAllowedImageSrc(src?: string, activeProjectId?: string): boolean {
+  return resolveChatImageSrc(src, activeProjectId) !== null;
 }

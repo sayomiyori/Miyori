@@ -157,11 +157,12 @@ def test_load_servers_sandbox_fields_and_api_route(tmp_path: Path, monkeypatch) 
 def test_compose_gvisor_runtime_knob_and_temporal_worker_systemd_unit() -> None:
     compose = yaml.safe_load((HERE / "config/mcp/docker-compose.yml").read_text(encoding="utf-8"))
     services = compose["services"]
-    for bridge_svc in ("mcp-docs", "mcp-onec", "mcp-shell", "mcp-browser"):
+    for bridge_svc in ("mcp-docs", "mcp-shell", "mcp-browser"):
         assert services[bridge_svc].get("runtime") == "${MCP_SANDBOX_RUNTIME:-runc}"
     # Host-networked loopback sidecars use runc by default or runsc-host (gVisor hostinet)
     assert services["mcp-comfy"].get("runtime") == "${MCP_HOST_SANDBOX_RUNTIME:-runc}"
     assert services["mcp-media"].get("runtime") == "${MCP_HOST_SANDBOX_RUNTIME:-runc}"
+    assert services["mcp-onec"].get("runtime") == "${MCP_HOST_SANDBOX_RUNTIME:-runc}"
 
     unit_txt = (HERE / "examples/systemd/miyori-temporal-worker.service").read_text(encoding="utf-8")
     assert "bin/miyori-temporal-worker.py" in unit_txt

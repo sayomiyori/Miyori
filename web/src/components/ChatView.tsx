@@ -712,6 +712,7 @@ function MiyoriAssistantMessage({
                   onOpenArtifact={onOpenArtifact}
                   onOpenWorkspaceFile={(p) => onOpenProjectFiles(p)}
                   workspaceFilePaths={createdFilePaths}
+                  activeProjectId={activeProjectId}
                 />
               ),
             }}
