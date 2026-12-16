@@ -1011,7 +1011,15 @@ def onec_query(
         if _use_reader_odata():
             st, body_text = READER.request_raw(f"/odata/{name}", params=params, timeout=25.0)
             if st >= 400:
-                return fail(f"HTTP {st}", entity=name, body=clip(body_text, 2000))
+                return fail(
+                    f"HTTP {st}",
+                    entity=name,
+                    body=clip(body_text, 2000),
+                    hint=(
+                        "1C OData rejected this query (check $filter/$select/$orderby syntax). "
+                        "Do not retry identical arguments; simplify $filter or use onec_search/onec_offers/onec_report for catalog/stock lookups."
+                    ),
+                )
             payload = json.loads(body_text)
         else:
             with _client() as client:
@@ -1021,6 +1029,10 @@ def onec_query(
                         f"HTTP {response.status_code}",
                         entity=name,
                         body=clip(response.text, 2000),
+                        hint=(
+                            "1C OData rejected this query (check $filter/$select/$orderby syntax). "
+                            "Do not retry identical arguments; simplify $filter or use onec_search/onec_offers/onec_report for catalog/stock lookups."
+                        ),
                     )
                 payload = response.json()
 

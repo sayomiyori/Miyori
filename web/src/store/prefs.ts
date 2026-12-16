@@ -66,6 +66,7 @@ export interface PrefsData {
   temperature: number;
   topP: number;
   maxSteps: number;
+  maxStepsSchema?: number;
   cachePrompt: boolean;
   autoCompact: boolean;
   autoCompactThreshold: number;
@@ -139,7 +140,8 @@ export const DEFAULT_PREFS: PrefsData = {
   effort: "medium",
   temperature: 0.6,
   topP: 0.95,
-  maxSteps: 32,
+  maxSteps: 0,
+  maxStepsSchema: 2,
   cachePrompt: true,
   autoCompact: true,
   autoCompactThreshold: 85,
@@ -214,6 +216,7 @@ export function extractSyncablePrefs(state: PrefsData): Partial<PrefsData> {
     temperature: state.temperature,
     topP: state.topP,
     maxSteps: state.maxSteps,
+    maxStepsSchema: state.maxStepsSchema ?? 2,
     cachePrompt: state.cachePrompt,
     autoCompact: state.autoCompact,
     autoCompactThreshold: state.autoCompactThreshold,
@@ -239,8 +242,20 @@ export const usePrefsStore = create<PrefsState>()(
   persist(
     (set, get) => ({
       ...DEFAULT_PREFS,
-      setPref: (key, val) => set({ [key]: val } as Partial<PrefsState>),
-      patchPrefs: (partial) => set({ ...partial } as Partial<PrefsState>),
+      setPref: (key, val) =>
+        set(
+          key === "maxSteps"
+            ? ({ maxSteps: val, maxStepsSchema: 2 } as Partial<PrefsState>)
+            : ({ [key]: val } as Partial<PrefsState>),
+        ),
+      patchPrefs: (partial) => {
+        const next: Partial<PrefsState> = { ...partial };
+        if (next.maxSteps === 32 && (next.maxStepsSchema ?? 0) < 2) {
+          next.maxSteps = 0;
+          next.maxStepsSchema = 2;
+        }
+        set(next);
+      },
       pushPromptHistory: (prompt) => {
         const clean = prompt.trim();
         if (!clean) return;
@@ -266,6 +281,17 @@ export const usePrefsStore = create<PrefsState>()(
         }),
       exportProfileJson: () => JSON.stringify(extractSyncablePrefs(get()), null, 2),
     }),
-    { name: "miyori-studio-prefs-v2" },
+    {
+      name: "miyori-studio-prefs-v2",
+      version: 2,
+      migrate: (persisted, version) => {
+        const data = (persisted && typeof persisted === "object" ? { ...(persisted as Partial<PrefsData>) } : {}) as Partial<PrefsData>;
+        if (version < 2 && data.maxSteps === 32 && (data.maxStepsSchema ?? 0) < 2) {
+          data.maxSteps = 0;
+          data.maxStepsSchema = 2;
+        }
+        return data as PrefsState;
+      },
+    },
   ),
 );

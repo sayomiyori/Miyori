@@ -229,6 +229,7 @@ export interface UiChatMessage {
   memories?: { id: string; scope: string; content: string }[];
   compaction?: CompactionEvent;
   error?: string;
+  stepLimitReached?: boolean;
   statusNote?: string;
 }
 

@@ -808,7 +808,7 @@ export function AppShell() {
           effort: prefs.effort,
           temperature: prefs.temperature,
           top_p: prefs.topP,
-          max_steps: prefs.maxSteps,
+          max_steps: prefs.maxSteps > 0 ? prefs.maxSteps : undefined,
           cache_prompt: prefs.cachePrompt,
           auto_compact: prefs.autoCompact,
           auto_compact_threshold: prefs.autoCompactThreshold,
@@ -1017,7 +1017,13 @@ export function AppShell() {
               patchAssistant((cur) => ({ ...cur, statusNote: String(ev.text || "") }));
             } else if (kind === "error") {
               if (runIdRef.current === myRun) setPendingApprovals([]);
-              patchAssistant((cur) => ({ ...cur, error: String(ev.text || "Error"), statusNote: undefined }));
+              const isStepLimit = ev.code === "step_limit" || ev.can_continue === true;
+              patchAssistant((cur) => ({
+                ...cur,
+                error: String(ev.text || "Error"),
+                stepLimitReached: isStepLimit,
+                statusNote: undefined,
+              }));
             } else if (kind === "done") {
               if (runIdRef.current === myRun) setPendingApprovals([]);
               const u = ev.usage as UiChatMessage["usage"] | undefined;
@@ -2076,6 +2082,14 @@ export function AppShell() {
                 onToggleThinking={() => prefs.setPref("thinking", !prefs.thinking)}
                 effort={prefs.effort}
                 onChangeEffort={(lv: EffortLevel) => prefs.setPref("effort", lv)}
+                onContinueStepLimit={() =>
+                  void handleSendMessage(
+                    ru
+                      ? "Продолжай с последнего чекпоинта и заверши оставшиеся шаги."
+                      : "Continue from the last checkpoint and finish the remaining steps.",
+                    [],
+                  )
+                }
                 useOrchestrator={prefs.useOrchestrator}
                 orchestratorModel={prefs.orchestratorModel}
                 agentMode={prefs.agentMode}

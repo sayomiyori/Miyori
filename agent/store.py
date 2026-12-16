@@ -21,6 +21,51 @@ DB = Path(os.environ.get("MIYORI_SESSIONS_DB", ROOT / "agent" / "sessions.sqlite
 _VALID_USER_RE = re.compile(r"^[A-Za-z0-9_.-]{2,48}$")
 _SCHEMA_LOCK = threading.Lock()
 _INITIALIZED_DBS: set[str] = set()
+_SQLITE_POOL_ENABLED = os.environ.get("MIYORI_SQLITE_POOL", "0" if os.name == "nt" else "1") not in ("0", "false", "no")
+_TLS = threading.local()
+
+
+class _PooledConn:
+    """Delegate sqlite3.Connection wrapper whose .close() is a no-op for thread-local reuse."""
+
+    __slots__ = ("_raw",)
+
+    def __init__(self, raw: sqlite3.Connection) -> None:
+        self._raw = raw
+
+    def close(self) -> None:
+        pass
+
+    def real_close(self) -> None:
+        self._raw.close()
+
+    def __enter__(self) -> sqlite3.Connection:
+        return self._raw.__enter__()
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> Any:
+        return self._raw.__exit__(exc_type, exc_val, exc_tb)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._raw, name)
+
+
+def close_thread_connections() -> None:
+    """Close any thread-local pooled SQLite connection held by the current thread."""
+    prev = getattr(_TLS, "con", None)
+    if prev is not None:
+        try:
+            prev.close()
+        except Exception:
+            pass
+        _TLS.con = None
+        _TLS.db_key = None
+
+
+def _apply_fast_pragmas(con: sqlite3.Connection) -> None:
+    con.execute("PRAGMA busy_timeout=15000")
+    con.execute("PRAGMA synchronous=NORMAL")
+    con.execute("PRAGMA cache_size=-64000")
+    con.execute("PRAGMA temp_store=MEMORY")
 
 
 def _init_schema(con: sqlite3.Connection) -> None:
@@ -89,6 +134,15 @@ def _init_schema(con: sqlite3.Connection) -> None:
         archived_json TEXT NOT NULL DEFAULT '[]',
         created REAL NOT NULL)""")
     con.execute("CREATE INDEX IF NOT EXISTS cmp_session ON compaction_snapshots(session_id, created)")
+    con.execute("""CREATE TABLE IF NOT EXISTS session_state(
+        session_id TEXT PRIMARY KEY,
+        goal TEXT NOT NULL DEFAULT '',
+        constraints_json TEXT NOT NULL DEFAULT '[]',
+        completed_json TEXT NOT NULL DEFAULT '[]',
+        next_steps_json TEXT NOT NULL DEFAULT '[]',
+        touched_files_json TEXT NOT NULL DEFAULT '[]',
+        compaction_count INTEGER NOT NULL DEFAULT 0,
+        updated REAL NOT NULL)""")
     con.execute("""CREATE TABLE IF NOT EXISTS users(
         username TEXT PRIMARY KEY,
         pass_hash TEXT NOT NULL,
@@ -133,23 +187,36 @@ def _init_schema(con: sqlite3.Connection) -> None:
     con.commit()
 
 
-def _con() -> sqlite3.Connection:
+def _con() -> sqlite3.Connection | _PooledConn:
     DB.parent.mkdir(parents=True, exist_ok=True)
     db_key = str(DB.resolve())
+    if _SQLITE_POOL_ENABLED:
+        pooled = getattr(_TLS, "con", None)
+        if pooled is not None and getattr(_TLS, "db_key", None) == db_key and DB.exists() and db_key in _INITIALIZED_DBS:
+            return _PooledConn(pooled)
+        if pooled is not None:
+            close_thread_connections()
+
     con = sqlite3.connect(DB, timeout=15)
     try:
         con.row_factory = sqlite3.Row
-        con.execute("PRAGMA busy_timeout=15000")
+        _apply_fast_pragmas(con)
         need_init = db_key not in _INITIALIZED_DBS or not DB.exists()
-        if not need_init:
-            has_turns = con.execute(
-                "select 1 from sqlite_master where type='table' and name='turns'"
-            ).fetchone()
-            need_init = has_turns is None
+        if not need_init and not _SQLITE_POOL_ENABLED:
+            # Skip sqlite_master query once initialized unless DB file disappeared
+            pass
         if need_init:
             with _SCHEMA_LOCK:
-                _init_schema(con)
-                _INITIALIZED_DBS.add(db_key)
+                has_turns = con.execute(
+                    "select 1 from sqlite_master where type='table' and name='turns'"
+                ).fetchone()
+                if has_turns is None or db_key not in _INITIALIZED_DBS:
+                    _init_schema(con)
+                    _INITIALIZED_DBS.add(db_key)
+        if _SQLITE_POOL_ENABLED:
+            _TLS.con = con
+            _TLS.db_key = db_key
+            return _PooledConn(con)
         return con
     except Exception:
         con.close()
@@ -460,10 +527,15 @@ def append(session_id: str, role: str, content: str, extra: dict | None = None) 
         con.commit()
 
 
-def history(session_id: str, limit: int = 40) -> list[dict]:
+def history(session_id: str, limit: int | None = None) -> list[dict]:
+    eff_limit = (
+        max(1, int(limit))
+        if limit is not None
+        else max(20, int(os.environ.get("MIYORI_HISTORY_LIMIT", "200")))
+    )
     with closing(_con()) as con:
         rows = con.execute("select role, content, extra from messages where session_id=? "
-                           "order by id desc limit ?", (session_id, limit)).fetchall()
+                           "order by id desc limit ?", (session_id, eff_limit)).fetchall()
     out: list[dict] = []
     for row in reversed(rows):
         extra = json.loads(row["extra"] or "{}")
@@ -475,6 +547,8 @@ def history(session_id: str, limit: int = 40) -> list[dict]:
         if extra.get("name"):
             msg["name"] = extra["name"]
         out.append(msg)
+    while out and out[0].get("role") == "tool":
+        out.pop(0)
     return out
 
 
@@ -575,6 +649,138 @@ def list_compactions(session_id: str, limit: int = 20) -> list[dict[str, Any]]:
     return [dict(r) for r in rows]
 
 
+def _merge_state_list(existing: list[str], incoming: list[str] | None, cap: int) -> list[str]:
+    if incoming is None:
+        return existing[:cap]
+    seen: set[str] = set()
+    merged: list[str] = []
+    for item in [*existing, *incoming]:
+        clean = str(item or "").strip()
+        if not clean:
+            continue
+        key = clean.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        merged.append(clean[:300])
+        if len(merged) >= cap:
+            break
+    return merged
+
+
+def get_session_state(session_id: str) -> dict[str, Any] | None:
+    """Return durable external progress/constraints state for a session, if any."""
+    with closing(_con()) as con:
+        row = con.execute(
+            "select session_id, goal, constraints_json, completed_json, next_steps_json, "
+            "touched_files_json, compaction_count, updated from session_state where session_id=?",
+            (session_id,),
+        ).fetchone()
+    if not row:
+        return None
+    return {
+        "session_id": row["session_id"],
+        "goal": row["goal"] or "",
+        "constraints": json.loads(row["constraints_json"] or "[]"),
+        "completed": json.loads(row["completed_json"] or "[]"),
+        "next_steps": json.loads(row["next_steps_json"] or "[]"),
+        "touched_files": json.loads(row["touched_files_json"] or "[]"),
+        "compaction_count": int(row["compaction_count"] or 0),
+        "updated": float(row["updated"] or 0.0),
+    }
+
+
+def upsert_session_state(
+    session_id: str,
+    *,
+    goal: str | None = None,
+    constraints: list[str] | None = None,
+    completed: list[str] | None = None,
+    next_steps: list[str] | None = None,
+    touched_files: list[str] | None = None,
+    increment_compactions: bool = False,
+) -> dict[str, Any]:
+    """Create or merge durable external state for long-horizon sessions."""
+    cur = get_session_state(session_id) or {
+        "session_id": session_id,
+        "goal": "",
+        "constraints": [],
+        "completed": [],
+        "next_steps": [],
+        "touched_files": [],
+        "compaction_count": 0,
+    }
+    eff_goal = cur["goal"]
+    if goal is not None and str(goal).strip() and not eff_goal:
+        eff_goal = str(goal).strip()[:500]
+    eff_constraints = _merge_state_list(cur["constraints"], constraints, 20)
+    eff_completed = _merge_state_list(cur["completed"], completed, 30)
+    eff_next = _merge_state_list([], next_steps, 15) if next_steps is not None else cur["next_steps"][:15]
+    eff_files = _merge_state_list(cur["touched_files"], touched_files, 50)
+    comp_count = int(cur["compaction_count"]) + (1 if increment_compactions else 0)
+    now = time.time()
+    with closing(_con()) as con:
+        con.execute(
+            "insert into session_state(session_id, goal, constraints_json, completed_json, "
+            "next_steps_json, touched_files_json, compaction_count, updated) values(?,?,?,?,?,?,?,?) "
+            "on conflict(session_id) do update set goal=excluded.goal, "
+            "constraints_json=excluded.constraints_json, completed_json=excluded.completed_json, "
+            "next_steps_json=excluded.next_steps_json, touched_files_json=excluded.touched_files_json, "
+            "compaction_count=excluded.compaction_count, updated=excluded.updated",
+            (
+                session_id,
+                eff_goal,
+                json.dumps(eff_constraints, ensure_ascii=False),
+                json.dumps(eff_completed, ensure_ascii=False),
+                json.dumps(eff_next, ensure_ascii=False),
+                json.dumps(eff_files, ensure_ascii=False),
+                comp_count,
+                now,
+            ),
+        )
+        con.commit()
+    return {
+        "session_id": session_id,
+        "goal": eff_goal,
+        "constraints": eff_constraints,
+        "completed": eff_completed,
+        "next_steps": eff_next,
+        "touched_files": eff_files,
+        "compaction_count": comp_count,
+        "updated": now,
+    }
+
+
+def mask_stored_tool_outputs(session_id: str, keep_tail: int, min_chars: int) -> int:
+    """Persist Tier 1 observation masking in SQLite so masked outputs stay masked across turns."""
+    with closing(_con()) as con:
+        rows = con.execute(
+            "select id, role, content, extra from messages where session_id=? order by id asc",
+            (session_id,),
+        ).fetchall()
+        cutoff = max(1, len(rows) - max(1, keep_tail))
+        masked = 0
+        for row in rows[:cutoff]:
+            if row["role"] != "tool":
+                continue
+            content = row["content"] or ""
+            if len(content) <= min_chars or content.startswith("[Observation masked:"):
+                continue
+            extra = json.loads(row["extra"] or "{}")
+            tname = extra.get("name") or "tool"
+            stub = f"[Observation masked: tool={tname}, original={len(content)} chars; head={content[:220]!r}...]"
+            extra["masked"] = True
+            con.execute(
+                "update messages set content=?, extra=? where id=?",
+                (stub, json.dumps(extra, ensure_ascii=False), row["id"]),
+            )
+            masked += 1
+        if masked:
+            con.execute("update sessions set updated=? where id=?", (time.time(), session_id))
+            con.commit()
+    return masked
+
+
 def drop(session_id: str, owner: str | None = None, allow_legacy: bool = False) -> bool:
     if owner is not None and not get_session(session_id, owner=owner, allow_legacy=allow_legacy):
         return False
@@ -582,6 +788,7 @@ def drop(session_id: str, owner: str | None = None, allow_legacy: bool = False) 
         con.execute("BEGIN IMMEDIATE")
         con.execute("delete from messages where session_id=?", (session_id,))
         con.execute("delete from compaction_snapshots where session_id=?", (session_id,))
+        con.execute("delete from session_state where session_id=?", (session_id,))
         con.execute("delete from turns where session_id=?", (session_id,))
         cur = con.execute("delete from sessions where id=?", (session_id,))
         con.commit()
@@ -601,6 +808,7 @@ def drop_all_sessions(owner: str, allow_legacy: bool = False) -> int:
         placeholders = ",".join("?" for _ in sids)
         con.execute(f"delete from messages where session_id in ({placeholders})", sids)
         con.execute(f"delete from compaction_snapshots where session_id in ({placeholders})", sids)
+        con.execute(f"delete from session_state where session_id in ({placeholders})", sids)
         con.execute(f"delete from turns where session_id in ({placeholders})", sids)
         cur = con.execute(f"delete from sessions where id in ({placeholders})", sids)
         con.commit()

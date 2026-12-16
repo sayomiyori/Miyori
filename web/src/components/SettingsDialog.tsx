@@ -1122,19 +1122,23 @@ export function SettingsDialog({
                   <div>
                     <div className="flex justify-between text-xs">
                       <span className="font-medium text-[var(--text)]">{ru ? "Макс. шагов агента (Max Steps)" : "Max Agent Steps"}</span>
-                      <span className="font-mono text-[var(--accent)]">{prefs.maxSteps}</span>
+                      <span className="font-mono text-[var(--accent)]">
+                        {prefs.maxSteps === 0 ? (ru ? "Авто (по усилию)" : "Auto (by effort)") : prefs.maxSteps}
+                      </span>
                     </div>
                     <input
                       type="range"
-                      min={4}
-                      max={96}
-                      step={4}
+                      min={0}
+                      max={256}
+                      step={8}
                       value={prefs.maxSteps}
                       onChange={(e) => prefs.setPref("maxSteps", Number(e.target.value))}
                       className="mt-2 w-full accent-[var(--accent)]"
                     />
                     <p className="mt-1 text-[11px] text-[var(--muted)]">
-                      {ru ? "Сколько вызовов инструментов агент может сделать за один ответ." : "Tool rounds allowed per turn."}
+                      {ru
+                        ? "0 — автоматически по уровню усилия (16 / 48 / 96 / 160). Либо задайте фиксированный потолок до 256."
+                        : "0 follows the effort level (16 / 48 / 96 / 160). Or set a fixed cap up to 256."}
                     </p>
                   </div>
 

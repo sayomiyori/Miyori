@@ -1519,6 +1519,13 @@ async def api_compactions(sid: str, user: str = Depends(auth)) -> JSONResponse:
     return JSONResponse({"compactions": store.list_compactions(sid)})
 
 
+@app.get("/api/sessions/{sid}/state")
+async def api_session_state(sid: str, user: str = Depends(auth)) -> JSONResponse:
+    if not store.get_session(sid, owner=user, allow_legacy=_allow_legacy(user)):
+        raise HTTPException(404, "session not found")
+    return JSONResponse({"state": store.get_session_state(sid)})
+
+
 @app.get("/api/sessions/{sid}/ctx-stats")
 async def api_session_ctx_stats(sid: str, user: str = Depends(auth)) -> JSONResponse:
     if not store.get_session(sid, owner=user, allow_legacy=_allow_legacy(user)):

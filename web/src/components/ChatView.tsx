@@ -89,6 +89,7 @@ interface ChatViewProps {
   onToggleThinking: () => void;
   effort: EffortLevel;
   onChangeEffort: (e: EffortLevel) => void;
+  onContinueStepLimit?: () => void;
   useOrchestrator: boolean;
   orchestratorModel: string;
   agentMode: AgentMode;
@@ -339,6 +340,7 @@ function MiyoriAssistantMessage({
   ttsVoice,
   activeProjectId,
   onRegenerate,
+  onContinueStepLimit,
   onPinMemory,
   onOpenArtifact,
   onOpenProjectFiles,
@@ -354,6 +356,7 @@ function MiyoriAssistantMessage({
   ttsVoice: string;
   activeProjectId?: string;
   onRegenerate: () => void;
+  onContinueStepLimit?: () => void;
   onPinMemory: (text: string) => void;
   onOpenArtifact: (art: ArtifactItem) => void;
   onOpenProjectFiles: (targetPath?: string) => void;
@@ -873,8 +876,24 @@ function MiyoriAssistantMessage({
       )}
 
       {msg.error && (
-        <div className="rounded-xl border border-[var(--danger)] bg-[var(--accent-soft)] px-3.5 py-2.5 text-sm text-[var(--danger)]">
-          {msg.error}
+        <div
+          className={
+            msg.stepLimitReached
+              ? "flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3.5 py-2.5 text-sm text-[var(--text)]"
+              : "rounded-xl border border-[var(--danger)] bg-[var(--accent-soft)] px-3.5 py-2.5 text-sm text-[var(--danger)]"
+          }
+        >
+          <span>{msg.error}</span>
+          {msg.stepLimitReached && onContinueStepLimit && (
+            <button
+              type="button"
+              disabled={isStreaming}
+              onClick={onContinueStepLimit}
+              className="cursor-pointer rounded-lg border border-[var(--accent-border)] bg-[var(--accent)] px-3 py-1 text-xs font-medium text-white hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {ru ? "Продолжить" : "Continue"}
+            </button>
+          )}
         </div>
       )}
 
@@ -994,6 +1013,7 @@ interface ChatMessagesContextValue {
   updateDraft: (val: string) => void;
   onEditResend: (userText: string) => void;
   onRegenerate: (assistantMsgId: string) => void;
+  onContinueStepLimit?: () => void;
   onPinMemory: (text: string) => void;
   onOpenArtifact: (art: ArtifactItem) => void;
   onOpenProjectFiles: (targetPath?: string) => void;
@@ -1136,6 +1156,7 @@ function StableAssistantMessage() {
         ttsVoice={ctx.ttsVoice}
         activeProjectId={ctx.activeProjectId}
         onRegenerate={() => ctx.onRegenerate(raw.id)}
+        onContinueStepLimit={ctx.onContinueStepLimit}
         onPinMemory={ctx.onPinMemory}
         onOpenArtifact={ctx.onOpenArtifact}
         onOpenProjectFiles={ctx.onOpenProjectFiles}
@@ -1172,6 +1193,7 @@ export function ChatView(props: ChatViewProps) {
     onToggleThinking,
     effort,
     onChangeEffort,
+    onContinueStepLimit,
     useOrchestrator,
     orchestratorModel,
     agentMode,
@@ -1707,6 +1729,7 @@ export function ChatView(props: ChatViewProps) {
       updateDraft,
       onEditResend,
       onRegenerate,
+      onContinueStepLimit,
       onPinMemory,
       onOpenArtifact,
       onOpenProjectFiles,
@@ -1727,6 +1750,7 @@ export function ChatView(props: ChatViewProps) {
       ttsVoice,
       onEditResend,
       onRegenerate,
+      onContinueStepLimit,
       onPinMemory,
       onOpenArtifact,
       onOpenProjectFiles,

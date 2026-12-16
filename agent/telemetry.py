@@ -13,6 +13,7 @@ from pathlib import Path
 import platform
 import shutil
 import subprocess
+import threading
 import time
 from typing import Any
 
@@ -355,22 +356,67 @@ def _compute_regression(decode_tok_s: float, generated_tokens: int | None = None
     }
 
 
+_TELEMETRY_CACHE_LOCK = threading.Lock()
+_TELEMETRY_FETCH_LOCK = threading.Lock()
+_TELEMETRY_CACHE: dict[str, Any] = {}
+
+
+def clear_cache() -> None:
+    """Clear the short-lived host/engine telemetry TTL cache."""
+    with _TELEMETRY_CACHE_LOCK:
+        _TELEMETRY_CACHE.clear()
+
+
+def _read_cached_telemetry(fn_key: tuple[int, int, int], ttl: float) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]] | None:
+    if ttl <= 0.0:
+        return None
+    now = time.monotonic()
+    with _TELEMETRY_CACHE_LOCK:
+        if (
+            _TELEMETRY_CACHE.get("fn_key") == fn_key
+            and (now - float(_TELEMETRY_CACHE.get("at") or 0.0)) < ttl
+        ):
+            return _TELEMETRY_CACHE["engine"], _TELEMETRY_CACHE["gpus"], _TELEMETRY_CACHE["system"]
+    return None
+
+
 def collect_telemetry(owner: str = "", allow_legacy: bool = False) -> dict[str, Any]:
-    engine, raw_stats = _probe_engine()
-    gpus = _read_gpus_nvidia_smi()
-    if not gpus and isinstance((raw_stats or {}).get("gpu"), dict):
-        sg = raw_stats["gpu"]  # type: ignore[index]
-        gpus = [{
-            "index": 0,
-            "name": str(sg.get("name") or "GPU 0"),
-            "util_pct": sg.get("util_pct"),
-            "used_mib": int(round((sg.get("vram_used_bytes") or 0) / (1024 * 1024))),
-            "total_mib": int(round((sg.get("vram_total_bytes") or 0) / (1024 * 1024))),
-            "temp_c": sg.get("temp_c"),
-            "power_w": sg.get("power_w"),
-            "power_limit_w": sg.get("power_limit_w"),
-        }]
-    system = _read_system_info((raw_stats or {}).get("system") if raw_stats else None)
+    ttl = max(0.0, float(os.environ.get("MIYORI_TELEMETRY_CACHE_TTL", "2.0")))
+    fn_key = (id(_probe_engine), id(_read_gpus_nvidia_smi), id(_read_system_info))
+    cached = _read_cached_telemetry(fn_key, ttl)
+    if cached is not None:
+        engine, gpus, system = cached
+    else:
+        with _TELEMETRY_FETCH_LOCK:
+            cached = _read_cached_telemetry(fn_key, ttl)
+            if cached is not None:
+                engine, gpus, system = cached
+            else:
+                engine, raw_stats = _probe_engine()
+                gpus = _read_gpus_nvidia_smi()
+                if not gpus and isinstance((raw_stats or {}).get("gpu"), dict):
+                    sg = raw_stats["gpu"]  # type: ignore[index]
+                    gpus = [{
+                        "index": 0,
+                        "name": str(sg.get("name") or "GPU 0"),
+                        "util_pct": sg.get("util_pct"),
+                        "used_mib": int(round((sg.get("vram_used_bytes") or 0) / (1024 * 1024))),
+                        "total_mib": int(round((sg.get("vram_total_bytes") or 0) / (1024 * 1024))),
+                        "temp_c": sg.get("temp_c"),
+                        "power_w": sg.get("power_w"),
+                        "power_limit_w": sg.get("power_limit_w"),
+                    }]
+                system = _read_system_info((raw_stats or {}).get("system") if raw_stats else None)
+                if ttl > 0.0:
+                    with _TELEMETRY_CACHE_LOCK:
+                        _TELEMETRY_CACHE.update({
+                            "fn_key": fn_key,
+                            "at": time.monotonic(),
+                            "engine": engine,
+                            "gpus": gpus,
+                            "system": system,
+                        })
+
     ctx_vault = ctx_index_mod.stats(owner=owner or None, allow_legacy=allow_legacy)
     lr = engine.get("last_request") or {}
     decode_tps = float(lr.get("decode_tok_s") or 0.0)

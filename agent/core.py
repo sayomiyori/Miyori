@@ -8,6 +8,7 @@ only has to consume the same stream.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
 import json
 import os
@@ -15,6 +16,7 @@ import re
 import threading
 import time
 import uuid
+import weakref
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Awaitable, Callable
@@ -49,6 +51,19 @@ MCP_CONFIG = Path(os.environ.get("MIYORI_MCP_CONFIG", ROOT / "agent" / "mcp.json
 AGENTS_MD_MAX_CHARS = int(os.environ.get("MIYORI_AGENTS_MD_MAX_CHARS", "4000"))
 IMAGE_TOKENS_ESTIMATE = 2048
 APPROVAL_TIMEOUT = max(0.05, float(os.environ.get("MIYORI_APPROVAL_TIMEOUT", "120")))
+LOCAL_MAX_CONCURRENT = max(1, int(os.environ.get("MIYORI_LOCAL_CONCURRENCY", "5")))
+BUSY_RETRY_MAX = max(0, int(os.environ.get("MIYORI_BUSY_RETRY_MAX", "4")))
+_LOCAL_SEMS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = weakref.WeakKeyDictionary()
+
+
+def _local_semaphore() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    sem = _LOCAL_SEMS.get(loop)
+    if sem is None or getattr(sem, "_miyori_limit", None) != LOCAL_MAX_CONCURRENT:
+        sem = asyncio.Semaphore(LOCAL_MAX_CONCURRENT)
+        setattr(sem, "_miyori_limit", LOCAL_MAX_CONCURRENT)
+        _LOCAL_SEMS[loop] = sem
+    return sem
 
 _SENSITIVE_ARG_RE = re.compile(
     r"(pass(word|phrase)?|secret|token|api[_-]?key|auth(orization)?|cookie|credential|private[_-]?key)",
@@ -519,10 +534,10 @@ _TURN_OPTS: contextvars.ContextVar[dict[str, Any]] = contextvars.ContextVar(
 )
 
 EFFORT_PROFILES: dict[str, dict[str, Any]] = {
-    "low": {"max_steps": 12, "max_tokens": 2048, "reasoning_effort": "low"},
-    "medium": {"max_steps": 32, "max_tokens": 4096, "reasoning_effort": "medium"},
-    "high": {"max_steps": 64, "max_tokens": 12288, "reasoning_effort": "high"},
-    "max": {"max_steps": 96, "max_tokens": 16384, "reasoning_effort": "high"},
+    "low": {"max_steps": 16, "max_tokens": 2048, "reasoning_effort": "low"},
+    "medium": {"max_steps": 48, "max_tokens": 4096, "reasoning_effort": "medium"},
+    "high": {"max_steps": 96, "max_tokens": 12288, "reasoning_effort": "high"},
+    "max": {"max_steps": 160, "max_tokens": 16384, "reasoning_effort": "high"},
 }
 
 
@@ -900,64 +915,81 @@ async def _chat_stream(messages: list[dict], schema: list[dict],
     usage: dict[str, Any] = {}
     t_req = time.perf_counter()
     first_chunk_t: float | None = None
-    async with httpx.AsyncClient(timeout=httpx.Timeout(20, read=900), trust_env=not providers_mod._is_local_url(url)) as cli:
+    sem = _local_semaphore() if eff_protocol == "local" else None
+    async with (sem if sem is not None else contextlib.nullcontext()):
+        if cancel_ev is not None and cancel_ev.is_set():
+            raise asyncio.CancelledError()
+        t_req = time.perf_counter()
         headers = {"Authorization": f"Bearer {token}"} if token else {}
         headers.update(providers_mod.extra_request_headers(url, str(opts.get("session_id") or "")))
         tp = observability.current_traceparent()
         if tp:
             headers["traceparent"] = tp
-        async with cli.stream("POST", url, json=body, headers=headers) as resp:
-            if resp.status_code != 200:
-                raw = (await resp.aread())[:400].decode("utf-8", "replace").strip()
-                if resp.status_code == 503 and not raw:
-                    raise RuntimeError("model HTTP 503 (модель на сервере сейчас занята или перезапускается)")
-                raise RuntimeError(f"model HTTP {resp.status_code}: {raw}")
-            async for line in resp.aiter_lines():
+        async with httpx.AsyncClient(timeout=httpx.Timeout(20, read=900), trust_env=not providers_mod._is_local_url(url)) as cli:
+            for attempt in range(BUSY_RETRY_MAX + 1):
                 if cancel_ev is not None and cancel_ev.is_set():
                     raise asyncio.CancelledError()
-                if not line or not line.startswith("data:"):
-                    continue
-                data = line[5:].strip()
-                if data == "[DONE]":
+                async with cli.stream("POST", url, json=body, headers=headers) as resp:
+                    if resp.status_code != 200:
+                        raw = (await resp.aread())[:400].decode("utf-8", "replace").strip()
+                        low_raw = raw.lower()
+                        is_busy_503 = resp.status_code == 503 and (
+                            not raw or "server_busy" in low_raw or "queue is full" in low_raw
+                        )
+                        if is_busy_503 and attempt < BUSY_RETRY_MAX:
+                            delay = min(4.0, 0.4 * (2 ** attempt))
+                            await asyncio.sleep(delay)
+                            continue
+                        if resp.status_code == 503 and not raw:
+                            raise RuntimeError("model HTTP 503 (модель на сервере сейчас занята или перезапускается)")
+                        raise RuntimeError(f"model HTTP {resp.status_code}: {raw}")
+                    async for line in resp.aiter_lines():
+                        if cancel_ev is not None and cancel_ev.is_set():
+                            raise asyncio.CancelledError()
+                        if not line or not line.startswith("data:"):
+                            continue
+                        data = line[5:].strip()
+                        if data == "[DONE]":
+                            break
+                        try:
+                            obj = json.loads(data)
+                        except ValueError:
+                            continue
+                        if obj.get("usage"):
+                            usage = obj["usage"]
+                        for ch in obj.get("choices", []):
+                            delta = ch.get("delta") or {}
+                            piece = delta.get("content") or ""
+                            think = delta.get("reasoning_content") or ""
+                            if first_chunk_t is None and (piece or think or delta.get("tool_calls")):
+                                first_chunk_t = time.perf_counter()
+                            if think:
+                                reasoning.append(think)
+                                if eff_on_reasoning is not None:
+                                    reasoning_buf.append(think)
+                                    reasoning_buf_len += len(think)
+                                    now_r = time.perf_counter()
+                                    if reasoning_buf_len >= 48 or (now_r - last_r_flush) >= 0.08:
+                                        await eff_on_reasoning("".join(reasoning_buf))
+                                        reasoning_buf.clear()
+                                        reasoning_buf_len = 0
+                                        last_r_flush = now_r
+                            if piece:
+                                content.append(piece)
+                            for tc in delta.get("tool_calls") or []:
+                                idx = int(tc.get("index", 0))
+                                while len(calls) <= idx:
+                                    calls.append({"id": "", "type": "function",
+                                                  "function": {"name": "", "arguments": ""}})
+                                slot = calls[idx]
+                                if tc.get("id"):
+                                    slot["id"] = tc["id"]
+                                fn = tc.get("function") or {}
+                                if fn.get("name"):
+                                    slot["function"]["name"] += fn["name"]
+                                if fn.get("arguments"):
+                                    slot["function"]["arguments"] += fn["arguments"]
                     break
-                try:
-                    obj = json.loads(data)
-                except ValueError:
-                    continue
-                if obj.get("usage"):
-                    usage = obj["usage"]
-                for ch in obj.get("choices", []):
-                    delta = ch.get("delta") or {}
-                    piece = delta.get("content") or ""
-                    think = delta.get("reasoning_content") or ""
-                    if first_chunk_t is None and (piece or think or delta.get("tool_calls")):
-                        first_chunk_t = time.perf_counter()
-                    if think:
-                        reasoning.append(think)
-                        if eff_on_reasoning is not None:
-                            reasoning_buf.append(think)
-                            reasoning_buf_len += len(think)
-                            now_r = time.perf_counter()
-                            if reasoning_buf_len >= 48 or (now_r - last_r_flush) >= 0.08:
-                                await eff_on_reasoning("".join(reasoning_buf))
-                                reasoning_buf.clear()
-                                reasoning_buf_len = 0
-                                last_r_flush = now_r
-                    if piece:
-                        content.append(piece)
-                    for tc in delta.get("tool_calls") or []:
-                        idx = int(tc.get("index", 0))
-                        while len(calls) <= idx:
-                            calls.append({"id": "", "type": "function",
-                                          "function": {"name": "", "arguments": ""}})
-                        slot = calls[idx]
-                        if tc.get("id"):
-                            slot["id"] = tc["id"]
-                        fn = tc.get("function") or {}
-                        if fn.get("name"):
-                            slot["function"]["name"] += fn["name"]
-                        if fn.get("arguments"):
-                            slot["function"]["arguments"] += fn["arguments"]
     if eff_on_reasoning is not None and reasoning_buf:
         await eff_on_reasoning("".join(reasoning_buf))
         reasoning_buf.clear()
@@ -1146,22 +1178,136 @@ def _parse_compaction_output(raw: str) -> tuple[str, list[str]]:
     return summary, memories
 
 
-async def _summarize_older(older: list[dict], base: str, model_name: str,
-                           token: str, max_ctx: int) -> tuple[str, list[str]]:
-    max_chars = min(120_000, max(6_000, int(max_ctx * 0.45 * CHARS_PER_TOKEN)))
+def _effective_prompt_tokens(messages: list[dict], last_prompt_tokens: int, last_est_tokens: int) -> int:
+    """Calibrate char-based token estimate using the latest engine-reported prompt_tokens."""
+    est = estimate_tokens(messages)
+    if last_prompt_tokens > 0 and last_est_tokens > 0:
+        return max(est, last_prompt_tokens + max(0, est - last_est_tokens))
+    return est
+
+
+def _is_context_overflow_error(exc: Exception) -> bool:
+    """Detect upstream context-window / payload-size errors eligible for reactive compaction."""
+    msg = str(exc).lower()
+    return any(tok in msg for tok in (
+        "http 413",
+        "context length",
+        "maximum context",
+        "context_length_exceeded",
+        "too many tokens",
+        "prompt is too long",
+        "exceeds the context",
+        "n_ctx",
+        "kv cache full",
+        "context_exceeds",
+    ))
+
+
+def _tool_result_failed(result: Any) -> bool:
+    """Detect explicit failure inside a tool dict or MCP JSON-wrapped content payload."""
+    if not isinstance(result, dict):
+        return False
+    if result.get("ok") is False:
+        return True
+    content = result.get("content")
+    if isinstance(content, str):
+        low = content.lower()
+        if '"ok": false' in low or '"ok":false' in low:
+            return True
+    return False
+
+
+def _format_pinned_state_block(state: dict[str, Any] | None) -> str:
+    """Render compact external session state block to prevent constraint drift across compactions."""
+    if not isinstance(state, dict):
+        return ""
     lines: list[str] = []
-    used = 0
+    goal = str(state.get("goal") or "").strip()
+    if goal:
+        lines.append(f"Goal: {goal}")
+    constraints = [str(c).strip() for c in (state.get("constraints") or []) if str(c).strip()]
+    if constraints:
+        lines.append("Constraints:\n" + "\n".join(f"- {c}" for c in constraints[:10]))
+    touched = [str(f).strip() for f in (state.get("touched_files") or []) if str(f).strip()]
+    if touched:
+        lines.append("Touched files: " + ", ".join(touched[:12]))
+    if not lines:
+        return ""
+    return "[Pinned Session State]\n" + "\n".join(lines)
+
+
+def _extract_state_from_summary(parsed_summary: str) -> dict[str, list[str]]:
+    """Extract constraints and next_steps bullets from a 5-section handoff summary."""
+    constraints: list[str] = []
+    next_steps: list[str] = []
+    section = ""
+    for raw_line in (parsed_summary or "").splitlines():
+        line = raw_line.strip()
+        if line.startswith("##"):
+            low = line.lower()
+            if "goal" in low or "constraint" in low:
+                section = "goal"
+            elif "next step" in low or "active work" in low:
+                section = "next"
+            else:
+                section = ""
+            continue
+        if not line:
+            continue
+        clean = re.sub(r"^\s*[-*•\d.]+\s*", "", line).strip()
+        if not clean or len(clean) < 4:
+            continue
+        if section == "goal" and len(constraints) < 6:
+            constraints.append(clean[:240])
+        elif section == "next" and len(next_steps) < 6:
+            next_steps.append(clean[:240])
+    return {"constraints": constraints, "next_steps": next_steps}
+
+
+async def _summarize_older(older: list[dict], base: str, model_name: str,
+                           token: str, max_ctx: int,
+                           session_state: dict[str, Any] | None = None) -> tuple[str, list[str]]:
+    max_chars = min(120_000, max(6_000, int(max_ctx * 0.45 * CHARS_PER_TOKEN)))
+    formatted: list[str] = []
     for m in older:
         raw_c = m.get("content")
         c_str = raw_c if isinstance(raw_c, str) else json.dumps(raw_c, ensure_ascii=False)
-        line = f"{m.get('role')}: {c_str[:1500]}"
-        if used + len(line) > max_chars:
-            break
-        lines.append(line)
-        used += len(line) + 1
+        formatted.append(f"{m.get('role')}: {c_str[:1500]}")
+    pinned_prefix = _format_pinned_state_block(session_state)
+    avail_chars = max(2_000, max_chars - (len(pinned_prefix) + 2 if pinned_prefix else 0))
+    total_chars = sum(len(x) + 1 for x in formatted)
+    if total_chars <= avail_chars:
+        body_lines = formatted
+    else:
+        head_budget = int(avail_chars * 0.30)
+        tail_budget = int(avail_chars * 0.68)
+        head_lines: list[str] = []
+        head_used = 0
+        head_idx = 0
+        for idx, line in enumerate(formatted):
+            if head_used + len(line) + 1 > head_budget:
+                break
+            head_lines.append(line)
+            head_used += len(line) + 1
+            head_idx = idx + 1
+        tail_lines: list[str] = []
+        tail_used = 0
+        tail_idx = len(formatted)
+        for idx in range(len(formatted) - 1, head_idx - 1, -1):
+            line = formatted[idx]
+            if tail_used + len(line) + 1 > tail_budget:
+                break
+            tail_lines.append(line)
+            tail_used += len(line) + 1
+            tail_idx = idx
+        tail_lines.reverse()
+        omitted = max(0, tail_idx - head_idx)
+        marker = [f"[... {omitted} middle messages omitted ...]"] if omitted > 0 else []
+        body_lines = [*head_lines, *marker, *tail_lines]
+    user_payload = (pinned_prefix + "\n\n" if pinned_prefix else "") + "\n".join(body_lines)
     prompt = [
         {"role": "system", "content": COMPACT_SYSTEM_PROMPT},
-        {"role": "user", "content": "\n".join(lines)},
+        {"role": "user", "content": user_payload},
     ]
     content, _, _, _ = await _chat_stream(prompt, [], base, model_name, token, max_tokens=1536)
     return _parse_compaction_output(content or "")
@@ -1182,8 +1328,17 @@ async def compact_session(session_id: str, model: str | None = None, mode: str =
         except model_registry.RegistryError:
             pass
     before_tokens = estimate_tokens(hist)
-    parsed_summary, candidates = await _summarize_older(older, base, model_name, token, max_ctx)
-    summary = "[Manual /compact checkpoint]\n" + (parsed_summary or "(empty summary)")
+    sstate = store.get_session_state(session_id)
+    parsed_summary, candidates = await _summarize_older(older, base, model_name, token, max_ctx, session_state=sstate)
+    extracted = _extract_state_from_summary(parsed_summary)
+    updated_state = store.upsert_session_state(
+        session_id,
+        constraints=extracted["constraints"] or None,
+        next_steps=extracted["next_steps"] or None,
+        increment_compactions=True,
+    )
+    pinned_block = _format_pinned_state_block(updated_state)
+    summary = "[Manual /compact checkpoint]\n" + (pinned_block + "\n\n" if pinned_block else "") + (parsed_summary or "(empty summary)")
     sess = store.get_session(session_id) or {}
     scope = (sess.get("project_id") or "").strip() or "global"
     sess_owner = str(sess.get("owner") or "")
@@ -1208,30 +1363,37 @@ async def compact_session(session_id: str, model: str | None = None, mode: str =
 async def _auto_compress_if_needed(session_id: str, messages: list[dict], emit: Emit,
                                     model_name: str, base: str, token: str,
                                     project_id: str, stateful: bool,
-                                    *, owner: str = "", allow_legacy: bool = False) -> list[dict]:
-    """Two-tier non-silent auto-compression above threshold; never alters index-0 system prompt."""
-    if not AUTO_COMPACT_ENABLED or model_registry is None or len(messages) < 3:
+                                    *, owner: str = "", allow_legacy: bool = False,
+                                    api_ctx_max: int | None = None,
+                                    effective_tokens: int | None = None,
+                                    force: bool = False,
+                                    tier_override: str | None = None) -> list[dict]:
+    """Multi-tier non-silent auto-compression above threshold; never alters index-0 system prompt."""
+    if not AUTO_COMPACT_ENABLED or len(messages) < 3:
         return messages
-    try:
-        max_ctx = int(model_registry.context_limits(model_name)["max"])
-    except model_registry.RegistryError:
+    max_ctx = _context_max_for(model_name, api_ctx_max=api_ctx_max)
+    if max_ctx is None:
         return messages
-    before_tokens = estimate_tokens(messages)
+    est_tokens = estimate_tokens(messages)
+    before_tokens = max(est_tokens, int(effective_tokens or 0))
     opts = _TURN_OPTS.get()
     opt_thresh = opts.get("auto_compact_threshold")
     eff_thresh = AUTO_COMPACT_THRESHOLD if opt_thresh is None else min(0.95, max(0.5, float(opt_thresh)))
     trigger = int(max_ctx * eff_thresh)
-    if before_tokens < trigger and (max_ctx - before_tokens) >= 256:
+    if (not force) and before_tokens < trigger and (max_ctx - before_tokens) >= 256:
         return messages
 
-    # Tier 1: Zero-cost observation masking on stale tool outputs (keeps index 0 + tail warm)
+    # Tier 1: Zero-cost observation masking on stale tool outputs (persisted to SQLite when stateful)
     masked_msgs, masked_count = _mask_old_tool_observations(messages, keep_tail=AUTO_COMPACT_KEEP_TAIL)
+    if masked_count > 0 and stateful:
+        store.mask_stored_tool_outputs(session_id, keep_tail=AUTO_COMPACT_KEEP_TAIL, min_chars=MASK_TOOL_MIN_CHARS)
     after_t1 = estimate_tokens(masked_msgs)
-    if masked_count > 0 and after_t1 < trigger and (max_ctx - after_t1) >= 256:
+    t1_shrank_enough = (after_t1 < trigger and (max_ctx - after_t1) >= 256) if not force else ((est_tokens - after_t1) >= 256 and after_t1 < trigger)
+    if masked_count > 0 and t1_shrank_enough:
         await emit({
             "type": "compacted",
-            "mode": "auto",
-            "tier": "mask",
+            "mode": "reactive" if force else "auto",
+            "tier": tier_override or "mask",
             "before_tokens": before_tokens,
             "after_tokens": after_t1,
             "masked_tools": masked_count,
@@ -1239,12 +1401,15 @@ async def _auto_compress_if_needed(session_id: str, messages: list[dict], emit: 
         })
         return masked_msgs
 
-    # Tier 2: Structured handoff summary + durable memory preservation + snapshot archive
+    # Tier 2 + 3: Structured handoff summary + Pinned Session State + durable memories + snapshot
     older, tail = _split_preserving_tool_pairs(masked_msgs[1:], keep_tail=AUTO_COMPACT_KEEP_TAIL)
     if len(older) < 2:
         return masked_msgs
+    sstate = store.get_session_state(session_id) if stateful else None
     try:
-        parsed_summary, candidates = await _summarize_older(older, base, model_name, token, max_ctx)
+        parsed_summary, candidates = await _summarize_older(
+            older, base, model_name, token, max_ctx, session_state=sstate,
+        )
     except (httpx.HTTPError, RuntimeError):
         return masked_msgs
     if not parsed_summary:
@@ -1258,21 +1423,37 @@ async def _auto_compress_if_needed(session_id: str, messages: list[dict], emit: 
             if m is not None:
                 saved_mems.append(m)
 
-    summary_block = "[Auto-compact checkpoint · memory preserved]\n" + parsed_summary
+    pinned_block = ""
+    if stateful:
+        extracted = _extract_state_from_summary(parsed_summary)
+        updated_state = store.upsert_session_state(
+            session_id,
+            constraints=extracted["constraints"] or None,
+            next_steps=extracted["next_steps"] or None,
+            increment_compactions=True,
+        )
+        pinned_block = _format_pinned_state_block(updated_state)
+
+    summary_block = (
+        "[Auto-compact checkpoint · memory preserved]\n"
+        + (pinned_block + "\n\n" if pinned_block else "")
+        + parsed_summary
+    )
     compacted_msgs = [messages[0], {"role": "assistant", "content": summary_block}, *tail]
     after_t2 = estimate_tokens(compacted_msgs)
     if stateful:
         store.save_compaction_snapshot(
-            session_id, "auto", "summary", before_tokens, after_t2, summary_block, older
+            session_id, "reactive" if force else "auto", tier_override or "summary",
+            before_tokens, after_t2, summary_block, older,
         )
         store.replace_with_summary(
             session_id, summary_block, keep_tail=len(tail),
-            extra_meta={"mode": "auto", "tier": "summary", "before_tokens": before_tokens, "after_tokens": after_t2},
+            extra_meta={"mode": "reactive" if force else "auto", "tier": tier_override or "summary", "before_tokens": before_tokens, "after_tokens": after_t2},
         )
     await emit({
         "type": "compacted",
-        "mode": "auto",
-        "tier": "summary",
+        "mode": "reactive" if force else "auto",
+        "tier": tier_override or "summary",
         "before_tokens": before_tokens,
         "after_tokens": after_t2,
         "masked_tools": masked_count,
@@ -2089,8 +2270,8 @@ async def _run_turn_inner(
     eff_key = (effort or "").strip().lower()
     effort_prof = EFFORT_PROFILES.get(eff_key)
     max_steps = (
-        max(1, min(128, int(max_steps_override)))
-        if max_steps_override is not None
+        max(1, min(256, int(max_steps_override)))
+        if (max_steps_override is not None and int(max_steps_override) > 0)
         else (effort_prof["max_steps"] if effort_prof else MAX_STEPS)
     )
     desired_tok = effort_prof["max_tokens"] if effort_prof else MAX_TOKENS
@@ -2162,6 +2343,15 @@ async def _run_turn_inner(
     review_round = 0
     eff_review_max = max(1, min(3, int(auto_review_max_rounds or 2)))
     eff_trigger = "always" if auto_review_trigger == "always" else "after_edits"
+    if stateful and text and store.get_session_state(session_id) is None:
+        store.upsert_session_state(session_id, goal=text[:400])
+    last_prompt_tokens = 0
+    last_est_tokens = 0
+    soft_warned = False
+    recent_call_sigs: dict[str, int] = {}
+    recent_fail_sigs: dict[str, int] = {}
+    doom_blocks = 0
+    doom_limit = max(2, int(os.environ.get("MIYORI_DOOM_LOOP_LIMIT", "3")))
     try:
         for step in range(max_steps):
             if eff_cancel.is_set():
@@ -2169,11 +2359,27 @@ async def _run_turn_inner(
             steps_box[0] = step + 1
             if not ephemeral:
                 store.update_turn(tid, steps=steps_box[0])
-            if auto_compact and protocol == "local":
+            if auto_compact:
+                prev_len = len(messages)
+                prev_est = estimate_tokens(messages)
                 messages = await _auto_compress_if_needed(
                     session_id, messages, emit, model_name, base, token, eff_project_id, stateful,
                     owner=eff_owner or "", allow_legacy=allow_legacy,
+                    api_ctx_max=api_ctx_max,
+                    effective_tokens=_effective_prompt_tokens(messages, last_prompt_tokens, last_est_tokens),
                 )
+                if len(messages) != prev_len or estimate_tokens(messages) < prev_est:
+                    last_prompt_tokens = 0
+                    last_est_tokens = 0
+            if max_steps >= 4 and step == max_steps - 2 and not soft_warned:
+                messages.append({
+                    "role": "user",
+                    "content": (
+                        "[Step budget notice: 2 steps left before pause. Finish the current atomic subtask, "
+                        "verify if possible, and clearly list completed work + exact next steps so the user can continue seamlessly.]"
+                    ),
+                })
+                soft_warned = True
             budget, budget_error = _context_budget(
                 active_id if api_ctx_max is not None else model_name,
                 messages,
@@ -2193,9 +2399,39 @@ async def _run_turn_inner(
             if isinstance(cur_opts, dict):
                 cur_opts["_on_reasoning"] = _on_reasoning_delta
             try:
-                content, reasoning, calls, usage = await _chat_stream(
-                    messages, schema, base, model_name, token, max_tokens=budget,
-                )
+                try:
+                    content, reasoning, calls, usage = await _chat_stream(
+                        messages, schema, base, model_name, token, max_tokens=budget,
+                    )
+                except (httpx.HTTPError, RuntimeError) as exc:
+                    if auto_compact and _is_context_overflow_error(exc):
+                        pre_react_est = estimate_tokens(messages)
+                        compacted = await _auto_compress_if_needed(
+                            session_id, messages, emit, model_name, base, token, eff_project_id, stateful,
+                            owner=eff_owner or "", allow_legacy=allow_legacy,
+                            api_ctx_max=api_ctx_max,
+                            effective_tokens=pre_react_est,
+                            force=True,
+                            tier_override="reactive",
+                        )
+                        if len(compacted) < len(messages) or estimate_tokens(compacted) < pre_react_est:
+                            messages = compacted
+                            last_prompt_tokens = 0
+                            last_est_tokens = 0
+                            budget, budget_error = _context_budget(
+                                active_id if api_ctx_max is not None else model_name,
+                                messages,
+                            )
+                            if budget_error:
+                                await emit({"type": "error", "text": budget_error})
+                                return "failed", budget_error
+                            content, reasoning, calls, usage = await _chat_stream(
+                                messages, schema, base, model_name, token, max_tokens=budget,
+                            )
+                        else:
+                            raise
+                    else:
+                        raise
             except (httpx.HTTPError, RuntimeError) as exc:
                 err_msg = f"{model_name} did not answer: {exc}"
                 await emit({"type": "error", "text": err_msg})
@@ -2203,6 +2439,9 @@ async def _run_turn_inner(
             finally:
                 if isinstance(cur_opts, dict):
                     cur_opts.pop("_on_reasoning", None)
+            if isinstance(usage, dict) and int(usage.get("prompt_tokens") or 0) > 0:
+                last_prompt_tokens = int(usage["prompt_tokens"])
+                last_est_tokens = estimate_tokens(messages)
             if metrics_box is not None:
                 last_m = (_TURN_OPTS.get() or {}).get("_last_metrics") or {}
                 if last_m.get("ttft_ms") is not None and metrics_box.get("ttft_ms") is None:
@@ -2292,6 +2531,8 @@ async def _run_turn_inner(
                     extra_done["orchestrator"] = active_id
                 if review_round > 0:
                     extra_done["review_rounds"] = review_round
+                if stateful and touched_files:
+                    store.upsert_session_state(session_id, touched_files=sorted(touched_files))
                 if not ephemeral:
                     store.append(session_id, "assistant", content, extra_done)
                 await emit({
@@ -2351,42 +2592,59 @@ async def _run_turn_inner(
                                 cur_task = asyncio.current_task()
                                 if eff_cancel.is_set() or (cur_task is not None and cur_task.cancelling() > 0):
                                     raise asyncio.CancelledError()
-                                if name == "delegate_to_local_agent" and orchestrating:
-                                    sub_task = str(args.get("task") or "")
-                                    sub_ctx = str(args.get("context") or "")
-                                    sub_role = str(args.get("role") or "Worker").strip() or "Worker"
-                                    try:
-                                        sub_steps = int(args.get("max_steps") or 10)
-                                    except (TypeError, ValueError):
-                                        sub_steps = 10
-                                    result = await _run_subagent_loop(
-                                        worker_id=worker_id,
-                                        orchestrator_id=active_id,
-                                        role=sub_role,
-                                        task=sub_task,
-                                        context=sub_ctx,
-                                        max_steps=sub_steps,
-                                        active_ws=active_ws,
-                                        parent_schema=schema,
-                                        eff_perm=eff_perm,
-                                        disabled_set=disabled_set,
-                                        eff_cancel=eff_cancel,
-                                        emit=emit,
-                                        turn_id=tid,
-                                        session_id=session_id,
-                                        eff_owner=eff_owner or "",
-                                    )
-                                    for tf in (result.get("touched_files") or []):
-                                        touched_files.add(str(tf))
-                                        mutated_in_turn = True
-                                    action_log.append(f"subagent[{sub_role}]: {sub_task[:80]}")
+                                call_sig = f"{name}:{json.dumps(args, sort_keys=True, ensure_ascii=False)}"
+                                prior_calls = recent_call_sigs.get(call_sig, 0)
+                                prior_fails = recent_fail_sigs.get(call_sig, 0)
+                                if prior_fails >= doom_limit - 1 or prior_calls >= doom_limit + 1:
+                                    doom_blocks += 1
+                                    result = {
+                                        "ok": False,
+                                        "error": (
+                                            f"doom_loop_blocked: '{name}' was already called {prior_calls} times "
+                                            "with identical arguments. Do NOT repeat the same call — change parameters, "
+                                            "switch to another tool, or report the error to the user."
+                                        ),
+                                    }
                                 else:
-                                    if _is_mutating_tool(name, args):
-                                        mutated_in_turn = True
-                                    if name in ("write_file", "edit_file") and args.get("path"):
-                                        touched_files.add(str(args["path"]))
-                                    action_log.append(f"{name}({', '.join(f'{k}={str(v)[:40]}' for k, v in list(args.items())[:2])})")
-                                    result = await asyncio.to_thread(tools.call, name, args)
+                                    if name == "delegate_to_local_agent" and orchestrating:
+                                        sub_task = str(args.get("task") or "")
+                                        sub_ctx = str(args.get("context") or "")
+                                        sub_role = str(args.get("role") or "Worker").strip() or "Worker"
+                                        try:
+                                            sub_steps = int(args.get("max_steps") or 10)
+                                        except (TypeError, ValueError):
+                                            sub_steps = 10
+                                        result = await _run_subagent_loop(
+                                            worker_id=worker_id,
+                                            orchestrator_id=active_id,
+                                            role=sub_role,
+                                            task=sub_task,
+                                            context=sub_ctx,
+                                            max_steps=sub_steps,
+                                            active_ws=active_ws,
+                                            parent_schema=schema,
+                                            eff_perm=eff_perm,
+                                            disabled_set=disabled_set,
+                                            eff_cancel=eff_cancel,
+                                            emit=emit,
+                                            turn_id=tid,
+                                            session_id=session_id,
+                                            eff_owner=eff_owner or "",
+                                        )
+                                        for tf in (result.get("touched_files") or []):
+                                            touched_files.add(str(tf))
+                                            mutated_in_turn = True
+                                        action_log.append(f"subagent[{sub_role}]: {sub_task[:80]}")
+                                    else:
+                                        if _is_mutating_tool(name, args):
+                                            mutated_in_turn = True
+                                        if name in ("write_file", "edit_file") and args.get("path"):
+                                            touched_files.add(str(args["path"]))
+                                        action_log.append(f"{name}({', '.join(f'{k}={str(v)[:40]}' for k, v in list(args.items())[:2])})")
+                                        result = await asyncio.to_thread(tools.call, name, args)
+                                    recent_call_sigs[call_sig] = prior_calls + 1
+                                    if _tool_result_failed(result):
+                                        recent_fail_sigs[call_sig] = prior_fails + 1
                     result = json_safe(result)
                     await emit({"type": "tool_result", "name": name, "result": result})
                     full_payload = json.dumps(result, ensure_ascii=False)
@@ -2435,8 +2693,29 @@ async def _run_turn_inner(
                                      {"tool_call_id": rem_id, "name": rem_name})
                 raise
 
+            if doom_blocks >= 3:
+                if stateful and touched_files:
+                    store.upsert_session_state(session_id, touched_files=sorted(touched_files))
+                doom_err = "stopped: repeated identical failing tool calls (doom loop)"
+                await emit({
+                    "type": "error",
+                    "text": doom_err,
+                    "code": "doom_loop",
+                    "steps": steps_box[0],
+                    "can_continue": True,
+                })
+                return "failed", doom_err
+
+        if stateful and touched_files:
+            store.upsert_session_state(session_id, touched_files=sorted(touched_files))
         limit_err = f"step limit {max_steps} reached - work is unfinished"
-        await emit({"type": "error", "text": limit_err})
+        await emit({
+            "type": "error",
+            "text": limit_err,
+            "code": "step_limit",
+            "steps": max_steps,
+            "can_continue": True,
+        })
         return "failed", limit_err
     finally:
         ctx_index_mod.reset_ctx_scope(ctx_tok)

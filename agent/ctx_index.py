@@ -55,19 +55,32 @@ def current_ctx_scope() -> dict[str, Any]:
 
 _INIT_LOCK = threading.Lock()
 _INITIALIZED_DBS: set[str] = set()
+_CTX_TLS = threading.local()
 
 
-def _con() -> sqlite3.Connection:
+def _con() -> sqlite3.Connection | store._PooledConn:
     db_path = Path(store.DB)
     db_path.parent.mkdir(parents=True, exist_ok=True)
     resolved = str(db_path.resolve())
+    if store._SQLITE_POOL_ENABLED:
+        pooled = getattr(_CTX_TLS, "con", None)
+        if pooled is not None and getattr(_CTX_TLS, "db_key", None) == resolved and db_path.exists() and resolved in _INITIALIZED_DBS:
+            return store._PooledConn(pooled)
+        if pooled is not None:
+            try:
+                pooled.close()
+            except Exception:
+                pass
+            _CTX_TLS.con = None
+            _CTX_TLS.db_key = None
+
     con = sqlite3.connect(db_path, timeout=15)
     con.row_factory = sqlite3.Row
-    con.execute("PRAGMA journal_mode=WAL")
-    con.execute("PRAGMA busy_timeout=15000")
+    store._apply_fast_pragmas(con)
     if resolved not in _INITIALIZED_DBS:
         with _INIT_LOCK:
             if resolved not in _INITIALIZED_DBS:
+                con.execute("PRAGMA journal_mode=WAL")
                 con.execute("""CREATE TABLE IF NOT EXISTS ctx_sources(
                     id TEXT PRIMARY KEY,
                     session_id TEXT NOT NULL DEFAULT '',
@@ -99,6 +112,10 @@ def _con() -> sqlite3.Connection:
                     PRIMARY KEY(source_id, chunk_idx))""")
                 con.commit()
                 _INITIALIZED_DBS.add(resolved)
+    if store._SQLITE_POOL_ENABLED:
+        _CTX_TLS.con = con
+        _CTX_TLS.db_key = resolved
+        return store._PooledConn(con)
     return con
 
 
