@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import html
 import json
 import re
 from typing import Any
-from urllib.parse import quote_plus
+from urllib.parse import quote_plus, urlsplit
 
 import httpx
 from mcp.server.fastmcp import FastMCP
@@ -42,6 +43,8 @@ _BING_MURL_RE = re.compile(r'"murl":"(https?:\\?/\\?/[^"]+)"')
 _BING_T_RE = re.compile(r'"t":"([^"]*)"')
 _YANDEX_ORIG_RE = re.compile(r'"origUrl":"(https?:\\?/\\?/[^"]+)"')
 _YANDEX_SNIPPET_URL_RE = re.compile(r'"snippet":\{[^}]*?"url":"(https?:\\?/\\?/[^"]+)"')
+_YANDEX_SNIPPET_TITLE_RE = re.compile(r'"snippet":\{[^}]*?"title":"([^"]*)"')
+_YANDEX_SNIPPET_DOMAIN_RE = re.compile(r'"snippet":\{[^}]*?"domain":"([^"]*)"')
 _YANDEX_GENERIC_URL_RE = re.compile(r'"url":"(https?:\\?/\\?/[^"]+)"')
 _IMAGE_BAD_DOMAINS = (
     "shutterstock.com",
@@ -51,17 +54,76 @@ _IMAGE_BAD_DOMAINS = (
     "dreamstime.com",
     "123rf.com",
     "alamy.com",
+    "amediateka.ru",
+    "kinopoisk.ru",
 )
-_PREFERRED_DOMAINS = (
-    "ozone.ru",
+_MARKETPLACE_DOMAINS = (
     "ozon.ru",
-    "wbbasket.ru",
+    "ozone.ru",
     "wildberries.ru",
-    "fightwear",
-    "octagon",
-    "venum",
+    "wildberries.by",
+    "wbbasket.ru",
+    "market.yandex.ru",
+    "megamarket.ru",
+    "sbermegamarket.ru",
+    "avito.ru",
+    "uzum.uz",
+    "lalafo.kg",
+    "youla.ru",
+    "aliexpress.",
+)
+_BRAND_OFFICIAL_DOMAINS = (
+    "ragefightgear.ru",
+    "ragefightgear.com",
+    "venum.com",
+    "venum.ru",
+    "clinch.ru",
+    "clinchgear",
+    "greenhill.ru",
+    "greenhillsports.com",
+    "ultimatumboxing.com",
+    "ultimatum.store",
+    "reyvel.ru",
+    "fairtex.com",
+    "twinsfightgear",
+    "hayabusafight.com",
+    "everlast.com",
+    "everlast.ru",
+    "tatamifightwear.com",
+    "rdxsports",
+    "leone1947",
+    "rivalboxing",
+    "topkingboxing",
+    "asics.com",
+    "asics.ru",
+    "ringhorns",
+    "badboy.com",
     "hard-pro.ru",
 )
+_SPECIALIST_STORE_DOMAINS = (
+    "fightwear",
+    "octagon",
+    "realpuncher",
+    "sportmile",
+    "boets-",
+    "fight-evolution",
+    "combatmarkt",
+    "mmawear",
+    "fightexpress",
+    "sportfighter",
+    "atakasport",
+    "lidsport",
+    "filippov-dynasty",
+    "спортфайтер",
+    "спортбоец",
+    "купи-спорт",
+    "xn--80aklsehdbmct.xn--p1ai",
+)
+_GENERIC_QUERY_TOKENS = frozenset({
+    "для", "фото", "купить", "цена", "борцовки", "перчатки", "шорты",
+    "рашгард", "шлем", "капа", "бинты", "кимоно", "рюкзак", "сумка",
+    "щитки", "россии", "союз", "крабы", "боксерки", "единоборств",
+})
 _CATEGORY_RULES: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]], ...] = (
     (
         ("борцовк", "wrestling shoes"),
@@ -305,6 +367,40 @@ def _search_bing_images(query: str, max_results: int) -> list[dict[str, Any]]:
     return _parse_bing_iusc_items(body, max_raw=max(max_results * 5, 24))
 
 
+def _decode_domain(raw_url: str, raw_domain: str = "") -> str:
+    dom = (raw_domain or "").strip().lower()
+    if not dom and raw_url:
+        try:
+            dom = (urlsplit(raw_url).hostname or "").strip().lower()
+        except ValueError:
+            dom = ""
+    if dom.startswith("www."):
+        dom = dom[4:]
+    if "xn--" in dom:
+        try:
+            dom = dom.encode("ascii").decode("idna")
+        except Exception:
+            pass
+    return dom
+
+
+def _classify_source(source_url: str, image_url: str, query_tokens: list[str], domain_override: str = "") -> tuple[str, str]:
+    dom = _decode_domain(source_url or image_url, domain_override)
+    hay = f"{dom} {(source_url or '').lower()} {(image_url or '').lower()}"
+    if any(mp in hay for mp in _MARKETPLACE_DOMAINS):
+        return "marketplace", dom
+    if any(br in hay for br in _BRAND_OFFICIAL_DOMAINS):
+        return "official", dom
+    brand_tokens = [t for t in query_tokens if len(t) >= 4 and t not in _GENERIC_QUERY_TOKENS]
+    if dom and any(bt in dom for bt in brand_tokens):
+        return "official", dom
+    if any(st in hay for st in _SPECIALIST_STORE_DOMAINS):
+        return "store", dom
+    if source_url:
+        return "store", dom
+    return "marketplace", dom
+
+
 def _search_yandex_images(query: str, max_results: int) -> list[dict[str, Any]]:
     headers = {
         "User-Agent": (
@@ -325,7 +421,7 @@ def _search_yandex_images(query: str, max_results: int) -> list[dict[str, Any]]:
         if not _is_usable_image_url(raw_url) or raw_url in seen:
             continue
         seen.add(raw_url)
-        window = body[max(0, m.start() - 600): min(len(body), m.end() + 600)]
+        window = body[max(0, m.start() - 500): min(len(body), m.end() + 900)]
         source_url = ""
         sm = _YANDEX_SNIPPET_URL_RE.search(window)
         if sm:
@@ -344,14 +440,19 @@ def _search_yandex_images(query: str, max_results: int) -> list[dict[str, Any]]:
                 ):
                     source_url = cand_src
                     break
+        tm = _YANDEX_SNIPPET_TITLE_RE.search(window)
+        title = tm.group(1).strip()[:160] if tm else ""
+        dm = _YANDEX_SNIPPET_DOMAIN_RE.search(window)
+        domain = _decode_domain(source_url or raw_url, dm.group(1) if dm else "")
         out.append({
-            "title": "",
+            "title": title,
             "image_url": raw_url,
             "source_url": source_url,
+            "source_domain": domain,
             "width": None,
             "height": None,
         })
-        if len(out) >= max(max_results * 4, 16):
+        if len(out) >= max(max_results * 5, 24):
             break
     return out
 
@@ -383,25 +484,68 @@ def _filter_and_rank_images(
             continue
         seen_base.add(base_url)
 
-        hay = _norm_search_text(f"{item.get('title') or ''} {item.get('source_url') or ''} {url}")
+        src_url = str(item.get("source_url") or "").strip()
+        hay = _norm_search_text(f"{item.get('title') or ''} {src_url} {url}")
         if conflict_terms:
             has_conflict = any(cf in hay for cf in conflict_terms)
             has_expected = any(ex in hay for ex in expected_terms)
             if has_conflict and not has_expected:
                 continue
 
+        kind, domain = _classify_source(src_url, url, tokens, str(item.get("source_domain") or ""))
         score = 0
         for tok in tokens:
             if tok in hay:
                 score += 4
         if expected_terms and any(ex in hay for ex in expected_terms):
             score += 6
-        if any(dom in url.lower() for dom in _PREFERRED_DOMAINS):
-            score += 3
-        scored.append((score, -idx, item))
+        if kind == "official":
+            score += 12
+        elif kind == "store":
+            score += 6
+        else:
+            score -= 5
+
+        enriched = dict(item)
+        enriched["source_kind"] = kind
+        if domain:
+            enriched["source_domain"] = domain
+        scored.append((score, -idx, enriched))
 
     scored.sort(key=lambda pair: (pair[0], pair[1]), reverse=True)
-    return [item for _, _, item in scored[:max_results]]
+    non_mp_total = sum(1 for _, _, it in scored if it.get("source_kind") != "marketplace")
+    mp_cap = 1 if non_mp_total >= 3 else max_results
+
+    selected: list[dict[str, Any]] = []
+    deferred_mp: list[dict[str, Any]] = []
+    domain_counts: dict[str, int] = {}
+    mp_used = 0
+
+    for _, _, item in scored:
+        dom = str(item.get("source_domain") or "")
+        if dom and domain_counts.get(dom, 0) >= 2:
+            continue
+        if item.get("source_kind") == "marketplace":
+            if mp_used >= mp_cap:
+                deferred_mp.append(item)
+                continue
+            mp_used += 1
+        if dom:
+            domain_counts[dom] = domain_counts.get(dom, 0) + 1
+        selected.append(item)
+        if len(selected) >= max_results:
+            return selected
+
+    for item in deferred_mp:
+        dom = str(item.get("source_domain") or "")
+        if dom and domain_counts.get(dom, 0) >= 2:
+            continue
+        if dom:
+            domain_counts[dom] = domain_counts.get(dom, 0) + 1
+        selected.append(item)
+        if len(selected) >= max_results:
+            break
+    return selected
 
 
 @mcp.tool()
@@ -529,7 +673,7 @@ def eis_marketplaces(
 
 @mcp.tool()
 def eis_search_images(query: str, max_results: int = 6) -> str:
-    """Search Russian and global web images for a product by Russian name, brand, and model. Filters out mismatched categories and stock watermarks. Call at most 1-2 times per product."""
+    """Search official brand sites, specialist sport stores, and marketplaces for product photos. Call at most 1-2 times per product."""
     q = (query or "").strip()
     if not q:
         return fail("query is required")
@@ -537,36 +681,41 @@ def eis_search_images(query: str, max_results: int = 6) -> str:
     collected: list[dict[str, Any]] = []
     providers_used: list[str] = []
     errors: list[str] = []
-    for name, fn in (
-        ("bing_ru", _search_bing_images),
-        ("yandex", _search_yandex_images),
-        ("duckduckgo", _search_ddg_images),
-    ):
-        try:
-            batch = fn(q, lim)
-            if batch:
-                providers_used.append(name)
-                collected.extend(batch)
-                ranked = _filter_and_rank_images(q, collected, lim)
-                if len(ranked) >= lim:
-                    return ok(
-                        query=q,
-                        provider="+".join(providers_used),
-                        count=len(ranked),
-                        images=ranked,
-                        note="Show relevant images in Markdown and stop searching.",
-                    )
-        except Exception as exc:
-            errors.append(f"{name}: {type(exc).__name__}")
+
+    tasks: list[tuple[str, Any, str]] = [
+        ("yandex", _search_yandex_images, q),
+        ("bing_ru", _search_bing_images, q),
+        ("bing_official", _search_bing_images, f"{q} официальный сайт"),
+    ]
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        futs = [(name, pool.submit(fn, q_arg, lim)) for name, fn, q_arg in tasks]
+        for name, fut in futs:
+            try:
+                batch = fut.result(timeout=22.0)
+                if batch:
+                    providers_used.append(name)
+                    collected.extend(batch)
+            except Exception as exc:
+                errors.append(f"{name}: {type(exc).__name__}")
 
     ranked = _filter_and_rank_images(q, collected, lim)
+    if len(ranked) < lim:
+        try:
+            ddg_batch = _search_ddg_images(q, lim)
+            if ddg_batch:
+                providers_used.append("duckduckgo")
+                collected.extend(ddg_batch)
+                ranked = _filter_and_rank_images(q, collected, lim)
+        except Exception as exc:
+            errors.append(f"duckduckgo: {type(exc).__name__}")
+
     if ranked:
         return ok(
             query=q,
             provider="+".join(providers_used) or "none",
             count=len(ranked),
             images=ranked,
-            note="Show relevant images in Markdown and stop searching.",
+            note="Prefer official/store sources over marketplaces; show clean links and stop searching.",
         )
     return ok(
         query=q,

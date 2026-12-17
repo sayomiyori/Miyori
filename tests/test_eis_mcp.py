@@ -144,6 +144,30 @@ def test_eis_srv_bing_iusc_parsing_and_category_conflict_filter(eis_srv_mod) -> 
     assert len(ranked) == 1
     assert ranked[0]["image_url"] == "https://cdn1.ozone.ru/s3/multimedia-9/c600/6720596073.jpg"
     assert ranked[0]["source_url"] == "https://www.ozon.ru/product/1"
+    assert ranked[0]["source_kind"] == "marketplace"
+
+
+def test_eis_srv_prefers_official_and_stores_and_decodes_yandex_punycode(eis_srv_mod) -> None:
+    candidates = [
+        {"title": "Перчатки Rage", "image_url": "https://cdn1.ozone.ru/1.jpg", "source_url": "https://www.ozon.ru/product/1"},
+        {"title": "Перчатки Rage", "image_url": "https://cdn1.ozone.ru/2.jpg", "source_url": "https://www.ozon.ru/product/2"},
+        {"title": "Перчатки Rage", "image_url": "https://realpuncher.ru/1.jpg", "source_url": "https://realpuncher.ru/p/1"},
+        {"title": "Перчатки Rage", "image_url": "https://sportmile.ru/1.jpg", "source_url": "https://sportmile.ru/p/1"},
+        {"title": "Перчатки Rage", "image_url": "https://ragefightgear.ru/1.jpg", "source_url": "https://ragefightgear.ru/p/1"},
+    ]
+    ranked = eis_srv_mod._filter_and_rank_images("Перчатки крабы Rage", candidates, max_results=4)
+    assert ranked[0]["source_domain"] == "ragefightgear.ru"
+    assert ranked[0]["source_kind"] == "official"
+    mp_count = sum(1 for item in ranked if item["source_kind"] == "marketplace")
+    assert mp_count <= 1
+
+    # Yandex snippet parser extracts title, source_url, and decoded Cyrillic domain
+    yandex_html = (
+        '{"origUrl":"https:\\/\\/xn--80aklsehdbmct.xn--p1ai\\/img\\/1.jpg",'
+        '"snippet":{"title":"Перчатки крабы Rage","url":"https:\\/\\/xn--80aklsehdbmct.xn--p1ai\\/p\\/1","domain":"xn--80aklsehdbmct.xn--p1ai"}}'
+    )
+    assert eis_srv_mod._decode_domain("https://xn--80aklsehdbmct.xn--p1ai/p/1") == "спортфайтер.рф"
+    assert eis_srv_mod._YANDEX_SNIPPET_TITLE_RE.search(yandex_html).group(1) == "Перчатки крабы Rage"
 
 
 def test_eis_prompt_profile_and_tool_risk_classification(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
