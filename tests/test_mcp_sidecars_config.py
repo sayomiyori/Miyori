@@ -39,7 +39,7 @@ def test_mcp_compose_loopback_and_host_network_invariants() -> None:
     data = yaml.safe_load(COMPOSE_PATH.read_text(encoding="utf-8"))
     services = data["services"]
 
-    for name in ("mcp-comfy", "mcp-media", "mcp-onec"):
+    for name in ("mcp-comfy", "mcp-media", "mcp-onec", "mcp-eis"):
         svc = services[name]
         assert svc.get("network_mode") == "host", f"{name} must use host networking"
         assert "ports" not in svc, f"{name} with host network must not declare ports"
@@ -65,7 +65,7 @@ def test_mcp_compose_loopback_and_host_network_invariants() -> None:
                 f"{name} must map operator UID/GID for writable mounts: {user_val!r}"
             )
             assert user_val not in {"0", "0:0", "root"}
-        if name in ("mcp-comfy", "mcp-media", "mcp-onec"):
+        if name in ("mcp-comfy", "mcp-media", "mcp-onec", "mcp-eis"):
             continue
         if name == "mcp-browser":
             assert "@sha256:" in str(svc.get("image") or ""), "mcp-browser must stay digest-pinned"

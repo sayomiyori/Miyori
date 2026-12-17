@@ -178,7 +178,7 @@ services:
       context: .
       dockerfile: Dockerfile
     container_name: miyori-mcp-eis
-    runtime: ${MCP_SANDBOX_RUNTIME:-runc}
+    runtime: ${MCP_HOST_SANDBOX_RUNTIME:-runc}
     restart: unless-stopped
     user: '${MCP_UID:-1000}:${MCP_GID:-1000}'
     read_only: true
@@ -189,7 +189,8 @@ services:
     tmpfs:
       - /tmp:rw,nosuid,noexec,size=256m
     command: ['python', '-m', 'miyori_mcp.eis_srv']
-    ports:
-      - '127.0.0.1:9106:9106'
+    network_mode: host
     env_file:
       - .env
+    environment:
+      MCP_HOST: '127.0.0.1'
