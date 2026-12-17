@@ -389,6 +389,9 @@ def build_system_prompt(
         "shell/Python/ffmpeg) — never invent or rename filenames. When citing a workspace image outside "
         "`media/`, include its exact path in backticks or Markdown `![caption](/agent/api/workspace/file?path=<path>&inline=1)` "
         "so the UI renders it inline immediately.",
+        "GPU 2 & Shell: shell runs in workspace root (never 'cd /workspace'); for HQ video use "
+        "wan2.2-a14b-hq or minimax-h3-full without workflow=; save final videos to media/<name>.mp4 and "
+        "temp frames to media/_tmp/ (never /tmp/), and cite only final deliverable path(s) in backticks.",
         "Work iteratively: look around first (list_dir, read_file, shell), then edit files, "
         "then verify the result with a command. Never invent file contents - read them.",
         f"Today is {datetime.now().strftime('%Y-%m-%d')}.",

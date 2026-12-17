@@ -307,6 +307,7 @@ export const api = {
     frames?: number;
     scale?: number;
     variants?: number;
+    restore_blurry?: boolean;
   }) =>
     reqJson<{ ok: boolean; content?: string; error?: string }>("/agent/api/media/generate", {
       method: "POST",

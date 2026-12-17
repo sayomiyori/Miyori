@@ -121,6 +121,7 @@ interface ChatViewProps {
   promptHistory: string[];
   queuedFollowUp: string;
   onQueueFollowUp: (txt: string) => void;
+  onSendNow?: (text?: string) => void;
   onSendMessage: (text: string, images: string[], attachments?: ChatAttachment[]) => Promise<void>;
   onCancelRun: () => void;
   onRegenerate: (assistantMsgId: string) => void;
@@ -233,37 +234,66 @@ function extractWorkspaceMedia(
   skipMediaNames: Set<string>
 ): { name: string; path: string; url: string; downloadUrl: string; kind: "image" | "video" }[] {
   const seen = new Set<string>();
+  const seenByName = new Map<string, number>();
   const out: { name: string; path: string; url: string; downloadUrl: string; kind: "image" | "video" }[] = [];
-  const MEDIA_FILE_RE = /(?:^|[\s`"'(])([A-Za-z0-9_./-]+\.(?:png|jpe?g|webp|gif|mp4|webm|mov))(?=$|[\s`"',)])/gi;
   const pushMedia = (rawPath: string) => {
     const clean = normalizeWorkspacePath(rawPath);
     if (!clean || seen.has(clean)) return;
     const name = clean.split("/").pop() || clean;
     if (!name || skipMediaNames.has(name)) return;
-    seen.add(clean);
     const enc = encodeURIComponent(clean);
     const base = activeProjectId
       ? `/agent/api/projects/${encodeURIComponent(activeProjectId)}/file?path=${enc}`
       : `/agent/api/workspace/file?path=${enc}`;
-    out.push({
+    const item = {
       name,
       path: clean,
       url: `${base}&inline=1`,
       downloadUrl: `${base}&download=1`,
-      kind: /\.(mp4|webm|mov)$/i.test(name) ? "video" : "image",
-    });
+      kind: (/\.(mp4|webm|mov)$/i.test(name) ? "video" : "image") as "image" | "video",
+    };
+    const existingIdx = seenByName.get(name);
+    if (existingIdx !== undefined) {
+      const existing = out[existingIdx];
+      // Prefer pathed entry (e.g. media/foo.mp4) over bare filename (foo.mp4)
+      if (!existing.path.includes("/") && clean.includes("/")) {
+        seen.delete(existing.path);
+        seen.add(clean);
+        out[existingIdx] = item;
+      }
+      return;
+    }
+    seen.add(clean);
+    seenByName.set(name, out.length);
+    out.push(item);
   };
 
   let hadTool = false;
   for (const tool of msg.tools || []) {
     if (tool.ok === false) continue;
     hadTool = true;
+    if (/shell/i.test(tool.name || "")) continue;
     const resTxt = tool.resultText || "";
-    if (!resTxt) continue;
-    let m: RegExpExecArray | null;
-    MEDIA_FILE_RE.lastIndex = 0;
-    while ((m = MEDIA_FILE_RE.exec(resTxt)) !== null) {
-      pushMedia(m[1]);
+    if (!resTxt || isInnerToolError(resTxt)) continue;
+    let foundStructured = false;
+    try {
+      const parsed = JSON.parse(resTxt) as Record<string, unknown>;
+      for (const key of ["workspace_path", "path", "output_path"]) {
+        const val = parsed[key];
+        if (typeof val === "string" && /\.(png|jpe?g|webp|gif|mp4|webm|mov)$/i.test(val)) {
+          pushMedia(val);
+          foundStructured = true;
+        }
+      }
+    } catch {
+      // regex fallback below
+    }
+    if (!foundStructured) {
+      const wpRe = /\\?"(?:workspace_path|path|output_path)\\?"\s*:\s*\\?"([^"\\]+\.(?:png|jpe?g|webp|gif|mp4|webm|mov))\\?"/gi;
+      let m: RegExpExecArray | null;
+      while ((m = wpRe.exec(resTxt)) !== null) {
+        pushMedia(m[1]);
+      }
     }
   }
   if (hadTool && msg.text) {
@@ -474,10 +504,15 @@ function MiyoriAssistantMessage({
     }
     return s;
   }, [pinnedTools]);
+  const [failedMediaPaths, setFailedMediaPaths] = useState<Set<string>>(() => new Set());
   const createdFiles = useMemo(() => extractCreatedFiles(msg, pinnedMediaNames), [msg, pinnedMediaNames]);
   const workspaceMedia = useMemo(
     () => extractWorkspaceMedia(msg, activeProjectId, pinnedMediaNames),
     [msg, activeProjectId, pinnedMediaNames]
+  );
+  const visibleWorkspaceMedia = useMemo(
+    () => workspaceMedia.filter((m) => !failedMediaPaths.has(m.path)),
+    [workspaceMedia, failedMediaPaths]
   );
   const createdFilePaths = useMemo(() => createdFiles.map((f) => f.path), [createdFiles]);
   const usageText = showTelemetry ? formatUsage(msg, ru) : "";
@@ -654,18 +689,30 @@ function MiyoriAssistantMessage({
 
       {mcpWidgets.length > 0 && <McpWidgetRenderer widgets={mcpWidgets} lang={lang} />}
 
-      {workspaceMedia.length > 0 && !isStreaming && (
-        <div className={`grid gap-2.5 ${workspaceMedia.length > 1 ? "sm:grid-cols-2" : "grid-cols-1"}`}>
-          {workspaceMedia.map((m) => (
+      {visibleWorkspaceMedia.length > 0 && !isStreaming && (
+        <div className={`grid gap-2.5 ${visibleWorkspaceMedia.length > 1 ? "sm:grid-cols-2" : "grid-cols-1"}`}>
+          {visibleWorkspaceMedia.map((m) => (
             <div
               key={m.path}
               className="overflow-hidden rounded-xl border border-[var(--accent-border)] bg-[var(--surface)]"
             >
               {m.kind === "video" ? (
-                <video src={m.url} controls playsInline preload="metadata" className="max-h-96 w-full bg-black object-contain" />
+                <video
+                  src={m.url}
+                  controls
+                  playsInline
+                  preload="metadata"
+                  onError={() => setFailedMediaPaths((prev) => new Set(prev).add(m.path))}
+                  className="max-h-96 w-full bg-black object-contain"
+                />
               ) : (
                 <a href={m.url} target="_blank" rel="noopener noreferrer" className="block bg-black/5">
-                  <img src={m.url} alt={m.name} className="max-h-96 w-full object-contain" />
+                  <img
+                    src={m.url}
+                    alt={m.name}
+                    onError={() => setFailedMediaPaths((prev) => new Set(prev).add(m.path))}
+                    className="max-h-96 w-full object-contain"
+                  />
                 </a>
               )}
               <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 font-mono text-[11px] text-[var(--muted)]">
@@ -676,14 +723,25 @@ function MiyoriAssistantMessage({
                 >
                   {m.path}
                 </button>
-                <a
-                  href={m.downloadUrl}
-                  download={m.name}
-                  className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[var(--text-2)] hover:bg-[var(--surface-2)] hover:text-[var(--accent)]"
-                  title={ru ? "Скачать" : "Download"}
-                >
-                  <Download className="h-3 w-3" />
-                </a>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <a
+                    href={m.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    title={ru ? "Открыть в браузере" : "Open in browser"}
+                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[var(--text-2)] hover:bg-[var(--surface-2)] hover:text-[var(--accent)]"
+                  >
+                    <ExternalLink className="h-3 w-3" />
+                  </a>
+                  <a
+                    href={m.downloadUrl}
+                    download={m.name}
+                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[var(--text-2)] hover:bg-[var(--surface-2)] hover:text-[var(--accent)]"
+                    title={ru ? "Скачать" : "Download"}
+                  >
+                    <Download className="h-3 w-3" />
+                  </a>
+                </div>
               </div>
             </div>
           ))}
@@ -1225,6 +1283,7 @@ export function ChatView(props: ChatViewProps) {
     promptHistory,
     queuedFollowUp,
     onQueueFollowUp,
+    onSendNow,
     onSendMessage,
     onCancelRun,
     onRegenerate,
@@ -1909,13 +1968,26 @@ export function ChatView(props: ChatViewProps) {
                 <span className="truncate text-[var(--text)]">
                   <strong className="text-[var(--accent)]">{t.queuedBadge}:</strong> {queuedFollowUp}
                 </span>
-                <button
-                  type="button"
-                  onClick={() => onQueueFollowUp("")}
-                  className="cursor-pointer text-[var(--muted)] hover:text-[var(--danger)]"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {onSendNow && (
+                    <button
+                      type="button"
+                      onClick={() => onSendNow()}
+                      className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-[var(--accent)] px-2.5 py-1 text-[11px] font-medium text-white hover:bg-[var(--accent-hover)]"
+                    >
+                      <ArrowUp className="h-3 w-3" />
+                      <span>{ru ? "Отправить сейчас" : "Send now"}</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => onQueueFollowUp("")}
+                    aria-label={ru ? "Убрать из очереди" : "Remove from queue"}
+                    className="cursor-pointer text-[var(--muted)] hover:text-[var(--danger)]"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
               </div>
             )}
 
@@ -2520,15 +2592,33 @@ export function ChatView(props: ChatViewProps) {
                   {isRunning ? (
                     <>
                       {draft.trim() && (
-                        <button
-                          type="button"
-                          aria-label={String(t.queueBtn)}
-                          onClick={() => void triggerSend()}
-                          className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg border border-[var(--accent)] bg-[var(--accent-soft)] px-2 text-xs font-medium text-[var(--accent)] sm:px-2.5"
-                        >
-                          <ArrowUp className="h-3.5 w-3.5" />
-                          <span className="hidden sm:inline">{t.queueBtn}</span>
-                        </button>
+                        <>
+                          <button
+                            type="button"
+                            aria-label={String(t.queueBtn)}
+                            onClick={() => void triggerSend()}
+                            className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg border border-[var(--accent)] bg-[var(--accent-soft)] px-2 text-xs font-medium text-[var(--accent)] sm:px-2.5"
+                          >
+                            <ArrowUp className="h-3.5 w-3.5" />
+                            <span className="hidden sm:inline">{t.queueBtn}</span>
+                          </button>
+                          {onSendNow && (
+                            <button
+                              type="button"
+                              aria-label={ru ? "Отправить сейчас" : "Send now"}
+                              onClick={() => {
+                                const txt = draft.trim();
+                                if (!txt) return;
+                                updateDraft("");
+                                onSendNow(txt);
+                              }}
+                              className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg bg-[var(--accent)] px-2 text-xs font-medium text-white hover:bg-[var(--accent-hover)] sm:px-2.5"
+                            >
+                              <ArrowUp className="h-3.5 w-3.5" />
+                              <span className="hidden sm:inline">{ru ? "Сейчас" : "Now"}</span>
+                            </button>
+                          )}
+                        </>
                       )}
                       <button
                         type="button"

@@ -255,10 +255,10 @@ export function AppShell() {
   const runIdRef = useRef(0);
   const hydratedRef = useRef(false);
 
-  const cancelActiveRun = useCallback(async () => {
+  const cancelActiveRun = useCallback(async (keepQueue = false) => {
     const tid = activeTurnIdRef.current;
     activeTurnIdRef.current = "";
-    setQueuedFollowUp("");
+    if (!keepQueue) setQueuedFollowUp("");
     setPendingApprovals([]);
     abortRef.current?.abort();
     if (tid) {
@@ -272,6 +272,16 @@ export function AppShell() {
       }
     }
   }, []);
+
+  const handleSendNow = useCallback(
+    async (explicitText?: string) => {
+      const target = (explicitText !== undefined ? explicitText : queuedFollowUp).trim();
+      if (!target) return;
+      setQueuedFollowUp(target);
+      await cancelActiveRun(true);
+    },
+    [queuedFollowUp, cancelActiveRun],
+  );
 
   useEffect(() => {
     setMounted(true);
@@ -2127,6 +2137,7 @@ export function AppShell() {
                 promptHistory={prefs.promptHistory}
                 queuedFollowUp={queuedFollowUp}
                 onQueueFollowUp={setQueuedFollowUp}
+                onSendNow={(txt) => void handleSendNow(txt)}
                 onSendMessage={handleSendMessage}
                 onCancelRun={() => void cancelActiveRun()}
                 onRegenerate={handleRegenerate}

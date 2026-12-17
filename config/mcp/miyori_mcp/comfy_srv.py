@@ -47,7 +47,14 @@ DEFAULT_UPSCALE_MODEL = env("COMFY_UPSCALE_MODEL", "pulse2x")
 
 ROUTER_MODELS = {
     "image": ["flux2-klein", "z-image-turbo"],
-    "video": ["minimax-h3", "minimax-h3-fast", "wan2.2-a14b", "wan2.2-5b"],
+    "video": [
+        "minimax-h3",
+        "minimax-h3-fast",
+        "minimax-h3-full",
+        "wan2.2-a14b",
+        "wan2.2-a14b-hq",
+        "wan2.2-5b",
+    ],
     "upscale": [
         "pulse2x",
         "realplksr",
@@ -377,8 +384,16 @@ def gen_image(
                 for i in range(n_variants):
                     v_seed = resolved_seed + i
                     if workflow:
+                        try:
+                            wf_data = _load_workflow(workflow)
+                        except FileNotFoundError as exc:
+                            return fail(
+                                f"{exc}. In router mode, omit 'workflow' and pass 'model' directly "
+                                "(e.g. flux2-klein, z-image-turbo).",
+                                model=chosen,
+                            )
                         graph = _fill(
-                            _load_workflow(workflow),
+                            wf_data,
                             {
                                 "__PROMPT__": prompt,
                                 "__NEGATIVE__": neg,
@@ -474,22 +489,30 @@ def gen_video(
         negative_prompt: Negative prompt.
         frames: Frame count (MiniMax-H3 snaps to nearest 17*k + 5: 22, 39, 56, 73...).
         steps/width/height/cfg: Sampler knobs (0 picks model default).
-        model: Router model id (minimax-h3 | minimax-h3-fast | wan2.2-a14b | wan2.2-5b).
+        model: Router model id (minimax-h3 | minimax-h3-fast | minimax-h3-full | wan2.2-a14b | wan2.2-a14b-hq | wan2.2-5b).
         workflow: Optional API-format workflow filename inside COMFY_WORKFLOW_DIR.
         image_path: Optional init/reference image path.
     """
     try:
         neg = (negative or negative_prompt).strip()
         resolved_seed = random.randint(0, 2**31 - 1) if seed < 0 else int(seed)
-        with httpx.Client(timeout=COMFY_TIMEOUT) as client:
+        with httpx.Client(timeout=max(COMFY_TIMEOUT, 600.0)) as client:
             mode = _detect_mode(client)
             if mode == "router":
                 chosen = (model or ("wan2.2-a14b" if workflow else DEFAULT_VIDEO_MODEL)).strip()
                 low = chosen.lower()
                 if workflow:
                     f_cnt = int(frames) if frames > 0 else 49
+                    try:
+                        wf_data = _load_workflow(workflow)
+                    except FileNotFoundError as exc:
+                        return fail(
+                            f"{exc}. In router mode, omit 'workflow' and pass 'model' directly "
+                            "(e.g. minimax-h3-full, wan2.2-a14b-hq, flux2-klein).",
+                            model=chosen,
+                        )
                     graph = _fill(
-                        _load_workflow(workflow),
+                        wf_data,
                         {
                             "__PROMPT__": prompt,
                             "__NEGATIVE__": neg,
@@ -504,16 +527,18 @@ def gen_video(
                     body = _router_post(client, "/v1/videos", {"model": chosen, "prompt": graph, "wait": True})
                 else:
                     if "minimax-h3" in low:
-                        f_cnt = _normalize_minimax_frames(int(frames) if frames > 0 else 39)
-                        s_cnt = int(steps) if steps > 0 else 25
+                        is_hq_mm = "full" in low or "hq" in low
+                        f_cnt = _normalize_minimax_frames(int(frames) if frames > 0 else (49 if is_hq_mm else 39))
+                        s_cnt = int(steps) if steps > 0 else (35 if is_hq_mm else 25)
                         c_val = float(cfg) if cfg > 0 else 1.0
                         req_w = max(256, (int(width) // 32) * 32)
                         req_h = max(256, (int(height) // 32) * 32)
                     else:
                         f_cnt = int(frames) if frames > 0 else 49
                         is_5b = "5b" in low
-                        s_cnt = int(steps) if steps > 0 else (20 if is_5b else 4)
-                        c_val = float(cfg) if cfg > 0 else (5.0 if is_5b else 1.0)
+                        is_hq_wan = "hq" in low or "full" in low or "quality" in low
+                        s_cnt = int(steps) if steps > 0 else (28 if is_hq_wan else (20 if is_5b else 4))
+                        c_val = float(cfg) if cfg > 0 else (4.0 if is_hq_wan else (5.0 if is_5b else 1.0))
                         req_w = int(width)
                         req_h = int(height)
                     payload: dict[str, Any] = {
@@ -613,13 +638,21 @@ def gen_video(
 
 
 @mcp.tool()
-def upscale_image(path: str, model: str = "", scale: int = 2) -> Any:
+def upscale_image(
+    path: str,
+    model: str = "",
+    scale: int = 2,
+    restore_blurry: bool = False,
+    max_output_edge: int = 4096,
+) -> Any:
     """Upscale an image on GPU 2 via the unified media router.
 
     Args:
         path: Input image inside /workspace or /out.
         model: Upscaler model (pulse2x | realplksr | dat2 | kandinsky-sr | artegra-dehalo).
         scale: Upscale factor (e.g. 2 or 4).
+        restore_blurry: Downscale oversized blurry input to ~1024px before SR so detail is reconstructed.
+        max_output_edge: Cap longest output side in pixels (default 4096, 0 = unlimited).
     """
     try:
         target = _resolve_media_input(path)
@@ -627,6 +660,8 @@ def upscale_image(path: str, model: str = "", scale: int = 2) -> Any:
         payload = {
             "model": m,
             "scale": int(scale),
+            "restore_blurry": bool(restore_blurry),
+            "max_output_edge": int(max_output_edge),
             "image_b64": base64.b64encode(target.read_bytes()).decode("ascii"),
             "return_b64": True,
         }

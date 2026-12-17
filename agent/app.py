@@ -291,6 +291,7 @@ class MediaGenIn(BaseModel):
     frames: int = 39
     scale: int = 2
     variants: int = 1
+    restore_blurry: bool = False
 
 
 class ProviderIn(BaseModel):
@@ -2292,7 +2293,12 @@ async def api_media_generate(body: MediaGenIn, info: dict[str, Any] = Depends(au
             res = await _call_tool_scoped(
                 user,
                 "mcp__comfy__upscale_image",
-                {"path": resolved_src, "model": body.model, "scale": body.scale},
+                {
+                    "path": resolved_src,
+                    "model": body.model,
+                    "scale": body.scale,
+                    **({"restore_blurry": True} if body.restore_blurry else {}),
+                },
             )
             norm = _normalize_mcp_media_result(res)
             return JSONResponse(norm, status_code=200 if norm.get("ok", True) else 502)

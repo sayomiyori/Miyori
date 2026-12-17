@@ -1,7 +1,7 @@
 "use client";
 
-import React, { useState } from "react";
-import { ArrowUpRight, Film, Image as ImageIcon, Loader2, RefreshCw, Upload } from "lucide-react";
+import React, { useEffect, useState } from "react";
+import { ArrowUpRight, Download, ExternalLink, Film, Image as ImageIcon, Loader2, RefreshCw, Upload, X } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "@/lib/api";
 import type { MediaItem } from "@/lib/types";
@@ -25,6 +25,7 @@ export function CreateStudioView({
   const [modelPreset, setModelPreset] = useState("");
   const [framesRaw, setFramesRaw] = useState("39");
   const [scale, setScale] = useState<2 | 4>(2);
+  const [restoreBlurry, setRestoreBlurry] = useState(false);
   const [prompt, setPrompt] = useState("");
   const [negative, setNegative] = useState("blurry, low quality, distorted");
   const [ratio, setRatio] = useState<"1:1" | "16:9" | "9:16" | "4:3">("1:1");
@@ -34,6 +35,16 @@ export function CreateStudioView({
   const [sourceImage, setSourceImage] = useState("");
   const [running, setRunning] = useState(false);
   const [lastOutput, setLastOutput] = useState("");
+  const [previewItem, setPreviewItem] = useState<MediaItem | null>(null);
+
+  useEffect(() => {
+    if (!previewItem) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setPreviewItem(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [previewItem]);
 
   const modelChoices: Record<"image" | "video" | "upscale", { id: string; label: string }[]> = {
     image: [
@@ -45,7 +56,9 @@ export function CreateStudioView({
       { id: "", label: ru ? "Авто (router default)" : "Auto (router default)" },
       { id: "minimax-h3", label: "minimax-h3" },
       { id: "minimax-h3-fast", label: "minimax-h3-fast" },
+      { id: "minimax-h3-full", label: ru ? "minimax-h3-full (24GB HQ, без сжатия)" : "minimax-h3-full (24GB HQ)" },
       { id: "wan2.2-a14b", label: "wan2.2-a14b" },
+      { id: "wan2.2-a14b-hq", label: ru ? "wan2.2-a14b-hq (28 шагов, без 4-step LoRA)" : "wan2.2-a14b-hq (28 steps, full MoE)" },
       { id: "wan2.2-5b", label: "wan2.2-5b" },
     ],
     upscale: [
@@ -122,6 +135,7 @@ export function CreateStudioView({
         frames: mode === "video" ? effFrames : undefined,
         scale: mode === "upscale" ? scale : undefined,
         variants: mode === "image" ? variants : undefined,
+        restore_blurry: mode === "upscale" ? restoreBlurry : undefined,
       });
       if (res.ok === false) {
         throw new Error(res.error || res.content || "Media job failed on GPU 2");
@@ -357,6 +371,27 @@ export function CreateStudioView({
               )}
             </div>
 
+            {mode === "upscale" && (
+              <label className="flex cursor-pointer items-center justify-between gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2 text-xs text-[var(--text)]">
+                <div>
+                  <div className="font-medium">
+                    {ru ? "Восстановить мыльный исходник" : "Restore blurry source"}
+                  </div>
+                  <div className="text-[11px] text-[var(--muted)]">
+                    {ru
+                      ? "Сжать раздутое 2K/4K-мыло до 1024px перед SR (выход до 4096px)"
+                      : "Downscale bloated 2K/4K blur to 1024px before SR (max 4096px output)"}
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={restoreBlurry}
+                  onChange={(e) => setRestoreBlurry(e.target.checked)}
+                  className="accent-[var(--accent)]"
+                />
+              </label>
+            )}
+
             <div className="flex gap-2">
               <button
                 type="button"
@@ -416,22 +451,50 @@ export function CreateStudioView({
                     {item.kind === "video" ? (
                       <video src={`/agent/${item.url}`} controls className="h-44 w-full bg-black object-contain" />
                     ) : (
-                      <img src={`/agent/${item.url}`} alt={item.name} className="h-44 w-full object-contain" />
+                      <button
+                        type="button"
+                        onClick={() => setPreviewItem(item)}
+                        className="block w-full cursor-zoom-in bg-[var(--surface)]"
+                        title={ru ? "Открыть во весь экран" : "Open full preview"}
+                      >
+                        <img src={`/agent/${item.url}`} alt={item.name} className="h-44 w-full object-contain" />
+                      </button>
                     )}
                     <div className="flex items-center justify-between gap-2 border-t border-[var(--border)] px-3 py-2 text-xs">
-                      <span className="truncate font-mono text-[var(--text-2)]">{item.name}</span>
-                      {item.kind === "image" && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setSourceImage(item.url);
-                            switchMode("upscale");
-                          }}
-                          className="cursor-pointer shrink-0 text-[var(--accent)] hover:underline"
+                      <span className="truncate font-mono text-[var(--text-2)]" title={item.name}>
+                        {item.name}
+                      </span>
+                      <div className="flex shrink-0 items-center gap-2">
+                        <a
+                          href={`/agent/${item.url}`}
+                          target="_blank"
+                          rel="noreferrer"
+                          title={ru ? "Открыть в новой вкладке" : "Open in new tab"}
+                          className="inline-flex items-center gap-1 text-[var(--muted)] hover:text-[var(--text)]"
                         >
-                          {ru ? "Апскейл 2x/4x" : "Upscale"}
-                        </button>
-                      )}
+                          <ExternalLink className="h-3.5 w-3.5" />
+                        </a>
+                        <a
+                          href={`/agent/${item.url}`}
+                          download={item.name}
+                          title={ru ? "Скачать" : "Download"}
+                          className="inline-flex items-center gap-1 text-[var(--muted)] hover:text-[var(--text)]"
+                        >
+                          <Download className="h-3.5 w-3.5" />
+                        </a>
+                        {item.kind === "image" && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSourceImage(item.url);
+                              switchMode("upscale");
+                            }}
+                            className="cursor-pointer text-[var(--accent)] hover:underline"
+                          >
+                            {ru ? "Апскейл 2x/4x" : "Upscale"}
+                          </button>
+                        )}
+                      </div>
                     </div>
                   </div>
                 ))}
@@ -440,6 +503,56 @@ export function CreateStudioView({
           </div>
         </div>
       </div>
+
+      {previewItem && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-xs"
+          onClick={() => setPreviewItem(null)}
+        >
+          <div
+            className="flex max-h-[92vh] max-w-[92vw] flex-col overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface)] shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-3 border-b border-[var(--border)] px-4 py-2.5 text-xs">
+              <span className="truncate font-mono text-[var(--text)]">{previewItem.name}</span>
+              <div className="flex shrink-0 items-center gap-2">
+                <a
+                  href={`/agent/${previewItem.url}`}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-1 text-[var(--text)] hover:border-[var(--accent)]"
+                >
+                  <ExternalLink className="h-3.5 w-3.5" />
+                  <span>{ru ? "Открыть" : "Open"}</span>
+                </a>
+                <a
+                  href={`/agent/${previewItem.url}`}
+                  download={previewItem.name}
+                  className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent)] px-2.5 py-1 font-medium text-white hover:bg-[var(--accent-hover)]"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  <span>{ru ? "Скачать" : "Download"}</span>
+                </a>
+                <button
+                  type="button"
+                  onClick={() => setPreviewItem(null)}
+                  aria-label={ru ? "Закрыть" : "Close"}
+                  className="cursor-pointer rounded-lg p-1 text-[var(--muted)] hover:bg-[var(--surface-2)] hover:text-[var(--text)]"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+            <div className="overflow-auto bg-black/40 p-2">
+              <img
+                src={`/agent/${previewItem.url}`}
+                alt={previewItem.name}
+                className="max-h-[80vh] max-w-[88vw] object-contain"
+              />
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
