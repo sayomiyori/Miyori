@@ -111,13 +111,25 @@ def test_eis_srv_read_and_write_gates(monkeypatch: pytest.MonkeyPatch, eis_srv_m
     )
     assert res_media["ok"] is True
     assert calls[-1]["url"].endswith("/products/12/media-from-url")
+    assert calls[-1]["json"]["remove_bg"] is True
 
     res_gallery = json.loads(
-        eis_srv_mod.eis_manage_media(action="attach_page_gallery", product_id=12, page_url="https://brand.example.com/p/1")
+        eis_srv_mod.eis_manage_media(
+            action="attach_page_gallery",
+            product_id=12,
+            page_url="https://brand.example.com/p/1",
+            remove_bg=False,
+        )
     )
     assert res_gallery["ok"] is True
     assert calls[-1]["url"].endswith("/products/12/media-from-page")
     assert calls[-1]["json"]["page_url"] == "https://brand.example.com/p/1"
+    assert calls[-1]["json"]["remove_bg"] is False
+
+    res_rmbg = json.loads(eis_srv_mod.eis_manage_media(action="remove_bg_media", media_id=77))
+    assert res_rmbg["ok"] is True
+    assert calls[-1]["method"] == "POST"
+    assert calls[-1]["url"].endswith("/media/77/remove-bg")
 
 
 def test_eis_srv_search_images_filters_stock_and_falls_back(monkeypatch: pytest.MonkeyPatch, eis_srv_mod) -> None:

@@ -1,0 +1,391 @@
+#!/usr/bin/env python3
+"""GPU-accelerated background removal HTTP worker for Miyori/EIS (BiRefNet)."""
+
+from __future__ import annotations
+
+import argparse
+import gc
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import importlib.util
+from io import BytesIO
+import json
+import os
+from pathlib import Path
+import sys
+import threading
+import time
+from typing import Any
+from urllib.parse import parse_qs, urlsplit
+
+import numpy as np
+from PIL import Image, ImageOps, UnidentifiedImageError
+
+_MAX_BODY_BYTES = 15 * 1024 * 1024
+_MAX_IMAGE_EDGE = 2048
+_INPUT_SIZE = (1024, 1024)
+_IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32).reshape(1, 1, 3)
+_IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(1, 1, 3)
+
+
+def _env(name: str, default: str = "") -> str:
+    return (os.environ.get(name) or default).strip()
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(_env(name, str(default)))
+    except ValueError:
+        return default
+
+
+DEFAULT_MODEL_ID = _env("MIYORI_BG_MODEL", "ZhengPeng7/BiRefNet")
+DEFAULT_IDLE_SECONDS = max(30, _env_int("MIYORI_BG_IDLE_SECONDS", 300))
+DEFAULT_MIN_FREE_MIB = max(512, _env_int("MIYORI_BG_MIN_FREE_MIB", 2500))
+
+
+class _BgEngine:
+    """Lazy-loading BiRefNet engine with dynamic GPU selection and idle VRAM unload."""
+
+    def __init__(self, model_id: str, idle_seconds: int, min_free_mib: int) -> None:
+        self.model_id = model_id
+        self.idle_seconds = idle_seconds
+        self.min_free_mib = min_free_mib
+        self._lock = threading.Lock()
+        self._model: Any = None
+        self._device: str = "unloaded"
+        self._last_used: float = 0.0
+        self._local_dir: Path | None = None
+
+    def status(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "ok": True,
+                "model": self.model_id,
+                "loaded": self._model is not None,
+                "device": self._device,
+                "idle_seconds": self.idle_seconds,
+            }
+
+    def _ensure_snapshot(self) -> Path:
+        if self._local_dir is not None and self._local_dir.is_dir():
+            return self._local_dir
+        from huggingface_hub import snapshot_download
+
+        local = snapshot_download(repo_id=self.model_id)
+        self._local_dir = Path(local)
+        return self._local_dir
+
+    @staticmethod
+    def _pick_device(torch: Any, min_free_mib: int) -> str:
+        if not torch.cuda.is_available():
+            return "cpu"
+        min_bytes = min_free_mib * 1024 * 1024
+        best_idx = -1
+        best_free = 0
+        for idx in range(torch.cuda.device_count()):
+            try:
+                free_b, _total_b = torch.cuda.mem_get_info(idx)
+            except Exception:
+                continue
+            if free_b >= min_bytes and free_b > best_free:
+                best_free = free_b
+                best_idx = idx
+        return f"cuda:{best_idx}" if best_idx >= 0 else "cpu"
+
+    @staticmethod
+    def _load_direct_birefnet(local_dir: Path, torch: Any) -> Any:
+        cfg_path = local_dir / "BiRefNet_config.py"
+        mod_path = local_dir / "birefnet.py"
+        weights_path = local_dir / "model.safetensors"
+        if not (cfg_path.is_file() and mod_path.is_file() and weights_path.is_file()):
+            raise FileNotFoundError(f"Missing BiRefNet files in {local_dir}")
+
+        pkg_name = "_miyori_birefnet_pkg"
+        if str(local_dir) not in sys.path:
+            sys.path.insert(0, str(local_dir))
+
+        cfg_spec = importlib.util.spec_from_file_location(f"{pkg_name}_cfg", cfg_path)
+        assert cfg_spec and cfg_spec.loader
+        cfg_mod = importlib.util.module_from_spec(cfg_spec)
+        cfg_spec.loader.exec_module(cfg_mod)
+
+        # birefnet.py imports BiRefNetConfig relatively or from local dir
+        sys.modules.setdefault("BiRefNet_config", cfg_mod)
+
+        mod_spec = importlib.util.spec_from_file_location(f"{pkg_name}_mod", mod_path)
+        assert mod_spec and mod_spec.loader
+        net_mod = importlib.util.module_from_spec(mod_spec)
+        mod_spec.loader.exec_module(net_mod)
+
+        from safetensors.torch import load_file
+
+        cfg = cfg_mod.BiRefNetConfig(bb_pretrained=False)
+        model = net_mod.BiRefNet(cfg)
+        state = load_file(str(weights_path), device="cpu")
+        model.load_state_dict(state, strict=True)
+        return model
+
+    def _ensure_loaded_unlocked(self) -> tuple[Any, str, Any]:
+        import torch
+
+        if self._model is not None:
+            self._last_used = time.monotonic()
+            return self._model, self._device, torch
+
+        local_dir = self._ensure_snapshot()
+        device = self._pick_device(torch, self.min_free_mib)
+        model: Any = None
+        try:
+            from transformers import AutoModelForImageSegmentation
+
+            model = AutoModelForImageSegmentation.from_pretrained(
+                str(local_dir),
+                trust_remote_code=True,
+                low_cpu_mem_usage=False,
+            )
+        except Exception:
+            model = self._load_direct_birefnet(local_dir, torch)
+
+        model.eval()
+        model.to(device)
+        self._model = model
+        self._device = device
+        self._last_used = time.monotonic()
+        return self._model, self._device, torch
+
+    def maybe_unload_idle(self) -> bool:
+        with self._lock:
+            if self._model is None:
+                return False
+            if time.monotonic() - self._last_used < self.idle_seconds:
+                return False
+            was_cuda = self._device.startswith("cuda")
+            try:
+                self._model.to("cpu")
+            except Exception:
+                pass
+            self._model = None
+            self._device = "unloaded"
+            gc.collect()
+            if was_cuda:
+                try:
+                    import torch
+
+                    torch.cuda.empty_cache()
+                except Exception:
+                    pass
+            return True
+
+    def predict_mask(self, rgb_img: Image.Image) -> tuple[Image.Image, str]:
+        orig_w, orig_h = rgb_img.size
+        resized = rgb_img.resize(_INPUT_SIZE, Image.Resampling.BILINEAR)
+        arr = np.asarray(resized, dtype=np.float32) / 255.0
+        arr = (arr - _IMAGENET_MEAN) / _IMAGENET_STD
+        chw = np.transpose(arr, (2, 0, 1))[None, ...]
+
+        with self._lock:
+            model, device, torch = self._ensure_loaded_unlocked()
+            tensor = torch.from_numpy(chw).to(device)
+            with torch.inference_mode():
+                if device.startswith("cuda"):
+                    with torch.amp.autocast("cuda", dtype=torch.float16):
+                        preds = model(tensor)
+                else:
+                    preds = model(tensor)
+            out = preds[-1] if isinstance(preds, (list, tuple)) else preds
+            prob = out.sigmoid().squeeze().detach().cpu().float().numpy()
+            self._last_used = time.monotonic()
+
+        mask_u8 = np.clip(prob * 255.0, 0, 255).astype(np.uint8)
+        mask_img = Image.fromarray(mask_u8, mode="L")
+        if mask_img.size != (orig_w, orig_h):
+            mask_img = mask_img.resize((orig_w, orig_h), Image.Resampling.BILINEAR)
+        return mask_img, device
+
+
+def _has_transparent_border(img: Image.Image) -> bool:
+    has_alpha = img.mode in {"RGBA", "LA"} or (
+        img.mode == "P" and "transparency" in img.info
+    )
+    if not has_alpha:
+        return False
+    rgba = img.convert("RGBA")
+    alpha = np.asarray(rgba.getchannel("A"), dtype=np.uint8)
+    h, w = alpha.shape
+    if h < 4 or w < 4:
+        return False
+    border = np.concatenate(
+        [
+            alpha[:2, :].ravel(),
+            alpha[-2:, :].ravel(),
+            alpha[2:-2, :2].ravel(),
+            alpha[2:-2, -2:].ravel(),
+        ]
+    )
+    return float(np.mean(border < 200)) >= 0.05
+
+
+def _crop_and_pad_rgba(rgba: Image.Image, pad: bool, pad_ratio: float) -> Image.Image:
+    if not pad:
+        return rgba
+    alpha = np.asarray(rgba.getchannel("A"), dtype=np.uint8)
+    ys, xs = np.where(alpha > 15)
+    if len(xs) == 0 or len(ys) == 0:
+        return rgba
+    x0, x1 = int(xs.min()), int(xs.max()) + 1
+    y0, y1 = int(ys.min()), int(ys.max()) + 1
+    cropped = rgba.crop((x0, y0, x1, y1))
+    bw, bh = cropped.size
+    margin = max(8, round(max(bw, bh) * max(0.0, min(pad_ratio, 0.25))))
+    canvas = Image.new("RGBA", (bw + 2 * margin, bh + 2 * margin), (0, 0, 0, 0))
+    canvas.paste(cropped, (margin, margin))
+    if max(canvas.width, canvas.height) > _MAX_IMAGE_EDGE:
+        canvas.thumbnail((_MAX_IMAGE_EDGE, _MAX_IMAGE_EDGE), Image.Resampling.LANCZOS)
+    return canvas
+
+
+def remove_background_bytes(
+    engine: _BgEngine,
+    raw: bytes,
+    *,
+    pad: bool = True,
+    pad_ratio: float = 0.07,
+) -> tuple[bytes, bool, str]:
+    try:
+        with Image.open(BytesIO(raw)) as opened:
+            opened.load()
+            img = ImageOps.exif_transpose(opened)
+    except (UnidentifiedImageError, OSError, ValueError) as exc:
+        raise ValueError("Invalid raster image") from exc
+
+    if max(img.width, img.height) > _MAX_IMAGE_EDGE:
+        img.thumbnail((_MAX_IMAGE_EDGE, _MAX_IMAGE_EDGE), Image.Resampling.LANCZOS)
+
+    if _has_transparent_border(img):
+        rgba = _crop_and_pad_rgba(img.convert("RGBA"), pad=pad, pad_ratio=pad_ratio)
+        buf = BytesIO()
+        rgba.save(buf, format="PNG", optimize=True)
+        return buf.getvalue(), True, "already-transparent"
+
+    rgb = img.convert("RGB")
+    mask_img, device = engine.predict_mask(rgb)
+    mask_arr = np.asarray(mask_img, dtype=np.uint8)
+    fg_ratio = float(np.mean(mask_arr > 128))
+    if fg_ratio < 0.008 or fg_ratio > 0.995:
+        buf = BytesIO()
+        img.convert("RGBA").save(buf, format="PNG", optimize=True)
+        return buf.getvalue(), False, device
+
+    rgba = rgb.convert("RGBA")
+    rgba.putalpha(mask_img)
+    rgba = _crop_and_pad_rgba(rgba, pad=pad, pad_ratio=pad_ratio)
+    buf = BytesIO()
+    rgba.save(buf, format="PNG", optimize=True)
+    return buf.getvalue(), True, device
+
+
+def _make_handler(engine: _BgEngine) -> type[BaseHTTPRequestHandler]:
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def _send_json(self, status: int, payload: dict[str, Any]) -> None:
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:  # noqa: N802
+            path = urlsplit(self.path).path
+            if path == "/health":
+                self._send_json(200, engine.status())
+                return
+            self._send_json(404, {"error": "Not found"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            parsed = urlsplit(self.path)
+            if parsed.path != "/remove-bg":
+                self._send_json(404, {"error": "Not found"})
+                return
+            try:
+                content_len = int(self.headers.get("Content-Length") or "0")
+            except ValueError:
+                self._send_json(400, {"error": "Invalid Content-Length"})
+                return
+            if content_len <= 0:
+                self._send_json(400, {"error": "Empty request body"})
+                return
+            if content_len > _MAX_BODY_BYTES:
+                self._send_json(413, {"error": "Image too large"})
+                return
+            raw = self.rfile.read(content_len)
+            qs = parse_qs(parsed.query)
+            pad = qs.get("pad", ["1"])[0] != "0"
+            try:
+                pad_ratio = float(qs.get("pad_ratio", ["0.07"])[0])
+            except ValueError:
+                pad_ratio = 0.07
+
+            t0 = time.monotonic()
+            try:
+                out_bytes, removed, device = remove_background_bytes(
+                    engine, raw, pad=pad, pad_ratio=pad_ratio
+                )
+            except ValueError as exc:
+                self._send_json(422, {"error": str(exc)})
+                return
+            except Exception as exc:
+                self._send_json(500, {"error": f"{type(exc).__name__}: {exc}"})
+                return
+
+            elapsed_ms = int((time.monotonic() - t0) * 1000)
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(out_bytes)))
+            self.send_header("X-BG-Removed", "1" if removed else "0")
+            self.send_header("X-BG-Device", device)
+            self.send_header("X-BG-Elapsed-Ms", str(elapsed_ms))
+            self.end_headers()
+            self.wfile.write(out_bytes)
+
+    return Handler
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Miyori GPU background removal worker")
+    parser.add_argument("--host", default=_env("MIYORI_BG_HOST", "127.0.0.1"))
+    parser.add_argument("--port", type=int, default=_env_int("MIYORI_BG_PORT", 8189))
+    parser.add_argument("--model", default=DEFAULT_MODEL_ID)
+    parser.add_argument("--idle-seconds", type=int, default=DEFAULT_IDLE_SECONDS)
+    parser.add_argument("--min-free-mib", type=int, default=DEFAULT_MIN_FREE_MIB)
+    args = parser.parse_args()
+
+    engine = _BgEngine(
+        model_id=args.model,
+        idle_seconds=max(30, args.idle_seconds),
+        min_free_mib=max(512, args.min_free_mib),
+    )
+
+    stop_event = threading.Event()
+
+    def _watchdog() -> None:
+        while not stop_event.wait(30.0):
+            engine.maybe_unload_idle()
+
+    threading.Thread(target=_watchdog, daemon=True, name="bg-idle-watchdog").start()
+    server = ThreadingHTTPServer((args.host, args.port), _make_handler(engine))
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stop_event.set()
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()

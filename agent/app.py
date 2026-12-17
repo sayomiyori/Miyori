@@ -2338,6 +2338,47 @@ async def api_media_generate(body: MediaGenIn, info: dict[str, Any] = Depends(au
     )
 
 
+@app.post("/api/media/remove-bg")
+async def api_media_remove_bg(
+    request: Request,
+    pad: int = 1,
+    pad_ratio: float = 0.07,
+    _info: dict[str, Any] = Depends(auth_info),
+) -> Response:
+    import httpx
+
+    raw = await request.body()
+    if not raw:
+        raise HTTPException(400, "empty image body")
+    if len(raw) > _MAX_UPLOAD_BYTES:
+        raise HTTPException(413, "image exceeds 15 MB limit")
+
+    worker_base = (os.environ.get("MIYORI_BG_WORKER_URL") or "http://127.0.0.1:8189").strip().rstrip("/")
+    clamped_ratio = max(0.0, min(float(pad_ratio), 0.25))
+    target = f"{worker_base}/remove-bg?pad={1 if pad else 0}&pad_ratio={clamped_ratio:.4f}"
+    try:
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            resp = await client.post(
+                target,
+                content=raw,
+                headers={"Content-Type": request.headers.get("content-type") or "application/octet-stream"},
+            )
+    except httpx.HTTPError as exc:
+        raise HTTPException(503, f"Background removal worker unavailable: {type(exc).__name__}") from exc
+
+    if resp.status_code >= 400:
+        raise HTTPException(502, f"Background removal worker returned HTTP {resp.status_code}")
+
+    return Response(
+        content=resp.content,
+        media_type="image/png",
+        headers={
+            "X-BG-Removed": resp.headers.get("X-BG-Removed", "1"),
+            "X-BG-Device": resp.headers.get("X-BG-Device", ""),
+        },
+    )
+
+
 _DATA_IMAGE_RE = re.compile(r"^data:image/(png|jpeg|jpg|webp|gif);base64,(.+)$", re.IGNORECASE | re.DOTALL)
 _MAX_UPLOAD_BYTES = 15 * 1024 * 1024
 

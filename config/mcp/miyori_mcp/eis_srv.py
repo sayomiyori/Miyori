@@ -790,8 +790,9 @@ def eis_manage_media(
     filename: str = "",
     page_url: str = "",
     max_images: int = 10,
+    remove_bg: bool = True,
 ) -> str:
-    """Manage EIS product photos (requires EIS_ALLOW_WRITE=1): action='attach_url' downloads one public image URL; action='attach_page_gallery' extracts and attaches all product gallery photos from page_url; action='delete_eis_media' deletes an EIS media asset; action='remove_site_gallery' removes an old MODX gallery photo."""
+    """Manage EIS product photos (requires EIS_ALLOW_WRITE=1): action='attach_url' downloads one public image URL; action='attach_page_gallery' extracts and attaches all product gallery photos from page_url; action='remove_bg_media' removes background on an existing EIS photo (media_id); action='delete_eis_media' deletes an EIS media asset; action='remove_site_gallery' removes an old MODX gallery photo."""
     err = _require_write_gate()
     if err:
         return fail(err)
@@ -801,12 +802,15 @@ def eis_manage_media(
             return fail("product_id is required for attach_url")
         if not (image_url or "").strip():
             return fail("image_url is required for attach_url")
-        payload: dict[str, Any] = {"url": image_url.strip()}
+        payload: dict[str, Any] = {
+            "url": image_url.strip(),
+            "remove_bg": bool(remove_bg),
+        }
         if variant_id is not None:
             payload["variant_id"] = int(variant_id)
         if filename.strip():
             payload["filename"] = filename.strip()[:120]
-        success, data = _call_eis("POST", f"/products/{int(product_id)}/media-from-url", payload=payload, timeout=45.0)
+        success, data = _call_eis("POST", f"/products/{int(product_id)}/media-from-url", payload=payload, timeout=75.0)
     elif act == "attach_page_gallery":
         if not product_id or int(product_id) <= 0:
             return fail("product_id is required for attach_page_gallery")
@@ -816,10 +820,15 @@ def eis_manage_media(
         payload = {
             "page_url": target_page,
             "max_images": max(1, min(int(max_images or 10), 12)),
+            "remove_bg": bool(remove_bg),
         }
         if variant_id is not None:
             payload["variant_id"] = int(variant_id)
-        success, data = _call_eis("POST", f"/products/{int(product_id)}/media-from-page", payload=payload, timeout=90.0)
+        success, data = _call_eis("POST", f"/products/{int(product_id)}/media-from-page", payload=payload, timeout=150.0)
+    elif act == "remove_bg_media":
+        if not media_id or int(media_id) <= 0:
+            return fail("media_id is required for remove_bg_media")
+        success, data = _call_eis("POST", f"/media/{int(media_id)}/remove-bg", timeout=75.0)
     elif act == "delete_eis_media":
         if not media_id or int(media_id) <= 0:
             return fail("media_id is required for delete_eis_media")
@@ -832,7 +841,7 @@ def eis_manage_media(
             payload["url"] = site_gallery_url.strip()
         success, data = _call_eis("POST", f"/products/{int(product_id)}/site-gallery/remove", payload=payload)
     else:
-        return fail("action must be attach_url|attach_page_gallery|delete_eis_media|remove_site_gallery")
+        return fail("action must be attach_url|attach_page_gallery|remove_bg_media|delete_eis_media|remove_site_gallery")
     if not success:
         return fail(str(data))
     return ok(media=data)
