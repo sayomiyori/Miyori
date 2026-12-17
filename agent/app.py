@@ -44,6 +44,7 @@ USER = os.environ.get("MIYORI_USER", "miyori")
 PASS = os.environ.get("MIYORI_PASS", "")
 COOKIE_NAME = "miyori_session"
 _EPHEMERAL_PREVIEW_SECRET = os.urandom(24).hex()
+SSE_KEEPALIVE_S = 15.0
 
 
 def default_model() -> str:
@@ -696,15 +697,21 @@ async def v1_chat(request: Request) -> StreamingResponse:
 
         disconnected = False
         final_usage: dict[str, Any] = {}
+        poll_s = min(0.5, max(0.01, float(SSE_KEEPALIVE_S))) if SSE_KEEPALIVE_S > 0 else 0.5
         yield chunk({"role": "assistant", "content": ""})
+        last_emit = time.monotonic()
         try:
             while True:
                 try:
-                    item = await asyncio.wait_for(queue.get(), timeout=0.5)
+                    item = await asyncio.wait_for(queue.get(), timeout=poll_s)
                 except asyncio.TimeoutError:
                     if await request.is_disconnected():
                         disconnected = True
                         break
+                    now = time.monotonic()
+                    if SSE_KEEPALIVE_S > 0 and now - last_emit >= SSE_KEEPALIVE_S:
+                        last_emit = now
+                        yield ": keepalive\n\n"
                     continue
                 if item is None:
                     break
@@ -713,8 +720,10 @@ async def v1_chat(request: Request) -> StreamingResponse:
                     if TOOL_NOTES:
                         note = f"\n⚙ {item['name']}: {json.dumps(item['args'], ensure_ascii=False)[:300]}\n"
                         yield chunk({"content": note})
+                        last_emit = time.monotonic()
                 elif kind == "assistant":
                     yield chunk({"content": item["text"]})
+                    last_emit = time.monotonic()
                     if isinstance(item.get("usage"), dict) and item["usage"]:
                         final_usage = item["usage"]
                 elif kind == "done":
@@ -724,6 +733,7 @@ async def v1_chat(request: Request) -> StreamingResponse:
                     break
                 elif kind == "error":
                     yield chunk({"content": f"\nerror: {item['text']}"})
+                    last_emit = time.monotonic()
         except asyncio.CancelledError:
             disconnected = True
             raise
@@ -2815,19 +2825,26 @@ async def api_chat(request: Request, body: ChatIn, user: str = Depends(auth)) ->
 
     async def events():
         disconnected = False
+        poll_s = min(0.5, max(0.01, float(SSE_KEEPALIVE_S))) if SSE_KEEPALIVE_S > 0 else 0.5
         yield "data: " + json.dumps({"type": "session", "id": sid}, ensure_ascii=False) + "\n\n"
+        last_emit = time.monotonic()
         try:
             while True:
                 try:
-                    item = await asyncio.wait_for(queue.get(), timeout=0.5)
+                    item = await asyncio.wait_for(queue.get(), timeout=poll_s)
                 except asyncio.TimeoutError:
                     if await request.is_disconnected():
                         disconnected = True
                         break
+                    now = time.monotonic()
+                    if SSE_KEEPALIVE_S > 0 and now - last_emit >= SSE_KEEPALIVE_S:
+                        last_emit = now
+                        yield ": keepalive\n\n"
                     continue
                 if item is None:
                     break
                 yield "data: " + json.dumps(item, ensure_ascii=False) + "\n\n"
+                last_emit = time.monotonic()
         except asyncio.CancelledError:
             disconnected = True
             raise

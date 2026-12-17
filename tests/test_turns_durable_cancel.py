@@ -404,3 +404,59 @@ def test_anthropic_cancel_event_stops_before_request(monkeypatch: pytest.MonkeyP
                 cancel_event=ev,
             )
         )
+
+
+def test_api_chat_emits_sse_keepalive_during_silent_tool(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    _setup_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(agent_app, "SSE_KEEPALIVE_S", 0.05)
+
+    async def fake_run_turn(*args, **kwargs):
+        emit = kwargs.get("emit") or args[2]
+        await asyncio.sleep(0.18)
+        await emit({"type": "assistant", "text": "done"})
+        await emit({"type": "done", "text": "done", "usage": {}})
+
+    monkeypatch.setattr(agent_core, "run_turn", fake_run_turn)
+
+    with TestClient(agent_app.app) as cli:
+        r = cli.post(
+            "/api/chat",
+            auth=("admin", "admin-pass-123"),
+            headers=_headers(),
+            json={"text": "generate video"},
+        )
+        assert r.status_code == 200
+        assert ": keepalive\n\n" in r.text
+        events = [
+            json.loads(line[5:].strip())
+            for line in r.text.splitlines()
+            if line.startswith("data:") and line[5:].strip().startswith("{")
+        ]
+        kinds = [ev.get("type") for ev in events]
+        assert "assistant" in kinds
+        assert "eof" in kinds
+
+
+def test_v1_chat_stream_emits_sse_keepalive_during_silent_tool(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    _setup_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(agent_app, "SSE_KEEPALIVE_S", 0.05)
+
+    async def fake_run_turn(*args, **kwargs):
+        emit = kwargs.get("emit") or args[2]
+        await asyncio.sleep(0.18)
+        await emit({"type": "assistant", "text": "done"})
+        await emit({"type": "done", "text": "done", "usage": {}})
+
+    monkeypatch.setattr(agent_core, "run_turn", fake_run_turn)
+
+    with TestClient(agent_app.app) as cli:
+        r = cli.post(
+            "/v1/chat/completions",
+            auth=("admin", "admin-pass-123"),
+            headers=_headers(),
+            json={"model": "miyori-agent", "messages": [{"role": "user", "content": "generate video"}], "stream": True},
+        )
+        assert r.status_code == 200
+        assert ": keepalive\n\n" in r.text
+        assert "done" in r.text
+        assert "data: [DONE]" in r.text
