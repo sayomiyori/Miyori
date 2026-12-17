@@ -112,6 +112,13 @@ def test_eis_srv_read_and_write_gates(monkeypatch: pytest.MonkeyPatch, eis_srv_m
     assert res_media["ok"] is True
     assert calls[-1]["url"].endswith("/products/12/media-from-url")
 
+    res_gallery = json.loads(
+        eis_srv_mod.eis_manage_media(action="attach_page_gallery", product_id=12, page_url="https://brand.example.com/p/1")
+    )
+    assert res_gallery["ok"] is True
+    assert calls[-1]["url"].endswith("/products/12/media-from-page")
+    assert calls[-1]["json"]["page_url"] == "https://brand.example.com/p/1"
+
 
 def test_eis_srv_search_images_filters_stock_and_falls_back(monkeypatch: pytest.MonkeyPatch, eis_srv_mod) -> None:
     monkeypatch.setattr(eis_srv_mod, "_search_bing_images", lambda q, lim: [])

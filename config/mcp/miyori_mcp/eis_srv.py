@@ -788,8 +788,10 @@ def eis_manage_media(
     site_gallery_url: str = "",
     clear_site_gallery: bool = False,
     filename: str = "",
+    page_url: str = "",
+    max_images: int = 10,
 ) -> str:
-    """Manage EIS product photos (requires EIS_ALLOW_WRITE=1): action='attach_url' downloads a public image URL into EIS product/variant; action='delete_eis_media' deletes an EIS media asset by media_id; action='remove_site_gallery' removes an old MODX gallery photo."""
+    """Manage EIS product photos (requires EIS_ALLOW_WRITE=1): action='attach_url' downloads one public image URL; action='attach_page_gallery' extracts and attaches all product gallery photos from page_url; action='delete_eis_media' deletes an EIS media asset; action='remove_site_gallery' removes an old MODX gallery photo."""
     err = _require_write_gate()
     if err:
         return fail(err)
@@ -805,6 +807,19 @@ def eis_manage_media(
         if filename.strip():
             payload["filename"] = filename.strip()[:120]
         success, data = _call_eis("POST", f"/products/{int(product_id)}/media-from-url", payload=payload, timeout=45.0)
+    elif act == "attach_page_gallery":
+        if not product_id or int(product_id) <= 0:
+            return fail("product_id is required for attach_page_gallery")
+        target_page = (page_url or image_url or "").strip()
+        if not target_page:
+            return fail("page_url is required for attach_page_gallery")
+        payload = {
+            "page_url": target_page,
+            "max_images": max(1, min(int(max_images or 10), 12)),
+        }
+        if variant_id is not None:
+            payload["variant_id"] = int(variant_id)
+        success, data = _call_eis("POST", f"/products/{int(product_id)}/media-from-page", payload=payload, timeout=90.0)
     elif act == "delete_eis_media":
         if not media_id or int(media_id) <= 0:
             return fail("media_id is required for delete_eis_media")
@@ -817,7 +832,7 @@ def eis_manage_media(
             payload["url"] = site_gallery_url.strip()
         success, data = _call_eis("POST", f"/products/{int(product_id)}/site-gallery/remove", payload=payload)
     else:
-        return fail("action must be attach_url|delete_eis_media|remove_site_gallery")
+        return fail("action must be attach_url|attach_page_gallery|delete_eis_media|remove_site_gallery")
     if not success:
         return fail(str(data))
     return ok(media=data)
