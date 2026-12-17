@@ -168,6 +168,7 @@ def test_eis_prompt_profile_and_tool_risk_classification(monkeypatch: pytest.Mon
     assert "mcp__onec__onec_search" in prompt
     assert "source_url" in prompt
     assert "filler pre-tool narration" in prompt
+    assert "variant_uuid" in prompt
     assert "SECRET_HOST_AGENTS_MD" not in prompt
     assert str(tmp_path) not in prompt
 
