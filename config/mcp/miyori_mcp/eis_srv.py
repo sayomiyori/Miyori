@@ -37,8 +37,10 @@ _VALID_STATES = frozenset({"all", "draft", "adopted", "approved", "unpublished"}
 _VALID_MOD_ACTIONS = frozenset({"approve", "unpublish", "draft"})
 _VALID_MP_VIEWS = frozenset({"overview", "stocks", "orders", "by-barcodes"})
 _VQD_RE = re.compile(r'vqd=(?:["\']?)([0-9-]+)(?:["\']?)')
+_BING_IUSC_M_RE = re.compile(r'class="iusc"[^>]*\bm=(?:"(\{.*?\})"|\'(\{.*?\})\')')
 _BING_MURL_RE = re.compile(r'"murl":"(https?:\\?/\\?/[^"]+)"')
 _BING_T_RE = re.compile(r'"t":"([^"]*)"')
+_YANDEX_ORIG_RE = re.compile(r'"origUrl":"(https?:\\?/\\?/[^"]+)"')
 _IMAGE_BAD_DOMAINS = (
     "shutterstock.com",
     "depositphotos.com",
@@ -47,6 +49,73 @@ _IMAGE_BAD_DOMAINS = (
     "dreamstime.com",
     "123rf.com",
     "alamy.com",
+)
+_PREFERRED_DOMAINS = (
+    "ozone.ru",
+    "ozon.ru",
+    "wbbasket.ru",
+    "wildberries.ru",
+    "fightwear",
+    "octagon",
+    "venum",
+    "hard-pro.ru",
+)
+_CATEGORY_RULES: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]], ...] = (
+    (
+        ("борцовк", "wrestling shoes"),
+        ("борцов", "wrestling", "обув", "shoes", "falcon", "боксерк"),
+        ("перчатк", "gloves", "шлем", "helmet", "шорты", "shorts", "рашгард", "rashguard", "капа", "mouthguard", "бинт", "wraps"),
+    ),
+    (
+        ("боксерк", "boxing shoes"),
+        ("боксерк", "boxing shoes", "shoes", "обув", "борцовк"),
+        ("перчатк", "gloves", "шлем", "helmet", "шорты", "shorts", "рашгард", "rashguard", "капа", "mouthguard"),
+    ),
+    (
+        ("перчатк", "шингарт", "краги", "gloves"),
+        ("перчатк", "шингарт", "краги", "gloves", "mma"),
+        ("борцовк", "боксерк", "шорты", "shorts", "шлем", "helmet", "рюкзак", "backpack", "рашгард", "rashguard"),
+    ),
+    (
+        ("шлем", "helmet", "headgear"),
+        ("шлем", "helmet", "headgear"),
+        ("перчатк", "gloves", "борцовк", "боксерк", "шорты", "shorts", "рашгард", "rashguard"),
+    ),
+    (
+        ("рашгард", "rashguard"),
+        ("рашгард", "rashguard", "компрессион"),
+        ("перчатк", "gloves", "борцовк", "боксерк", "шлем", "helmet", "капа", "mouthguard"),
+    ),
+    (
+        ("шорты", "shorts"),
+        ("шорт", "shorts"),
+        ("перчатк", "gloves", "борцовк", "боксерк", "шлем", "helmet", "капа", "mouthguard"),
+    ),
+    (
+        ("капа", "mouthguard"),
+        ("кап", "mouthguard"),
+        ("перчатк", "gloves", "борцовк", "шорты", "шлем"),
+    ),
+    (
+        ("бинт", "wraps"),
+        ("бинт", "wraps"),
+        ("борцовк", "шорты", "шлем", "рюкзак"),
+    ),
+    (
+        ("кимоно", "добок", "gi"),
+        ("кимоно", "добок", "дзюдоги", "gi"),
+        ("перчатк", "gloves", "борцовк", "шлем", "капа"),
+    ),
+    (
+        ("рюкзак", "сумка", "backpack", "bag"),
+        ("рюкзак", "сумк", "баул", "backpack", "bag"),
+        ("перчатк", "gloves", "борцовк", "шлем", "капа"),
+    ),
+    (
+        ("щитк", "защита голен", "футы", "shin"),
+        ("голен", "щитк", "фут", "shin"),
+        ("перчатк", "gloves", "борцовк", "шлем", "рашгард"),
+    ),
 )
 
 
@@ -170,6 +239,53 @@ def _search_ddg_images(query: str, max_results: int) -> list[dict[str, Any]]:
     return out
 
 
+def _norm_search_text(raw: str) -> str:
+    return (raw or "").casefold().replace("ё", "е")
+
+
+def _parse_bing_iusc_items(body: str, max_raw: int = 36) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for m in _BING_IUSC_M_RE.finditer(body):
+        raw_json = m.group(1) or m.group(2) or ""
+        try:
+            meta = json.loads(raw_json)
+        except ValueError:
+            continue
+        raw_url = str(meta.get("murl") or "").replace("\\/", "/").strip()
+        if not _is_usable_image_url(raw_url) or raw_url in seen:
+            continue
+        seen.add(raw_url)
+        out.append({
+            "title": str(meta.get("t") or "").strip()[:160],
+            "image_url": raw_url,
+            "source_url": str(meta.get("purl") or "").strip(),
+            "width": None,
+            "height": None,
+        })
+        if len(out) >= max_raw:
+            break
+    if out:
+        return out
+    for m in _BING_MURL_RE.finditer(body):
+        raw_url = m.group(1).replace("\\/", "/").strip()
+        if not _is_usable_image_url(raw_url) or raw_url in seen:
+            continue
+        seen.add(raw_url)
+        window = body[max(0, m.start() - 120): min(len(body), m.end() + 240)]
+        tm = _BING_T_RE.search(window)
+        out.append({
+            "title": tm.group(1).strip()[:160] if tm else "",
+            "image_url": raw_url,
+            "source_url": "",
+            "width": None,
+            "height": None,
+        })
+        if len(out) >= max_raw:
+            break
+    return out
+
+
 def _search_bing_images(query: str, max_results: int) -> list[dict[str, Any]]:
     headers = {
         "User-Agent": (
@@ -178,31 +294,93 @@ def _search_bing_images(query: str, max_results: int) -> list[dict[str, Any]]:
         ),
         "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8",
     }
+    url = f"https://www.bing.com/images/search?q={quote_plus(query)}&mkt=ru-RU&setlang=ru&cc=RU&form=HDRSC3"
     with httpx.Client(timeout=20.0, follow_redirects=True, headers=headers) as client:
-        r = client.get(f"https://www.bing.com/images/search?q={quote_plus(query)}&form=HDRSC3")
+        r = client.get(url)
         if r.status_code != 200:
+            return []
+        body = html.unescape(r.text)
+    return _parse_bing_iusc_items(body, max_raw=max(max_results * 5, 24))
+
+
+def _search_yandex_images(query: str, max_results: int) -> list[dict[str, Any]]:
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8",
+    }
+    with httpx.Client(timeout=20.0, follow_redirects=True, headers=headers) as client:
+        r = client.get(f"https://yandex.ru/images/search?text={quote_plus(query)}")
+        if r.status_code != 200 or "captcha" in r.text.lower():
             return []
         body = html.unescape(r.text)
     out: list[dict[str, Any]] = []
     seen: set[str] = set()
-    for m in _BING_MURL_RE.finditer(body):
-        raw_url = m.group(1).replace("\\/", "/")
+    for m in _YANDEX_ORIG_RE.finditer(body):
+        raw_url = m.group(1).replace("\\/", "/").strip()
         if not _is_usable_image_url(raw_url) or raw_url in seen:
             continue
         seen.add(raw_url)
-        window = body[max(0, m.start() - 120): min(len(body), m.end() + 240)]
-        tm = _BING_T_RE.search(window)
-        title = tm.group(1).strip()[:160] if tm else ""
         out.append({
-            "title": title,
+            "title": "",
             "image_url": raw_url,
             "source_url": "",
             "width": None,
             "height": None,
         })
-        if len(out) >= max_results:
+        if len(out) >= max(max_results * 4, 16):
             break
     return out
+
+
+def _filter_and_rank_images(
+    query: str,
+    candidates: list[dict[str, Any]],
+    max_results: int,
+) -> list[dict[str, Any]]:
+    q_norm = _norm_search_text(query)
+    tokens = [tok for tok in re.findall(r"[a-zа-я0-9]{2,}", q_norm) if tok not in {"для", "фото", "купить", "цена"}]
+
+    expected_terms: tuple[str, ...] = ()
+    conflict_terms: tuple[str, ...] = ()
+    for q_triggers, exp, conf in _CATEGORY_RULES:
+        if any(tr in q_norm for tr in q_triggers):
+            expected_terms = exp
+            conflict_terms = conf
+            break
+
+    scored: list[tuple[int, int, dict[str, Any]]] = []
+    seen_base: set[str] = set()
+    for idx, item in enumerate(candidates):
+        url = str(item.get("image_url") or "").strip()
+        if not _is_usable_image_url(url):
+            continue
+        base_url = url.split("?", 1)[0].lower()
+        if base_url in seen_base:
+            continue
+        seen_base.add(base_url)
+
+        hay = _norm_search_text(f"{item.get('title') or ''} {item.get('source_url') or ''} {url}")
+        if conflict_terms:
+            has_conflict = any(cf in hay for cf in conflict_terms)
+            has_expected = any(ex in hay for ex in expected_terms)
+            if has_conflict and not has_expected:
+                continue
+
+        score = 0
+        for tok in tokens:
+            if tok in hay:
+                score += 4
+        if expected_terms and any(ex in hay for ex in expected_terms):
+            score += 6
+        if any(dom in url.lower() for dom in _PREFERRED_DOMAINS):
+            score += 3
+        scored.append((score, -idx, item))
+
+    scored.sort(key=lambda pair: (pair[0], pair[1]), reverse=True)
+    return [item for _, _, item in scored[:max_results]]
 
 
 @mcp.tool()
@@ -330,26 +508,51 @@ def eis_marketplaces(
 
 @mcp.tool()
 def eis_search_images(query: str, max_results: int = 6) -> str:
-    """Search the web for clean high-resolution product photos by brand/model/article query. Returns direct image URLs suitable for previewing in EIS chat or attaching via eis_manage_media(action='attach_url')."""
+    """Search Russian and global web images for a product by Russian name, brand, and model. Filters out mismatched categories and stock watermarks. Call at most 1-2 times per product."""
     q = (query or "").strip()
     if not q:
         return fail("query is required")
     lim = max(1, min(int(max_results or 6), 12))
-    results: list[dict[str, Any]] = []
+    collected: list[dict[str, Any]] = []
+    providers_used: list[str] = []
     errors: list[str] = []
-    for name, fn in (("duckduckgo", _search_ddg_images), ("bing", _search_bing_images)):
+    for name, fn in (
+        ("bing_ru", _search_bing_images),
+        ("yandex", _search_yandex_images),
+        ("duckduckgo", _search_ddg_images),
+    ):
         try:
-            results = fn(q, lim)
-            if results:
-                return ok(query=q, provider=name, count=len(results), images=results)
+            batch = fn(q, lim)
+            if batch:
+                providers_used.append(name)
+                collected.extend(batch)
+                ranked = _filter_and_rank_images(q, collected, lim)
+                if len(ranked) >= lim:
+                    return ok(
+                        query=q,
+                        provider="+".join(providers_used),
+                        count=len(ranked),
+                        images=ranked,
+                        note="Show relevant images in Markdown and stop searching.",
+                    )
         except Exception as exc:
             errors.append(f"{name}: {type(exc).__name__}")
+
+    ranked = _filter_and_rank_images(q, collected, lim)
+    if ranked:
+        return ok(
+            query=q,
+            provider="+".join(providers_used) or "none",
+            count=len(ranked),
+            images=ranked,
+            note="Show relevant images in Markdown and stop searching.",
+        )
     return ok(
         query=q,
         provider="none",
         count=0,
         images=[],
-        note="No direct images found via image search; try browser-fast or refine query"
+        note="No matching product photos found; refine once with brand+model or inform the user"
         + (f" ({'; '.join(errors)})" if errors else ""),
     )
 

@@ -114,21 +114,35 @@ def test_eis_srv_read_and_write_gates(monkeypatch: pytest.MonkeyPatch, eis_srv_m
 
 
 def test_eis_srv_search_images_filters_stock_and_falls_back(monkeypatch: pytest.MonkeyPatch, eis_srv_mod) -> None:
-    monkeypatch.setattr(eis_srv_mod, "_search_ddg_images", lambda q, lim: [])
+    monkeypatch.setattr(eis_srv_mod, "_search_bing_images", lambda q, lim: [])
     monkeypatch.setattr(
         eis_srv_mod,
-        "_search_bing_images",
+        "_search_yandex_images",
         lambda q, lim: [
             {"title": "Venum Gloves", "image_url": "https://cdn.brand.com/venum.jpg", "source_url": "", "width": None, "height": None}
         ],
     )
+    monkeypatch.setattr(eis_srv_mod, "_search_ddg_images", lambda q, lim: [])
     res = json.loads(eis_srv_mod.eis_search_images("Venum Challenger 3.0", max_results=4))
     assert res["ok"] is True
-    assert res["provider"] == "bing"
+    assert res["provider"] == "yandex"
     assert res["count"] == 1
     assert not eis_srv_mod._is_usable_image_url("https://www.shutterstock.com/img.jpg")
     assert not eis_srv_mod._is_usable_image_url("https://cdn.example.com/icon.svg")
     assert eis_srv_mod._is_usable_image_url("https://cdn.example.com/gloves.webp")
+
+
+def test_eis_srv_bing_iusc_parsing_and_category_conflict_filter(eis_srv_mod) -> None:
+    sample_html = (
+        '<a class="iusc" m=\'{"murl":"https://fightwearstore.co.uk/gloves.jpg","t":"Raptor RAGE Boxing Gloves","purl":"https://fightwearstore.co.uk"}\'></a>'
+        '<a class="iusc" m=\'{"murl":"https://cdn1.ozone.ru/s3/multimedia-9/c600/6720596073.jpg","t":"Борцовки RAGE FALCON черные","purl":"https://www.ozon.ru/product/1"}\'></a>'
+        '<a class="iusc" m=\'{"murl":"https://cdn1.ozone.ru/s3/multimedia-9/c600/6720596073.jpg?v=2","t":"Дубль борцовок","purl":"https://www.ozon.ru/product/1"}\'></a>'
+    )
+    parsed = eis_srv_mod._parse_bing_iusc_items(sample_html, max_raw=10)
+    assert len(parsed) == 3
+    ranked = eis_srv_mod._filter_and_rank_images("Борцовки RAGE FALCON", parsed, max_results=6)
+    assert len(ranked) == 1
+    assert ranked[0]["image_url"] == "https://cdn1.ozone.ru/s3/multimedia-9/c600/6720596073.jpg"
 
 
 def test_eis_prompt_profile_and_tool_risk_classification(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
