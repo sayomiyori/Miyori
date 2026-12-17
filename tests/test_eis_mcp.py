@@ -143,6 +143,7 @@ def test_eis_srv_bing_iusc_parsing_and_category_conflict_filter(eis_srv_mod) -> 
     ranked = eis_srv_mod._filter_and_rank_images("Борцовки RAGE FALCON", parsed, max_results=6)
     assert len(ranked) == 1
     assert ranked[0]["image_url"] == "https://cdn1.ozone.ru/s3/multimedia-9/c600/6720596073.jpg"
+    assert ranked[0]["source_url"] == "https://www.ozon.ru/product/1"
 
 
 def test_eis_prompt_profile_and_tool_risk_classification(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -165,6 +166,7 @@ def test_eis_prompt_profile_and_tool_risk_classification(monkeypatch: pytest.Mon
     assert "[Account profile: eis]" in prompt
     assert "mcp__eis__eis_diagnostics" in prompt
     assert "mcp__onec__onec_search" in prompt
+    assert "source_url" in prompt
     assert "SECRET_HOST_AGENTS_MD" not in prompt
     assert str(tmp_path) not in prompt
 

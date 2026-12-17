@@ -41,6 +41,8 @@ _BING_IUSC_M_RE = re.compile(r'class="iusc"[^>]*\bm=(?:"(\{.*?\})"|\'(\{.*?\})\'
 _BING_MURL_RE = re.compile(r'"murl":"(https?:\\?/\\?/[^"]+)"')
 _BING_T_RE = re.compile(r'"t":"([^"]*)"')
 _YANDEX_ORIG_RE = re.compile(r'"origUrl":"(https?:\\?/\\?/[^"]+)"')
+_YANDEX_SNIPPET_URL_RE = re.compile(r'"snippet":\{[^}]*?"url":"(https?:\\?/\\?/[^"]+)"')
+_YANDEX_GENERIC_URL_RE = re.compile(r'"url":"(https?:\\?/\\?/[^"]+)"')
 _IMAGE_BAD_DOMAINS = (
     "shutterstock.com",
     "depositphotos.com",
@@ -323,10 +325,29 @@ def _search_yandex_images(query: str, max_results: int) -> list[dict[str, Any]]:
         if not _is_usable_image_url(raw_url) or raw_url in seen:
             continue
         seen.add(raw_url)
+        window = body[max(0, m.start() - 600): min(len(body), m.end() + 600)]
+        source_url = ""
+        sm = _YANDEX_SNIPPET_URL_RE.search(window)
+        if sm:
+            cand_src = sm.group(1).replace("\\/", "/").strip()
+            if cand_src.startswith(("http://", "https://")):
+                source_url = cand_src
+        if not source_url:
+            for gm in _YANDEX_GENERIC_URL_RE.finditer(window):
+                cand_src = gm.group(1).replace("\\/", "/").strip()
+                low_src = cand_src.lower()
+                if (
+                    cand_src != raw_url
+                    and cand_src.startswith(("http://", "https://"))
+                    and "yandex." not in low_src
+                    and not low_src.endswith((".jpg", ".jpeg", ".png", ".webp", ".gif"))
+                ):
+                    source_url = cand_src
+                    break
         out.append({
             "title": "",
             "image_url": raw_url,
-            "source_url": "",
+            "source_url": source_url,
             "width": None,
             "height": None,
         })
