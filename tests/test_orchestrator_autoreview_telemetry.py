@@ -401,3 +401,28 @@ def test_auto_review_receives_file_contents_and_uses_readonly_tools(monkeypatch,
         assert "read_file" in rev_results[0]["result"]["tools_used"]
     finally:
         srv.shutdown()
+
+
+def test_auto_review_snapshot_reports_binary_media_and_readonly_shell(monkeypatch, tmp_path: Path) -> None:
+    ws, core, _, _, _ = _init_env(monkeypatch, tmp_path)
+    media_dir = ws / "media"
+    media_dir.mkdir(parents=True, exist_ok=True)
+    v1 = media_dir / "boxing_v1.mp4"
+    v6 = media_dir / "boxing_v6.mp4"
+    v1.write_bytes(b"\x00" * 128)
+    v6.write_bytes(b"\x00" * 2048)
+
+    snap, inspected = core._collect_review_file_snapshots(
+        set(),
+        True,
+        worker_content="Готово: `media/boxing_v6.mp4` собран.",
+    )
+    assert "media/boxing_v6.mp4" in inspected
+    assert "[binary/media file EXISTS on disk: 2048 bytes" in snap
+    assert "Recently modified workspace files (newest first)" in snap
+    assert "media/boxing_v6.mp4 (2048 bytes" in snap
+
+    assert core._is_readonly_shell_cmd("ls -la media/") is True
+    assert core._is_readonly_shell_cmd("ffprobe -v error media/boxing_v6.mp4") is True
+    assert core._is_readonly_shell_cmd("ffmpeg -i a.mp4 out.mp4") is False
+    assert core._is_readonly_shell_cmd("echo hi > out.txt") is False

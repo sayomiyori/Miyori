@@ -82,6 +82,7 @@ _MCP_DANGEROUS_WORDS = frozenset({
 _MCP_READ_WORDS = frozenset({
     "get", "list", "read", "search", "find", "status", "health",
     "info", "describe", "fetch", "query",
+    "overview", "diagnostics", "exchanges", "pos", "marketplaces",
 })
 _READ_BUILTIN_TOOLS = frozenset({
     "read_file", "list_dir", "grep", "http_fetch", "web_search",
@@ -1486,6 +1487,81 @@ _DELEGATE_TOOL_SCHEMA: dict[str, Any] = {
 
 
 _REVIEW_READ_TOOLS = frozenset({"read_file", "list_dir", "grep", "ctx_search", "ctx_stats"})
+_BINARY_MEDIA_EXTS = frozenset({
+    ".mp4", ".webm", ".mov", ".avi", ".mkv",
+    ".png", ".jpg", ".jpeg", ".webp", ".gif",
+    ".pdf", ".docx", ".xlsx", ".pptx", ".zip", ".mp3", ".wav",
+})
+_READONLY_SHELL_CMDS = frozenset({
+    "ls", "stat", "file", "ffprobe", "md5sum", "sha256sum",
+    "cat", "head", "tail", "wc", "pwd", "find", "grep", "rg",
+})
+_CITED_PATH_RE = re.compile(r"(?:`([^`\n]{2,180})`|((?:media|users/[^/\s`\"']+/media)/[A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8}))")
+
+
+def _is_readonly_shell_cmd(cmd: str) -> bool:
+    """Return True only for clearly read-only inspection shell commands."""
+    s = (cmd or "").strip()
+    if not s:
+        return False
+    if any(tok in s for tok in (">", ">>", "tee ", "rm ", "mv ", "cp ", "ffmpeg ", "python", "chmod ", "mkdir ", "touch ")):
+        return False
+    parts = [p.strip() for p in re.split(r"(?:&&|\|\||;|\||\n)", s) if p.strip()]
+    if not parts:
+        return False
+    for part in parts:
+        tokens = part.split()
+        if not tokens:
+            continue
+        head = Path(tokens[0]).name.lower()
+        if head not in _READONLY_SHELL_CMDS:
+            return False
+        if head == "find" and any(flag in tokens[1:] for flag in ("-delete", "-exec", "-execdir")):
+            return False
+    return True
+
+
+def _extract_cited_workspace_paths(text: str) -> list[str]:
+    """Extract plausible relative workspace file paths cited by the worker."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for m in _CITED_PATH_RE.finditer(text or ""):
+        raw = (m.group(1) or m.group(2) or "").strip().replace("\\", "/").lstrip("./")
+        if not raw or " " in raw or raw.startswith("/") or "://" in raw or ".." in raw:
+            continue
+        if "." not in Path(raw).name:
+            continue
+        if raw not in seen:
+            seen.add(raw)
+            out.append(raw)
+    return out
+
+
+def _extract_tool_output_paths(result: Any) -> list[str]:
+    """Extract workspace_path entries from structured tool/MCP JSON results."""
+    found: list[str] = []
+
+    def _walk(obj: Any) -> None:
+        if isinstance(obj, dict):
+            wp = obj.get("workspace_path")
+            if isinstance(wp, str) and wp.strip():
+                found.append(wp.strip().replace("\\", "/").lstrip("./"))
+            for v in obj.values():
+                if isinstance(v, (dict, list)):
+                    _walk(v)
+        elif isinstance(obj, list):
+            for item in obj:
+                _walk(item)
+
+    if isinstance(result, dict):
+        _walk(result)
+        content = result.get("content")
+        if isinstance(content, str) and "workspace_path" in content:
+            try:
+                _walk(json.loads(content))
+            except Exception:
+                pass
+    return list(dict.fromkeys(found))
 
 
 def _is_mutating_tool(tool_name: str, args: dict[str, Any] | None = None) -> bool:
@@ -1497,15 +1573,43 @@ def _is_mutating_tool(tool_name: str, args: dict[str, Any] | None = None) -> boo
     return True
 
 
-def _collect_review_file_snapshots(touched_files: set[str], mutated_via_shell: bool) -> tuple[str, list[str]]:
-    """Read up to 8 touched files (or workspace listing if shell-mutated) for the auto-reviewer."""
+def _collect_review_file_snapshots(
+    touched_files: set[str],
+    mutated_via_shell: bool,
+    worker_content: str = "",
+) -> tuple[str, list[str]]:
+    """Read up to 10 touched/cited files (stat metadata for binaries, text for code) + newest files."""
     blocks: list[str] = []
     inspected: list[str] = []
     total_chars = 0
     max_file_chars = 12_000
     max_total_chars = 48_000
 
-    for rel in sorted(touched_files)[:8]:
+    candidates = list(sorted(touched_files))
+    for cited in _extract_cited_workspace_paths(worker_content):
+        if cited not in touched_files and cited not in candidates:
+            try:
+                root = tools._active_local_root()
+                p = tools._resolve(cited).resolve()
+                if (root == p or root in p.parents) and p.is_file():
+                    candidates.append(cited)
+            except Exception:
+                pass
+
+    for rel in candidates[:10]:
+        suf = Path(rel).suffix.lower()
+        if suf in _BINARY_MEDIA_EXTS:
+            try:
+                root = tools._active_local_root()
+                p = tools._resolve(rel).resolve()
+                if (root == p or root in p.parents) and p.is_file():
+                    st = p.stat()
+                    mtime = datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M:%S")
+                    blocks.append(f"### File: {rel}\n[binary/media file EXISTS on disk: {st.st_size} bytes, modified {mtime}]")
+                    inspected.append(rel)
+                    continue
+            except Exception:
+                pass
         if total_chars >= max_total_chars:
             blocks.append(f"### File: {rel}\n[omitted: snapshot budget {max_total_chars} chars reached; call read_file]")
             continue
@@ -1530,19 +1634,43 @@ def _collect_review_file_snapshots(touched_files: set[str], mutated_via_shell: b
         inspected.append(rel)
         total_chars += len(snippet)
 
-    if not touched_files and mutated_via_shell:
+    if mutated_via_shell:
         try:
-            ld = tools.call("list_dir", {"path": "."})
+            root = tools._active_local_root()
+            recent: list[tuple[float, str, int]] = []
+            for base in (root, root / "media"):
+                if not base.is_dir():
+                    continue
+                for entry in base.iterdir():
+                    if entry.is_file() and not entry.name.startswith("."):
+                        try:
+                            st = entry.stat()
+                            rel_p = entry.relative_to(root).as_posix()
+                            recent.append((st.st_mtime, rel_p, st.st_size))
+                        except OSError:
+                            pass
+            recent.sort(key=lambda x: x[0], reverse=True)
+            if recent:
+                lines = [
+                    f"{rel_p} ({sz} bytes, {datetime.fromtimestamp(mt).strftime('%Y-%m-%d %H:%M:%S')})"
+                    for mt, rel_p, sz in recent[:15]
+                ]
+                blocks.append("### Recently modified workspace files (newest first)\n```\n" + "\n".join(lines) + "\n```")
         except Exception:
-            ld = {}
-        if isinstance(ld, dict) and ld.get("ok"):
-            entries = ld.get("entries") or ""
-            if isinstance(entries, list):
-                lines = [str(e) for e in entries[:30]]
-            else:
-                lines = [ln for ln in str(entries).splitlines()[:30] if ln.strip()]
-            if lines:
-                blocks.append("### Workspace listing (`.`, up to 30 entries)\n```\n" + "\n".join(lines) + "\n```")
+            pass
+        if not touched_files:
+            try:
+                ld = tools.call("list_dir", {"path": "."})
+            except Exception:
+                ld = {}
+            if isinstance(ld, dict) and ld.get("ok"):
+                entries = ld.get("entries") or ""
+                if isinstance(entries, list):
+                    lines = [str(e) for e in entries[:30]]
+                else:
+                    lines = [ln for ln in str(entries).splitlines()[:30] if ln.strip()]
+                if lines:
+                    blocks.append("### Workspace listing (`.`, up to 30 entries)\n```\n" + "\n".join(lines) + "\n```")
 
     return ("\n\n".join(blocks) if blocks else "(no file changes recorded)"), inspected
 
@@ -1562,6 +1690,7 @@ async def _run_auto_review_pass(
     session_id: str,
     eff_cancel: asyncio.Event,
     emit: Emit,
+    recent_context: str = "",
 ) -> dict[str, Any]:
     """Run a bounded 4-step read-only inspection pass by review_id on the worker's output."""
     try:
@@ -1570,16 +1699,18 @@ async def _run_auto_review_pass(
         return {"ok": False, "reviewer": review_id, "round": review_round, "error": str(exc)}
 
     snapshots_text, inspected_files = await asyncio.to_thread(
-        _collect_review_file_snapshots, touched_files, mutated_in_turn
+        _collect_review_file_snapshots, touched_files, mutated_in_turn, worker_content
     )
     rev_schema = [
         item for item in parent_schema
         if (item.get("function") or {}).get("name") in _REVIEW_READ_TOOLS
     ]
+    ctx_block = f"Recent conversation context:\n{recent_context}\n\n" if recent_context else ""
     rev_prompt = (
+        f"{ctx_block}"
         f"User request:\n{user_request}\n\n"
         f"Touched files: {', '.join(sorted(touched_files)) if touched_files else 'none'}\n"
-        f"Actions log:\n" + ("\n".join(action_log[-12:]) if action_log else "(no tools called)") + "\n\n"
+        f"Actions log:\n" + ("\n".join(action_log[-16:]) if action_log else "(no tools called)") + "\n\n"
         f"Disk snapshots:\n{snapshots_text}\n\n"
         f"Worker ({worker_model_name}) response:\n{worker_content}"
     )
@@ -1590,8 +1721,14 @@ async def _run_auto_review_pass(
                 "You are a strict senior reviewer checking the worker model's output and real disk files "
                 "against the user's request. You may call read-only tools (read_file, list_dir, grep, ctx_search) "
                 "if you need to inspect additional files before deciding. "
-                "When ready, begin line 1 of your final answer with exactly `VERDICT: APPROVE` or `VERDICT: FIX`. "
-                "If FIX, provide concise numbered fixes the worker must apply and verify."
+                "Rules: (1) Disk snapshots are partial — NEVER claim a file is missing or outdated unless you directly "
+                "verified it via list_dir/read_file or saw an explicit error in the snapshot. "
+                "(2) Binary/media deliverables (.mp4, .png, .pdf, .docx, .xlsx, etc.) are verified by disk metadata "
+                "(EXISTS, size, mtime) and tool outputs (ffprobe, ls, exit codes) — NEVER reject because you cannot "
+                "visually inspect frames or pixels. "
+                "(3) Begin line 1 of your final answer with exactly `VERDICT: APPROVE` or `VERDICT: FIX`. "
+                "Return `VERDICT: FIX` ONLY for concrete, verified defects (broken code, failing test, confirmed missing "
+                "deliverable, unmet requirement). When in doubt or for subjective polish, return `VERDICT: APPROVE`."
             ),
         },
         {"role": "user", "content": rev_prompt},
@@ -2475,6 +2612,12 @@ async def _run_turn_inner(
                         "touched_files": sorted(touched_files),
                     }
                     await emit({"type": "tool", "name": "auto_review", "args": rev_args})
+                    prior_ctx_lines = [
+                        f"{m.get('role', 'user')}: {str(m.get('content') or '')[:320]}"
+                        for m in messages[:-1]
+                        if m.get("role") in ("user", "assistant") and str(m.get("content") or "").strip()
+                    ][-4:]
+                    recent_context = "\n".join(prior_ctx_lines)[:1500]
                     rev_res = await _run_auto_review_pass(
                         review_id=review_id,
                         review_round=review_round,
@@ -2489,6 +2632,7 @@ async def _run_turn_inner(
                         session_id=session_id,
                         eff_cancel=eff_cancel,
                         emit=emit,
+                        recent_context=recent_context,
                     )
                     await emit({"type": "tool_result", "name": "auto_review", "result": rev_res})
                     if not rev_res.get("ok"):
@@ -2503,7 +2647,10 @@ async def _run_turn_inner(
                             "content": (
                                 f"[Auto-Review #{review_round} from {rev_label} — FIX REQUIRED]\n"
                                 f"{rev_res.get('feedback', '')}\n\n"
-                                "Apply all requested fixes now, verify the result, and present the updated final response."
+                                "Verify each point above against real disk and tool output. Fix any genuine defect and "
+                                "verify once. If a reviewer claim contradicts verified facts on disk (for example, claiming "
+                                "an existing file is missing), do NOT redo valid work or argue with the reviewer in your "
+                                "reply — briefly confirm the real state and give the user a clean final answer."
                             ),
                         })
                         mutated_in_turn = False
@@ -2636,12 +2783,25 @@ async def _run_turn_inner(
                                             mutated_in_turn = True
                                         action_log.append(f"subagent[{sub_role}]: {sub_task[:80]}")
                                     else:
-                                        if _is_mutating_tool(name, args):
+                                        if name == "shell":
+                                            if not _is_readonly_shell_cmd(str(args.get("command") or "")):
+                                                mutated_in_turn = True
+                                        elif _is_mutating_tool(name, args):
                                             mutated_in_turn = True
                                         if name in ("write_file", "edit_file") and args.get("path"):
                                             touched_files.add(str(args["path"]))
-                                        action_log.append(f"{name}({', '.join(f'{k}={str(v)[:40]}' for k, v in list(args.items())[:2])})")
                                         result = await asyncio.to_thread(tools.call, name, args)
+                                        for out_p in _extract_tool_output_paths(result):
+                                            touched_files.add(out_p)
+                                        res_ok = result.get("ok") if isinstance(result, dict) else True
+                                        res_exit = f" exit={result.get('exit')}" if isinstance(result, dict) and "exit" in result else ""
+                                        res_snip = ""
+                                        if isinstance(result, dict):
+                                            raw_snip = str(result.get("error") or result.get("stdout") or result.get("content") or "").replace("\n", " ").strip()
+                                            if raw_snip:
+                                                res_snip = f" -> {raw_snip[:180]}"
+                                        arg_snip = ", ".join(f"{k}={str(v)[:50]}" for k, v in list(args.items())[:2])
+                                        action_log.append(f"{name}({arg_snip}) [ok={res_ok}{res_exit}]{res_snip}")
                                     recent_call_sigs[call_sig] = prior_calls + 1
                                     if _tool_result_failed(result):
                                         recent_fail_sigs[call_sig] = prior_fails + 1
