@@ -1,0 +1,175 @@
+"""Tests for Miyori EIS MCP sidecar (config/mcp/miyori_mcp/eis_srv.py) and EIS prompt profile."""
+
+from __future__ import annotations
+
+import importlib
+import json
+from pathlib import Path
+import sys
+import types
+
+import pytest
+
+from agent import core, prompts as prompts_mod
+
+
+@pytest.fixture()
+def eis_srv_mod(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    ws = tmp_path / "workspace"
+    ws.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("WORKSPACE", str(ws))
+    monkeypatch.setenv("EIS_BASE_URL", "https://eis.example.test")
+    monkeypatch.setenv("EIS_AGENT_API_TOKEN", "eis-secret-token")
+    monkeypatch.setenv("EIS_ALLOW_WRITE", "0")
+
+    class _FakeFastMCP:
+        def __init__(self, name: str, **kwargs) -> None:
+            self.name = name
+            self.kwargs = kwargs
+
+        def tool(self):
+            def _dec(fn):
+                return fn
+            return _dec
+
+        def run(self, **kwargs) -> None:
+            return None
+
+    mcp_mod = types.ModuleType("mcp")
+    srv_mod = types.ModuleType("mcp.server")
+    fmcp_mod = types.ModuleType("mcp.server.fastmcp")
+    fmcp_mod.FastMCP = _FakeFastMCP  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "mcp", mcp_mod)
+    monkeypatch.setitem(sys.modules, "mcp.server", srv_mod)
+    monkeypatch.setitem(sys.modules, "mcp.server.fastmcp", fmcp_mod)
+
+    pkg_root = str(Path(__file__).resolve().parents[1] / "config" / "mcp")
+    monkeypatch.syspath_prepend(pkg_root)
+    from miyori_mcp import eis_srv
+
+    importlib.reload(eis_srv)
+    return eis_srv
+
+
+def test_eis_srv_read_and_write_gates(monkeypatch: pytest.MonkeyPatch, eis_srv_mod) -> None:
+    calls: list[dict] = []
+
+    class _FakeResp:
+        def __init__(self, payload: dict, status_code: int = 200) -> None:
+            self.status_code = status_code
+            self._payload = payload
+            self.text = json.dumps(payload)
+
+        def json(self):
+            return self._payload
+
+    class _FakeClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def request(self, method, url, params=None, json=None, headers=None):
+            calls.append({"method": method, "url": url, "params": params, "json": json, "headers": headers})
+            return _FakeResp({"ok": True, "echo_url": url})
+
+    monkeypatch.setattr(eis_srv_mod.httpx, "Client", _FakeClient)
+
+    res = json.loads(eis_srv_mod.eis_overview())
+    assert res["ok"] is True
+    assert calls[-1]["url"] == "https://eis.example.test/api/v1/agent/eis/overview"
+    assert calls[-1]["headers"]["X-EIS-Agent-Token"] == "eis-secret-token"
+
+    res_pos = json.loads(eis_srv_mod.eis_pos(action="lookup", warehouse="симферополь", code="460001"))
+    assert res_pos["ok"] is True
+    assert calls[-1]["params"]["warehouse_uuid"] == "e670cac0-a1bb-11eb-a041-0c9d927ffc6e"
+
+    # Writes are blocked by default (EIS_ALLOW_WRITE=0)
+    res_block = json.loads(eis_srv_mod.eis_update_product(12, site_title="Новое название"))
+    assert res_block["ok"] is False
+    assert "disabled" in res_block["error"].lower()
+
+    res_block_media = json.loads(
+        eis_srv_mod.eis_manage_media(action="attach_url", product_id=12, image_url="https://cdn.example.com/a.jpg")
+    )
+    assert res_block_media["ok"] is False
+
+    # Enable writes
+    monkeypatch.setenv("EIS_ALLOW_WRITE", "1")
+    res_ok = json.loads(eis_srv_mod.eis_moderate_product(12, "approve"))
+    assert res_ok["ok"] is True
+    assert calls[-1]["method"] == "POST"
+    assert calls[-1]["url"].endswith("/products/12/moderate")
+    assert calls[-1]["json"]["action"] == "approve"
+
+    res_media = json.loads(
+        eis_srv_mod.eis_manage_media(action="attach_url", product_id=12, image_url="https://cdn.example.com/a.jpg")
+    )
+    assert res_media["ok"] is True
+    assert calls[-1]["url"].endswith("/products/12/media-from-url")
+
+
+def test_eis_srv_search_images_filters_stock_and_falls_back(monkeypatch: pytest.MonkeyPatch, eis_srv_mod) -> None:
+    monkeypatch.setattr(eis_srv_mod, "_search_ddg_images", lambda q, lim: [])
+    monkeypatch.setattr(
+        eis_srv_mod,
+        "_search_bing_images",
+        lambda q, lim: [
+            {"title": "Venum Gloves", "image_url": "https://cdn.brand.com/venum.jpg", "source_url": "", "width": None, "height": None}
+        ],
+    )
+    res = json.loads(eis_srv_mod.eis_search_images("Venum Challenger 3.0", max_results=4))
+    assert res["ok"] is True
+    assert res["provider"] == "bing"
+    assert res["count"] == 1
+    assert not eis_srv_mod._is_usable_image_url("https://www.shutterstock.com/img.jpg")
+    assert not eis_srv_mod._is_usable_image_url("https://cdn.example.com/icon.svg")
+    assert eis_srv_mod._is_usable_image_url("https://cdn.example.com/gloves.webp")
+
+
+def test_eis_prompt_profile_and_tool_risk_classification(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("MIYORI_PROMPTS_FILE", str(tmp_path / "prompts.json"))
+    agents_md = tmp_path / "AGENTS.md"
+    agents_md.write_text("SECRET_HOST_AGENTS_MD", encoding="utf-8")
+
+    assert prompts_mod.resolve_account_profile("eis", owner="miyori", user_role="admin") == "eis"
+    prompt = prompts_mod.build_system_prompt(
+        brand={"brand_name": "HARD-PRO Studio", "agent_name_ru": "Miyori", "agent_name_en": "Miyori"},
+        workspace=tmp_path,
+        agents_md=agents_md,
+        agents_md_max_chars=4000,
+        tone_presets={},
+        owner="miyori",
+        user_role="admin",
+        account_profile="eis",
+        about_user="Текущий экран ЕИС: Сайт и остатки",
+    )
+    assert "[Account profile: eis]" in prompt
+    assert "mcp__eis__eis_diagnostics" in prompt
+    assert "mcp__onec__onec_search" in prompt
+    assert "SECRET_HOST_AGENTS_MD" not in prompt
+    assert str(tmp_path) not in prompt
+
+    # Risk classification: read tools vs mutating tools
+    for tool_name in (
+        "mcp__eis__eis_overview",
+        "mcp__eis__eis_diagnostics",
+        "mcp__eis__eis_search_products",
+        "mcp__eis__eis_get_product",
+        "mcp__eis__eis_exchanges",
+        "mcp__eis__eis_pos",
+        "mcp__eis__eis_marketplaces",
+        "mcp__eis__eis_search_images",
+    ):
+        assert core.classify_tool_risk(tool_name) == "read", f"expected read for {tool_name}"
+
+    for write_tool in (
+        "mcp__eis__eis_update_product",
+        "mcp__eis__eis_moderate_product",
+        "mcp__eis__eis_manage_media",
+    ):
+        assert core.classify_tool_risk(write_tool) in {"write", "dangerous"}

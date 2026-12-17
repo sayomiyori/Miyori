@@ -17,6 +17,7 @@ SIDECARS = (
     HERE / "config/mcp/miyori_mcp/docs_srv.py",
     HERE / "config/mcp/miyori_mcp/shell_srv.py",
     HERE / "config/mcp/miyori_mcp/onec_srv.py",
+    HERE / "config/mcp/miyori_mcp/eis_srv.py",
 )
 DEFAULT_PROFILES_PATH = HERE / "models/profiles.json"
 

@@ -172,3 +172,24 @@ services:
       OBSCURA_MCP_TOKEN: ${OBSCURA_MCP_TOKEN}
       # Research targets are public; leave private-network access closed.
       OBSCURA_ALLOW_PRIVATE_NETWORK: 'false'
+
+  mcp-eis:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: miyori-mcp-eis
+    runtime: ${MCP_SANDBOX_RUNTIME:-runc}
+    restart: unless-stopped
+    user: '${MCP_UID:-1000}:${MCP_GID:-1000}'
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,nosuid,noexec,size=256m
+    command: ['python', '-m', 'miyori_mcp.eis_srv']
+    ports:
+      - '127.0.0.1:9106:9106'
+    env_file:
+      - .env

@@ -60,10 +60,16 @@
       "url": "http://127.0.0.1:9105/mcp",
       "purpose": "server work, local container or named SSH targets",
       "timeout_ms": 300000
+    },
+    "eis": {
+      "transport": "streamable-http",
+      "url": "http://127.0.0.1:9106/mcp",
+      "purpose": "EIS HARD-PRO catalog, MODX moderation, 1C sync/exchanges diagnostics, POS, WB/Ozon, and product image search/upload",
+      "timeout_ms": 60000
     }
   },
   "profiles": {
-    "rig-agent": ["files", "docs", "browser-fast", "comfy", "media", "onec"],
+    "rig-agent": ["files", "docs", "browser-fast", "comfy", "media", "onec", "eis"],
     "rig-media": ["comfy", "media", "docs"],
     "rig-review": ["files", "docs"],
     "rig-inspect": ["files"],
