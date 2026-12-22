@@ -203,6 +203,15 @@ class _BgEngine:
         return mask_img, device
 
 
+def _alpha_content_bbox(
+    alpha: np.ndarray, threshold: int = 15
+) -> tuple[int, int, int, int] | None:
+    ys, xs = np.where(alpha > threshold)
+    if len(xs) == 0 or len(ys) == 0:
+        return None
+    return int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1
+
+
 def _has_transparent_border(img: Image.Image) -> bool:
     has_alpha = img.mode in {"RGBA", "LA"} or (
         img.mode == "P" and "transparency" in img.info
@@ -214,7 +223,7 @@ def _has_transparent_border(img: Image.Image) -> bool:
     h, w = alpha.shape
     if h < 4 or w < 4:
         return False
-    border = np.concatenate(
+    outer_border = np.concatenate(
         [
             alpha[:2, :].ravel(),
             alpha[-2:, :].ravel(),
@@ -222,7 +231,75 @@ def _has_transparent_border(img: Image.Image) -> bool:
             alpha[2:-2, -2:].ravel(),
         ]
     )
-    return float(np.mean(border < 200)) >= 0.05
+    if float(np.mean(outer_border < 200)) < 0.05:
+        return False
+
+    bbox = _alpha_content_bbox(alpha, threshold=15)
+    if bbox is None:
+        return False
+    x0, y0, x1, y1 = bbox
+    sub = alpha[y0:y1, x0:x1]
+    sh, sw = sub.shape
+    if sh < 4 or sw < 4:
+        return False
+    sub_border = np.concatenate(
+        [
+            sub[:2, :].ravel(),
+            sub[-2:, :].ravel(),
+            sub[2:-2, :2].ravel(),
+            sub[2:-2, -2:].ravel(),
+        ]
+    )
+    return (
+        float(np.mean(sub < 200)) >= 0.03
+        and float(np.mean(sub_border < 200)) >= 0.25
+    )
+
+
+def _prepare_rgb_for_segmentation(img: Image.Image) -> Image.Image:
+    has_alpha = img.mode in {"RGBA", "LA"} or (
+        img.mode == "P" and "transparency" in img.info
+    )
+    if not has_alpha:
+        return img.convert("RGB")
+
+    rgba = img.convert("RGBA")
+    alpha = np.asarray(rgba.getchannel("A"), dtype=np.uint8)
+    bbox = _alpha_content_bbox(alpha, threshold=200)
+    if bbox is None or (bbox[2] - bbox[0]) < 8 or (bbox[3] - bbox[1]) < 8:
+        bbox = _alpha_content_bbox(alpha, threshold=15)
+    if bbox is None:
+        return rgba.convert("RGB")
+
+    x0, y0, x1, y1 = bbox
+    cropped = rgba.crop((x0, y0, x1, y1))
+    sub_alpha = alpha[y0:y1, x0:x1]
+    if bool(np.all(sub_alpha == 255)):
+        return cropped.convert("RGB")
+
+    arr = np.asarray(cropped, dtype=np.uint8)
+    sh, sw = sub_alpha.shape
+    if sh >= 4 and sw >= 4:
+        border_mask = np.zeros((sh, sw), dtype=bool)
+        border_mask[:2, :] = True
+        border_mask[-2:, :] = True
+        border_mask[:, :2] = True
+        border_mask[:, -2:] = True
+        opaque_border = arr[border_mask & (sub_alpha >= 200), :3]
+    else:
+        opaque_border = np.empty((0, 3), dtype=np.uint8)
+
+    if len(opaque_border) > 0:
+        fill_rgb = tuple(int(v) for v in np.median(opaque_border, axis=0))
+    else:
+        opaque_all = arr[sub_alpha >= 200, :3]
+        if len(opaque_all) > 0:
+            fill_rgb = tuple(int(v) for v in np.median(opaque_all, axis=0))
+        else:
+            fill_rgb = (255, 255, 255)
+
+    bg = Image.new("RGBA", cropped.size, (*fill_rgb, 255))
+    return Image.alpha_composite(bg, cropped).convert("RGB")
 
 
 def _crop_and_pad_rgba(rgba: Image.Image, pad: bool, pad_ratio: float) -> Image.Image:
@@ -267,7 +344,7 @@ def remove_background_bytes(
         rgba.save(buf, format="PNG", optimize=True)
         return buf.getvalue(), True, "already-transparent"
 
-    rgb = img.convert("RGB")
+    rgb = _prepare_rgb_for_segmentation(img)
     mask_img, device = engine.predict_mask(rgb)
     mask_arr = np.asarray(mask_img, dtype=np.uint8)
     fg_ratio = float(np.mean(mask_arr > 128))

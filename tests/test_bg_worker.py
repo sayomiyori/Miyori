@@ -1,0 +1,117 @@
+"""Unit tests for miyori-bg-worker transparent-border detection and RGB preparation."""
+
+from __future__ import annotations
+
+import importlib.util
+from io import BytesIO
+from pathlib import Path
+import sys
+
+import numpy as np
+from PIL import Image, ImageDraw
+
+
+def _load_worker_module():
+    worker_path = Path(__file__).resolve().parent.parent / "bin" / "miyori-bg-worker.py"
+    spec = importlib.util.spec_from_file_location("miyori_bg_worker_mod", worker_path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class _StubEngine:
+    def __init__(self) -> None:
+        self.calls: list[Image.Image] = []
+
+    def predict_mask(self, rgb_img: Image.Image) -> tuple[Image.Image, str]:
+        self.calls.append(rgb_img.copy())
+        w, h = rgb_img.size
+        mask = Image.new("L", (w, h), 0)
+        draw = ImageDraw.Draw(mask)
+        draw.ellipse((w // 4, h // 4, 3 * w // 4, 3 * h // 4), fill=255)
+        return mask, "stub"
+
+
+def _to_png_bytes(img: Image.Image) -> bytes:
+    buf = BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def test_thin_transparent_side_edges_are_segmented() -> None:
+    mod = _load_worker_module()
+    # 100x120 dark photo with 2px transparent strips on left and right
+    img = Image.new("RGBA", (100, 120), (30, 35, 40, 255))
+    arr = np.asarray(img).copy()
+    arr[:, :2, 3] = 0
+    arr[:, -2:, 3] = 0
+    img = Image.fromarray(arr, mode="RGBA")
+
+    assert mod._has_transparent_border(img) is False
+
+    engine = _StubEngine()
+    out_bytes, removed, device = mod.remove_background_bytes(engine, _to_png_bytes(img))
+    assert removed is True
+    assert device == "stub"
+    assert len(engine.calls) == 1
+    assert engine.calls[0].size == (96, 120)
+    out_img = Image.open(BytesIO(out_bytes))
+    assert out_img.mode == "RGBA"
+
+
+def test_outer_transparent_padding_around_opaque_photo_is_segmented() -> None:
+    mod = _load_worker_module()
+    # Opaque 100x120 dark photo wrapped in 84px transparent padding (like wb_559_1..5.png)
+    canvas = Image.new("RGBA", (268, 288), (0, 0, 0, 0))
+    photo = Image.new("RGBA", (100, 120), (35, 40, 45, 255))
+    canvas.paste(photo, (84, 84))
+
+    assert mod._has_transparent_border(canvas) is False
+
+    engine = _StubEngine()
+    out_bytes, removed, device = mod.remove_background_bytes(engine, _to_png_bytes(canvas))
+    assert removed is True
+    assert device == "stub"
+    assert len(engine.calls) == 1
+    assert engine.calls[0].size == (100, 120)
+    out_img = Image.open(BytesIO(out_bytes))
+    assert out_img.mode == "RGBA"
+
+
+def test_rounded_corners_are_segmented_with_border_fill() -> None:
+    mod = _load_worker_module()
+    # 300x300 dark photo with 20px transparent rounded corners
+    img = Image.new("RGBA", (300, 300), (40, 50, 60, 255))
+    mask = Image.new("L", (300, 300), 0)
+    draw = ImageDraw.Draw(mask)
+    draw.rounded_rectangle((0, 0, 299, 299), radius=20, fill=255)
+    img.putalpha(mask)
+
+    assert mod._has_transparent_border(img) is False
+
+    engine = _StubEngine()
+    _, removed, device = mod.remove_background_bytes(engine, _to_png_bytes(img))
+    assert removed is True
+    assert device == "stub"
+    assert len(engine.calls) == 1
+    # Corner pixel should be filled with median opaque border color (~40, 50, 60), not black (0, 0, 0)
+    corner_rgb = engine.calls[0].getpixel((0, 0))
+    assert corner_rgb == (40, 50, 60)
+
+
+def test_genuine_cutout_png_is_preserved_without_segmentation() -> None:
+    mod = _load_worker_module()
+    # Genuine circular cutout on transparent background
+    img = Image.new("RGBA", (160, 160), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    draw.ellipse((25, 25, 135, 135), fill=(220, 220, 220, 255))
+
+    assert mod._has_transparent_border(img) is True
+
+    engine = _StubEngine()
+    _, removed, device = mod.remove_background_bytes(engine, _to_png_bytes(img))
+    assert removed is True
+    assert device == "already-transparent"
+    assert len(engine.calls) == 0
