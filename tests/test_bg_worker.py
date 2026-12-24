@@ -6,9 +6,12 @@ import importlib.util
 from io import BytesIO
 from pathlib import Path
 import sys
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 from PIL import Image, ImageDraw
+import pytest
 
 
 def _load_worker_module():
@@ -115,3 +118,26 @@ def test_genuine_cutout_png_is_preserved_without_segmentation() -> None:
     assert removed is True
     assert device == "already-transparent"
     assert len(engine.calls) == 0
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda:0"])
+def test_model_precision_matches_device(monkeypatch, tmp_path, device) -> None:
+    mod = _load_worker_module()
+    model = Mock()
+    torch = SimpleNamespace(float32=object())
+    transformer = SimpleNamespace(
+        AutoModelForImageSegmentation=SimpleNamespace(
+            from_pretrained=Mock(return_value=model)
+        )
+    )
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setitem(sys.modules, "transformers", transformer)
+    engine = mod._BgEngine("test-model", idle_seconds=60, min_free_mib=1024)
+    monkeypatch.setattr(engine, "_ensure_snapshot", lambda: tmp_path)
+    monkeypatch.setattr(engine, "_pick_device", lambda *_args: device)
+
+    assert engine._ensure_loaded_unlocked() == (model, device, torch)
+    if device == "cpu":
+        model.to.assert_called_once_with(device="cpu", dtype=torch.float32)
+    else:
+        model.to.assert_called_once_with("cuda:0")

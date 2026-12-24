@@ -3,6 +3,8 @@
 One bounded task at a time. A task is done when its check is demonstrated, not when
 the code exists.
 
+- **CPU background removal after CUDA isolation** · completed 2026-12-24. A systemd drop-in applies `CUDA_VISIBLE_DEVICES=-1` for the CPU worker. BiRefNet CPU weights use FP32. Six worker tests passed, and a live request returned an RGBA PNG while the media router stayed ready.
+
 ## Order of work (updated 2026-12-16)
 
 | # | Task | Status / Why it is here |

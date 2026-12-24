@@ -147,7 +147,11 @@ class _BgEngine:
             model = self._load_direct_birefnet(local_dir, torch)
 
         model.eval()
-        model.to(device)
+        if device == "cpu":
+            # CPU inference feeds float32 tensors without CUDA autocast.
+            model.to(device=device, dtype=torch.float32)
+        else:
+            model.to(device)
         self._model = model
         self._device = device
         self._last_used = time.monotonic()
