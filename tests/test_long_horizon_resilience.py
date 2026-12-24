@@ -307,6 +307,9 @@ def test_effort_step_budget_soft_warning_and_continue_event(monkeypatch, tmp_pat
         events.append(ev)
 
     asyncio.run(core.run_turn(sid, "Loop", emit, model="qwen-test", max_steps_override=4))
+    assert [(ev["step"], ev["step_limit"]) for ev in events if "step_limit" in ev] == [
+        (step, 4) for step in range(1, 5)
+    ]
     assert len(seen_notices) >= 1  # soft warning injected at max_steps - 2
     err_ev = [e for e in events if e["type"] == "error"][-1]
     assert err_ev["code"] == "step_limit"
@@ -321,6 +324,9 @@ def test_effort_step_budget_soft_warning_and_continue_event(monkeypatch, tmp_pat
         events2.append(ev)
 
     asyncio.run(core.run_turn(sid2, "Loop auto", emit2, model="qwen-test", effort="low", max_steps_override=0))
+    assert [(ev["step"], ev["step_limit"]) for ev in events2 if "step_limit" in ev] == [
+        (step, 16) for step in range(1, 17)
+    ]
     err_ev2 = [e for e in events2 if e["type"] == "error"][-1]
     assert err_ev2["steps"] == 16
     assert err_ev2["can_continue"] is True

@@ -127,7 +127,7 @@ def record_model_metrics(
             "prompt_tokens": int(prompt_tokens or 0),
             "generated_tokens": int(generated_tokens or 0),
             "cached_tokens": int(cached_tokens or 0),
-            "context_max": int(context_max or prev.get("context_max") or 524288),
+            "context_max": int(context_max or _context_max_for(mid) or prev.get("context_max") or 0),
             "ttft_s": ttft_val,
             "decode_tok_s": tps_val,
             "wall_s": round(max(0.0, float(wall_s or 0.0)), 2),
@@ -916,6 +916,7 @@ async def _chat_stream(messages: list[dict], schema: list[dict],
     usage: dict[str, Any] = {}
     t_req = time.perf_counter()
     first_chunk_t: float | None = None
+    engine_tps: float | None = None
     sem = _local_semaphore() if eff_protocol == "local" else None
     async with (sem if sem is not None else contextlib.nullcontext()):
         if cancel_ev is not None and cancel_ev.is_set():
@@ -958,6 +959,11 @@ async def _chat_stream(messages: list[dict], schema: list[dict],
                             continue
                         if obj.get("usage"):
                             usage = obj["usage"]
+                        timings = obj.get("timings")
+                        if eff_protocol == "local" and isinstance(timings, dict):
+                            native_tps = timings.get("predicted_per_second")
+                            if type(native_tps) in (float, int) and 0 < native_tps < float("inf"):
+                                engine_tps = float(native_tps)
                         for ch in obj.get("choices", []):
                             delta = ch.get("delta") or {}
                             piece = delta.get("content") or ""
@@ -1002,7 +1008,9 @@ async def _chat_stream(messages: list[dict], schema: list[dict],
     gen_tok = int((usage or {}).get("completion_tokens") or 0)
     if gen_tok <= 0 and (full_content or full_reasoning):
         gen_tok = max(1, (len(full_content) + len(full_reasoning)) // 4)
-    if gen_tok > 0:
+    if engine_tps is not None:
+        dec_tps = round(engine_tps, 2)
+    elif gen_tok > 0:
         dec_s = (end_t - first_chunk_t) if first_chunk_t is not None and (end_t - first_chunk_t) > 0.005 else wall_s
         dec_tps = round(gen_tok / dec_s, 2)
     else:
@@ -2524,7 +2532,13 @@ async def _run_turn_inner(
             if budget_error:
                 await emit({"type": "error", "text": budget_error})
                 return "failed", budget_error
-            await emit({"type": "status", "text": f"step {step + 1}: {model_name} thinking", "model": active_id})
+            await emit({
+                "type": "status",
+                "text": f"step {step + 1}: {model_name} thinking",
+                "model": active_id,
+                "step": step + 1,
+                "step_limit": max_steps,
+            })
             streamed_reasoning = [False]
 
             async def _on_reasoning_delta(chunk: str) -> None:

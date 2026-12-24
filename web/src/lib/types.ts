@@ -146,6 +146,7 @@ export interface MediaItem {
   size: number;
   mtime: number;
   url: string;
+  result_type?: "image" | "video" | "upscale" | "studio2k" | "legacy";
 }
 
 export type StudioFlowTrack =
@@ -270,6 +271,7 @@ export interface UiChatMessage {
   error?: string;
   stepLimitReached?: boolean;
   statusNote?: string;
+  turnStep?: { current: number; limit: number };
 }
 
 export type PermissionMode = "auto" | "ask" | "safe_read" | "no_shell";
@@ -331,6 +333,7 @@ export interface TelemetrySnapshot {
   engine: {
     online: boolean;
     model: string;
+    model_id?: string;
     backend: string;
     precision: string;
     has_vision: boolean;
@@ -375,11 +378,11 @@ export interface TelemetrySample {
   ts: number;
   tps: number;
   ttftMs: number;
-  gpu0Util: number;
-  gpu0Temp: number;
+  gpuUtilPct: Record<number, number | null>;
   cpuPct: number;
   ramPct: number;
   kvPct: number;
+  modelId?: string;
 }
 
 export interface LiveStreamStats {

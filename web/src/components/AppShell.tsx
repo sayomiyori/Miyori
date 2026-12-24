@@ -443,7 +443,7 @@ export function AppShell() {
 
   const refreshMedia = useCallback(async () => {
     try {
-      const res = await api.getMedia();
+      const res = await api.getMedia(true);
       setMediaItems(res.items || []);
     } catch {
       // ignore
@@ -459,18 +459,17 @@ export function AppShell() {
         minute: "2-digit",
         second: "2-digit",
       });
-      const gpu0 = snap.gpus?.[0];
-      const kvMax = snap.engine?.kv?.max_tokens || 524288;
+      const kvMax = snap.engine?.kv?.max_tokens || 0;
       const kvUsed = snap.engine?.kv?.used_tokens || 0;
       const ramTot = snap.system?.ram_total_bytes || 0;
       const ramUsed = snap.system?.ram_used_bytes || 0;
       const sample: TelemetrySample = {
         time: tStr,
         ts: snap.ts,
-        tps: Number((liveStream.active ? liveStream.tps : snap.engine?.last_request?.decode_tok_s || 0).toFixed(1)),
+        modelId: snap.engine?.model_id,
+        tps: Number((snap.engine?.last_request?.decode_tok_s || 0).toFixed(1)),
         ttftMs: Math.round((snap.engine?.last_request?.ttft_s || 0) * 1000),
-        gpu0Util: Math.round(gpu0?.util_pct ?? 0),
-        gpu0Temp: Math.round(gpu0?.temp_c ?? 0),
+        gpuUtilPct: Object.fromEntries((snap.gpus || []).map((gpu) => [gpu.index, gpu.util_pct])),
         cpuPct: Math.round(snap.system?.cpu_pct ?? 0),
         ramPct: ramTot > 0 ? Math.round((ramUsed / ramTot) * 100) : 0,
         kvPct: kvMax > 0 ? Number(((kvUsed / kvMax) * 100).toFixed(2)) : 0,
@@ -479,7 +478,7 @@ export function AppShell() {
     } catch {
       // ignore offline telemetry race
     }
-  }, [liveStream.active, liveStream.tps]);
+  }, []);
 
   const handleSwitchLocalModel = useCallback(async (id: string) => {
     setSwitchingModelId(id);
@@ -613,9 +612,16 @@ export function AppShell() {
   }, [sessions, projects, chatSearch]);
 
   const effectiveMaxCtx = useMemo(() => {
-    const m = models.find((x) => x.id === selectedModel);
-    return m?.context?.max || platformCtx || 524288;
-  }, [models, selectedModel, platformCtx]);
+    const modelId = liveStream.active && liveStream.modelId
+      ? liveStream.modelId
+      : prefs.agentMode === "orchestrator" && prefs.orchestratorModel
+        ? prefs.orchestratorModel : selectedModel;
+    const m = models.find((x) => x.id === modelId);
+    if (!m || m.context?.max === 0) return 0;
+    const limits = [m.n_ctx, m.context?.max, telemetrySnapshot?.models_metrics?.[modelId]?.context_max]
+      .filter((limit): limit is number => typeof limit === "number" && limit > 0);
+    return limits.length ? Math.min(...limits) : platformCtx;
+  }, [models, selectedModel, platformCtx, liveStream.active, liveStream.modelId, prefs.agentMode, prefs.orchestratorModel, telemetrySnapshot]);
 
   const ctxPct = useMemo(
     () => Math.min(100, Math.round((promptTokens / Math.max(effectiveMaxCtx, 1)) * 100)),
@@ -791,10 +797,19 @@ export function AppShell() {
       prefs.agentMode === "orchestrator" && prefs.orchestratorModel
         ? prefs.orchestratorModel
         : selectedModel || "";
-    const startedPerf = performance.now();
+    let startedPerf = performance.now();
     let firstTokPerf: number | null = null;
     let streamChars = 0;
+    let streamModelId = effectiveTurnModelId;
     setLiveStream({ active: true, tps: 0, tokens: 0, ttftS: null, elapsedS: 0, modelId: effectiveTurnModelId });
+
+    const resetStreamStats = (modelId: string) => {
+      startedPerf = performance.now();
+      firstTokPerf = null;
+      streamChars = 0;
+      streamModelId = modelId;
+      setLiveStream({ active: true, tps: 0, tokens: 0, ttftS: null, elapsedS: 0, modelId });
+    };
 
     const bumpStreamStats = (addedChars: number) => {
       if (addedChars <= 0) return;
@@ -951,7 +966,7 @@ export function AppShell() {
               patchAssistant((cur) => ({ ...cur, statusNote: undefined }));
             } else if (kind === "orchestrator") {
               const orchId = String(ev.orchestrator || "");
-              if (orchId) setLiveStream((prev) => ({ ...prev, modelId: orchId }));
+              if (orchId && orchId !== streamModelId) resetStreamStats(orchId);
               patchAssistant((cur) => ({ ...cur, orchestrator: orchId }));
             } else if (kind === "memory_report") {
               const items = (ev.items as UiChatMessage["memories"]) || [];
@@ -973,11 +988,19 @@ export function AppShell() {
               }
             } else if (kind === "status") {
               needReasoningBreak = true;
-              if (typeof ev.model === "string" && ev.model) {
-                const statusModel = ev.model;
-                setLiveStream((prev) => ({ ...prev, modelId: statusModel }));
+              const current = ev.step;
+              const limit = ev.step_limit;
+              if (typeof ev.model === "string" && ev.model &&
+                (typeof current === "number" || ev.model !== streamModelId)) {
+                resetStreamStats(ev.model);
               }
-              patchAssistant((cur) => ({ ...cur, statusNote: String(ev.text || "") }));
+              patchAssistant((cur) => ({
+                ...cur,
+                statusNote: String(ev.text || ""),
+                turnStep: typeof current === "number" && typeof limit === "number" && limit > 0
+                  ? { current, limit }
+                  : cur.turnStep,
+              }));
             } else if (kind === "reasoning_delta") {
               const chunk = String(ev.text || "");
               if (chunk) {
@@ -1295,9 +1318,14 @@ export function AppShell() {
     messages.length > 0 && messages[messages.length - 1]?.role === "assistant"
       ? messages[messages.length - 1]
       : null;
+  const telemetryModelId = prefs.agentMode === "orchestrator" && prefs.orchestratorModel
+    ? prefs.orchestratorModel : selectedModel;
   const hudLiveTps = liveStream.active
     ? liveStream.tps
-    : telemetrySnapshot?.engine?.last_request?.decode_tok_s || 0;
+    : telemetrySnapshot?.models_metrics?.[telemetryModelId]?.decode_tok_s ||
+      ((telemetrySnapshot?.engine?.model_id || telemetrySnapshot?.engine?.model) === telemetryModelId
+        ? telemetrySnapshot?.engine?.last_request?.decode_tok_s || 0
+        : 0);
 
   if (standaloneTelemetry) {
     return (
@@ -1881,8 +1909,7 @@ export function AppShell() {
             </div>
 
             <div className="flex shrink-0 items-center gap-1 sm:gap-1.5">
-              {/* 512K strict meter (desktop/tablet; moved to overflow menu on phones) */}
-              <div
+              {tab === "chat" && effectiveMaxCtx > 0 && <div
                 title={`${promptTokens.toLocaleString()} / ${effectiveMaxCtx.toLocaleString()} tok`}
                 className="hidden items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 py-1 font-mono text-[11px] tabular-nums text-[var(--text-2)] sm:flex sm:text-xs"
               >
@@ -1901,7 +1928,7 @@ export function AppShell() {
                     style={{ width: `${ctxPct}%` }}
                   />
                 </span>
-              </div>
+              </div>}
 
               {/* Temporary / Incognito Chat Toggle (desktop/tablet; moved to overflow menu on phones) */}
               {tab === "chat" && (
@@ -2055,12 +2082,12 @@ export function AppShell() {
                   className="fixed inset-0 z-30 sm:hidden"
                 />
                 <div className="absolute right-2.5 top-[calc(100%-2px)] z-40 w-60 rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] p-1.5 text-xs shadow-xl sm:hidden">
-                  <div className="mb-1 flex items-center justify-between rounded-lg bg-[var(--surface-2)] px-2.5 py-1.5 font-mono text-[11px] tabular-nums text-[var(--text-2)]">
-                    <span>{ru ? "Контекст:" : "Context:"}</span>
+                  {tab === "chat" && effectiveMaxCtx > 0 && <div className="mb-1 flex items-center justify-between rounded-lg bg-[var(--surface-2)] px-2.5 py-1.5 font-mono text-[11px] tabular-nums text-[var(--text-2)]">
+                    <span>{ru ? "Контекст" : "Context"}</span>
                     <span>
                       {fmtK(promptTokens)} / {fmtK(effectiveMaxCtx)} ({ctxPct}%)
                     </span>
-                  </div>
+                  </div>}
                   {tab === "chat" && (
                     <button
                       type="button"

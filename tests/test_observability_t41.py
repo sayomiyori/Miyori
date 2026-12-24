@@ -10,6 +10,38 @@ from pathlib import Path
 from typing import Any
 
 from fastapi.testclient import TestClient
+import httpx
+
+
+def test_engine_health_keeps_profile_identity_and_skips_media(monkeypatch):
+    from types import SimpleNamespace
+
+    from agent import telemetry
+
+    cards = [
+        {"id": "comfyui", "base": "http://127.0.0.1:8180", "backend": "external", "context": {"max": 0}},
+        {"id": "chat-vllm", "base": "http://127.0.0.1:8000", "backend": "vllm", "context": {"max": 65536}},
+    ]
+    monkeypatch.setattr(telemetry.core, "default_model", lambda: "comfyui")
+    monkeypatch.setattr(telemetry.core, "endpoint_info", lambda _: (
+        cards[0]["base"], "Media Router", "", "local", None,
+    ))
+    monkeypatch.setattr(telemetry, "model_registry", SimpleNamespace(status=lambda: {"models": cards}))
+    probes = []
+
+    def health(request):
+        probes.append((request.url.port, request.url.path))
+        if request.url.path == "/health":
+            return httpx.Response(200, json={"model": "remote-served-alias"})
+        return httpx.Response(404)
+
+    client = httpx.Client(transport=httpx.MockTransport(health))
+    monkeypatch.setattr(telemetry.httpx, "Client", lambda **_: client)
+    engine, _ = telemetry._probe_engine()
+    assert probes == [(8000, "/v1/stats"), (8000, "/health")]
+    assert engine["online"] and engine["model"] == "remote-served-alias"
+    assert engine["model_id"] == "chat-vllm" and engine["backend"] == "vllm"
+    assert engine["kv"]["max_tokens"] == 0
 
 
 def _setup(monkeypatch, tmp_path):

@@ -3,6 +3,13 @@
 One bounded task at a time. A task is done when its check is demonstrated, not when
 the code exists.
 
+## Studio workspace
+
+| Task | Acceptance check |
+|---|---|
+| Model telemetry and turn progress | Verify model isolation, all reported GPUs, and step budgets through a long tool turn. |
+| Media results | Verify one gallery result per upscale, uploads excluded, distinct result types, downloads and responsive layout with model guidance. |
+
 - **CPU background removal after CUDA isolation** · completed 2026-12-24. A systemd drop-in applies `CUDA_VISIBLE_DEVICES=-1` for the CPU worker. BiRefNet CPU weights use FP32. Six worker tests passed, and a live request returned an RGBA PNG while the media router stayed ready.
 
 ## Order of work (updated 2026-12-16)

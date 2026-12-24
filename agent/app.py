@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+from collections import Counter
 from contextlib import asynccontextmanager
 import hashlib
 import hmac
@@ -24,7 +25,7 @@ import time
 import uuid
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 import anyio
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
@@ -2227,26 +2228,82 @@ async def api_ws_upload(
     })
 
 
-@app.get("/api/media")
-async def api_media_list(user: str = Depends(auth)) -> JSONResponse:
-    media_dir = _user_media_dir(user)
-    items = []
+def _studio_result_type(path: Path) -> str | None:
+    stem = path.stem.lower()
+    if stem.startswith("studio2k_") or re.search(
+        r"_sf2k_(?:dat2_iclight_studio|dat2_bf16|realplksr|kandinsky_hybrid)_[a-f0-9]{6}$", stem
+    ):
+        return "studio2k"
+    if stem.startswith("mcp_comfy_upscale_") or re.search(
+        r"_(?:pulse2x|realplksr|dat2(?:-bf16)?|kandinsky-sr|artegra-dehalo|artegra-v6)_x[24]$", stem
+    ):
+        return "upscale"
+    if path.suffix.lower() in _VIDEO_UPLOAD_EXTS:
+        if stem.startswith(("studio_video_", "minimax-h3", "wan2_2-", "wan_", "comfyui_")):
+            return "video"
+    elif path.suffix.lower() in _IMAGE_UPLOAD_EXTS:
+        if stem.startswith("mcp_comfy_gen_image_"):
+            return "image"
+        if stem.startswith(("mcp_comfy_", "comfyui_")):
+            return "legacy"
+    return None
+
+
+def _list_user_media(media_dir: Path, results_only: bool) -> list[dict[str, Any]]:
+    candidates: list[tuple[Path, dict[str, Any]]] = []
     if media_dir.is_dir():
-        for p in sorted(media_dir.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True):
-            if not p.is_file():
+        for p in media_dir.iterdir():
+            if p.is_symlink() or not p.is_file():
                 continue
             ext = p.suffix.lower()
             if ext not in _ALLOWED_MEDIA_EXTS:
                 continue
-            st = p.stat()
-            items.append({
+            result_type = _studio_result_type(p) if results_only else None
+            if results_only and result_type is None:
+                continue
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            item = {
                 "name": p.name,
-                "kind": "video" if ext in (".mp4", ".webm") else "image",
+                "kind": "video" if ext in _VIDEO_UPLOAD_EXTS else "image",
                 "size": st.st_size,
                 "mtime": st.st_mtime,
-                "url": f"api/media/file/{p.name}",
-            })
-    return JSONResponse({"items": items[:100]})
+                "url": f"api/media/file/{quote(p.name, safe='')}",
+            }
+            if result_type is not None:
+                item["result_type"] = result_type
+            candidates.append((p, item))
+
+    if not results_only:
+        return sorted((item for _, item in candidates), key=lambda item: (item["mtime"], item["name"]), reverse=True)[:100]
+
+    # Older upscales may have a named copy and a legacy MCP copy of identical bytes.
+    # Prefer the classified result and hash only size collisions in the gallery window.
+    candidates.sort(key=lambda pair: (pair[1]["result_type"] != "legacy", pair[1]["mtime"]), reverse=True)
+    sizes = Counter(item["size"] for _, item in candidates if item["kind"] == "image")
+    seen: set[bytes] = set()
+    items = []
+    for path, item in candidates:
+        if item["kind"] == "image" and sizes[item["size"]] > 1:
+            try:
+                with path.open("rb") as source:
+                    digest = hashlib.file_digest(source, "sha256").digest()
+            except OSError:
+                continue
+            if digest in seen:
+                continue
+            seen.add(digest)
+        items.append(item)
+        if len(items) == 100:
+            break
+    return sorted(items, key=lambda item: (item["mtime"], item["name"]), reverse=True)[:100]
+
+
+@app.get("/api/media")
+async def api_media_list(results_only: bool = False, user: str = Depends(auth)) -> JSONResponse:
+    return JSONResponse({"items": await asyncio.to_thread(_list_user_media, _user_media_dir(user), results_only)})
 
 
 @app.get("/api/media/file/{name}")
@@ -2284,7 +2341,7 @@ def _resolve_media_path_for_mcp(raw: str, user: str, *, is_admin: bool = True) -
         clean = saved[0]
     for prefix in ("/agent/api/media/file/", "api/media/file/"):
         if clean.startswith(prefix):
-            fname = clean[len(prefix):].split("?", 1)[0].strip("/")
+            fname = unquote(clean[len(prefix):].split("?", 1)[0]).strip("/")
             media_dir = _user_media_dir(user)
             target = (media_dir / fname).resolve()
             if media_dir not in target.parents or not target.is_file():
@@ -2430,7 +2487,7 @@ def _resolve_user_media_file(raw: str, user: str) -> Path:
     media_dir = _user_media_dir(user)
     for prefix in ("/agent/api/media/file/", "api/media/file/"):
         if clean.startswith(prefix):
-            fname = clean[len(prefix):].split("?", 1)[0].strip("/")
+            fname = unquote(clean[len(prefix):].split("?", 1)[0]).strip("/")
             target = (media_dir / fname).resolve()
             if media_dir not in target.parents or not target.is_file():
                 raise HTTPException(404, "media file not found")
@@ -2533,7 +2590,7 @@ async def api_media_studioflow(body: StudioFlowIn, info: dict[str, Any] = Depend
             except (binascii.Error, ValueError) as exc:
                 raise HTTPException(502, "StudioFlow-2K worker returned invalid base64 PNG") from exc
 
-            out_name = f"{src_path.stem}_sf2k_{track}_{uuid.uuid4().hex[:6]}.png"
+            out_name = f"studio2k_{src_path.stem}_{track}_{uuid.uuid4().hex[:6]}.png"
             out_path = media_dir / out_name
             out_path.write_bytes(out_bytes)
             results.append({

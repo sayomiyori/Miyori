@@ -1326,9 +1326,13 @@ export function computeHoloProgress({
   const isDone = orbMode === "complete";
   const isErr = orbMode === "error";
 
-  const totalSlots = Math.max(tools.length + 1, activeMsg?.text ? 3 : 2);
-  const completedSlots = completedTools + (activeMsg?.text ? 0.5 : 0) + (activeMsg?.reasoning ? 0.25 : 0);
-  const pct = isIdle ? 0 : isDone ? 100 : Math.min(96, Math.max(8, Math.round((completedSlots / totalSlots) * 100)));
+  const turnStep = activeMsg?.turnStep;
+  const stepText = turnStep && turnStep.limit > 0
+    ? ru ? `Шаг ${turnStep.current} из ${turnStep.limit}` : `Step ${turnStep.current} of ${turnStep.limit}`
+    : undefined;
+  const pct = isDone ? 100 : isIdle || !turnStep || turnStep.limit <= 0
+    ? 0
+    : Math.max(0, Math.min(99, Math.floor((turnStep.current - 1) / turnStep.limit * 100)));
 
   const modeLabel =
     orbMode === "listening"
@@ -1388,7 +1392,8 @@ export function computeHoloProgress({
             : "Task completed"
           : isErr
             ? activeMsg?.error || (ru ? "Выполнение прервано" : "Execution failed")
-            : activeMsg?.statusNote ||
+            : (activeMsg?.statusNote && !/^step \d+:/i.test(activeMsg.statusNote) ? activeMsg.statusNote : undefined) ||
+              stepText ||
               (runningTool
                 ? ru
                   ? `Шаг ${tools.length}: ${humanToolName(runningTool.name, lang)}`
@@ -1478,7 +1483,7 @@ export function HoloProgressBar({
   const mins = Math.floor(elapsedS / 60);
   const secs = String(elapsedS % 60).padStart(2, "0");
   const dots = 18;
-  const filledDots = isIdle ? 0 : Math.max(1, Math.round((pct / 100) * dots));
+  const filledDots = Math.floor((pct / 100) * dots);
   const orbDim = embedded ? 42 : 48;
 
   const containerCls = embedded

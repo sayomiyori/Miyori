@@ -52,6 +52,7 @@ def test_estimate_tokens_caps_base64_image_cost():
 
 def test_chat_stream_sends_enable_thinking_false_by_default(monkeypatch):
     captured: list[dict] = []
+    metrics: list[dict] = []
 
     class _FakeResp:
         status_code = 200
@@ -64,6 +65,7 @@ def test_chat_stream_sends_enable_thinking_false_by_default(monkeypatch):
 
         async def aiter_lines(self):
             yield 'data: {"choices":[{"delta":{"content":"ok"}}],"usage":{"total_tokens":5}}'
+            yield 'data: {"choices":[],"timings":{"predicted_per_second":42.5}}'
             yield "data: [DONE]"
 
     class _FakeClient:
@@ -82,11 +84,16 @@ def test_chat_stream_sends_enable_thinking_false_by_default(monkeypatch):
 
     monkeypatch.delenv("MIYORI_CHAT_TEMPLATE_KWARGS", raising=False)
     monkeypatch.setattr(core.httpx, "AsyncClient", _FakeClient)
+    monkeypatch.setattr(core, "record_model_metrics", lambda model_id, **kw: metrics.append({"id": model_id, **kw}))
 
     content, reasoning, calls, usage = asyncio.run(
-        core._chat_stream([{"role": "user", "content": "hi"}], [], "http://127.0.0.1:8003", "qwen4", max_tokens=512)
+        core._chat_stream(
+            [{"role": "user", "content": "hi"}], [], "http://127.0.0.1:8003", "qwen4",
+            max_tokens=512, record_model_id="qwen4-test",
+        )
     )
     assert content == "ok"
+    assert (metrics[0]["id"], metrics[0]["decode_tok_s"]) == ("qwen4-test", 42.5)
     assert captured[0]["init_kwargs"].get("trust_env") is False
     assert captured[1]["json"]["max_tokens"] == 512
     assert captured[1]["json"]["chat_template_kwargs"] == {"enable_thinking": False}

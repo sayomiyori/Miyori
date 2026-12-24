@@ -240,29 +240,34 @@ def _read_system_info(seppia_sys: dict[str, Any] | None = None) -> dict[str, Any
 def _probe_engine() -> tuple[dict[str, Any], dict[str, Any] | None]:
     """Probe active local inference engine (/v1/stats for seppia, /health fallback)."""
     default_id = core.default_model()
-    candidates: list[tuple[str, str, str]] = []
+    candidates: list[tuple[str, str, str, str]] = []
     base, mname, _, proto, _ = core.endpoint_info(default_id)
-    if proto == "local" and base:
-        candidates.append((default_id, base, mname))
+    cards: list[dict[str, Any]] = []
     if model_registry is not None:
         try:
-            for card in model_registry.status().get("models") or []:
-                cbase = (card.get("base") or "").strip()
-                is_local_url = "127.0.0.1" in cbase or "localhost" in cbase
-                if cbase and (card.get("backend") != "external" or is_local_url):
-                    item = (card["id"], cbase, card.get("label") or card["id"])
-                    if item not in candidates:
-                        candidates.append(item)
+            cards = model_registry.status().get("models") or []
         except Exception:
             pass
+    by_id = {card["id"]: card for card in cards}
+    default_card = by_id.get(default_id) or {}
+    if proto == "local" and base and (default_card.get("context") or {}).get("max") != 0:
+        candidates.append((default_id, base, mname, default_card.get("backend") or "local"))
+    for card in cards:
+        if card["id"] == default_id or (card.get("context") or {}).get("max") == 0:
+            continue
+        cbase = (card.get("base") or "").strip()
+        backend_name = card.get("backend") or "local"
+        if cbase and (backend_name != "external" or "127.0.0.1" in cbase or "localhost" in cbase):
+            candidates.append((card["id"], cbase, card.get("label") or card["id"], backend_name))
 
     raw_stats: dict[str, Any] | None = None
     active_model = default_id
+    active_model_id = default_id
     online = False
     backend = "local"
 
     with httpx.Client(timeout=1.5, trust_env=False) as cli:
-        for cid, cbase, cname in candidates:
+        for cid, cbase, cname, kind in candidates:
             url_base = cbase.rstrip("/")
             try:
                 r = cli.get(f"{url_base}/v1/stats")
@@ -271,8 +276,9 @@ def _probe_engine() -> tuple[dict[str, Any], dict[str, Any] | None]:
                     if isinstance(data, dict) and ("kv" in data or "last_request" in data or "gpu" in data):
                         raw_stats = data
                         active_model = str(data.get("model") or cname or cid)
+                        active_model_id = cid
                         online = True
-                        backend = "seppia"
+                        backend = kind
                         break
             except (httpx.HTTPError, ValueError):
                 pass
@@ -281,8 +287,9 @@ def _probe_engine() -> tuple[dict[str, Any], dict[str, Any] | None]:
                 if hr.status_code == 200:
                     hdata = hr.json() if hr.headers.get("content-type", "").startswith("application/json") else {}
                     active_model = str((hdata or {}).get("model") or cname or cid)
+                    active_model_id = cid
                     online = True
-                    backend = "llamacpp"
+                    backend = kind
                     raw_stats = {
                         "model": active_model,
                         "queue": {"running": (hdata or {}).get("running", 0), "waiting": (hdata or {}).get("waiting", 0)},
@@ -298,6 +305,7 @@ def _probe_engine() -> tuple[dict[str, Any], dict[str, Any] | None]:
     engine = {
         "online": online,
         "model": active_model,
+        "model_id": active_model_id,
         "backend": backend,
         "precision": str((raw_stats or {}).get("precision") or ""),
         "has_vision": bool((raw_stats or {}).get("has_vision", False)),
@@ -309,7 +317,7 @@ def _probe_engine() -> tuple[dict[str, Any], dict[str, Any] | None]:
             "format": str(kv.get("format") or ""),
             "bytes": int(kv.get("bytes") or 0),
             "used_tokens": int(kv.get("used_tokens") or 0),
-            "max_tokens": int(kv.get("max_tokens") or 524288),
+            "max_tokens": int(kv.get("max_tokens") or 0),
         },
         "queue": {
             "running": 1 if queue.get("running") is True else int(queue.get("running") or 0),

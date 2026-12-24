@@ -7,6 +7,29 @@ import { api } from "@/lib/api";
 import type { MediaItem, StudioFlowResultItem, StudioFlowStatus, StudioFlowTrack } from "@/lib/types";
 import { usePrefsStore } from "@/store/prefs";
 
+function mediaHref(url: string) {
+  return url.startsWith("/agent/") ? url : "/agent/" + url.replace(/^\/+/, "");
+}
+
+function StudioThumbnail({ item, ru }: { item: MediaItem; ru: boolean }) {
+  const [unavailable, setUnavailable] = useState(false);
+  return (
+    <div className="relative grid aspect-[4/3] place-items-center overflow-hidden bg-[var(--surface-2)]">
+      {unavailable ? (
+        <span className="px-3 text-center text-xs text-[var(--muted)]">
+          {ru ? "Предпросмотр недоступен" : "Preview unavailable"}
+        </span>
+      ) : item.kind === "video" ? (
+        <video src={mediaHref(item.url)} muted playsInline preload="metadata"
+          className="h-full w-full object-contain" onError={() => setUnavailable(true)} />
+      ) : (
+        <img src={mediaHref(item.url)} alt="" loading="lazy" decoding="async"
+          className="h-full w-full object-contain" onError={() => setUnavailable(true)} />
+      )}
+    </div>
+  );
+}
+
 interface CreateStudioViewProps {
   mediaItems: MediaItem[];
   onRefreshMedia: () => Promise<void>;
@@ -36,6 +59,7 @@ export function CreateStudioView({
   const [running, setRunning] = useState(false);
   const [lastOutput, setLastOutput] = useState("");
   const [previewItem, setPreviewItem] = useState<MediaItem | null>(null);
+  const [galleryFilter, setGalleryFilter] = useState<"all" | "image" | "video" | "upscale">("all");
 
   // StudioFlow-2K state
   const [studioSources, setStudioSources] = useState<{ id: string; src: string; label: string }[]>([]);
@@ -105,9 +129,6 @@ export function CreateStudioView({
       { id: "dat2", label: "dat2" },
       { id: "kandinsky-sr", label: "kandinsky-sr" },
       { id: "artegra-dehalo", label: "artegra-dehalo" },
-      { id: "relayvsr", label: "relayvsr" },
-      { id: "seedvr2", label: "seedvr2" },
-      { id: "artegra-v6", label: "artegra-v6" },
     ],
   };
 
@@ -118,6 +139,43 @@ export function CreateStudioView({
       if (!valid) setModelPreset("");
     }
   };
+
+  const modeGuides = {
+    image: ru ? "Создайте изображение по описанию, например кадр товара или фон для макета." : "Create an image from a description, such as a product shot or a background.",
+    video: ru ? "Опишите сцену и движение в коротком клипе. Количество кадров задаёт его длину." : "Describe the scene and motion of a short clip. Frame count sets its length.",
+    upscale: ru ? "Увеличьте готовое фото в 2 или 4 раза. Выберите модель под тип исходника." : "Enlarge an existing image 2× or 4×. Pick a model for your source.",
+    studio2k: ru ? "Обработайте до 20 фото товаров. Студия отделит объект от фона и выровняет кадрирование." : "Process up to 20 product photos. Studio separates the subject from its background and fits the framing.",
+  };
+  const modelGuides: Record<string, [string, string]> = {
+    image: ["Профиль генерации изображений, выбранный на сервере.", "Use the server's default image profile."],
+    video: ["Профиль генерации видео, выбранный на сервере.", "Use the server's default video profile."],
+    upscale: ["Pulse2x — быстрый старт для обычных фотографий.", "Pulse2x is the fast default for ordinary photos."],
+    "flux2-klein": ["Быстрые эскизы предметных кадров и вариантов композиции.", "Quick product concepts and composition variations."],
+    "z-image-turbo": ["Альтернативный рендер, если у первого результата не подошли свет или фактура.", "Try a different rendering of light and texture."],
+    "minimax-h3": ["Базовый выбор для короткой сцены с движением.", "A starting point for short scenes with motion."],
+    "minimax-h3-fast": ["Быстрая проверка движения и постановки кадра.", "Quick checks of motion and framing."],
+    "minimax-h3-full": ["Полный профиль для итогового клипа. Выполняется дольше.", "Full profile for a final clip. Takes longer."],
+    "wan2.2-a14b": ["Другой вариант для сцен со сложным движением.", "An alternative for scenes with complex motion."],
+    "wan2.2-a14b-hq": ["Расширенный прогон Wan для итоговых кадров.", "A longer Wan pass for final footage."],
+    "wan2.2-5b": ["Компактный профиль Wan для черновых прогонов.", "A compact Wan profile for draft runs."],
+    pulse2x: ["Быстрое увеличение обычных фото с сохранением общего вида.", "Fast enlargement for ordinary photos."],
+    realplksr: ["Начните с этой модели, если на исходнике заметно размытие.", "Start here if the source is visibly blurry."],
+    dat2: ["Попробуйте на фото с мелким рисунком, швами и текстурой.", "Try on fine patterns, seams and textures."],
+    "kandinsky-sr": ["Восстанавливает детали небольшого исходника. Сверьте результат с оригиналом.", "Restores details in small sources. Compare the result with your original."],
+    "artegra-dehalo": ["Для картинок со светлым ореолом по контуру после резкости.", "For images with bright halos around sharpened edges."],
+  };
+  const resultLabels: Record<NonNullable<MediaItem["result_type"]>, string> = {
+    image: ru ? "Созданное фото" : "Generated image",
+    video: ru ? "Видео" : "Video",
+    upscale: ru ? "Апскейл" : "Upscale",
+    studio2k: ru ? "Студия 2K" : "Studio 2K",
+    legacy: ru ? "Ранее обработано" : "Earlier result",
+  };
+  const gallery = mediaItems.filter((item) => item.result_type && (
+    galleryFilter === "all" || (galleryFilter === "upscale"
+      ? item.result_type === "upscale" || item.result_type === "studio2k"
+      : item.kind === galleryFilter)
+  ));
 
   const handleStudioUpload = (files: FileList | null) => {
     if (!files || files.length === 0) return;
@@ -166,15 +224,15 @@ export function CreateStudioView({
       id: "realplksr",
       label: ru ? "RealPLKSR (быстрый)" : "RealPLKSR (fast)",
       desc: ru
-        ? "Максимальная скорость (~0.55 с/фото) для массовых каталогов"
-        : "Fastest 4x deblur (~0.55s/SKU) for large product catalogs",
+        ? "Быстрая обработка серии каталожных фото"
+        : "Quick processing for batches of catalog photos",
     },
     {
       id: "kandinsky_hybrid",
       label: "Kandinsky ImageSR 2.0",
       desc: ru
-        ? "Диффузионное восстановление 2K с частотным смешиванием и Lab-защитой"
-        : "Diffusion 2K restoration with frequency-separated blend and Lab lock",
+        ? "Для маленьких фото, где нужно восстановить детали. Проверьте надписи и контуры товара"
+        : "For small images that need detail restoration. Check product lettering and outlines",
     },
   ];
 
@@ -283,7 +341,6 @@ export function CreateStudioView({
       if (res.ok === false) {
         throw new Error(res.error || res.content || "Media job failed on GPU 2");
       }
-      setLastOutput(res.content || JSON.stringify(res));
       toast.success(ru ? "Генерация на GPU 2 завершена" : "Media job completed on GPU 2");
       await onRefreshMedia();
     } catch (e) {
@@ -297,18 +354,12 @@ export function CreateStudioView({
 
   return (
     <div className="h-full overflow-y-auto bg-[var(--bg)] p-4 sm:p-6">
-      <div className="mx-auto max-w-5xl space-y-6">
+      <div className="w-full space-y-6 px-1 md:px-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h1 className="text-xl font-semibold text-[var(--text)]">
-              {ru ? "Медиа-студия (генерация и редактура)" : "Create & Edit Media Studio"}
+            <h1 className="text-2xl font-semibold text-[var(--text)]">
+              {ru ? "Медиа-студия" : "Media Studio"}
             </h1>
-            <p className="text-sm text-[var(--muted)]">
-              {ru
-                ? "Генерация изображений и видео строго на "
-                : "Dedicated image & video generation routed strictly to "}
-              <span className="font-mono text-[var(--accent)]">GPU 2 · Media Router :8180</span>
-            </p>
           </div>
           <button
             type="button"
@@ -320,8 +371,8 @@ export function CreateStudioView({
           </button>
         </div>
 
-        <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
-          <div className="miyori-card space-y-4 border border-[var(--border)] bg-[var(--surface)] p-4 lg:col-span-5">
+        <div className="grid items-start gap-6 lg:grid-cols-[minmax(20rem,26rem)_minmax(0,1fr)]">
+          <div className="miyori-card min-w-0 space-y-4 border border-[var(--border)] bg-[var(--surface)] p-4">
             <div className="grid grid-cols-2 gap-1.5 rounded-xl bg-[var(--surface-2)] p-1 sm:grid-cols-4">
               {(
                 [
@@ -338,18 +389,21 @@ export function CreateStudioView({
                     key={tab.id}
                     type="button"
                     onClick={() => switchMode(tab.id)}
+                    aria-pressed={active}
                     className={`flex cursor-pointer items-center justify-center gap-1 rounded-lg py-1.5 text-xs font-medium transition-colors ${
                       active
                         ? "border border-[var(--accent-border)] bg-[var(--surface)] text-[var(--accent)] shadow-xs"
                         : "text-[var(--muted)] hover:text-[var(--text)]"
                     }`}
                   >
-                    <Icon className="h-3.5 w-3.5" />
+                    <Icon aria-hidden="true" className="h-4 w-4" />
                     <span>{tab.label}</span>
                   </button>
                 );
               })}
             </div>
+
+            <p className="text-sm leading-5 text-[var(--text-2)]">{modeGuides[mode]}</p>
 
             {mode === "upscale" && (
               <div className="rounded-xl border border-dashed border-[var(--border-strong)] bg-[var(--surface-2)] p-3 text-center">
@@ -685,8 +739,10 @@ export function CreateStudioView({
             {mode !== "studio2k" && (
               <div className="grid grid-cols-2 gap-2">
                 <div>
-                  <label className="mb-1 block text-[11px] text-[var(--muted)]">{ru ? "Модель GPU 2" : "GPU 2 Model"}</label>
+                  <label htmlFor="studio-model" className="mb-1 block text-xs text-[var(--text-2)]">{ru ? "Модель" : "Model"}</label>
                   <select
+                    id="studio-model"
+                    aria-describedby="studio-model-guide"
                     value={modelPreset}
                     onChange={(e) => setModelPreset(e.target.value)}
                     className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 py-1.5 font-mono text-xs text-[var(--text)]"
@@ -744,6 +800,12 @@ export function CreateStudioView({
                 </div>
               )}
             </div>
+            )}
+
+            {mode !== "studio2k" && (
+              <p id="studio-model-guide" className="text-xs leading-5 text-[var(--text-2)]">
+                {(modelGuides[modelPreset] ?? modelGuides[mode])[ru ? 0 : 1]}
+              </p>
             )}
 
             {mode === "upscale" && (
@@ -815,40 +877,6 @@ export function CreateStudioView({
               )}
             </div>
 
-            {mode === "studio2k" && sfResults.length > 0 && (
-              <div className="space-y-2 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-2.5 text-xs">
-                <div className="font-medium text-[var(--text)]">
-                  {ru ? "Результаты StudioFlow-2K" : "StudioFlow-2K Results"} ({sfResults.length})
-                </div>
-                <div className="space-y-1.5">
-                  {sfResults.map((r) => (
-                    <button
-                      key={r.name}
-                      type="button"
-                      onClick={() =>
-                        setPreviewItem({
-                          name: r.name,
-                          kind: "image",
-                          size: r.bytes || 0,
-                          mtime: Date.now() / 1000,
-                          url: r.url,
-                        })
-                      }
-                      className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-left hover:border-[var(--accent)]"
-                    >
-                      <span className="truncate font-mono text-[var(--text)]">{r.name}</span>
-                      <span className="shrink-0 font-mono text-[11px] text-[var(--muted)]">
-                        {r.out_size ? `${r.out_size[0]}x${r.out_size[1]}` : "2K"} ·{" "}
-                        {r.elapsed_sec != null ? `${r.elapsed_sec}s` : ""} ·{" "}
-                        {r.mean_delta_e != null ? `dE ${r.mean_delta_e}` : ""}
-                        {r.deskew_angle_deg ? ` · ${r.deskew_angle_deg}°` : ""}
-                      </span>
-                    </button>
-                  ))}
-                </div>
-              </div>
-            )}
-
             {lastOutput && (
               <div className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-2.5 font-mono text-xs text-[var(--text-2)]">
                 {lastOutput}
@@ -856,87 +884,80 @@ export function CreateStudioView({
             )}
           </div>
 
-          <div className="miyori-card border border-[var(--border)] bg-[var(--surface)] p-4 lg:col-span-7">
-            <h2 className="mb-3 text-sm font-semibold text-[var(--text)]">
-              {ru ? "Галерея рабочей папки" : "Workspace Media Gallery"} ({mediaItems.length})
-            </h2>
-            {mediaItems.length === 0 ? (
-              <div className="flex h-64 flex-col items-center justify-center rounded-xl border border-dashed border-[var(--border)] text-center text-sm text-[var(--muted)]">
-                <ImageIcon className="mb-2 h-7 w-7 opacity-50" />
-                <p>
-                  {ru ? "Файлов пока нет в " : "No rendered media yet in "}
-                  <code className="rounded bg-[var(--surface-2)] px-1 py-0.5 font-mono text-xs">workspace/media/</code>
-                </p>
-              </div>
-            ) : (
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                {mediaItems.map((item) => (
-                  <div
-                    key={item.name}
-                    className="overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--surface-2)]"
-                  >
-                    {item.kind === "video" ? (
-                      <video src={`/agent/${item.url}`} controls className="h-44 w-full bg-black object-contain" />
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => setPreviewItem(item)}
-                        className="block w-full cursor-zoom-in bg-[var(--surface)]"
-                        title={ru ? "Открыть во весь экран" : "Open full preview"}
-                      >
-                        <img src={`/agent/${item.url}`} alt={item.name} className="h-44 w-full object-contain" />
-                      </button>
-                    )}
-                    <div className="flex items-center justify-between gap-2 border-t border-[var(--border)] px-3 py-2 text-xs">
-                      <span className="truncate font-mono text-[var(--text-2)]" title={item.name}>
-                        {item.name}
-                      </span>
-                      <div className="flex shrink-0 items-center gap-2">
-                        <a
-                          href={`/agent/${item.url}`}
-                          target="_blank"
-                          rel="noreferrer"
-                          title={ru ? "Открыть в новой вкладке" : "Open in new tab"}
-                          className="inline-flex items-center gap-1 text-[var(--muted)] hover:text-[var(--text)]"
-                        >
-                          <ExternalLink className="h-3.5 w-3.5" />
-                        </a>
-                        <a
-                          href={`/agent/${item.url}`}
-                          download={item.name}
-                          title={ru ? "Скачать" : "Download"}
-                          className="inline-flex items-center gap-1 text-[var(--muted)] hover:text-[var(--text)]"
-                        >
-                          <Download className="h-3.5 w-3.5" />
-                        </a>
-                        {item.kind === "image" && (
-                          <>
-                            <button
-                              type="button"
-                              onClick={() => addGalleryToStudio(item)}
-                              className="cursor-pointer text-[var(--text-2)] hover:text-[var(--accent)]"
-                            >
-                              {ru ? "Студия 2K" : "Studio 2K"}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setSourceImage(item.url);
-                                switchMode("upscale");
-                              }}
-                              className="cursor-pointer text-[var(--accent)] hover:underline"
-                            >
-                              {ru ? "Апскейл 2x/4x" : "Upscale"}
-                            </button>
-                          </>
-                        )}
-                      </div>
-                    </div>
-                  </div>
+          <section aria-labelledby="studio-results" className="min-w-0 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <h2 id="studio-results" className="text-base font-semibold text-[var(--text)]">
+                {ru ? "Результаты" : "Results"} <span className="ml-1 text-sm font-normal tabular-nums text-[var(--muted)]">{gallery.length}</span>
+              </h2>
+              <div className="flex flex-wrap gap-1">
+                {([
+                  ["all", ru ? "Все" : "All"],
+                  ["image", ru ? "Фото" : "Images"],
+                  ["video", ru ? "Видео" : "Video"],
+                  ["upscale", ru ? "Апскейлы" : "Upscales"],
+                ] as const).map(([id, label]) => (
+                  <button key={id} type="button" aria-pressed={galleryFilter === id}
+                    onClick={() => setGalleryFilter(id)}
+                    className={"rounded-lg border px-3 py-1.5 text-xs transition-colors " + (galleryFilter === id
+                      ? "border-[var(--border-strong)] bg-[var(--surface-2)] text-[var(--text)]"
+                      : "border-transparent text-[var(--muted)] hover:text-[var(--text)]")}>
+                    {label}
+                  </button>
                 ))}
               </div>
+            </div>
+            {gallery.length === 0 ? (
+              <p className="grid min-h-48 place-items-center rounded-xl border border-dashed border-[var(--border)] p-4 text-center text-sm text-[var(--muted)]">
+                {galleryFilter === "all"
+                  ? (ru ? "Здесь появятся созданные и обработанные файлы" : "Generated and processed files will appear here")
+                  : (ru ? "В этой категории пока нет результатов" : "No results in this category yet")}
+              </p>
+            ) : (
+              <div className="grid gap-4" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(min(100%, 228px), 1fr))" }}>
+                {gallery.map((item) => {
+                  const output = sfResults.find((result) => result.name === item.name);
+                  return (
+                    <article key={item.name} className="min-w-0 overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--surface)]">
+                      <button type="button" onClick={() => setPreviewItem(item)}
+                        aria-label={(ru ? "Открыть " : "Preview ") + item.name}
+                        className="block w-full cursor-zoom-in text-left focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--accent)]">
+                        <StudioThumbnail item={item} ru={ru} />
+                      </button>
+                      <div className="space-y-2 border-t border-[var(--border)] p-3">
+                        <div className="flex items-center justify-between gap-2 text-xs">
+                          <span className="font-medium text-[var(--text)]">{resultLabels[item.result_type ?? "legacy"]}</span>
+                          {output?.out_size && (
+                            <span className="shrink-0 tabular-nums text-[var(--muted)]">{output.out_size.join(" × ")}</span>
+                          )}
+                        </div>
+                        <p title={item.name} className="truncate text-xs text-[var(--muted)]">{item.name}</p>
+                        <div className="flex min-h-8 flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[var(--text-2)]">
+                          <a href={mediaHref(item.url)} download={item.name}
+                            aria-label={(ru ? "Скачать " : "Download ") + item.name}
+                            className="inline-flex items-center gap-1.5 hover:text-[var(--text)]">
+                            <Download aria-hidden="true" className="h-4 w-4" /> {ru ? "Скачать" : "Download"}
+                          </a>
+                          {item.kind === "image" && (
+                            <>
+                              <button type="button" onClick={() => addGalleryToStudio(item)} className="hover:text-[var(--text)]">
+                                {ru ? "В Студию 2K" : "To Studio 2K"}
+                              </button>
+                              <button type="button" onClick={() => {
+                                setSourceImage(item.url);
+                                switchMode("upscale");
+                              }} className="hover:text-[var(--text)]">
+                                {ru ? "Увеличить" : "Upscale"}
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
             )}
-          </div>
+          </section>
         </div>
       </div>
 
@@ -953,7 +974,7 @@ export function CreateStudioView({
               <span className="truncate font-mono text-[var(--text)]">{previewItem.name}</span>
               <div className="flex shrink-0 items-center gap-2">
                 <a
-                  href={`/agent/${previewItem.url}`}
+                  href={mediaHref(previewItem.url)}
                   target="_blank"
                   rel="noreferrer"
                   className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-1 text-[var(--text)] hover:border-[var(--accent)]"
@@ -962,7 +983,7 @@ export function CreateStudioView({
                   <span>{ru ? "Открыть" : "Open"}</span>
                 </a>
                 <a
-                  href={`/agent/${previewItem.url}`}
+                  href={mediaHref(previewItem.url)}
                   download={previewItem.name}
                   className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent)] px-2.5 py-1 font-medium text-white hover:bg-[var(--accent-hover)]"
                 >
@@ -979,12 +1000,14 @@ export function CreateStudioView({
                 </button>
               </div>
             </div>
-            <div className="overflow-auto bg-black/40 p-2">
-              <img
-                src={`/agent/${previewItem.url}`}
-                alt={previewItem.name}
-                className="max-h-[80vh] max-w-[88vw] object-contain"
-              />
+            <div className="overflow-auto bg-[var(--surface-2)] p-2">
+              {previewItem.kind === "video" ? (
+                <video src={mediaHref(previewItem.url)} controls playsInline
+                  className="max-h-[80vh] max-w-[88vw] object-contain" />
+              ) : (
+                <img src={mediaHref(previewItem.url)} alt={previewItem.name}
+                  className="max-h-[80vh] max-w-[88vw] object-contain" />
+              )}
             </div>
           </div>
         </div>

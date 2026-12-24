@@ -84,6 +84,35 @@ def test_projects_and_memories_crud_and_prompt_injection(monkeypatch, tmp_path):
     assert store.get_session(sid)["project_id"] == ""
 
 
+def test_studio_gallery_excludes_inputs_and_prefers_classified_upscale(monkeypatch, tmp_path):
+    client, _, _ = _client(monkeypatch, tmp_path)
+    auth = ("tester", "test-pass")
+    media_dir = tmp_path / "workspace" / "media"
+    media_dir.mkdir(parents=True)
+    files = {
+        "upload_1798013065220_abcd12.png": b"source",
+        "1798013065_89abcd_uploaded.mp4": b"upload",
+        "upload_1798013065220_abcd12_pulse2x_x2.png": b"scaled",
+        "mcp_comfy_1798013066_12345.png": b"scaled",
+        "mcp_comfy_gen_image_1798013066_56789.png": b"image2",
+        "studio2k_catalog_kandinsky_hybrid_a1b2c3.png": b"studio-result",
+        "minimax-h3_generated.mp4": b"movie",
+        "mcp_comfy_1798013067_12345.png": b"old",
+    }
+    for name, blob in files.items():
+        (media_dir / name).write_bytes(blob)
+
+    response = client.get("/api/media?results_only=true", auth=auth)
+    assert response.status_code == 200
+    results = {item["result_type"]: item for item in response.json()["items"]}
+    assert len(response.json()["items"]) == len(results) == 5
+    assert results["upscale"]["name"] == "upload_1798013065220_abcd12_pulse2x_x2.png"
+    assert set(results) == {"upscale", "image", "studio2k", "video", "legacy"}
+    for item in results.values():
+        assert client.get("/" + item["url"], auth=auth).content == files[item["name"]]
+    assert len(client.get("/api/media", auth=auth).json()["items"]) == len(files)
+
+
 def test_manual_compact_and_media_safety(monkeypatch, tmp_path):
     client, core, store = _client(monkeypatch, tmp_path)
     auth = ("tester", "test-pass")

@@ -76,8 +76,10 @@ export function TelemetryView({
   const sys = snapshot?.system;
   const gpus = snapshot?.gpus || [];
   const ctx = snapshot?.ctx_vault;
+  const engineHistory = history.filter((sample) => sample.modelId === eng?.model_id && sample.tps > 0);
 
-  const currentTps = liveStream.active ? liveStream.tps : lr?.decode_tok_s || 0;
+  const liveModelMatches = liveStream.active && liveStream.modelId === (eng?.model_id || eng?.model);
+  const currentTps = liveModelMatches ? liveStream.tps : lr?.decode_tok_s || 0;
   const kvPct = kv && kv.max_tokens > 0 ? Math.min(100, (kv.used_tokens / kv.max_tokens) * 100) : 0;
 
   const vramChartData = gpus.map((g) => ({
@@ -227,14 +229,16 @@ export function TelemetryView({
 
           <div className="miyori-card border border-[var(--border)] bg-[var(--surface)] p-3.5">
             <div className="flex items-center justify-between text-xs text-[var(--muted)]">
-              <span>KV-кэш ({kv?.format || "512K"})</span>
+              <span>{["KV", kv?.format].filter(Boolean).join(" · ")}</span>
               <Cpu className="h-3.5 w-3.5 text-[var(--ok)]" />
             </div>
             <div className="mt-1 font-mono text-2xl font-bold tabular-nums text-[var(--text)]">
-              {kvPct.toFixed(1)}%
+              {kv?.max_tokens ? kvPct.toFixed(1) + "%" : "—"}
             </div>
             <div className="mt-1 font-mono text-[11px] text-[var(--muted)]">
-              {(kv?.used_tokens || 0).toLocaleString()} / {(kv?.max_tokens || 524288).toLocaleString()} tok
+              {kv?.max_tokens
+                ? (kv.used_tokens.toLocaleString() + " / " + kv.max_tokens.toLocaleString() + " tok")
+                : (ru ? "Движок не сообщает загрузку KV" : "KV usage unavailable from engine")}
             </div>
           </div>
 
@@ -264,7 +268,7 @@ export function TelemetryView({
             </div>
             <div className="h-60 w-full">
               <ResponsiveContainer width="100%" height="100%">
-                <AreaChart data={history} margin={{ top: 6, right: 10, left: 0, bottom: 2 }}>
+                <AreaChart data={engineHistory} margin={{ top: 6, right: 10, left: 0, bottom: 2 }}>
                   <CartesianGrid stroke="var(--border)" strokeDasharray="3 3" />
                   <XAxis dataKey="time" tick={{ fontSize: 10, fill: "var(--muted)" }} />
                   <YAxis tick={{ fontSize: 10, fill: "var(--muted)" }} width={40} />
@@ -295,11 +299,8 @@ export function TelemetryView({
           <div className="miyori-card border border-[var(--border)] bg-[var(--surface)] p-4">
             <div className="mb-2 flex items-center justify-between">
               <h2 className="text-sm font-semibold text-[var(--text)]">
-                {ru ? "Нагрузка GPU 0, CPU и RAM (%)" : "GPU 0, CPU & RAM Load (%)"}
+                {ru ? "Нагрузка GPU, CPU и RAM (%)" : "GPU, CPU & RAM Load (%)"}
               </h2>
-              <span className="font-mono text-[11px] text-[var(--muted)]">
-                {gpus[0]?.temp_c != null ? `${Math.round(gpus[0].temp_c)}°C` : ""}
-              </span>
             </div>
             <div className="h-60 w-full">
               <ResponsiveContainer width="100%" height="100%">
@@ -317,7 +318,13 @@ export function TelemetryView({
                     }}
                   />
                   <Legend wrapperStyle={{ fontSize: "11px" }} />
-                  <Line type="monotone" dataKey="gpu0Util" name="GPU 0 %" stroke="var(--accent)" strokeWidth={2} dot={false} isAnimationActive={false} />
+                  {gpus.map((gpu, index) => (
+                    <Line key={gpu.index} type="monotone"
+                      dataKey={(sample: TelemetrySample) => sample.gpuUtilPct[gpu.index] ?? null}
+                      name={"GPU " + gpu.index + " %"} stroke="var(--accent)"
+                      strokeDasharray={index ? (index + 2) + " 3" : undefined}
+                      strokeWidth={2} dot={false} isAnimationActive={false} />
+                  ))}
                   <Line type="monotone" dataKey="cpuPct" name="CPU %" stroke="#3b82f6" strokeWidth={2} dot={false} isAnimationActive={false} />
                   <Line type="monotone" dataKey="ramPct" name="RAM %" stroke="var(--ok)" strokeWidth={2} dot={false} isAnimationActive={false} />
                 </LineChart>

@@ -1170,7 +1170,8 @@ class McpServer:
                         media_dir = WORKSPACE / "media"
                     media_dir.mkdir(parents=True, exist_ok=True)
                     slug = re.sub(r"[^A-Za-z0-9._-]+", "_", self.name) or "mcp"
-                    fname = f"mcp_{slug}_{int(time.time())}_{uuid.uuid4().hex[:8]}.{ext}"
+                    media_action = {"upscale_image": "upscale_", "gen_image": "gen_image_"}.get(tool, "") if self.name == "comfy" else ""
+                    fname = f"mcp_{slug}_{media_action}{int(time.time())}_{uuid.uuid4().hex[:8]}.{ext}"
                     (media_dir / fname).write_bytes(blob)
                     parts.append(f"[image saved: media/{fname} ({len(blob)} bytes, {mime})]")
                 except (ValueError, OSError) as exc:

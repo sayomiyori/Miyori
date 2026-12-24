@@ -296,7 +296,9 @@ export const api = {
     }),
 
   // Media GPU 2
-  getMedia: () => reqJson<{ items: MediaItem[] }>("/agent/api/media"),
+  getMedia: (resultsOnly = false) => reqJson<{ items: MediaItem[] }>(
+    resultsOnly ? "/agent/api/media?results_only=true" : "/agent/api/media",
+  ),
   generateMedia: (body: {
     mode: "image" | "video" | "upscale";
     prompt?: string;

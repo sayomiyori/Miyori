@@ -120,9 +120,7 @@ export function TelemetryHud({
   }, [mode, pos.x, pos.y, onChangePos]);
 
   const eng = snapshot?.engine;
-  const lr = eng?.last_request;
-  const kv = eng?.kv;
-  const gpu0 = snapshot?.gpus?.[0];
+  const gpus = snapshot?.gpus || [];
   const sys = snapshot?.system;
 
   const activeModelId =
@@ -133,56 +131,34 @@ export function TelemetryHud({
         : selectedModel || "";
   const activeCard = models.find((m) => m.id === activeModelId);
   const isApiModel = Boolean(activeModelId.startsWith("api:") || activeCard?.backend?.startsWith("api:"));
-  const apiStats = isApiModel ? snapshot?.models_metrics?.[activeModelId] : undefined;
-  const isLiveOnActive = liveStream.active && (!liveStream.modelId || liveStream.modelId === activeModelId);
-  const hasRecentLiveForActive = !liveStream.active && liveStream.modelId === activeModelId && liveStream.tps > 0;
+  const engineMatches = Boolean(eng?.online && (eng.model_id || eng.model) === activeModelId);
+  const lr = engineMatches ? eng?.last_request : undefined;
+  const kv = engineMatches && eng?.kv.max_tokens ? eng.kv : undefined;
+  const modelStats = snapshot?.models_metrics?.[activeModelId];
+  const isLiveOnActive = liveStream.active && liveStream.modelId === activeModelId;
+  const displayTps = isLiveOnActive ? liveStream.tps : modelStats?.decode_tok_s || lr?.decode_tok_s || 0;
+  const displayTokens = isLiveOnActive ? liveStream.tokens : modelStats?.generated_tokens || lr?.generated_tokens || 0;
+  const displayTtft = isLiveOnActive ? liveStream.ttftS : modelStats?.ttft_s || lr?.ttft_s || null;
 
-  const displayTps = isApiModel
-    ? isLiveOnActive
-      ? liveStream.tps
-      : apiStats?.decode_tok_s || (hasRecentLiveForActive ? liveStream.tps : 0)
-    : liveStream.active
-      ? liveStream.tps
-      : lr?.decode_tok_s || 0;
-
-  const displayTokens = isApiModel
-    ? isLiveOnActive
-      ? liveStream.tokens
-      : apiStats?.generated_tokens || (hasRecentLiveForActive ? liveStream.tokens : 0)
-    : liveStream.active
-      ? liveStream.tokens
-      : lr?.generated_tokens || 0;
-
-  const displayTtft = isApiModel
-    ? isLiveOnActive
-      ? liveStream.ttftS
-      : apiStats?.ttft_s && apiStats.ttft_s > 0
-        ? apiStats.ttft_s
-        : hasRecentLiveForActive
-          ? liveStream.ttftS
-          : null
-    : liveStream.active
-      ? liveStream.ttftS
-      : lr?.ttft_s || null;
-
-  const kvUsed = isApiModel ? apiStats?.prompt_tokens || promptTokens || 0 : kv?.used_tokens || 0;
-  const kvMax = isApiModel ? apiStats?.context_max || activeCard?.context?.max || 524288 : kv?.max_tokens || 524288;
+  const kvUsed = kv?.used_tokens ?? (isLiveOnActive ? promptTokens : modelStats?.prompt_tokens || lr?.prompt_tokens || 0);
+  const contextLimits = [modelStats?.context_max, activeCard?.n_ctx, activeCard?.context?.max]
+    .filter((limit): limit is number => typeof limit === "number" && limit > 0);
+  const kvMax = kv?.max_tokens ?? (contextLimits.length ? Math.min(...contextLimits) : 0);
   const kvPct = kvMax > 0 ? Math.min(100, (kvUsed / kvMax) * 100) : 0;
 
-  const activeDisplayName = isApiModel
-    ? activeCard?.label || activeModelId.replace(/^api:/, "")
-    : eng?.model || activeCard?.label || "seppia / HUD";
+  const activeDisplayName = activeCard?.label || (engineMatches ? eng?.model : undefined) || activeModelId.replace(/^api:/, "") || (ru ? "Телеметрия" : "Telemetry");
 
   const apiProviderShort = isApiModel
     ? `${(activeCard?.label || activeModelId.replace(/^api:/, "")).split("·")[0].trim()} · API`
-    : eng?.drafter?.kind && eng.drafter.kind !== "none"
+    : engineMatches && eng?.drafter?.kind && eng.drafter.kind !== "none"
       ? `${eng.drafter.kind}${lr?.spec_tokens_per_round ? ` ×${lr.spec_tokens_per_round.toFixed(1)}` : ""}`
-      : eng?.backend || "engine";
+      : (engineMatches ? eng?.backend : undefined) || activeCard?.backend || "—";
 
   const sparkPaths = useMemo(() => {
-    const vals = isApiModel
-      ? (apiStats?.tps_history || []).slice(-28).map((s) => s.tps || 0)
-      : history.slice(-28).map((s) => s.tps || 0);
+    const vals = (modelStats?.tps_history?.length
+      ? modelStats.tps_history
+      : history.filter((s) => s.modelId === activeModelId && s.tps > 0)
+    ).slice(-28).map((s) => s.tps);
     if (isLiveOnActive && liveStream.tps > 0) vals.push(liveStream.tps);
     if (vals.length < 2) {
       return { line: "", area: "" };
@@ -198,7 +174,7 @@ export function TelemetryHud({
     const line = pts.map(([x, y], i) => `${i === 0 ? "M" : "L"}${x},${y}`).join(" ");
     const area = `${line} L${W},${H} L0,${H} Z`;
     return { line, area };
-  }, [isApiModel, apiStats?.tps_history, history, isLiveOnActive, liveStream.tps]);
+  }, [activeModelId, modelStats?.tps_history, history, isLiveOnActive, liveStream.tps]);
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (mode !== "floating") return;
@@ -223,9 +199,9 @@ export function TelemetryHud({
     dragRef.current = null;
   };
 
-  const statusTone = isLiveOnActive || (!isApiModel && (eng?.queue?.running || 0) > 0)
+  const statusTone = isLiveOnActive || (engineMatches && (eng?.queue?.running || 0) > 0)
     ? "bg-amber-400"
-    : (isApiModel ? (activeCard ? activeCard.online : true) : eng?.online)
+    : (activeCard?.online || engineMatches)
       ? "bg-[var(--ok)]"
       : "bg-[var(--muted)]";
 
@@ -240,11 +216,8 @@ export function TelemetryHud({
       >
         <span className={`h-2 w-2 rounded-full ${statusTone}`} />
         <span className="cursor-move font-semibold tabular-nums text-[var(--text)]">
-          {displayTps > 0 ? `${displayTps.toFixed(1)} tok/s` : "seppia"}
+          {displayTps > 0 ? `${isLiveOnActive ? "≈" : ""}${displayTps.toFixed(1)} tok/s` : apiProviderShort}
         </span>
-        {gpu0?.temp_c != null && (
-          <span className="text-[var(--muted)]">· {Math.round(gpu0.temp_c)}°C</span>
-        )}
         <button
           type="button"
           onClick={onToggleCollapsed}
@@ -333,7 +306,7 @@ export function TelemetryHud({
         <div className="flex items-baseline justify-between">
           <div className="flex items-baseline gap-1 font-mono tabular-nums">
             <span className="text-xl font-bold text-[var(--accent)]">
-              {displayTps > 0 ? displayTps.toFixed(1) : "—"}
+              {displayTps > 0 ? `${isLiveOnActive ? "≈" : ""}${displayTps.toFixed(1)}` : "—"}
             </span>
             <span className="text-[10px] text-[var(--muted)]">tok/s</span>
           </div>
@@ -363,37 +336,37 @@ export function TelemetryHud({
         </svg>
 
         <div className="mt-1 flex items-center justify-between font-mono text-[10px] tabular-nums text-[var(--muted)]">
-          <span>tok: {displayTokens > 0 ? displayTokens : "—"}</span>
+          <span>tok: {displayTokens > 0 ? `${isLiveOnActive ? "≈" : ""}${displayTokens}` : "—"}</span>
           <span>ttft: {displayTtft !== null && displayTtft > 0 ? `${displayTtft.toFixed(2)}s` : "—"}</span>
-          <span>
-            {isApiModel ? "ctx" : "kv"}: {fmtTok(kvUsed)}/{fmtTok(kvMax)}
-          </span>
+          {kvMax > 0 && <span>{kv ? "KV" : "ctx"} {fmtTok(kvUsed)}/{fmtTok(kvMax)}</span>}
         </div>
       </div>
 
       {/* Hardware & System bars */}
       <div className="space-y-1.5">
-        <MiniBar
-          label={isApiModel ? (ru ? "Контекст API" : "API Context") : `KV ${kv?.format || "512K"}`}
+        {kvMax > 0 && <MiniBar
+          label={kv ? ["KV", kv.format].filter(Boolean).join(" ") : (ru ? "Контекст" : "Context")}
           valText={`${kvPct.toFixed(1)}%`}
           pct={kvPct}
           tone="ok"
-        />
-        {gpu0 ? (
-          <>
+        />}
+        {gpus.length ? (
+          <div className="max-h-[min(35vh,360px)] space-y-2 overflow-y-auto">
+            {gpus.map((gpu) => <div key={gpu.index}>
             <MiniBar
-              label={`GPU 0 ${gpu0.name.replace("NVIDIA GeForce ", "")}`}
-              valText={`${fmtGb(gpu0.used_mib * 1048576)}/${fmtGb(gpu0.total_mib * 1048576)}G`}
-              pct={gpu0.total_mib > 0 ? (gpu0.used_mib / gpu0.total_mib) * 100 : 0}
+              label={`GPU ${gpu.index} ${gpu.name.replace(/^NVIDIA GeForce /, "")}`}
+              valText={`${fmtGb(gpu.used_mib * 1048576)}/${fmtGb(gpu.total_mib * 1048576)}G`}
+              pct={gpu.total_mib > 0 ? (gpu.used_mib / gpu.total_mib) * 100 : 0}
             />
-            {(gpu0.util_pct != null || gpu0.temp_c != null) && (
+            {(gpu.util_pct != null || gpu.temp_c != null || gpu.power_w != null) && (
               <div className="flex items-center justify-between font-mono text-[10px] tabular-nums text-[var(--muted)]">
-                <span>util: {gpu0.util_pct != null ? `${Math.round(gpu0.util_pct)}%` : "—"}</span>
-                <span>{gpu0.power_w != null ? `${Math.round(gpu0.power_w)}W` : "—"}</span>
-                <span>{gpu0.temp_c != null ? `${Math.round(gpu0.temp_c)}°C` : "—"}</span>
+                <span>{ru ? "Загрузка" : "Load"} {gpu.util_pct != null ? `${Math.round(gpu.util_pct)}%` : "—"}</span>
+                <span>{gpu.power_w != null ? `${Math.round(gpu.power_w)} W` : "—"}</span>
+                <span>{gpu.temp_c != null ? `${Math.round(gpu.temp_c)} °C` : "—"}</span>
               </div>
             )}
-          </>
+            </div>)}
+          </div>
         ) : (
           <div className="flex items-center gap-1.5 font-mono text-[10px] text-[var(--muted)]">
             <Activity className="h-3 w-3" />
