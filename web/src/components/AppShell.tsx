@@ -62,6 +62,7 @@ import { ArtifactDrawer } from "./ArtifactDrawer";
 import { BrandMark, useBrand } from "./BrandProvider";
 import { ChatView } from "./ChatView";
 import { CreateStudioView } from "./CreateStudioView";
+import { DEFAULT_CONTEXT_TOKENS, workingContextTokens } from "@/lib/model-context";
 import { GlobalHoloSidebarCard } from "./GlobalHoloCompanion";
 import { LoginView } from "./LoginView";
 import { MemoryView } from "./MemoryView";
@@ -229,7 +230,7 @@ export function AppShell() {
 
   const [models, setModels] = useState<ModelCard[]>([]);
   const [gpus, setGpus] = useState<GpuInfo[]>([]);
-  const [platformCtx, setPlatformCtx] = useState(524288);
+  const [platformCtx, setPlatformCtx] = useState(DEFAULT_CONTEXT_TOKENS);
   const [selectedModel, setSelectedModel] = useState("");
   const [switchingModelId, setSwitchingModelId] = useState("");
 
@@ -616,11 +617,11 @@ export function AppShell() {
       ? liveStream.modelId
       : prefs.agentMode === "orchestrator" && prefs.orchestratorModel
         ? prefs.orchestratorModel : selectedModel;
-    const m = models.find((x) => x.id === modelId);
-    if (!m || m.context?.max === 0) return 0;
-    const limits = [m.n_ctx, m.context?.max, telemetrySnapshot?.models_metrics?.[modelId]?.context_max]
-      .filter((limit): limit is number => typeof limit === "number" && limit > 0);
-    return limits.length ? Math.min(...limits) : platformCtx;
+    return workingContextTokens(
+      models.find((x) => x.id === modelId),
+      telemetrySnapshot?.models_metrics?.[modelId]?.context_max,
+      platformCtx,
+    );
   }, [models, selectedModel, platformCtx, liveStream.active, liveStream.modelId, prefs.agentMode, prefs.orchestratorModel, telemetrySnapshot]);
 
   const ctxPct = useMemo(
@@ -1738,6 +1739,7 @@ export function AppShell() {
             selectedModel={selectedModel}
             models={models}
             promptTokens={promptTokens}
+            platformContext={platformCtx}
             agentMode={prefs.agentMode}
             orchestratorModel={prefs.orchestratorModel}
             onToggleMode={() => prefs.patchPrefs({ telemetryHudMode: "floating", telemetryHudCollapsed: false })}
@@ -2386,6 +2388,7 @@ export function AppShell() {
             selectedModel={selectedModel}
             models={models}
             promptTokens={promptTokens}
+          platformContext={platformCtx}
             agentMode={prefs.agentMode}
             orchestratorModel={prefs.orchestratorModel}
             onToggleMode={() => prefs.setPref("telemetryHudMode", "docked")}

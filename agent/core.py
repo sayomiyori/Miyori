@@ -1093,22 +1093,33 @@ def _context_max_for(model: str, api_ctx_max: int | None = None) -> int | None:
         return None
 
 
+def _working_context_for(model: str, api_ctx_max: int | None = None) -> int:
+    platform_default = getattr(model_registry, "PLATFORM_CONTEXT_DEFAULT", 524288)
+    if api_ctx_max is not None:
+        return min(platform_default, int(api_ctx_max))
+    if model_registry is None:
+        return platform_default
+    try:
+        limits = model_registry.context_limits(model)
+    except model_registry.RegistryError:
+        return platform_default
+    return min(platform_default, limits["default"], limits["max"])
+
+
 def _context_budget(model: str, messages: list[dict],
                     desired_max_tokens: int | None = None,
                     api_ctx_max: int | None = None) -> tuple[int, str | None]:
     """Return (max_tokens_we_may_ask_for, error). Enforces the 512K platform policy.
 
-    The model profile may declare a larger ceiling; the platform default applies
-    when it does not. Requests that cannot fit must fail loudly - silently
-    truncating the prompt turns a config error into a wrong answer.
+    A model's capacity can be higher or lower than the normal working window.
+    Reject prompts that do not fit unless the caller has explicitly enabled
+    context compaction.
     """
     opts = _TURN_OPTS.get()
     eff_desired = opts.get("desired_max_tokens") if desired_max_tokens is None else desired_max_tokens
     eff_api_ctx = opts.get("api_ctx_max") if api_ctx_max is None else api_ctx_max
     eff_max = MAX_TOKENS if eff_desired is None else int(eff_desired)
-    ctx_max = _context_max_for(model, api_ctx_max=eff_api_ctx)
-    if ctx_max is None:
-        return eff_max, None
+    ctx_max = _working_context_for(model, api_ctx_max=eff_api_ctx)
     prompt = estimate_tokens(messages)
     available = ctx_max - prompt
     if available < 256:
@@ -1380,7 +1391,7 @@ async def _auto_compress_if_needed(session_id: str, messages: list[dict], emit: 
     """Multi-tier non-silent auto-compression above threshold; never alters index-0 system prompt."""
     if not AUTO_COMPACT_ENABLED or len(messages) < 3:
         return messages
-    max_ctx = _context_max_for(model_name, api_ctx_max=api_ctx_max)
+    max_ctx = _working_context_for(model_name, api_ctx_max=api_ctx_max)
     if max_ctx is None:
         return messages
     est_tokens = estimate_tokens(messages)

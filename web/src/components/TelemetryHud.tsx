@@ -19,6 +19,7 @@ import type {
   TelemetrySnapshot,
   UiLang,
 } from "@/lib/types";
+import { workingContextTokens } from "@/lib/model-context";
 
 interface TelemetryHudProps {
   lang: UiLang;
@@ -31,6 +32,7 @@ interface TelemetryHudProps {
   selectedModel?: string;
   models?: ModelCard[];
   promptTokens?: number;
+  platformContext?: number;
   agentMode?: AgentMode;
   orchestratorModel?: string;
   onToggleMode: () => void;
@@ -91,6 +93,7 @@ export function TelemetryHud({
   selectedModel = "",
   models = [],
   promptTokens = 0,
+  platformContext,
   agentMode = "direct",
   orchestratorModel = "",
   onToggleMode,
@@ -140,11 +143,9 @@ export function TelemetryHud({
   const displayTokens = isLiveOnActive ? liveStream.tokens : modelStats?.generated_tokens || lr?.generated_tokens || 0;
   const displayTtft = isLiveOnActive ? liveStream.ttftS : modelStats?.ttft_s || lr?.ttft_s || null;
 
-  const kvUsed = kv?.used_tokens ?? (isLiveOnActive ? promptTokens : modelStats?.prompt_tokens || lr?.prompt_tokens || 0);
-  const contextLimits = [modelStats?.context_max, activeCard?.n_ctx, activeCard?.context?.max]
-    .filter((limit): limit is number => typeof limit === "number" && limit > 0);
-  const kvMax = kv?.max_tokens ?? (contextLimits.length ? Math.min(...contextLimits) : 0);
-  const kvPct = kvMax > 0 ? Math.min(100, (kvUsed / kvMax) * 100) : 0;
+  const ctxUsed = isLiveOnActive ? promptTokens : modelStats?.prompt_tokens || lr?.prompt_tokens || 0;
+  const ctxMax = workingContextTokens(activeCard, modelStats?.context_max, platformContext);
+  const ctxPct = ctxMax > 0 ? Math.min(100, (ctxUsed / ctxMax) * 100) : 0;
 
   const activeDisplayName = activeCard?.label || (engineMatches ? eng?.model : undefined) || activeModelId.replace(/^api:/, "") || (ru ? "Телеметрия" : "Telemetry");
 
@@ -338,16 +339,22 @@ export function TelemetryHud({
         <div className="mt-1 flex items-center justify-between font-mono text-[10px] tabular-nums text-[var(--muted)]">
           <span>tok: {displayTokens > 0 ? `${isLiveOnActive ? "≈" : ""}${displayTokens}` : "—"}</span>
           <span>ttft: {displayTtft !== null && displayTtft > 0 ? `${displayTtft.toFixed(2)}s` : "—"}</span>
-          {kvMax > 0 && <span>{kv ? "KV" : "ctx"} {fmtTok(kvUsed)}/{fmtTok(kvMax)}</span>}
+          {ctxMax > 0 && <span>ctx {fmtTok(ctxUsed)}/{fmtTok(ctxMax)}</span>}
         </div>
       </div>
 
       {/* Hardware & System bars */}
       <div className="space-y-1.5">
-        {kvMax > 0 && <MiniBar
-          label={kv ? ["KV", kv.format].filter(Boolean).join(" ") : (ru ? "Контекст" : "Context")}
-          valText={`${kvPct.toFixed(1)}%`}
-          pct={kvPct}
+        {ctxMax > 0 && <MiniBar
+          label={ru ? "Рабочий контекст" : "Working context"}
+          valText={`${ctxPct.toFixed(1)}%`}
+          pct={ctxPct}
+          tone="ok"
+        />}
+        {kv && <MiniBar
+          label={["KV", kv.format].filter(Boolean).join(" ")}
+          valText={`${fmtTok(kv.used_tokens)}/${fmtTok(kv.max_tokens)}`}
+          pct={(kv.used_tokens / kv.max_tokens) * 100}
           tone="ok"
         />}
         {gpus.length ? (

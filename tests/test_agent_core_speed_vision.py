@@ -50,6 +50,26 @@ def test_estimate_tokens_caps_base64_image_cost():
     assert est < 3000
 
 
+def test_working_context_keeps_platform_default_when_switching_profiles(monkeypatch):
+    from types import SimpleNamespace
+
+    registry = SimpleNamespace(
+        PLATFORM_CONTEXT_DEFAULT=524288,
+        context_limits=lambda model: (
+            {"default": 262144, "max": 262144} if model == "small"
+            else {"default": 524288, "max": 1048576}
+        ),
+    )
+    monkeypatch.setattr(core, "model_registry", registry)
+    assert core._working_context_for("large") == 524288
+    assert core._working_context_for("api:larger", api_ctx_max=1000000) == 524288
+    assert core._working_context_for("small") == 262144
+    assert core._context_max_for("large") == 1048576
+    monkeypatch.setattr(core, "estimate_tokens", lambda _: 524200)
+    allowance, error = core._context_budget("large", [], desired_max_tokens=4096)
+    assert allowance == 0 and "allows 524288" in error
+
+
 def test_chat_stream_sends_enable_thinking_false_by_default(monkeypatch):
     captured: list[dict] = []
     metrics: list[dict] = []
