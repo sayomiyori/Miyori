@@ -9,7 +9,7 @@
 
 Three constraints surfaced after `0.1.0`:
 
-1. **Strict card ownership on `hardpro-llm`**: `GPU 0` exclusively hosts the agent's `seppia` (`Qwen4-35B-A3B`) engine; `GPU 1` hosts an external website AI assistant that Miyori must never declare, touch, start, or evict; `GPU 2` hosts `ComfyUI` for content generation. The prior `T-3.5` profile (`qwen-vl-27b` on `GPU 1`) violated that boundary.
+1. **Strict card ownership on the reference installation**: `GPU 0` exclusively hosts the agent's `seppia` (`Qwen4-35B-A3B`) engine; `GPU 1` hosts an independently managed workload that Miyori must never declare, touch, start, or evict; `GPU 2` hosts `ComfyUI` for content generation. The prior `T-3.5` profile (`qwen-vl-27b` on `GPU 1`) violated that boundary.
 2. **Native Vision inside `seppia` on `GPU 0`**: `Qwen4-35B-A3B` and `seppia` (`v0.6.4`+) support `--vision <mmproj-path>` with `--quant vision=int8`, keeping the vision tower (`~451 MiB`) in Pinned Host RAM (`+0 MiB` permanent VRAM) and streaming layers through a tiny temporary buffer on `GPU 0` only during image encoding. `seppia serve [MODEL]` takes `MODEL` as a positional argument right after `serve`, followed by `--vision <PATH>` and `--model-id <NAME>`.
 3. **Disconnected HTTP MCP fleet (`T-3.4`) and browser token tax**: `config/mcp/` runs FastMCP sidecars and `Obscura --slim` over Streamable-HTTP, while `agent/mcp.py` only spoke stdio. Meanwhile, `@playwright/mcp` injects 11–14K schema tokens per turn, whereas `Obscura --slim` advertises 9 tools (~940 tokens) on a ~57 MB Rust + V8 runtime.
 
@@ -22,7 +22,7 @@ Three constraints surfaced after `0.1.0`:
 
 ## Alternatives
 
-- Keep Vision on `GPU 1` (`qwen-vl-27b`): conflicts with the website AI assistant on `GPU 1`.
+- Keep Vision on `GPU 1` (`qwen-vl-27b`): conflicts with its independent workload.
 - Replace `seppia` with `llama.cpp` on `GPU 0`: loses 3–5× decode speed and breaks the 512K context budget on 24 GiB VRAM.
 - Keep `agent/mcp.py` stdio-only: leaves the `config/mcp/` FastMCP fleet and `Obscura` disconnected from `miyori-agent`.
 

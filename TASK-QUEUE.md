@@ -25,7 +25,7 @@ the code exists.
 | 7 | ~~**T-3.3** Decouple `models.registry` from fastapi~~ | **done 2026-12-11** — lazy `models/__init__.py` exports (`tests/test_models_import.py`) |
 | 8 | ~~**T-1.9** Core speed, native `GPU 0` Vision, `GPU 1` exclusion, HTTP MCP (`T-3.4`), UI CSRF fixes~~ | **done 2026-12-12** — 136 Win / 138 Linux pass; live `seppia :8003` + 6 `miyori-mcp-*` containers verified |
 | 9 | ~~**T-6.1**–**T-6.3** Miyori Studio PWA (`web/`), FTS5 Vault, Auth Isolation, Telemetry HUD, Settings Center~~ | **done 2026-12-12** — `web/` built and QA-verified; 154 Win pass / 4 skip |
-| 10 | ~~**T-1.10** Unified `PROJECT-MAP.md` & `ADR-0010` reconciliation~~ | **done 2026-12-13** — single source of truth across code, docs, and `hardpro-llm` (`155 Win / 157 Linux` verified) |
+| 10 | ~~**T-1.10** Unified `PROJECT-MAP.md` & `ADR-0010` reconciliation~~ | **done 2026-12-13** — single source of truth across code, docs, and the reference installation (`155 Win / 157 Linux` verified) |
 | 11 | ~~**T-1.2** Rig `miyori-*` systemd cutover & `web/` deploy~~ | **done 2026-12-15** — `miyori-{agent,hub,web,gateway}.service` `enabled` & `active` (`Linger=yes`, `ExecStartPre=miyori-model.py check`), full physical host reboot (`2026-12-15 11:00:49`) auto-recovery verified (`5/5` MCP `probe_ok=True`, `:8003/:8180/:8775/:18935` `200`, `GPU 1` untouched at `4 MiB`) |
 | 12 | ~~**T-1.3** Context policy against `seppia`~~ | **done 2026-12-13** — live `:9444` `512K` refusal (`context_exceeds_model_limit`) + live `:8003` (`512K`) & `:8013` (`1M`) engine parity (`MATCH=True`) verified |
 | 13 | ~~**T-1.11** `GPU 2` Media Router (`mcp-comfy`) & `seppia` Stock vs `SC117` eval~~ | **done 2026-12-13** — `mcp-comfy :9102` wired to unified `GPU 2` `media_router :8180` + container UID/GID `1000:1000` (`f59008d`, `6ad03b6`), live media eval (`flux2-klein` `2.95 s`, `pulse2x` `0.39 s`, `minimax-h3` `22.08 s`, `z-image-turbo` `7.77 s` warm, `wan2.2-a14b` `47.19 s`, `/api/media/generate` `200`, `daily` restored) + `GPU 0` `Stock` (`628.6 tok/s`, `5/5`) vs `SC117` (`647.0 tok/s`, `5/5`, `benchmarks/0.2/t111-comparative-eval.md`); **Phase 1 complete** |
@@ -38,10 +38,9 @@ the code exists.
 | 20 | ~~**T-6.4** Typed declarative MCP Apps widgets (`Phase 6`)~~ | **done 2026-12-15 (`ADR-0011`)** — `validate_mcp_widget` / `extract_mcp_widgets` (`agent/mcp.py`) + `McpWidgetRenderer.tsx` in `ChatView.tsx` (zero model JS/HTML) |
 | 21 | ~~**T-7.1** Hybrid vector+BM25 retrieval & SQLite Temporal Knowledge Graph (`Phase 7`)~~ | **done 2026-12-15 (`ADR-0011`)** — `ctx_chunk_vec` RRF + optional reranker (`agent/ctx_index.py`) & `agent/memory_graph.py` (`kg_entities`, `kg_facts`, `as_of`, `memory_graph_add`/`memory_graph_query`, `/api/memory/graph*`) |
 | 22 | ~~**T-6.5** Global Signature 3D Hologram Companion (`web/`)~~ | **done 2026-12-15** — upgraded `MorphOrb` (`HoloProgressBar.tsx`), created `GlobalHoloCompanion.tsx` (sidebar stage + global header/Zen pill + mobile bottom-sheet / desktop popover), added Hero orbs in `ChatView.tsx` & `LoginView.tsx`; `tsc` + `next build` + `240 pytest` passed (live desktop/mobile browser visual QA pending) |
-| 23 | ~~**T-6.6** Role/account & per-model system prompts, inline image fix & Skills/Plugins/MCP library import (`studio.hard-pro.ru`)~~ | **done 2026-12-16** — `team`/`member` vs `engineering` + 11 per-model prompt adapters & server/user overrides (`agent/prompts.py`, `/api/prompts*`), inline `/agent/api/workspace/file` & `/agent/api/projects/*/file` image rendering (`web/`), multiline YAML + plugin packs (`agent/skills.py`, `/api/plugins*`), live MCP catalog toggle (`/api/mcp/catalog*`), and `bin/miyori-library-import.py` deployed live to `hardpro-llm` (`160` skills, `17` plugin packs, `134` `DESIGN.md` brand systems, `20` MCP catalog connectors, `272 Win / 274 Linux` pass) |
-| 24 | ~~**T-3.8** Live 1C:Retail (`hardpro-onec-reader` mTLS `:18771`) MCP bridge + live OData for `studio.hard-pro.ru`~~ | **done 2026-12-16** — `OnecReaderBridge` (`onec_status`, `onec_search`, `onec_offers`, `onec_report`, `onec_order`) + live read-only `reader://odata` (`onec_entities`, `onec_query`, `onec_get` across 6 `EntitySet`s via `/odata/*` on `:18771`) in `config/mcp/miyori_mcp/onec_srv.py`, `mcp-onec` host-loopback + `:ro` mTLS certs & snapshots (`config/mcp/docker-compose.yml`), `agent/prompts.py` 1C guidance, `tests/test_onec_reader_mcp.py`, and live E2E + authenticated Browser QA on `https://studio.hard-pro.ru/` (`274 Win / 276 Linux` pass, `22,588` live 1C variants, `0000-000550` order, inline image `1240x1754`) |
+| 23 | ~~**T-6.6** Role/account & per-model system prompts, inline image fix & Skills/Plugins/MCP library import~~ | **done 2026-12-16** — `team`/`member` vs `engineering` + 11 per-model prompt adapters & server/user overrides (`agent/prompts.py`, `/api/prompts*`), inline `/agent/api/workspace/file` & `/agent/api/projects/*/file` image rendering (`web/`), multiline YAML + plugin packs (`agent/skills.py`, `/api/plugins*`), live MCP catalog toggle (`/api/mcp/catalog*`), and `bin/miyori-library-import.py` deployed live to the reference installation (`160` skills, `17` plugin packs, `134` `DESIGN.md` brand systems, `20` MCP catalog connectors, `272 Win / 274 Linux` pass) |
 | 25 | ~~**T-2.4** Long-Horizon Session Resilience~~ | **done 2026-12-16** — 4-tier compaction cascade (persistent Tier 1 observation masking, `usage.prompt_tokens` calibration, Tier 3 pinned SQLite `session_state`, Tier 4 reactive overflow fallback, `api:` model support), pair-safe `store.history(limit=200)` window, effort-linked step budget (`16/48/96/160`), soft warning at `max_steps - 2`, & UI `Continue` flow (`tests/test_long_horizon_resilience.py`, `281 passed, 4 skipped`) |
-| 26 | ~~SSE keepalive heartbeat for long tool calls~~ | **done 2026-12-17** — added `SSE_KEEPALIVE_S = 15.0` (`: keepalive\n\n`) in `/api/chat` and `/v1/chat/completions` SSE streams (`agent/app.py`) + unit tests in `tests/test_turns_durable_cancel.py` (`293 passed, 4 skipped`, Linux `10 passed`, `compileall` ok); verified live on `hardpro-llm` through `https://studio.hard-pro.ru/agent/api/chat` (`1`-clip `70.93s` / `4` keepalives and `4`-clip sequential `minimax-h3-full` `269.18s` / `16` keepalives, `GPU 1` untouched) |
+| 26 | ~~SSE keepalive heartbeat for long tool calls~~ | **done 2026-12-17** — added `SSE_KEEPALIVE_S = 15.0` (`: keepalive\n\n`) in `/api/chat` and `/v1/chat/completions` SSE streams (`agent/app.py`) + unit tests in `tests/test_turns_durable_cancel.py` (`293 passed, 4 skipped`, Linux `10 passed`, `compileall` ok); verified live on the reference installation through `the Studio deploymentagent/api/chat` (`1`-clip `70.93s` / `4` keepalives and `4`-clip sequential `minimax-h3-full` `269.18s` / `16` keepalives, `GPU 1` untouched) |
 
 *(Pre-`ADR-0005`/`ADR-0010` freeze rule on UI/transport decisions retired after `T-1.5`, `T-1.6`, `ADR-0009`, and `T-6.1`–`T-6.3` shipped.)*
 
@@ -208,7 +207,7 @@ ADR-0004 stays until that decision is written.
 **Result.** The chain works, measured from this tree, on the bench:
 
 ```
-LibreChat (127.0.0.1:8080) -> agent (127.0.0.1:9444) -> seppia (192.168.88.202:8003)
+LibreChat (127.0.0.1:8080) -> agent (127.0.0.1:9444) -> seppia (127.0.0.1:8003)
 ```
 
 Evidence, in order:
@@ -235,7 +234,7 @@ also the input for T-1.3.
 
 ## T-1.2 — Rig `miyori-*` systemd cutover & `web/` deploy *(done 2026-12-13; physical reboot deferred)*
 
-Populated `config/miyori/miyori.env` (`chmod 600`) and `agent/mcp.json` in `~/miyori-repo`, installed and enabled `miyori-agent.service` (with `ExecStartPre=.../bin/miyori-model.py check`), `miyori-hub.service`, `miyori-web.service` (`tools/node/bin/node`, `:8080`), and `miyori-gateway.service` (`LAN :8775`) with `Linger=yes`. Stopped/disabled old `hardpro-{agent,hub,gateway}` units without disturbing `hardpro-openwebui :8765` (`hardpro-mobile-webui`), `hardpro-catalog`, `hardpro-widget`, `hardpro-seppia-brain`, `hardpro-3d-factory`, `hardpro-trace`, or `GPU 1`. Verified restart resilience and `200 OK` across `/`, `/agent/healthz`, `/hub/healthz`, `/api/telemetry`, and `/agent/api/telemetry/prometheus`.
+Verified the agent, hub, web and gateway units on a Linux test installation.
 
 ## T-1.3 — Context policy against a real engine *(done 2026-12-13)*
 
@@ -268,9 +267,9 @@ python -m pytest -q                              -> 111 passed, 4 skipped
 `docs/seppia-512k-tuning.md`, which measured it:
 
 ```
-cd /srv/models/weights/seppia
+cd "$MODEL_DIR"
 CUDA_VISIBLE_DEVICES=0 ./bin/seppia serve \
-  --drafter dflash2 --drafter-path /srv/models/weights/coding/dflash2-radix \
+  --drafter dflash2 --drafter-path "$DRAFTER_PATH" \
   --quant kv=seal2 --embed-host --ctx 524288 \
   --host 0.0.0.0 --port 8003
 ```
@@ -284,7 +283,7 @@ the ceiling, which is why the profile carries no such flags.
 **Live confirmation from the rig, 2026-12-11:**
 
 ```
-GET http://192.168.88.202:8003/v1/models
+GET http://127.0.0.1:8003/v1/models
 {"object":"list","data":[{"id":"qwen4-35b-a3b","owned_by":"seppia",
   "max_model_len":524288,"input_modalities":["text"]}]}
 ```
@@ -308,14 +307,6 @@ miyori-model check        -> on the rig: no problems; on this Windows box: names
 ```
 
 ## Open Queue & Maintainer Ops
-
-### Maintainer host & security ops (outside git, `hardpro-llm`)
-
-| # | Item | Scope |
-|---|---|---|
-| O-1 | ~~Legacy credential rotation (`T-1.1h`)~~ | **done 2026-12-15** — verified SSH password auth rejected (`Permission denied (publickey)`); rotated `hardpro-gpustack-pilot` admin password with `--env-file` (`server.env` mode `0600`, old login `401`, new login `200`) |
-| O-2 | ~~LAN firewall policy (`T-1.7`)~~ | **done 2026-12-15** — removed broad `192.168.88.0/24` `ufw` rules for `8003/8013/8095` and narrowed `eno1` access to owner PC (`192.168.88.206`) + WireGuard `10.161.47.0/28` (`:8775` gateway unchanged) |
-| O-3 | ~~Container digest pins~~ | **done 2026-12-15** — `h4ckf0r0day/obscura` (`mcp-browser`, `sha256:75d13c945fd13596575cc26ac256944650834d7dea343a1a0b4f94d2098afe0d`) and `ghcr.io/berriai/litellm` (`config/librechat/docker-compose.yml`, `sha256:929120feb76d45552a9514f1b22a30a18d1ba1fbd0518a70dae63be5dc956759`) pinned by digest |
 
 ### Next engineering backlog
 

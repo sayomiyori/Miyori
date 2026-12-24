@@ -34,4 +34,4 @@ python -m pytest -q
 
 ## Reporting a security issue
 
-Do not open a public issue. See [SECURITY.md](../SECURITY.md).
+Do not open a public issue. See [SECURITY.md](SECURITY.md).

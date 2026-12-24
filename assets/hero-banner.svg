@@ -800,7 +800,7 @@
   <!-- Right Panel: ASCII / Pixel Hardware Topology Stack -->
   <g transform="translate(730, 30)">
     <!-- ASCII Header Bar -->
-    <text x="0" y="13" class="m" font-size="10.5" font-weight="600" fill="#8FB0D9">[HARDPRO-LLM :: ADR-0009 CARD ISOLATION]</text>
+    <text x="0" y="13" class="m" font-size="10.5" font-weight="600" fill="#8FB0D9">[REFERENCE RIG :: ADR-0009 CARD ISOLATION]</text>
     <!-- Live stepped pixel indicator -->
     <rect x="330" y="3" width="102" height="14" rx="2" fill="#0B1936" stroke="#2563EB" stroke-width="1"/>
     <rect x="336" y="8" width="4" height="4" fill="#38BDF8" class="scan"/>

@@ -11,7 +11,7 @@ two are.
 
 | Host | What it is | What runs there |
 |---|---|---|
-| `hardpro-llm` — 3x RTX 3090 (24 GiB), EPYC 7543, 503 GiB RAM, `192.168.88.202` | the rig | everything: models, services, containers |
+| the reference installation — 3x RTX 3090 (24 GiB), EPYC 7543, 503 GiB RAM | the rig | everything: models, services, containers |
 | Windows bench (`HOME-PC`) | editor and test harness | `pytest`, `compileall`, `compose config`, `web/` (`npm run build`) & browser QA. Nothing is hosted here. |
 
 ## Target stack
@@ -72,7 +72,7 @@ two are.
 
 | Thing | Where |
 |---|---|
-| weights | `/srv/models/weights/` (seppia tree, DFlash2, 27B gguf + projector) |
+| weights | Configured weights directory (seppia tree, DFlash2, 27B gguf + projector) |
 | sessions | `$MIYORI_ROOT/agent/sessions.sqlite` |
 | switchboard state | `$MIYORI_MODELS_DIR/state.json` |
 | memory | Hindsight / Cognee stores (planned) |

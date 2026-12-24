@@ -1,6 +1,6 @@
 {
   "date": "2026-12-13",
-  "host": "hardpro-llm",
+  "host": "3x RTX 3090 reference rig",
   "topology": {
     "gpu0": "RTX 3090 24 GiB — seppia v0.6.4 cu135 (512K seal2, DFlash2, mmproj-BF16 in Host RAM)",
     "gpu1": "RTX 3090 24 GiB — idle / untouched (4 MiB, ADR-0009)",

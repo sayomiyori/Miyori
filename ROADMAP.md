@@ -23,7 +23,7 @@ Updated 2026-12-15 (`ADR-0010`, `T-1.11`, `T-1.2`): All Phase 1 cutover, context
 | 2 | Benchmark: raw model / Miyori agent (`T-1.5` A+B + post-`T-1.9`) | **done 2026-12-12** — `benchmarks/0.2/ab-three-way.md` & `t19-after-ab.md`; LibreChat Scenario C closed (`ADR-0010`) |
 | 3 | MCP transport comparison (`stdio` vs persistent `Streamable-HTTP`) | **done 2026-12-10 (`T-1.6`)** & adopted **2026-12-12 (`ADR-0009`, `T-1.9`)** |
 | 4 | End-to-end run against a real local model from this tree | **done 2026-12-11 (`T-1.1`)** + **2026-12-12 (`T-1.9`)** |
-| 5 | `systemd` units (`miyori-*` + `miyori-web.service`) installed on `hardpro-llm` | **done 2026-12-15 (`T-1.2`)** — all 4 `enabled` + `active` (`Linger=yes`), restart & physical host power-cycle auto-recovery verified |
+| 5 | `systemd` units (`miyori-*` + `miyori-web.service`) installed on the reference installation | **done 2026-12-15 (`T-1.2`)** — all 4 `enabled` + `active` (`Linger=yes`), restart & physical host power-cycle auto-recovery verified |
 | 6 | `miyori-model check` wired as pre-flight gate in the service start path | **done 2026-12-13 (`T-1.2`)** — `ExecStartPre` in `miyori-agent.service` |
 | 7 | Context policy validated end-to-end against live `seppia` (`512K` & `1M` refusal test) | **done 2026-12-13 (`T-1.3`)** — live `:9444` refusal + live `:8003` (`512K`) & `:8013` (`1M`) parity verified |
 
@@ -62,11 +62,11 @@ without reading logs. *(Verified live 2026-12-15.)*
 1. **Done (`T-5.1`):** Outbound HTTP long-polling Device Agent (`agent/devices.py` + `bin/miyori-device.py` over `httpx`, zero inbound device ports), cryptographic pairing codes, SHA-256 per-device Bearer tokens, capability manifest, strict `--root` symlink/traversal sandbox, and `device_exec` (`list_dir`, `read_file`, `write_file`, `run_shell`).
 
 Exit criterion: a laptop behind NAT runs a command and transfers a file through the
-workspace without opening a port. *(Verified live 2026-12-15 across Windows <-> `hardpro-llm`.)*
+workspace without opening a port. *(Verified live 2026-12-15 across Windows <-> the reference installation.)*
 
 ## PHASE 6 — Frontend *(done 2026-12-15: Miyori Studio PWA + Orchestrator/Auto-Review + OfficePreview + HoloProgressBar + Declarative MCP Widgets)*
 
-1. **Done (`T-6.1`–`T-6.3`, `T-1.2`, `3dc5c6e`, `e414241`, `7f5849b`):** `web/` deployed on `hardpro-llm` (`miyori-web.service` `:8080` behind `:8775`) with RU/EN UI, multi-user auth isolation, Orchestrator / Auto-Review mode switch, `HoloProgressBar` 3D orb, live `reasoning_delta`, inline media + `206` Range video streaming, `OfficePreview` (`.pptx`/`.docx`/`.xlsx`/`.csv`/`.zip`) + resizable `ArtifactDrawer`, `ModelPicker` subgroups, white-label `BrandProvider`, 10-section Settings Center & Rudex Studio, Recharts/Mermaid visuals, Telemetry HUD, and responsive mobile layout.
+1. **Done (`T-6.1`–`T-6.3`, `T-1.2`, `3dc5c6e`, `e414241`, `7f5849b`):** `web/` deployed on the reference installation (`miyori-web.service` `:8080` behind `:8775`) with RU/EN UI, multi-user auth isolation, Orchestrator / Auto-Review mode switch, `HoloProgressBar` 3D orb, live `reasoning_delta`, inline media + `206` Range video streaming, `OfficePreview` (`.pptx`/`.docx`/`.xlsx`/`.csv`/`.zip`) + resizable `ArtifactDrawer`, `ModelPicker` subgroups, white-label `BrandProvider`, 10-section Settings Center & Rudex Studio, Recharts/Mermaid visuals, Telemetry HUD, and responsive mobile layout.
 2. **Done (`ADR-0011`, 2026-12-15):** Validated declarative MCP Apps widgets (`agent/mcp.py` `validate_mcp_widget` / `extract_mcp_widgets` + `web/src/components/McpWidgetRenderer.tsx` for `metrics`, `kv`, `table`, `status`, `list`) with zero model-supplied JS/HTML.
 
 Exit criterion: a session started on desktop can be followed on a phone, with the same

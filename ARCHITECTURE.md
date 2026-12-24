@@ -57,13 +57,13 @@ When disabled (default), there are zero external API calls and zero extra hops.
 ## 3. Model catalog and strict 3-GPU policy (`ADR-0009`)
 
 `config/miyori/profiles.json` (mirroring `models/profiles.json`) is hand-written
-policy, not auto-discovery. On `3x RTX 3090` (`hardpro-llm`):
+policy, not auto-discovery. On `3x RTX 3090` (reference installation):
 
 - **`GPU 0` (Agent Brain):** `seppia v0.6.4 cu134` (`qwen4-35b-a3b`, 512K default /
   1M opt-in `seal2`), weights + `DFlash2` + `kv=seal2` in VRAM, `--embed-host` and
   native `--vision <mmproj>` (`vision=int8`) in Pinned Host RAM (`+0 MiB` permanent VRAM).
-- **`GPU 1` (Website AI Assistant):** external production service — **never declared,
-  queried, touched, or evicted by Miyori**.
+- **`GPU 1` (Reserved):** independently managed workload. Miyori can report hardware
+  telemetry for this card. Its model lifecycle stays outside the registry.
 - **`GPU 2` (Content Generator):** `ComfyUI` (`127.0.0.1:8188`, `backend: "external"`,
   `health_path: "/system_stats"`, `context: {default: 0, max: 0}`).
 
@@ -84,7 +84,9 @@ context_limits(model) -> {"default": int, "max": int}
 assert_fits(model, prompt_tokens, max_tokens) -> int   # or raises
 ```
 
-- Platform default: **524,288 tokens** (`MIYORI_CONTEXT_DEFAULT`).
+- Platform default: **524,288 tokens** (`MIYORI_CONTEXT_DEFAULT`). Switching models uses
+  this working window, capped by the model's limit. Larger engine capacities remain
+  visible separately.
 - A profile may raise `max` (e.g. `qwen4-35b-a3b-1m` on `seal2`); `default <= max` always.
 - Requests exceeding `max` (or leaving fewer than 64 tokens for completion) fail
   explicitly with `context_exceeds_model_limit` — never silently truncated.

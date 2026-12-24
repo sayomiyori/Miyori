@@ -23,7 +23,7 @@ Two kinds of records live here:
 | [0006](docs/decisions/ADR-0006-one-model-name.md) | One model id in the menu; review and vision are the agent's tools | accepted | 2026-12-11 |
 | [0008](docs/decisions/ADR-0008-platform-stack.md) | Platform stack: OpenClaw gateway, PydanticAI + Temporal, Next.js UI, FastMCP + ToolHive, memory, voice, OTel | **partially superseded by 0010** (future phases kept) | 2026-12-11 |
 | [0009](docs/decisions/ADR-0009-streamable-http-mcp-and-single-gpu-vision.md) | Streamable-HTTP MCP (`Obscura --slim`), native `seppia` Vision on `GPU 0`, and strict `GPU 1` exclusion | accepted | 2026-12-12 |
-| [0010](docs/decisions/ADR-0010-settled-stack-and-source-of-truth.md) | Settled Dec 12 stack (Miyori Studio PWA + FastAPI core + FTS5 Vault), single source of truth, and legacy `hardpro-*` cutover boundary | accepted | 2026-12-13 |
+| [0010](docs/decisions/ADR-0010-settled-stack-and-source-of-truth.md) | Settled Dec 12 stack (Miyori Studio PWA + FastAPI core + FTS5 Vault), single source of truth, and legacy service cutover boundary | accepted | 2026-12-13 |
 | [0011](docs/decisions/ADR-0011-lean-native-phase-closures.md) | Lean Miyori-native closures for Phases 2, 3, 6, and 7 (SQLite workflows & KG, hardened Docker MCP, git/subtree skills, typed MCP widgets, hybrid BM25+vector retrieval; Langfuse optional) | accepted | 2026-12-15 |
 
 ## D-series
@@ -36,13 +36,11 @@ Two kinds of records live here:
 | D14 | The 0.2 benchmark measures raw model / agent / external UI | 2026-12-10 | accepted |
 | D15 | The UI decision (Q2) waits for 0.2 numbers | 2026-12-10 | **superseded by ADR-0005 / ADR-0008 / ADR-0010** |
 | D16 | Pre-publication hardening: CSRF, SSRF pinning, process identity, pinned inputs | 2026-12-11 | accepted |
-| D17 | The old `hardpro-*` deployment is retired; the system is rebuilt on the chosen qwen4-35b configuration, and its snapshot is archived, not migrated | 2026-12-11 | accepted |
+| D17 | The predecessor deployment is retired; the system is rebuilt on the chosen qwen4-35b configuration, and its snapshot is archived, not migrated | 2026-12-11 | accepted |
 
 ### D17 — the old deployment is retired, not migrated
 
-**Decision.** The `hardpro-*` services on the rig (`hardpro-agent`, `hardpro-hub`,
-`hardpro-gateway`, `hardpro-openwebui`, admin panels and the rest) are not a migration
-target. They are frozen and archived. The new system is built on the chosen qwen4-35b
+**Decision.** The predecessor services are outside the migration scope. They are frozen and archived. The new system is built on the chosen qwen4-35b
 engine configuration, with this repository as its source of truth.
 
 **Why.** Keeping a live predecessor in the picture means every port, unit name and
@@ -52,15 +50,12 @@ irrelevant.
 
 **Consequences.** `docs/04-SERVER-FACTS.md` moved to `archive/` as a dated snapshot.
 Ports it recorded as taken must be re-checked on the box, not trusted. Anything that
-still depends on a `hardpro-*` unit has to be re-pointed at a repo-defined service.
+still depends on a predecessor unit has to be re-pointed at a repo-defined service.
 Hardware facts worth keeping (three cards, weights tree) are re-stated where they are
 used, not carried as an inherited truth.
 
-**Refined by ADR-0010 (2026-12-13).** On `hardpro-llm`, the legacy CPU production
-contour (`hardpro-catalog`, `hardpro-widget`, `hardpro-onec-link`, `hardpro-stage-link`,
-`hardpro-ai-control`, `hardpro-ai-control-link`, `hardpro-flowise`) and `GPU 2`
-(`hardpro-3d-factory` / ComfyUI) remain live and protected. Only `agent`, `hub`,
-`gateway`, and `web/` migrate onto `miyori-*` units (`T-1.2`).
+**Refined by ADR-0010 (2026-12-13).** Independent workloads and the media backend
+remain separate. The cutover covers the agent, hub, gateway and web UI.
 
 ### D11 — Miyori is both an application and a platform
 

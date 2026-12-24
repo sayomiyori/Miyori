@@ -7,7 +7,7 @@
 
 ## Context
 
-By 2026-12-15, `sayomiyori/Miyori` had closed Phases 0, 1, 4, 5, and 10, while Phases 2, 3, 6, and 7 remained partially open because `ADR-0008` named heavy external services (`Temporal`, `ToolHive`, `Qdrant`/`Cognee`, `Langfuse`) that were neither installed on `hardpro-llm` nor justified for a single-host 3× RTX 3090 self-hosted deployment.
+By 2026-12-15, `sayomiyori/Miyori` had closed Phases 0, 1, 4, 5, and 10, while Phases 2, 3, 6, and 7 remained partially open because `ADR-0008` named heavy external services (`Temporal`, `ToolHive`, `Qdrant`/`Cognee`, `Langfuse`) that were neither installed on the reference installation nor justified for a single-host 3× RTX 3090 self-hosted deployment.
 
 ## Decision
 

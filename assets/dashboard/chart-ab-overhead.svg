@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1060" height="510" viewBox="0 0 1060 510" role="img" aria-label="Benchmark T-1.5 before and after T-1.9: Cold TTFT dropped from 2091.4 ms to 723.3-733.9 ms and prompt shrank 81.3% from 13854 to 2588 tokens">
   <title>Benchmark T-1.5: Before vs After T-1.9 Optimization</title>
-  <desc>Measured on hardpro-llm GPU 0 (seppia 512K seal2): Raw vs Pre-T-1.9 vs T-1.9 vs T-1.9 + Obscura --slim</desc>
+  <desc>Measured on reference installation GPU 0 (seppia 512K seal2): Raw vs Pre-T-1.9 vs T-1.9 vs T-1.9 + Obscura --slim</desc>
   <style>
     .s { font-family: 'IBM Plex Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; }
     .m { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; }
@@ -85,7 +85,7 @@
   <!-- Bottom Verified Result Strip -->
   <rect x="24" y="418" width="1012" height="72" rx="8" fill="#0A1730" stroke="#2563EB" stroke-width="1"/>
   <rect x="24" y="418" width="4" height="72" fill="#38BDF8"/>
-  <text x="44" y="443" class="m" font-size="11.5" font-weight="600" fill="#38BDF8">Verified T-1.9 gains on hardpro-llm GPU 0 (2026-12-12)</text>
+  <text x="44" y="443" class="m" font-size="11.5" font-weight="600" fill="#38BDF8">Verified T-1.9 gains on reference installation GPU 0 (2026-12-12)</text>
   <text x="44" y="463" class="s" font-size="13" fill="#DCE9FA">Turn-1 prompt shrank 81.3% (13,854 to 2,588 tok); adding Obscura --slim costs only +974 tok (+78 ms prefill vs 11-14K for Playwright).</text>
   <text x="44" y="481" class="s" font-size="12.5" fill="#93B4D8">Cold TTFT dropped 2.85x (2,091 to 723-734 ms); engine decode recovered from 473.1 to 653.8 tok/s (+38%). GPU 1/2 untouched.</text>
 </svg>

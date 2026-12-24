@@ -15,7 +15,7 @@ with the move to a new deployment on the chosen qwen4-35b engine configuration.
 | `openclaw-gateway.json5` | OpenClaw gateway config: providers, MCP registry, tool policy | same |
 | `docker-compose.lab.yml` | both topologies side by side, A on 8090, B on 8091 | the comparison it existed for is over |
 | `bench-A-vs-B/` | latency script, task list, scorecard, decision rule for A vs B | the decision is made; measurement now lives in `experiments/02-three-way/` |
-| `04-SERVER-FACTS-2026-12-10.md` | snapshot of the old `hardpro-*` deployment read over SSH | the old deployment is retired; hardware facts that still matter are re-stated in `docs/07-RIG.md` |
+| `04-SERVER-FACTS-2026-12-10.md` | reference hardware notes | host setup is documented in `docs/07-RIG.md` |
 
 Kept on purpose, still live: `docs/05-THINKING.md` (engine-side thinking-off behaviour on
 qwen4-35b-a3b), `docs/06-ONEC-RELAY.md` (1C relay infrastructure, independent of the

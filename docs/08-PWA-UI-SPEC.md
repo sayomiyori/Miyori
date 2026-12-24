@@ -1,6 +1,6 @@
 # 08 — Mobile-First PWA UI Specification (`assistant-ui` + Dual White/Muted-Red Theme)
 
-> **Status (2026-12-13, `ADR-0010`):** Implemented in `web/` (`T-6.1`–`T-6.3`, Next.js 15 + `@assistant-ui/react@0.15.40`, verified `npm run build` and Browser QA on Windows; `web/.next` built on `hardpro-llm`, systemd cutover pending `T-1.2`). Items still pending implementation (such as interactive `ApprovalDialog` in `T-3.1`) are explicitly marked below.
+> **Status (2026-12-13, `ADR-0010`):** Implemented in `web/` (`T-6.1`–`T-6.3`, Next.js 15 + `@assistant-ui/react@0.15.40`, verified `npm run build` and Browser QA on Windows; `web/.next` built on the reference installation, systemd cutover pending `T-1.2`). Items still pending implementation (such as interactive `ApprovalDialog` in `T-3.1`) are explicitly marked below.
 
 This document captures the product & design requirements for Miyori's primary Mobile-First PWA (`web/`, serving desktop and phone users over Gateway `:8775`).
 

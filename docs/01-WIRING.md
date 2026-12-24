@@ -19,7 +19,7 @@ phone / laptop / tablet browser
         └──► MCP sidecars (persistent HTTP):
                :9101 docs    read/write/convert documents
                :9102 comfy   GPU-2 image + video generation
-               :9103 onec    1C production OData, read-only by default
+               :9103 onec    optional OData connector, read-only by default
                :9104 media   image/video analysis through the vision model
                :9105 shell   server work (local container + SSH targets)
                stdio: playwright (browser), filesystem

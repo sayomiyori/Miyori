@@ -10,7 +10,6 @@
   <a href="docs/decisions/ADR-0009-streamable-http-mcp-and-single-gpu-vision.md"><img src="https://img.shields.io/badge/ADR--0009-MCP%20%2B%20Vision-0284C7?style=for-the-badge&labelColor=0B152B" alt="ADR-0009" /></a>
   <a href="https://github.com/sayomiyori/qwen4-35b-a3b-lab"><img src="https://img.shields.io/badge/Repo-qwen4--35b--a3b--lab-0369A1?style=for-the-badge&logo=github&labelColor=0B152B" alt="qwen4-35b-a3b-lab" /></a>
   <a href="https://github.com/sayomiyori/rtx3090-videogen-lab"><img src="https://img.shields.io/badge/Repo-rtx3090--videogen--lab-0369A1?style=for-the-badge&logo=github&labelColor=0B152B" alt="rtx3090-videogen-lab" /></a>
-  <a href="https://github.com/sayomiyori/3x3090-ai-lab"><img src="https://img.shields.io/badge/Repo-3x3090--ai--lab-0369A1?style=for-the-badge&logo=github&labelColor=0B152B" alt="3x3090-ai-lab" /></a>
 </p>
 
 <p>
@@ -75,11 +74,11 @@ flowchart LR
     Hub -.->|"switchboard<br/>start / stop / check"| GPU0
 
     Agent -->|"Streamable-HTTP<br/>TCP_NODELAY · 2025-06-18"| Obscura["Obscura --slim :9100<br/>9 tools (~940 tok)"]
-    Agent -->|"Streamable-HTTP<br/>127.0.0.1:9101..9105"| Fleet["FastMCP Sidecars<br/>Docs · Comfy · 1C · Media · Shell"]
-    Agent -->|"stdio / future 1C"| StdioMCP["stdio MCP Servers<br/>1C · Local Tools"]
+    Agent -->|"Streamable-HTTP<br/>127.0.0.1:9101..9105"| Fleet["FastMCP Sidecars<br/>Docs · Comfy · Media · Shell"]
+    Agent -->|"stdio"| StdioMCP["stdio MCP Servers<br/>Local Tools"]
 
     Agent -.->|"Media Router API"| GPU2["GPU 2: Media Router :8180<br/>Flux2 · Minimax · Pulse2x · ComfyUI :8199"]
-    SiteAI["GPU 1: Website AI Assistant<br/>UNTOUCHED & UNDECLARED"]:::isolated
+    SiteAI["GPU 1: reserved<br/>Independently managed workload"]:::isolated
 
     class Client,GW edge;
     class Agent,Hub,UI core;
@@ -92,7 +91,7 @@ flowchart LR
 
 ## <a id="benchmarks"></a><img src="assets/icons/chart.svg" width="22" align="absmiddle" /> Measured Benchmarks
 
-Every chart below reflects real measured numbers from `hardpro-llm` (`benchmarks/0.2/`, [`sayomiyori/qwen4-35b-a3b-lab`](https://github.com/sayomiyori/qwen4-35b-a3b-lab), and [`sayomiyori/rtx3090-videogen-lab`](https://github.com/sayomiyori/rtx3090-videogen-lab)). Lab peak figures (`seppia main cu135`: **691.2 tok/s** `int8` 262K, **680.0 tok/s** `seal2` 512K, **807.2 tok/s** `--drafter hybrid`) are noted alongside the live `hardpro-llm` `GPU 0` service (`seppia v0.6.4`, `644.6 tok/s` baseline). Unverified configurations are never claimed as active capabilities.
+Every chart below reflects real measured numbers from a reference installation (`benchmarks/0.2/`, [`sayomiyori/qwen4-35b-a3b-lab`](https://github.com/sayomiyori/qwen4-35b-a3b-lab), and [`sayomiyori/rtx3090-videogen-lab`](https://github.com/sayomiyori/rtx3090-videogen-lab)). Lab peak figures (`seppia main cu135`: **691.2 tok/s** `int8` 262K, **680.0 tok/s** `seal2` 512K, **807.2 tok/s** `--drafter hybrid`) are noted alongside the reference `GPU 0` service (`seppia v0.6.4`, `644.6 tok/s` baseline). Unverified configurations are never claimed as active capabilities.
 
 ### 1. Why `seppia` is the Engine of Record on `GPU 0`
 
@@ -127,12 +126,12 @@ Both `stdio` (**0.044 ms** median) and persistent `Streamable-HTTP` with `TCP_NO
 
 ## <a id="gpu-topology"></a><img src="assets/icons/gpu.svg" width="22" align="absmiddle" /> Strict 3-GPU Topology (`ADR-0009`)
 
-On `3× RTX 3090` (`hardpro-llm`), Miyori enforces strict card isolation via `CUDA_VISIBLE_DEVICES` and catalog policy (`config/miyori/profiles.json`):
+On `3× RTX 3090` (reference installation), Miyori enforces strict card isolation via `CUDA_VISIBLE_DEVICES` and catalog policy (`config/miyori/profiles.json`):
 
 | Card | Owner | Engine / Role | Memory Strategy | Isolation Rule |
 | :--- | :--- | :--- | :--- | :--- |
 | **GPU 0** | **Miyori Agent Brain** | `seppia v0.6.4 cu134` (`qwen4-35b-a3b`, 512K default / 1M opt-in) | Weights + `DFlash2` + `kv=seal2` in VRAM; `--embed-host` & `--vision` (`BF16`, `861 MiB`) in **Pinned Host RAM (`+0 MiB` permanent VRAM)** | Exclusive agent card; `512K` & `1M` profiles share GPU 0 cleanly |
-| **GPU 1** | **Website AI Assistant** | External production service | Managed outside Miyori | **NEVER declared, touched, queried, or evicted by Miyori** |
+| **GPU 1** | **Reserved** | Independently managed workloads | Managed separately | Available in hardware telemetry |
 | **GPU 2** | **Content Generator** | Unified `media_router` (`:8180`, `health_path: /health`, orchestrating `ed-server` `FLUX.2-Klein` **2.51 s / 2.64 s**, `tela v0.5.20` `MiniMax-H3` **40.11 s** `5.83×`, `PULSE 2x` **0.10 s** / `RelayVSR` **4.38 s**, `Wan 2.2 A14B` **44.66 s** `7.78×` via `ComfyUI :8199`; `variants: 1..4`) | Declared `external` with `{default: 0, max: 0}` non-LLM context | Exposed on `/hub/` & Studio Create view (`rtx3090-videogen-lab`); never evicted as an LLM |
 
 ---
@@ -155,6 +154,8 @@ On `3× RTX 3090` (`hardpro-llm`), Miyori enforces strict card isolation via `CU
 ---
 
 ## <a id="context-policy"></a><img src="assets/icons/speed.svg" width="22" align="absmiddle" /> Context Policy (`512K`)
+
+The default Studio working context is **512K tokens** when switching models. A smaller model limit reduces that budget. Native KV cache capacity is shown separately.
 
 The platform baseline is **524,288 tokens** (`512K`):
 
@@ -215,7 +216,7 @@ python gateway/gateway.py                      # 127.0.0.1:8775 -> :8080 / :9444
 - **Architecture & Decisions:** [ARCHITECTURE.md](ARCHITECTURE.md) · [DECISIONS.md](DECISIONS.md) · [ADR-0010 (Settled Stack & Source of Truth)](docs/decisions/ADR-0010-settled-stack-and-source-of-truth.md) · [ADR-0009 (Single-GPU Vision & Streamable-HTTP MCP)](docs/decisions/ADR-0009-streamable-http-mcp-and-single-gpu-vision.md) · [ADR-0002 (512K Context)](docs/decisions/ADR-0002-context-512k.md)
 - **State & Roadmap:** [CURRENT-STATE.md](CURRENT-STATE.md) · [TASK-QUEUE.md](TASK-QUEUE.md) · [ROADMAP.md](ROADMAP.md) · [PROJECT-MAP.md](PROJECT-MAP.md)
 - **Engineering & Operations:** [DEVELOPMENT.md](DEVELOPMENT.md) · [DESIGN.md](DESIGN.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md) · [docs/00-STACK.md](docs/00-STACK.md) · [docs/07-RIG.md](docs/07-RIG.md) · [docs/08-PWA-UI-SPEC.md](docs/08-PWA-UI-SPEC.md)
-- **Rig Overlay:** `config/`, `experiments/`, `docs/00-STACK.md`, `docs/05-THINKING.md`, `docs/06-ONEC-RELAY.md`, and `docs/07-RIG.md` wire `seppia` (`GPU 0`), `ComfyUI` (`GPU 2`), `Obscura --slim` + FastMCP sidecars, and upcoming `1C:Enterprise` MCP integration cleanly into the gateway without adding proxies on the inference path.
+- **Reference setup:** `config/`, `experiments/` and [the host setup notes](docs/07-RIG.md) show how to configure inference, media and MCP workers.
 
 </details>
 

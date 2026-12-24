@@ -1,6 +1,6 @@
 # 05 — THINKING POLICY: how to get good results, not empty answers
 
-Measured on `hardpro-llm`, card 0, `seppia v0.6.4`, `qwen4-35b-a3b`, 2026-12-10.
+Measured on the reference installation, card 0, `seppia v0.6.4`, `qwen4-35b-a3b`, 2026-12-10.
 
 ## The mechanism, in one paragraph
 
@@ -47,7 +47,7 @@ thinking-off.
 
 ## Measured: the graded scale and the truncation trap
 
-Hard prompt, `max_tokens=4096`:
+Challenging prompt, `max_tokens=4096`:
 
 | effort | reasoning | completion | finish | wall |
 |---|---:|---:|---|---:|

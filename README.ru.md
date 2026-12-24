@@ -10,7 +10,6 @@
   <a href="docs/decisions/ADR-0009-streamable-http-mcp-and-single-gpu-vision.md"><img src="https://img.shields.io/badge/ADR--0009-MCP%20%2B%20Vision-0284C7?style=for-the-badge&labelColor=0B152B" alt="ADR-0009" /></a>
   <a href="https://github.com/sayomiyori/qwen4-35b-a3b-lab"><img src="https://img.shields.io/badge/Repo-qwen4--35b--a3b--lab-0369A1?style=for-the-badge&logo=github&labelColor=0B152B" alt="qwen4-35b-a3b-lab" /></a>
   <a href="https://github.com/sayomiyori/rtx3090-videogen-lab"><img src="https://img.shields.io/badge/Repo-rtx3090--videogen--lab-0369A1?style=for-the-badge&logo=github&labelColor=0B152B" alt="rtx3090-videogen-lab" /></a>
-  <a href="https://github.com/sayomiyori/3x3090-ai-lab"><img src="https://img.shields.io/badge/Repo-3x3090--ai--lab-0369A1?style=for-the-badge&logo=github&labelColor=0B152B" alt="3x3090-ai-lab" /></a>
 </p>
 
 <p>
@@ -75,11 +74,11 @@ flowchart LR
     Hub -.->|"переключение<br/>start / stop / check"| GPU0
 
     Agent -->|"Streamable-HTTP<br/>TCP_NODELAY · 2025-06-18"| Obscura["Obscura --slim :9100<br/>9 инструментов (~940 tok)"]
-    Agent -->|"Streamable-HTTP<br/>127.0.0.1:9101..9105"| Fleet["FastMCP сайдкары<br/>Docs · Comfy · 1C · Media · Shell"]
-    Agent -->|"stdio / будущий 1С"| StdioMCP["stdio MCP серверы<br/>1С · Локальные тулы"]
+    Agent -->|"Streamable-HTTP<br/>127.0.0.1:9101..9105"| Fleet["FastMCP сайдкары<br/>Docs · Comfy · Media · Shell"]
+    Agent -->|"stdio"| StdioMCP["stdio MCP серверы<br/>Локальные инструменты"]
 
     Agent -.->|"Media Router API"| GPU2["GPU 2: Media Router :8180<br/>Flux2 · Minimax · Pulse2x · ComfyUI :8199"]
-    SiteAI["GPU 1: ИИ-помощник сайта<br/>НЕ ТРОГАЕТСЯ И НЕ ДЕКЛАРИРУЕТСЯ"]:::isolated
+    SiteAI["GPU 1: резерв<br/>Независимая нагрузка"]:::isolated
 
     class Client,GW edge;
     class Agent,Hub,UI core;
@@ -92,7 +91,7 @@ flowchart LR
 
 ## <a id="бенчмарки"></a><img src="assets/icons/chart.svg" width="22" align="absmiddle" /> Измеренные бенчмарки
 
-Все графики ниже построены по реальным замерам на сервере `hardpro-llm` (`benchmarks/0.2/`, [`sayomiyori/qwen4-35b-a3b-lab`](https://github.com/sayomiyori/qwen4-35b-a3b-lab) и [`sayomiyori/rtx3090-videogen-lab`](https://github.com/sayomiyori/rtx3090-videogen-lab)). Пиковые замеры стенда на `seppia main cu135` (**691.2 tok/s** `int8` 262K, **680.0 tok/s** `seal2` 512K, **807.2 tok/s** `--drafter hybrid`) приведены рядом с боевым сервисом на `GPU 0` (`seppia v0.6.4`, базовый профиль `644.6 tok/s`). Непроверенные режимы отмечены отдельно в [CURRENT-STATE.md](CURRENT-STATE.md).
+Все графики ниже построены по реальным замерам на испытательном стенде (`benchmarks/0.2/`, [`sayomiyori/qwen4-35b-a3b-lab`](https://github.com/sayomiyori/qwen4-35b-a3b-lab) и [`sayomiyori/rtx3090-videogen-lab`](https://github.com/sayomiyori/rtx3090-videogen-lab)). Пиковые замеры стенда на `seppia main cu135` (**691.2 tok/s** `int8` 262K, **680.0 tok/s** `seal2` 512K, **807.2 tok/s** `--drafter hybrid`) приведены рядом с боевым сервисом на `GPU 0` (`seppia v0.6.4`, базовый профиль `644.6 tok/s`). Непроверенные режимы отмечены отдельно в [CURRENT-STATE.md](CURRENT-STATE.md).
 
 ### 1. Почему `seppia` — основной движок для `GPU 0`
 
@@ -127,12 +126,12 @@ flowchart LR
 
 ## <a id="топология-gpu"></a><img src="assets/icons/gpu.svg" width="22" align="absmiddle" /> Строгая изоляция 3× RTX 3090 (`ADR-0009`)
 
-На сервере `hardpro-llm` карты жёстко разведены через `CUDA_VISIBLE_DEVICES` и `config/miyori/profiles.json`:
+На испытательном стенде карты жёстко разведены через `CUDA_VISIBLE_DEVICES` и `config/miyori/profiles.json`:
 
 | Карта | Владелец | Движок / роль | Стратегия памяти | Правило изоляции |
 | :--- | :--- | :--- | :--- | :--- |
 | **GPU 0** | **Мозг агента Miyori** | `seppia v0.6.4 cu134` (`qwen4-35b-a3b`, 512K / 1M opt-in) | Веса + `DFlash2` + `kv=seal2` в VRAM; `--embed-host` и `--vision` (`BF16`, `861 MiB`) в **Pinned Host RAM (`+0 MiB` постоянной VRAM)** | Выделенная карта агента; профили 512K и 1M делят GPU 0 взаимным вытеснением |
-| **GPU 1** | **ИИ-помощник сайта** | Внешний продакшн-сервис | Управляется полностью вне Miyori | **НИКОГДА не объявляется, не опрашивается и не вытесняется** |
+| **GPU 1** | **Резерв** | Независимая нагрузка | Управляется отдельно | Miyori может показывать телеметрию карты |
 | **GPU 2** | **Контент-генератор** | Единый `media_router` (`:8180`, `health_path: /health`: `ed-server` `FLUX.2-Klein` **2.51 с / 2.64 с**, `tela v0.5.20` `MiniMax-H3` **40.11 с** `5.83×`, `PULSE 2x` **0.10 с** / `RelayVSR` **4.38 с**, `Wan 2.2 A14B` **44.66 с** `7.78×` через `ComfyUI :8199`; `variants: 1..4`) | Объявлен как `external` с `{default: 0, max: 0}` | Виден в `/hub/` и Studio Create (`rtx3090-videogen-lab`); не вытесняется как LLM |
 
 ---
@@ -155,6 +154,8 @@ flowchart LR
 ---
 
 ## <a id="политика-контекста"></a><img src="assets/icons/speed.svg" width="22" align="absmiddle" /> Политика контекста (`512K`)
+
+При переключении моделей стандартное рабочее окно Studio составляет **512K токенов**. Меньший лимит модели ограничивает рабочее окно. Ёмкость KV-кэша отображается отдельно.
 
 Платформенный стандарт — **524 288 токенов** (`512K`):
 

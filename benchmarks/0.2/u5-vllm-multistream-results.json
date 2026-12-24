@@ -171,7 +171,7 @@
             "object": "model",
             "created": 1797418095,
             "owned_by": "vllm",
-            "root": "/srv/models/weights/Qwen3.5-9B-W4A16",
+            "root": "Qwen3.5-9B-W4A16",
             "parent": null,
             "max_model_len": 262144,
             "permission": [

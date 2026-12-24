@@ -1,6 +1,6 @@
 # T-1.11 Comparative Evaluation: GPU 2 Media Router & GPU 0 Stock vs `SC117` (`2026-12-13`)
 
-**Host:** `hardpro-llm` (`3× RTX 3090 24 GiB`, BAR1 P2P OK). `GPU 1` remained completely idle and untouched at **`4 MiB`** throughout all runs (`ADR-0009`).
+**Host:** the reference installation (`3× RTX 3090 24 GiB`, BAR1 P2P OK). `GPU 1` remained completely idle and untouched at **`4 MiB`** throughout all runs (`ADR-0009`).
 **Raw data:** [`t111-eval-results.json`](t111-eval-results.json).
 
 ---

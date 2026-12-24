@@ -1,7 +1,7 @@
 # T-1.5 повторный замер после оптимизаций `T-1.9` (`2026-12-12`)
 
-**Стенд:** `hardpro-llm`, `GPU 0` (`seppia v0.6.4 cu134`, `Qwen4-35B-A3B UD-IQ4_XS + DFlash2`, `kv=seal2`, `512K`, `mmproj-BF16.gguf` загружен на диск и объявлен в `input_modalities`).
-**Рабочий workspace:** `/home/hp_local_llm/hardpro/workspace` (**66 файлов скиллов на диске**, тот же каталог, который до `T-1.9` давал `13 854` входных токена).
+**Стенд:** the reference installation, `GPU 0` (`seppia v0.6.4 cu134`, `Qwen4-35B-A3B UD-IQ4_XS + DFlash2`, `kv=seal2`, `512K`, `mmproj-BF16.gguf` загружен на диск и объявлен в `input_modalities`).
+**Рабочий workspace:** a benchmark workspace (**66 файлов скиллов на диске**, тот же каталог, который до `T-1.9` давал `13 854` входных токена).
 **Параметры прогонов:** `temperature=0.6`, `max_tokens=3072`, `enable_thinking=false`, `3 cold` (уникальный префикс) + `1 warm-up` + `3 warm` на сценарий.
 
 ## Сравнительная таблица (До `T-1.9` vs После `T-1.9` vs `T-1.9 + Obscura --slim`)
