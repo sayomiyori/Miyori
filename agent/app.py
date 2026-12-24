@@ -21,6 +21,7 @@ import os
 import re
 import shutil
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -293,6 +294,18 @@ class MediaGenIn(BaseModel):
     scale: int = 2
     variants: int = 1
     restore_blurry: bool = False
+
+
+class StudioFlowIn(BaseModel):
+    source_images: list[str]
+    track: str = "dat2_iclight_studio"
+    target_size: int = 2048
+    matting: str = "birefnet"
+    auto_level: bool = True
+    light_mix: float = 0.45
+    occupancy: float = 0.82
+    add_contact_shadow: bool = True
+    creativity: int = 2
 
 
 class ProviderIn(BaseModel):
@@ -611,9 +624,11 @@ async def v1_chat(request: Request) -> StreamingResponse:
     stream_opts = body.get("stream_options")
     include_usage = bool(isinstance(stream_opts, dict) and stream_opts.get("include_usage"))
     queue: asyncio.Queue[dict | None] = asyncio.Queue()
+    stream_open = True
 
     async def emit(event: dict) -> None:
-        await queue.put(event)
+        if stream_open:
+            await queue.put(event)
 
     tid = "turn_" + os.urandom(6).hex()
     turn_owner = "" if caller == "api" else caller
@@ -1555,9 +1570,15 @@ async def api_drop(sid: str, user: str = Depends(auth)) -> JSONResponse:
 
 @app.get("/api/sessions/{sid}/messages")
 async def api_msgs(sid: str, user: str = Depends(auth)) -> JSONResponse:
-    if not store.get_session(sid, owner=user, allow_legacy=_allow_legacy(user)):
+    allow_leg = _allow_legacy(user)
+    if not store.get_session(sid, owner=user, allow_legacy=allow_leg):
         raise HTTPException(404, "session not found")
-    return JSONResponse({"messages": store.messages(sid)})
+    active_turn = None
+    for row in store.list_turns(session_id=sid, owner=user, allow_legacy=allow_leg, limit=5):
+        if row.get("status") in ("working", "running") and row.get("id") in core._active_turns:
+            active_turn = row
+            break
+    return JSONResponse({"messages": store.messages(sid), "active_turn": active_turn})
 
 
 # ---------------------------------------------------------------- projects & filesystem
@@ -2389,6 +2410,149 @@ async def api_media_remove_bg(
     )
 
 
+_STUDIOFLOW_TRACKS = {"realplksr", "dat2_bf16", "dat2_iclight_studio", "kandinsky_hybrid"}
+_STUDIOFLOW_MATTINGS = {"birefnet", "floodfill"}
+
+
+def _studioflow_worker_url() -> str:
+    return (os.environ.get("MIYORI_STUDIOFLOW_WORKER_URL") or "http://127.0.0.1:8190").strip().rstrip("/")
+
+
+def _resolve_user_media_file(raw: str, user: str) -> Path:
+    clean = (raw or "").strip()
+    if not clean:
+        raise HTTPException(400, "empty media source")
+    if clean.startswith("data:image/"):
+        saved = _persist_user_images([clean], user)
+        if not saved:
+            raise HTTPException(400, "invalid uploaded image")
+        clean = saved[0]
+    media_dir = _user_media_dir(user)
+    for prefix in ("/agent/api/media/file/", "api/media/file/"):
+        if clean.startswith(prefix):
+            fname = clean[len(prefix):].split("?", 1)[0].strip("/")
+            target = (media_dir / fname).resolve()
+            if media_dir not in target.parents or not target.is_file():
+                raise HTTPException(404, "media file not found")
+            return target
+    raise HTTPException(400, "invalid media source")
+
+
+@app.get("/api/media/studioflow/status")
+async def api_media_studioflow_status(_info: dict[str, Any] = Depends(auth_info)) -> JSONResponse:
+    import httpx
+
+    worker_base = _studioflow_worker_url()
+    try:
+        async with httpx.AsyncClient(timeout=5.0, trust_env=False) as client:
+            resp = await client.get(f"{worker_base}/health")
+        if resp.status_code == 200:
+            body = resp.json()
+            if isinstance(body, dict):
+                return JSONResponse({"ok": True, "online": True, "worker_url": worker_base, **body})
+        return JSONResponse({
+            "ok": True,
+            "online": False,
+            "worker_url": worker_base,
+            "error": f"HTTP {resp.status_code}",
+        })
+    except Exception as exc:
+        return JSONResponse({
+            "ok": True,
+            "online": False,
+            "worker_url": worker_base,
+            "error": f"{type(exc).__name__}: {exc}",
+        })
+
+
+@app.post("/api/media/studioflow")
+async def api_media_studioflow(body: StudioFlowIn, info: dict[str, Any] = Depends(auth_info)) -> JSONResponse:
+    import httpx
+
+    user = str(info["username"])
+    if not body.source_images or len(body.source_images) > 20:
+        raise HTTPException(400, "source_images must contain between 1 and 20 items")
+    track = body.track.strip()
+    if track not in _STUDIOFLOW_TRACKS:
+        raise HTTPException(400, f"unsupported StudioFlow track: {track}")
+    matting = body.matting.strip()
+    if matting not in _STUDIOFLOW_MATTINGS:
+        raise HTTPException(400, f"unsupported StudioFlow matting: {matting}")
+
+    target_size = max(512, min(4096, int(body.target_size)))
+    light_mix = max(0.0, min(1.0, float(body.light_mix)))
+    occupancy = max(0.5, min(0.95, float(body.occupancy)))
+    creativity = max(1, min(5, int(body.creativity)))
+
+    resolved_sources: list[tuple[str, Path, bytes]] = []
+    for raw in body.source_images:
+        src_path = _resolve_user_media_file(raw, user)
+        raw_bytes = src_path.read_bytes()
+        if len(raw_bytes) > _MAX_UPLOAD_BYTES:
+            raise HTTPException(413, f"image {src_path.name} exceeds 15 MB limit")
+        resolved_sources.append((raw, src_path, raw_bytes))
+
+    worker_base = _studioflow_worker_url()
+    media_dir = _user_media_dir(user)
+    media_dir.mkdir(parents=True, exist_ok=True)
+    results: list[dict[str, Any]] = []
+
+    async with httpx.AsyncClient(timeout=300.0, trust_env=False) as client:
+        for raw_ref, src_path, raw_bytes in resolved_sources:
+            payload = {
+                "image_b64": base64.b64encode(raw_bytes).decode("ascii"),
+                "filename": src_path.name,
+                "track": track,
+                "target_size": target_size,
+                "matting": matting,
+                "auto_level": bool(body.auto_level),
+                "light_mix": light_mix,
+                "occupancy": occupancy,
+                "add_contact_shadow": bool(body.add_contact_shadow),
+                "creativity": creativity,
+            }
+            try:
+                resp = await client.post(f"{worker_base}/process", json=payload)
+            except httpx.HTTPError as exc:
+                raise HTTPException(
+                    503,
+                    f"StudioFlow-2K worker unavailable ({worker_base}): {type(exc).__name__}",
+                ) from exc
+
+            if resp.status_code >= 400:
+                detail = resp.text[:400]
+                raise HTTPException(502, f"StudioFlow-2K worker returned HTTP {resp.status_code}: {detail}")
+
+            data = resp.json()
+            if not isinstance(data, dict) or not data.get("ok") or not data.get("b64_png"):
+                err = data.get("error") if isinstance(data, dict) else "invalid response"
+                raise HTTPException(502, f"StudioFlow-2K processing failed: {err}")
+
+            try:
+                out_bytes = base64.b64decode(str(data["b64_png"]), validate=True)
+            except (binascii.Error, ValueError) as exc:
+                raise HTTPException(502, "StudioFlow-2K worker returned invalid base64 PNG") from exc
+
+            out_name = f"{src_path.stem}_sf2k_{track}_{uuid.uuid4().hex[:6]}.png"
+            out_path = media_dir / out_name
+            out_path.write_bytes(out_bytes)
+            results.append({
+                "source": raw_ref,
+                "name": out_name,
+                "url": f"api/media/file/{out_name}",
+                "src_size": data.get("src_size"),
+                "out_size": data.get("out_size"),
+                "elapsed_sec": data.get("elapsed_sec"),
+                "mean_delta_e": data.get("mean_delta_e"),
+                "max_delta_e": data.get("max_delta_e"),
+                "deskew_angle_deg": data.get("deskew_angle_deg"),
+                "bytes": len(out_bytes),
+                "device": data.get("device"),
+            })
+
+    return JSONResponse({"ok": True, "track": track, "items": results})
+
+
 _DATA_IMAGE_RE = re.compile(r"^data:image/(png|jpeg|jpg|webp|gif);base64,(.+)$", re.IGNORECASE | re.DOTALL)
 _MAX_UPLOAD_BYTES = 15 * 1024 * 1024
 
@@ -2751,9 +2915,11 @@ async def api_chat(request: Request, body: ChatIn, user: str = Depends(auth)) ->
     elif att_lines:
         user_content = prompt_text
     queue: asyncio.Queue[dict | None] = asyncio.Queue()
+    stream_open = True
 
     async def emit(event: dict) -> None:
-        await queue.put(event)
+        if stream_open:
+            await queue.put(event)
 
     tid = "turn_" + os.urandom(6).hex()
     cancel_ev = core.register_turn(tid, sid, owner=user, allow_legacy=_allow_legacy(user))
@@ -2849,7 +3015,9 @@ async def api_chat(request: Request, body: ChatIn, user: str = Depends(auth)) ->
             disconnected = True
             raise
         finally:
-            await _cleanup_turn_task(task, cancel_ev)
+            stream_open = False
+            if is_ephemeral:
+                await _cleanup_turn_task(task, cancel_ev)
         if not disconnected:
             yield "data: " + json.dumps({"type": "eof"}) + "\n\n"
 

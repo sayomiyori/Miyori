@@ -1,0 +1,824 @@
+#!/usr/bin/env python3
+"""GPU-accelerated StudioFlow-2K HTTP worker for Miyori Studio.
+
+Exposes the multi-track 2K restoration pipeline from ``studio_upscale`` over loopback HTTP
+(``127.0.0.1:8190`` by default) with lazy model loading, strict ADR-0009 GPU
+pinning (defaults to GPU 2, skips GPU 1), and idle VRAM unloading.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import binascii
+from contextlib import ExitStack
+import gc
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO
+import json
+import os
+from pathlib import Path
+import sys
+import threading
+import time
+from typing import Any
+from urllib.parse import urlsplit
+
+VALID_TRACKS = ("realplksr", "dat2_bf16", "dat2_iclight_studio", "kandinsky_hybrid")
+VALID_MATTINGS = ("birefnet", "floodfill")
+_MAX_IMAGE_BYTES = 15 * 1024 * 1024
+_MAX_BODY_BYTES = 24 * 1024 * 1024
+
+
+def _env(name: str, default: str = "") -> str:
+    return (os.environ.get(name) or default).strip()
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(_env(name, str(default)))
+    except ValueError:
+        return default
+
+
+def _env_bool(name: str, default: bool = False) -> bool:
+    raw = _env(name, "")
+    if not raw:
+        return default
+    return raw.lower() in {"1", "true", "yes", "on"}
+
+
+def _discover_studioflow_root() -> Path | None:
+    """Locate the StudioFlow-2K repository root and add its ``src/`` to ``sys.path``."""
+    env_dir = _env("MIYORI_STUDIOFLOW_DIR")
+    root = Path(env_dir).expanduser() if env_dir else Path(__file__).resolve().parents[2] / "studioflow-2k"
+    src_dir = root / "src" if (root / "src" / "studio_upscale").is_dir() else root
+    if not (src_dir / "studio_upscale").is_dir():
+        return None
+    if str(src_dir) not in sys.path:
+        sys.path.insert(0, str(src_dir))
+    kand_engine = _env("MIYORI_STUDIOFLOW_KANDINSKY_ENGINE_DIR")
+    if kand_engine:
+        engine_dir = Path(kand_engine).expanduser()
+        if (engine_dir / "src").is_dir():
+            engine_dir = engine_dir / "src"
+        if engine_dir.is_dir() and str(engine_dir) not in sys.path:
+            sys.path.insert(0, str(engine_dir))
+    return root
+
+
+def _resolve_weight_path(raw: str, studioflow_root: Path | None) -> str:
+    p = Path(raw)
+    if p.is_absolute():
+        return str(p)
+    if studioflow_root is not None:
+        cand = studioflow_root / p
+        if cand.exists():
+            return str(cand)
+    models_dir = _env("MIYORI_STUDIOFLOW_MODELS_DIR")
+    if models_dir:
+        rel = p.relative_to("models") if p.parts and p.parts[0] == "models" else p
+        cand_m = Path(models_dir).expanduser() / rel
+        if cand_m.exists():
+            return str(cand_m)
+    return str(p)
+
+
+def _pick_device(
+    torch_mod: Any,
+    preferred_gpu: str = "2",
+    min_free_mib: int = 2500,
+    *,
+    allow_gpu1: bool = False,
+) -> str:
+    """Select CUDA device respecting ADR-0009 (GPU 1 is excluded by default)."""
+    if not torch_mod.cuda.is_available():
+        return "cpu"
+
+    pref = (preferred_gpu or "2").strip().lower()
+    if pref == "cpu":
+        return "cpu"
+
+    count = int(torch_mod.cuda.device_count())
+    if count <= 0:
+        return "cpu"
+
+    if pref != "auto":
+        try:
+            idx = int(pref)
+        except ValueError as exc:
+            raise ValueError(f"Invalid GPU selector: {preferred_gpu!r}") from exc
+        if idx == 1 and not allow_gpu1:
+            raise ValueError("GPU 1 is excluded by ADR-0009; set MIYORI_STUDIOFLOW_ALLOW_GPU1=1 to override")
+        if 0 <= idx < count:
+            return f"cuda:{idx}"
+        return "cpu"
+
+    min_bytes = max(512, int(min_free_mib)) * 1024 * 1024
+    best_idx = -1
+    best_free = 0
+    for idx in range(count):
+        if idx == 1 and not allow_gpu1:
+            continue
+        try:
+            free_b, _total_b = torch_mod.cuda.mem_get_info(idx)
+        except Exception:
+            continue
+        if free_b >= min_bytes and free_b > best_free:
+            best_free = free_b
+            best_idx = idx
+    return f"cuda:{best_idx}" if best_idx >= 0 else "cpu"
+
+
+def _tiled_spandrel_sr(
+    pil_img: Any,
+    model: Any,
+    *,
+    device: str,
+    dtype: Any,
+    model_scale: int = 4,
+    tile_size: int = 512,
+    overlap: int = 32,
+) -> Any:
+    import numpy as np
+    from PIL import Image
+    import torch
+
+    arr = np.asarray(pil_img.convert("RGB"), dtype=np.float32) / 255.0
+    tensor = torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0).to(device=device, dtype=dtype)
+    _, _, h, w = tensor.shape
+
+    out = torch.zeros((1, 3, h * model_scale, w * model_scale), device=device, dtype=torch.float32)
+    weight = torch.zeros((1, 1, h * model_scale, w * model_scale), device=device, dtype=torch.float32)
+
+    stride = max(64, tile_size - overlap)
+    ys = sorted({min(y, max(0, h - tile_size)) for y in range(0, h, stride)} | {0})
+    xs = sorted({min(x, max(0, w - tile_size)) for x in range(0, w, stride)} | {0})
+
+    with torch.inference_mode():
+        for y0 in ys:
+            y1 = min(h, y0 + tile_size)
+            for x0 in xs:
+                x1 = min(w, x0 + tile_size)
+                patch = tensor[:, :, y0:y1, x0:x1]
+                pred = model(patch).float().clamp(0.0, 1.0)
+                oy0, oy1 = y0 * model_scale, y1 * model_scale
+                ox0, ox1 = x0 * model_scale, x1 * model_scale
+                out[:, :, oy0:oy1, ox0:ox1] += pred
+                weight[:, :, oy0:oy1, ox0:ox1] += 1.0
+
+    merged = (out / weight.clamp(min=1.0)).squeeze(0).permute(1, 2, 0).clamp(0.0, 1.0)
+    uint8 = (merged.cpu().numpy() * 255.0).round().astype(np.uint8)
+    return Image.fromarray(uint8, mode="RGB")
+
+
+def _matte_with_birefnet(pil_img: Any, birefnet_model: Any, device: str) -> Any:
+    import numpy as np
+    from PIL import Image
+    import torch
+    import torch.nn.functional as F
+    from torchvision import transforms
+
+    rgb = pil_img.convert("RGB")
+    orig_w, orig_h = rgb.size
+    tfm = transforms.Compose(
+        [
+            transforms.Resize((1024, 1024), interpolation=transforms.InterpolationMode.BICUBIC),
+            transforms.ToTensor(),
+            transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
+        ]
+    )
+    model_dtype = next(birefnet_model.parameters()).dtype
+    inp = tfm(rgb).unsqueeze(0).to(device=device, dtype=model_dtype)
+    with torch.inference_mode():
+        preds = birefnet_model(inp)[-1].sigmoid().cpu()
+    mask_1024 = preds[0].squeeze(0).unsqueeze(0).unsqueeze(0).float()
+    mask_orig = F.interpolate(mask_1024, size=(orig_h, orig_w), mode="bilinear", align_corners=False)
+    alpha = (mask_orig.squeeze().clamp(0.0, 1.0).numpy() * 255.0).round().astype(np.uint8)
+    rgba = np.dstack([np.asarray(rgb, dtype=np.uint8), alpha])
+    return Image.fromarray(rgba, mode="RGBA")
+
+
+def _build_studio_softbox_map(size: int = 768) -> Any:
+    import numpy as np
+
+    yy, xx = np.mgrid[0:size, 0:size].astype(np.float32) / float(size)
+    dist = np.sqrt(((xx - 0.22) * 0.95) ** 2 + ((yy - 0.18) * 1.05) ** 2)
+    key_fill = 252.0 - 70.0 * np.clip(dist / 1.15, 0.0, 1.0)
+    rim = 22.0 * np.exp(-(((xx - 0.92) / 0.12) ** 2))
+    field = np.clip(key_fill + rim, 182.0, 252.0).astype(np.uint8)
+    return np.stack([field, field, field], axis=-1)
+
+
+def _load_iclight_pipeline(weights_path: str, base_model_id: str, device: str) -> Any:
+    import safetensors.torch as sf
+    import torch
+    from diffusers import (
+        AutoencoderKL,
+        DPMSolverMultistepScheduler,
+        StableDiffusionImg2ImgPipeline,
+        UNet2DConditionModel,
+    )
+    from diffusers.models.attention_processor import AttnProcessor2_0
+    from huggingface_hub import hf_hub_download
+    from transformers import CLIPTextModel, CLIPTokenizer
+
+    resolved = Path(weights_path)
+    if not resolved.exists():
+        resolved.parent.mkdir(parents=True, exist_ok=True)
+        resolved = Path(
+            hf_hub_download(
+                repo_id="lllyasviel/ic-light",
+                filename="iclight_sd15_fc.safetensors",
+                local_dir=str(resolved.parent),
+            )
+        )
+
+    tokenizer = CLIPTokenizer.from_pretrained(base_model_id, subfolder="tokenizer")
+    text_encoder = CLIPTextModel.from_pretrained(base_model_id, subfolder="text_encoder")
+    vae = AutoencoderKL.from_pretrained(base_model_id, subfolder="vae")
+    unet = UNet2DConditionModel.from_pretrained(base_model_id, subfolder="unet")
+
+    with torch.no_grad():
+        new_conv = torch.nn.Conv2d(
+            8,
+            unet.conv_in.out_channels,
+            unet.conv_in.kernel_size,
+            unet.conv_in.stride,
+            unet.conv_in.padding,
+        )
+        new_conv.weight.zero_()
+        new_conv.weight[:, :4, :, :].copy_(unet.conv_in.weight)
+        new_conv.bias = unet.conv_in.bias
+        unet.conv_in = new_conv
+
+    orig_forward = unet.forward
+
+    def hooked_unet_forward(sample: Any, timestep: Any, encoder_hidden_states: Any, **kwargs: Any) -> Any:
+        ca_kwargs = kwargs.get("cross_attention_kwargs") or {}
+        if "concat_conds" in ca_kwargs:
+            c_concat = ca_kwargs["concat_conds"].to(sample)
+            if sample.shape[0] != c_concat.shape[0]:
+                c_concat = torch.cat([c_concat] * (sample.shape[0] // c_concat.shape[0]), dim=0)
+            sample = torch.cat([sample, c_concat], dim=1)
+        kwargs["cross_attention_kwargs"] = {}
+        return orig_forward(sample, timestep, encoder_hidden_states, **kwargs)
+
+    unet.forward = hooked_unet_forward
+    sd_offset = sf.load_file(str(resolved))
+    sd_origin = unet.state_dict()
+    sd_merged = {k: sd_origin[k] + sd_offset[k] for k in sd_origin}
+    unet.load_state_dict(sd_merged, strict=True)
+    del sd_offset, sd_origin, sd_merged
+
+    fp_dtype = torch.float16 if device.startswith("cuda") else torch.float32
+    vae_dtype = torch.bfloat16 if device.startswith("cuda") else torch.float32
+    text_encoder = text_encoder.to(device=device, dtype=fp_dtype)
+    vae = vae.to(device=device, dtype=vae_dtype)
+    unet = unet.to(device=device, dtype=fp_dtype)
+    unet.set_attn_processor(AttnProcessor2_0())
+    vae.set_attn_processor(AttnProcessor2_0())
+
+    scheduler = DPMSolverMultistepScheduler(
+        num_train_timesteps=1000,
+        beta_start=0.00085,
+        beta_end=0.012,
+        algorithm_type="sde-dpmsolver++",
+        use_karras_sigmas=True,
+        steps_offset=1,
+    )
+    return StableDiffusionImg2ImgPipeline(
+        vae=vae,
+        text_encoder=text_encoder,
+        tokenizer=tokenizer,
+        unet=unet,
+        scheduler=scheduler,
+        safety_checker=None,
+        requires_safety_checker=False,
+        feature_extractor=None,
+        image_encoder=None,
+    )
+
+
+def _run_iclight_softbox(
+    i2i_pipe: Any,
+    deflash_rgb_2k: Any,
+    alpha_2k: Any,
+    bg_map: Any,
+    seed: int = 42,
+) -> Any:
+    import numpy as np
+    from PIL import Image
+    import torch
+
+    side = bg_map.shape[0]
+    target_h, target_w = deflash_rgb_2k.shape[:2]
+    fg_small = np.asarray(
+        Image.fromarray(deflash_rgb_2k).resize((side, side), Image.Resampling.LANCZOS),
+        dtype=np.float32,
+    )
+    a_small = (
+        np.asarray(
+            Image.fromarray(alpha_2k).resize((side, side), Image.Resampling.BILINEAR),
+            dtype=np.float32,
+        )
+        / 255.0
+    )[:, :, None]
+
+    fg_127 = np.clip(127.0 + (fg_small - 127.0) * a_small, 0.0, 255.0).astype(np.uint8)
+    fg_t = (torch.from_numpy(fg_127).float() / 127.0 - 1.0).permute(2, 0, 1).unsqueeze(0)
+    bg_t = (torch.from_numpy(bg_map).float() / 127.0 - 1.0).permute(2, 0, 1).unsqueeze(0)
+
+    vae = i2i_pipe.vae
+    fg_t = fg_t.to(device=vae.device, dtype=vae.dtype)
+    bg_t = bg_t.to(device=vae.device, dtype=vae.dtype)
+
+    with torch.inference_mode():
+        concat_conds = vae.encode(fg_t).latent_dist.mode() * vae.config.scaling_factor
+        bg_latent = vae.encode(bg_t).latent_dist.mode() * vae.config.scaling_factor
+        rng = torch.Generator(device=vae.device).manual_seed(seed)
+        latents = i2i_pipe(
+            prompt=(
+                "commercial ecommerce product photography, soft diffused studio softbox lighting, "
+                "gentle rim light, clean shading, crisp sharp detail"
+            ),
+            negative_prompt="harsh flash glare, noisy, blurry, text, watermark, distorted",
+            image=bg_latent,
+            strength=0.85,
+            num_inference_steps=20,
+            guidance_scale=2.0,
+            generator=rng,
+            output_type="latent",
+            cross_attention_kwargs={"concat_conds": concat_conds},
+        ).images
+        decoded = vae.decode(
+            latents.to(vae.dtype) / vae.config.scaling_factor,
+            return_dict=False,
+        )[0]
+        relit_pil = i2i_pipe.image_processor.postprocess(decoded.float(), output_type="pil")[0]
+
+    relit_2k = relit_pil.convert("RGB").resize((target_w, target_h), Image.Resampling.BICUBIC)
+    return np.asarray(relit_2k, dtype=np.uint8)
+
+
+class _StudioFlowEngine:
+    """Thread-safe lazy GPU model manager for StudioFlow-2K tracks."""
+
+    def __init__(
+        self,
+        *,
+        preferred_gpu: str = "2",
+        idle_seconds: int = 300,
+        min_free_mib: int = 2500,
+        allow_gpu1: bool = False,
+        birefnet_id: str = "ZhengPeng7/BiRefNet",
+        realplksr_weights: str = "models/upscale_models/4xNomosWebPhoto_RealPLKSR.safetensors",
+        dat2_weights: str = "models/upscale_models/4xRealWebPhoto_v4_dat2.safetensors",
+        kandinsky_dir: str = "models/kandinsky-imagesr2",
+        kandinsky_w4a8: str = "models/kandinsky-imagesr2/Kandinsky-ImageSR-2.0-W4A8-ConvRot.safetensors",
+        iclight_weights: str = "models/iclight/iclight_sd15_fc.safetensors",
+        iclight_base: str = "stablediffusionapi/realistic-vision-v51",
+    ) -> None:
+        self.preferred_gpu = preferred_gpu
+        self.idle_seconds = max(30, int(idle_seconds))
+        self.min_free_mib = max(512, int(min_free_mib))
+        self.allow_gpu1 = allow_gpu1
+        self.studioflow_root = _discover_studioflow_root()
+        self.birefnet_id = birefnet_id
+        self.realplksr_weights = _resolve_weight_path(realplksr_weights, self.studioflow_root)
+        self.dat2_weights = _resolve_weight_path(dat2_weights, self.studioflow_root)
+        self.kandinsky_dir = _resolve_weight_path(kandinsky_dir, self.studioflow_root)
+        self.kandinsky_w4a8 = _resolve_weight_path(kandinsky_w4a8, self.studioflow_root)
+        self.iclight_weights = _resolve_weight_path(iclight_weights, self.studioflow_root)
+        self.iclight_base = iclight_base
+
+        self._lock = threading.Lock()
+        self._device: str = "unloaded"
+        self._last_used: float = 0.0
+        self._birefnet: Any = None
+        self._sr_model: Any = None
+        self._sr_dtype: Any = None
+        self._sr_track: str = ""
+        self._iclight_pipe: Any = None
+        self._softbox_map: np.ndarray | None = None
+        self._kandinsky_pipe: Any = None
+
+    def status(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "ok": True,
+                "tracks": list(VALID_TRACKS),
+                "loaded_track": self._sr_track or None,
+                "loaded_matting": "birefnet" if self._birefnet is not None else None,
+                "device": self._device,
+                "preferred_gpu": self.preferred_gpu,
+                "studioflow_dir": str(self.studioflow_root) if self.studioflow_root else None,
+                "idle_seconds": self.idle_seconds,
+            }
+
+    def _clear_track_models(self) -> None:
+        self._sr_model = None
+        self._sr_dtype = None
+        self._sr_track = ""
+        self._iclight_pipe = None
+        self._softbox_map = None
+        self._kandinsky_pipe = None
+
+    def _release_cuda(self) -> None:
+        gc.collect()
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+
+    def maybe_unload_idle(self) -> bool:
+        with self._lock:
+            has_loaded = any(
+                x is not None
+                for x in (self._birefnet, self._sr_model, self._iclight_pipe, self._kandinsky_pipe)
+            )
+            if not has_loaded:
+                return False
+            if (time.monotonic() - self._last_used) < self.idle_seconds:
+                return False
+            self._birefnet = None
+            self._clear_track_models()
+            self._device = "unloaded"
+        self._release_cuda()
+        return True
+
+    def _ensure_device(self, torch_mod: Any) -> str:
+        if self._device in ("unloaded", ""):
+            os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
+            self._device = _pick_device(
+                torch_mod,
+                self.preferred_gpu,
+                self.min_free_mib,
+                allow_gpu1=self.allow_gpu1,
+            )
+        return self._device
+
+    def _ensure_birefnet(self, torch_mod: Any, device: str) -> Any:
+        if self._birefnet is None:
+            from transformers import AutoModelForImageSegmentation
+
+            dtype = torch_mod.float16 if device.startswith("cuda") else torch_mod.float32
+            model = AutoModelForImageSegmentation.from_pretrained(
+                self.birefnet_id, trust_remote_code=True
+            )
+            self._birefnet = model.to(device=device, dtype=dtype).eval()
+        return self._birefnet
+
+    def _ensure_track(self, torch_mod: Any, track: str, device: str) -> None:
+        if self._sr_track == track:
+            return
+        self._clear_track_models()
+        self._release_cuda()
+
+        if track == "realplksr":
+            import spandrel
+
+            dtype = torch_mod.float16 if device.startswith("cuda") else torch_mod.float32
+            model = spandrel.ModelLoader(device=device).load_from_file(self.realplksr_weights).model
+            self._sr_model = model.to(device=device, dtype=dtype).eval()
+            self._sr_dtype = dtype
+        elif track in ("dat2_bf16", "dat2_iclight_studio"):
+            import spandrel
+
+            # DAT-2 overflows in FP16 on Ampere (sm_86) and emits black NaN frames.
+            dtype = torch_mod.bfloat16 if device.startswith("cuda") else torch_mod.float32
+            model = spandrel.ModelLoader(device=device).load_from_file(self.dat2_weights).model
+            self._sr_model = model.to(device=device, dtype=dtype).eval()
+            self._sr_dtype = dtype
+            if track == "dat2_iclight_studio":
+                self._iclight_pipe = _load_iclight_pipeline(
+                    self.iclight_weights, self.iclight_base, device
+                )
+                self._softbox_map = _build_studio_softbox_map(size=768)
+        elif track == "kandinsky_hybrid":
+            from kandinsky_image_sr.quantization import load_quantized_pipeline
+
+            self._kandinsky_pipe = load_quantized_pipeline(
+                self.kandinsky_dir, self.kandinsky_w4a8, device
+            )
+        else:
+            raise ValueError(f"Unsupported track: {track}")
+        self._sr_track = track
+
+    def process_image(
+        self,
+        raw_bytes: bytes,
+        *,
+        track: str,
+        target_size: int = 2048,
+        matting: str = "birefnet",
+        auto_level: bool = True,
+        light_mix: float = 0.45,
+        occupancy: float = 0.82,
+        add_contact_shadow: bool = True,
+        creativity: int = 2,
+    ) -> dict[str, Any]:
+        if track not in VALID_TRACKS:
+            raise ValueError(f"Unsupported track {track!r}; expected one of {VALID_TRACKS}")
+        if matting not in VALID_MATTINGS:
+            raise ValueError(f"Unsupported matting {matting!r}; expected one of {VALID_MATTINGS}")
+        if self.studioflow_root is None:
+            raise RuntimeError(
+                "StudioFlow-2K package (studio_upscale) not found; set MIYORI_STUDIOFLOW_DIR"
+            )
+
+        try:
+            from PIL import Image, ImageOps, UnidentifiedImageError
+            with Image.open(BytesIO(raw_bytes)) as opened:
+                opened.load()
+                raw_img = ImageOps.exif_transpose(opened).convert("RGB")
+        except (UnidentifiedImageError, OSError, ValueError) as exc:
+            raise ValueError("Invalid raster image") from exc
+
+        import numpy as np
+        from studio_upscale.compositor import (
+            auto_level_foreground_rgba,
+            compose_studio_canvas,
+            compute_masked_delta_e,
+            frequency_separated_blend,
+            normalize_amateur_flash_and_whites,
+            studio_relight_fuse,
+        )
+        import torch
+
+        t0 = time.perf_counter()
+        with self._lock, ExitStack() as device_scope:
+            device = self._ensure_device(torch)
+            if device.startswith("cuda"):
+                # Triton launches on the current GPU of this HTTP request thread.
+                device_scope.enter_context(torch.cuda.device(device))
+            birefnet = self._ensure_birefnet(torch, device) if matting == "birefnet" else None
+            self._ensure_track(torch, track, device)
+            self._last_used = time.monotonic()
+
+            if birefnet is not None:
+                fg_rgba = _matte_with_birefnet(raw_img, birefnet, device)
+            else:
+                from studio_upscale.comfy_client import extract_clean_studio_rgba_offline
+
+                fg_rgba = extract_clean_studio_rgba_offline(raw_img)
+
+            canvas_2k, alpha_2k, _ = compose_studio_canvas(
+                fg_rgba,
+                target_size=target_size,
+                occupancy=occupancy,
+                add_contact_shadow=add_contact_shadow,
+            )
+            ref_arr = np.asarray(canvas_2k, dtype=np.uint8)
+            deskew_deg = 0.0
+
+            if track in ("realplksr", "dat2_bf16", "dat2_iclight_studio"):
+                upscaled_fg = _tiled_spandrel_sr(
+                    fg_rgba.convert("RGB"),
+                    self._sr_model,
+                    device=device,
+                    dtype=self._sr_dtype,
+                    model_scale=4,
+                )
+                alpha_scaled = fg_rgba.getchannel("A").resize(
+                    upscaled_fg.size, Image.Resampling.BICUBIC
+                )
+                upscaled_rgba = upscaled_fg.convert("RGBA")
+                upscaled_rgba.putalpha(alpha_scaled)
+                if track == "dat2_iclight_studio" and auto_level:
+                    upscaled_rgba, deskew_deg = auto_level_foreground_rgba(upscaled_rgba)
+
+                if track == "dat2_iclight_studio":
+                    placed_img, final_alpha, _ = compose_studio_canvas(
+                        upscaled_rgba,
+                        target_size=target_size,
+                        occupancy=occupancy,
+                        add_contact_shadow=False,
+                    )
+                    deflash_arr = normalize_amateur_flash_and_whites(
+                        np.asarray(placed_img, dtype=np.uint8), final_alpha
+                    )
+                    ic_2k = _run_iclight_softbox(
+                        self._iclight_pipe, deflash_arr, final_alpha, self._softbox_map
+                    )
+                    final_arr = studio_relight_fuse(
+                        structure_color_ref=deflash_arr,
+                        iclight_candidate=ic_2k,
+                        alpha_mask=final_alpha,
+                        light_mix=light_mix,
+                        shadow_offset_x=14,
+                    )
+                    final_img = Image.fromarray(final_arr, mode="RGB")
+                    delta_ref_arr = deflash_arr
+                else:
+                    final_img, final_alpha, _ = compose_studio_canvas(
+                        upscaled_rgba,
+                        target_size=target_size,
+                        occupancy=occupancy,
+                        add_contact_shadow=add_contact_shadow,
+                    )
+                    final_arr = np.asarray(final_img, dtype=np.uint8)
+                    delta_ref_arr = ref_arr
+            else:
+                canvas_1k, _, _ = compose_studio_canvas(
+                    fg_rgba,
+                    target_size=1024,
+                    occupancy=occupancy,
+                    add_contact_shadow=add_contact_shadow,
+                )
+                import tempfile
+
+                with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
+                    tmp_path = Path(tmp.name)
+                try:
+                    canvas_1k.save(tmp_path)
+                    cand_2k = self._kandinsky_pipe(
+                        str(tmp_path),
+                        upscale_factor=2,
+                        creativity=int(creativity),
+                    ).images[0].convert("RGB")
+                finally:
+                    tmp_path.unlink(missing_ok=True)
+                if cand_2k.size != (target_size, target_size):
+                    cand_2k = cand_2k.resize((target_size, target_size), Image.Resampling.BICUBIC)
+                cand_arr = np.asarray(cand_2k, dtype=np.uint8)
+                final_arr = frequency_separated_blend(
+                    ref_arr,
+                    cand_arr,
+                    alpha_2k,
+                    protected_boxes_px=[],
+                    sigma=12.0,
+                    light_mix=0.55,
+                )
+                final_img = Image.fromarray(final_arr, mode="RGB")
+                final_alpha = alpha_2k
+                delta_ref_arr = ref_arr
+
+            self._last_used = time.monotonic()
+
+        mean_de, max_de = compute_masked_delta_e(delta_ref_arr, final_arr, final_alpha)
+        buf = BytesIO()
+        final_img.save(buf, format="PNG", compress_level=1)
+        out_bytes = buf.getvalue()
+        elapsed = time.perf_counter() - t0
+        return {
+            "ok": True,
+            "track": track,
+            "device": device,
+            "b64_png": base64.b64encode(out_bytes).decode("ascii"),
+            "src_size": list(raw_img.size),
+            "out_size": list(final_img.size),
+            "deskew_angle_deg": round(float(deskew_deg), 3),
+            "elapsed_sec": round(elapsed, 3),
+            "mean_delta_e": round(float(mean_de), 3),
+            "max_delta_e": round(float(max_de), 3),
+        }
+
+
+def _make_handler(engine: _StudioFlowEngine) -> type[BaseHTTPRequestHandler]:
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def _send_json(self, status: int, payload: dict[str, Any]) -> None:
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:  # noqa: N802
+            if urlsplit(self.path).path == "/health":
+                self._send_json(200, engine.status())
+                return
+            self._send_json(404, {"ok": False, "error": "Not found"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            if urlsplit(self.path).path != "/process":
+                self._send_json(404, {"ok": False, "error": "Not found"})
+                return
+            try:
+                content_len = int(self.headers.get("Content-Length") or "0")
+            except ValueError:
+                self._send_json(400, {"ok": False, "error": "Invalid Content-Length"})
+                return
+            if content_len <= 0:
+                self._send_json(400, {"ok": False, "error": "Empty request body"})
+                return
+            if content_len > _MAX_BODY_BYTES:
+                self._send_json(413, {"ok": False, "error": "Payload exceeds limit"})
+                return
+
+            try:
+                payload = json.loads(self.rfile.read(content_len).decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                self._send_json(400, {"ok": False, "error": f"Invalid JSON: {exc}"})
+                return
+            if not isinstance(payload, dict):
+                self._send_json(400, {"ok": False, "error": "Expected JSON object"})
+                return
+
+            track = str(payload.get("track") or "dat2_iclight_studio").strip()
+            matting = str(payload.get("matting") or "birefnet").strip()
+            if track not in VALID_TRACKS:
+                self._send_json(400, {"ok": False, "error": f"Invalid track: {track}"})
+                return
+            if matting not in VALID_MATTINGS:
+                self._send_json(400, {"ok": False, "error": f"Invalid matting: {matting}"})
+                return
+
+            b64_raw = str(payload.get("image_b64") or "").strip()
+            if not b64_raw:
+                self._send_json(400, {"ok": False, "error": "Missing image_b64"})
+                return
+            if "," in b64_raw and b64_raw.startswith("data:"):
+                b64_raw = b64_raw.split(",", 1)[1]
+            try:
+                raw_bytes = base64.b64decode(b64_raw, validate=True)
+            except (binascii.Error, ValueError):
+                self._send_json(400, {"ok": False, "error": "Invalid base64 image"})
+                return
+            if len(raw_bytes) > _MAX_IMAGE_BYTES:
+                self._send_json(413, {"ok": False, "error": "Image exceeds 15 MB limit"})
+                return
+
+            target_size = max(512, min(4096, int(payload.get("target_size") or 2048)))
+            light_mix = max(0.0, min(1.0, float(payload.get("light_mix") if payload.get("light_mix") is not None else 0.45)))
+            occupancy = max(0.5, min(0.95, float(payload.get("occupancy") if payload.get("occupancy") is not None else 0.82)))
+            creativity = max(1, min(5, int(payload.get("creativity") or 2)))
+            auto_level = bool(payload.get("auto_level", True))
+            add_contact_shadow = bool(payload.get("add_contact_shadow", True))
+
+            try:
+                result = engine.process_image(
+                    raw_bytes,
+                    track=track,
+                    target_size=target_size,
+                    matting=matting,
+                    auto_level=auto_level,
+                    light_mix=light_mix,
+                    occupancy=occupancy,
+                    add_contact_shadow=add_contact_shadow,
+                    creativity=creativity,
+                )
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+            except Exception as exc:
+                self._send_json(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+                return
+
+            self._send_json(200, result)
+
+    return Handler
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Miyori StudioFlow-2K GPU worker")
+    parser.add_argument("--host", default=_env("MIYORI_STUDIOFLOW_HOST", "127.0.0.1"))
+    parser.add_argument("--port", type=int, default=_env_int("MIYORI_STUDIOFLOW_PORT", 8190))
+    parser.add_argument("--gpu", default=_env("MIYORI_STUDIOFLOW_GPU", "2"))
+    parser.add_argument(
+        "--idle-seconds",
+        type=int,
+        default=_env_int("MIYORI_STUDIOFLOW_IDLE_SECONDS", 300),
+    )
+    parser.add_argument(
+        "--min-free-mib",
+        type=int,
+        default=_env_int("MIYORI_STUDIOFLOW_MIN_FREE_MIB", 2500),
+    )
+    args = parser.parse_args()
+
+    engine = _StudioFlowEngine(
+        preferred_gpu=args.gpu,
+        idle_seconds=max(30, args.idle_seconds),
+        min_free_mib=max(512, args.min_free_mib),
+        allow_gpu1=_env_bool("MIYORI_STUDIOFLOW_ALLOW_GPU1", False),
+    )
+
+    stop_event = threading.Event()
+
+    def _watchdog() -> None:
+        while not stop_event.wait(30.0):
+            engine.maybe_unload_idle()
+
+    threading.Thread(target=_watchdog, daemon=True, name="studioflow-idle-watchdog").start()
+    server = ThreadingHTTPServer((args.host, args.port), _make_handler(engine))
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stop_event.set()
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()

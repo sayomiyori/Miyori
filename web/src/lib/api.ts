@@ -131,7 +131,10 @@ export const api = {
       },
     ),
   getMessages: (sid: string) =>
-    reqJson<{ messages: { role: string; content: string; extra: Record<string, unknown>; created: number }[] }>(
+    reqJson<{
+      messages: { role: string; content: string; extra: Record<string, unknown>; created: number }[];
+      active_turn?: { id: string; status: string; steps?: number; started?: number } | null;
+    }>(
       `/agent/api/sessions/${encodeURIComponent(sid)}/messages`,
     ),
   compactSession: (sid: string, model?: string) =>
@@ -310,6 +313,23 @@ export const api = {
     restore_blurry?: boolean;
   }) =>
     reqJson<{ ok: boolean; content?: string; error?: string }>("/agent/api/media/generate", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  getStudioFlowStatus: () =>
+    reqJson<import("./types").StudioFlowStatus>("/agent/api/media/studioflow/status"),
+  runStudioFlow: (body: {
+    source_images: string[];
+    track: import("./types").StudioFlowTrack;
+    target_size?: number;
+    matting?: "birefnet" | "floodfill";
+    auto_level?: boolean;
+    light_mix?: number;
+    occupancy?: number;
+    add_contact_shadow?: boolean;
+    creativity?: number;
+  }) =>
+    reqJson<import("./types").StudioFlowResponse>("/agent/api/media/studioflow", {
       method: "POST",
       body: JSON.stringify(body),
     }),

@@ -99,3 +99,13 @@ feels slow. Change it only against a measurement.
 | 1C unreachable | tool returns `{"ok": false, "error": ...}`; the agent can read it and report |
 | MCP sidecar dead | that server's tools vanish after the circuit breaker trips; the rest of the rig runs |
 | Password/secret missing | Miyori returns 503 by design; LibreChat endpoint call fails loudly, never silently |
+
+## StudioFlow worker
+
+Run `bin/miyori-studioflow-worker.py` in the environment with the image processing
+packages and model weights installed. Set `MIYORI_STUDIOFLOW_DIR` to the StudioFlow
+checkout and `MIYORI_STUDIOFLOW_MODELS_DIR` to a separate weights directory when
+needed. Set `MIYORI_STUDIOFLOW_KANDINSKY_ENGINE_DIR` when the Kandinsky Python
+package is available in a checkout instead of being installed. Bind the worker
+to loopback and use `MIYORI_STUDIOFLOW_WORKER_URL` in the agent when overriding its
+default worker address.

@@ -148,6 +148,45 @@ export interface MediaItem {
   url: string;
 }
 
+export type StudioFlowTrack =
+  | "dat2_iclight_studio"
+  | "dat2_bf16"
+  | "realplksr"
+  | "kandinsky_hybrid";
+
+export interface StudioFlowStatus {
+  ok: boolean;
+  online: boolean;
+  worker_url: string;
+  tracks?: string[];
+  loaded_track?: string | null;
+  loaded_matting?: string | null;
+  device?: string;
+  studioflow_dir?: string | null;
+  error?: string;
+}
+
+export interface StudioFlowResultItem {
+  source: string;
+  name: string;
+  url: string;
+  src_size?: number[];
+  out_size?: number[];
+  elapsed_sec?: number;
+  mean_delta_e?: number;
+  max_delta_e?: number;
+  deskew_angle_deg?: number;
+  bytes?: number;
+  device?: string;
+}
+
+export interface StudioFlowResponse {
+  ok: boolean;
+  track: StudioFlowTrack;
+  items: StudioFlowResultItem[];
+  error?: string;
+}
+
 export interface UsageStats {
   prompt_tokens?: number;
   completion_tokens?: number;

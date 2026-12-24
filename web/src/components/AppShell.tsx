@@ -242,6 +242,7 @@ export function AppShell() {
   const [sid, setSid] = useState<string>("");
   const [messages, setMessages] = useState<UiChatMessage[]>([]);
   const [isRunning, setIsRunning] = useState(false);
+  const [bgTurnId, setBgTurnId] = useState<string>("");
   const [isCompacting, setIsCompacting] = useState(false);
   const [promptTokens, setPromptTokens] = useState(0);
   const [queuedFollowUp, setQueuedFollowUp] = useState("");
@@ -254,10 +255,35 @@ export function AppShell() {
   const activeTurnIdRef = useRef<string>("");
   const runIdRef = useRef(0);
   const hydratedRef = useRef(false);
+  const restoredSidRef = useRef(false);
+
+  const applyBackgroundStatus = useCallback(
+    (mapped: UiChatMessage[], activeTurn?: { id: string } | null): UiChatMessage[] => {
+      if (!activeTurn?.id) return mapped;
+      const note = ru
+        ? "Агент продолжает работу в фоне…"
+        : "Agent is still working in background…";
+      const last = mapped[mapped.length - 1];
+      if (last && last.role === "assistant") {
+        return [...mapped.slice(0, -1), { ...last, statusNote: note }];
+      }
+      return [...mapped, { id: `bg_${activeTurn.id}`, role: "assistant", text: "", statusNote: note }];
+    },
+    [ru],
+  );
+
+  const detachActiveStream = useCallback(() => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    activeTurnIdRef.current = "";
+    setBgTurnId("");
+    setPendingApprovals([]);
+  }, []);
 
   const cancelActiveRun = useCallback(async (keepQueue = false) => {
     const tid = activeTurnIdRef.current;
     activeTurnIdRef.current = "";
+    setBgTurnId("");
     if (!keepQueue) setQueuedFollowUp("");
     setPendingApprovals([]);
     abortRef.current?.abort();
@@ -599,7 +625,7 @@ export function AppShell() {
   const handleNewThread = (forProjectId?: string) => {
     runIdRef.current += 1;
     setQueuedFollowUp("");
-    void cancelActiveRun();
+    detachActiveStream();
     setIsRunning(false);
     setSid("");
     setMessages([]);
@@ -614,7 +640,7 @@ export function AppShell() {
   const handleOpenSession = async (session: SessionSummary) => {
     const openRun = ++runIdRef.current;
     setQueuedFollowUp("");
-    void cancelActiveRun();
+    detachActiveStream();
     setIsRunning(false);
     setTab("chat");
     setDrawerOpen(false);
@@ -628,7 +654,16 @@ export function AppShell() {
       const res = await api.getMessages(session.id);
       if (runIdRef.current !== openRun) return;
       const mapped = mapStoredMessages(res.messages || []);
-      setMessages(mapped);
+      if (res.active_turn?.id) {
+        setMessages(applyBackgroundStatus(mapped, res.active_turn));
+        setBgTurnId(res.active_turn.id);
+        activeTurnIdRef.current = res.active_turn.id;
+        setIsRunning(true);
+      } else {
+        setMessages(mapped);
+        setBgTurnId("");
+        setIsRunning(false);
+      }
       const lastWithUsage = [...mapped].reverse().find((m) => m.usage?.prompt_tokens);
       setPromptTokens(lastWithUsage?.usage?.prompt_tokens || 0);
       try {
@@ -748,6 +783,7 @@ export function AppShell() {
       },
       { id: aid, role: "assistant", text: "", statusNote: String(t.connectingStatus) },
     ]);
+    setBgTurnId("");
     setIsRunning(true);
     if (attachments.length > 0) setFilesRefreshTick((n) => n + 1);
 
@@ -783,6 +819,8 @@ export function AppShell() {
     abortRef.current = ac;
     let touchedFiles = false;
     let needReasoningBreak = false;
+    let streamSid = sid;
+    let handedToBg = false;
 
     const patchAssistant = (fn: (cur: UiChatMessage) => UiChatMessage) => {
       if (runIdRef.current !== myRun) return;
@@ -879,6 +917,7 @@ export function AppShell() {
             }
             const kind = String(ev.type || "");
             if (kind === "session" && typeof ev.id === "string") {
+              streamSid = ev.id;
               if (runIdRef.current === myRun && !isEphem) setSid(ev.id);
             } else if (kind === "turn" && typeof ev.id === "string") {
               if (runIdRef.current === myRun) activeTurnIdRef.current = ev.id;
@@ -1086,20 +1125,98 @@ export function AppShell() {
           );
           if (!isEphem) void refreshSessions();
         } else {
-          const msg = err instanceof Error ? err.message : "Request failed";
-          patchAssistant((cur) => ({ ...cur, error: cur.error || msg, statusNote: undefined }));
+          let bgActive: { id: string } | null = null;
+          if (!isEphem && streamSid) {
+            try {
+              const snap = await api.getMessages(streamSid);
+              if (runIdRef.current === myRun && snap.active_turn?.id) {
+                bgActive = snap.active_turn;
+                handedToBg = true;
+                setMessages(applyBackgroundStatus(mapStoredMessages(snap.messages || []), snap.active_turn));
+                setBgTurnId(snap.active_turn.id);
+                activeTurnIdRef.current = snap.active_turn.id;
+                setIsRunning(true);
+              }
+            } catch {
+              // keep error fallback below
+            }
+          }
+          if (!bgActive && runIdRef.current === myRun) {
+            const msg = err instanceof Error ? err.message : "Request failed";
+            patchAssistant((cur) => ({ ...cur, error: cur.error || msg, statusNote: undefined }));
+          }
         }
       }
     } finally {
       if (runIdRef.current === myRun) {
-        setIsRunning(false);
-        setPendingApprovals([]);
         abortRef.current = null;
-        activeTurnIdRef.current = "";
         setLiveStream((prev) => ({ ...prev, active: false }));
+        if (!handedToBg) {
+          setIsRunning(false);
+          setPendingApprovals([]);
+          activeTurnIdRef.current = "";
+        }
       }
     }
   };
+
+  // Persist active session id across F5 reload and restore on first hydration
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    if (sid) {
+      window.sessionStorage.setItem("miyori_active_sid", sid);
+    } else if (hydratedRef.current) {
+      window.sessionStorage.removeItem("miyori_active_sid");
+    }
+  }, [sid]);
+
+  useEffect(() => {
+    if (!user || restoredSidRef.current || sessions.length === 0) return;
+    restoredSidRef.current = true;
+    if (sid || typeof window === "undefined") return;
+    const savedSid = window.sessionStorage.getItem("miyori_active_sid") || "";
+    const match = savedSid ? sessions.find((s) => s.id === savedSid) : undefined;
+    if (match) {
+      void handleOpenSession(match);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user, sessions]);
+
+  // Poll session messages while a detached turn is running in background
+  useEffect(() => {
+    if (!user || !sid || !bgTurnId || abortRef.current) return;
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const res = await api.getMessages(sid);
+        if (cancelled) return;
+        const mapped = mapStoredMessages(res.messages || []);
+        const lastWithUsage = [...mapped].reverse().find((m) => m.usage?.prompt_tokens);
+        if (lastWithUsage?.usage?.prompt_tokens) {
+          setPromptTokens(lastWithUsage.usage.prompt_tokens);
+        }
+        if (res.active_turn?.id) {
+          setMessages(applyBackgroundStatus(mapped, res.active_turn));
+          activeTurnIdRef.current = res.active_turn.id;
+        } else {
+          setMessages(mapped);
+          setBgTurnId("");
+          setIsRunning(false);
+          activeTurnIdRef.current = "";
+          void refreshSessions();
+          setFilesRefreshTick((n) => n + 1);
+          if (prefs.soundOnDone) playDoneChime();
+        }
+      } catch {
+        // retry on next interval
+      }
+    };
+    const timer = setInterval(() => void poll(), 3000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [user, sid, bgTurnId, applyBackgroundStatus, refreshSessions, prefs.soundOnDone]);
 
   // Auto-dispatch queued follow-up once streaming ends
   useEffect(() => {
@@ -1797,7 +1914,7 @@ export function AppShell() {
                     if (next) {
                       runIdRef.current += 1;
                       setQueuedFollowUp("");
-                      void cancelActiveRun();
+                      detachActiveStream();
                       setIsRunning(false);
                       setSid("");
                       setMessages([]);
@@ -1954,7 +2071,7 @@ export function AppShell() {
                         if (next) {
                           runIdRef.current += 1;
                           setQueuedFollowUp("");
-                          void cancelActiveRun();
+                          detachActiveStream();
                           setIsRunning(false);
                           setSid("");
                           setMessages([]);

@@ -269,7 +269,119 @@ def test_v1_chat_cross_owner_session_rejected(monkeypatch: pytest.MonkeyPatch, t
         assert r.status_code == 404
 
 
-def test_asgi_http_disconnect_cancels_real_stream(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+async def _run_asgi_disconnect(body: dict[str, object]) -> tuple[list[dict], str, str]:
+    in_q: asyncio.Queue[dict] = asyncio.Queue()
+    out_q: asyncio.Queue[dict] = asyncio.Queue()
+    await in_q.put(
+        {
+            "type": "http.request",
+            "body": json.dumps(body).encode("utf-8"),
+            "more_body": False,
+        }
+    )
+    auth_b64 = base64.b64encode(b"admin:admin-pass-123").decode("ascii")
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/api/chat",
+        "raw_path": b"/api/chat",
+        "query_string": b"",
+        "headers": [
+            (b"authorization", f"Basic {auth_b64}".encode("ascii")),
+            (b"x-miyori-request", b"1"),
+            (b"content-type", b"application/json"),
+        ],
+        "client": ("127.0.0.1", 12345),
+        "server": ("127.0.0.1", 9444),
+    }
+
+    async def receive() -> dict:
+        return await in_q.get()
+
+    async def send(msg: dict) -> None:
+        await out_q.put(msg)
+
+    app_task = asyncio.create_task(agent_app.app(scope, receive, send))
+    sent: list[dict] = []
+    sid = ""
+    tid = ""
+    try:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            msg = await asyncio.wait_for(out_q.get(), timeout=2.0)
+            sent.append(msg)
+            raw = (msg.get("body") or b"").decode("utf-8", errors="ignore")
+            if '"type": "session"' in raw:
+                for line in raw.splitlines():
+                    if line.startswith("data:") and '"session"' in line:
+                        sid = json.loads(line[5:].strip()).get("id", "")
+            if msg.get("type") == "http.response.body" and '"type": "turn"' in raw:
+                for line in raw.splitlines():
+                    if line.startswith("data:") and '"turn"' in line:
+                        tid = json.loads(line[5:].strip()).get("id", "")
+                break
+        assert tid
+        await in_q.put({"type": "http.disconnect"})
+        await asyncio.wait_for(app_task, timeout=5.0)
+    finally:
+        if not app_task.done():
+            app_task.cancel()
+            try:
+                await app_task
+            except BaseException:
+                pass
+    while not out_q.empty():
+        sent.append(out_q.get_nowait())
+    return sent, sid, tid
+
+
+def test_asgi_http_disconnect_keeps_persistent_turn_running(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    _setup_env(monkeypatch, tmp_path)
+    srv, port, _ = _start_sse_llm(text="chunk", chunk_count=16, chunk_delay=0.05)
+    monkeypatch.setattr(agent_core, "model_registry", None)
+    monkeypatch.setattr(agent_core, "MODEL_BASE", f"http://127.0.0.1:{port}")
+    monkeypatch.setattr(agent_core, "MODEL_NAME", "mock-llm")
+
+    async def scenario() -> None:
+        sent, sid, tid = await _run_asgi_disconnect({"text": "long streaming request"})
+        assert not any(
+            m.get("type") == "http.response.body" and b'"type": "eof"' in (m.get("body") or b"")
+            for m in sent
+        )
+        # Immediately after disconnect, the turn is still running in the background.
+        assert tid in agent_core._active_turns
+        turns = agent_store.list_turns(owner="admin", allow_legacy=True, limit=10)
+        assert len(turns) == 1
+        assert turns[0]["status"] == "working"
+
+        # Wait for background completion and verify persisted message.
+        deadline = time.monotonic() + 5.0
+        while tid in agent_core._active_turns and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+        assert agent_core._active_turns == {}
+        row = agent_store.get_turn(tid, owner="admin", allow_legacy=True)
+        assert row is not None and row["status"] == "completed"
+        msgs = agent_store.messages(sid)
+        assert any(m["role"] == "assistant" and "chunk" in m["content"] for m in msgs)
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # /api/sessions/{sid}/messages returns active_turn=None once completed.
+    sessions = agent_store.sessions(owner="admin", allow_legacy=True)
+    with TestClient(agent_app.app) as cli:
+        r = cli.get(f"/api/sessions/{sessions[0]['id']}/messages", auth=("admin", "admin-pass-123"), headers=_headers())
+        assert r.status_code == 200
+        assert r.json()["active_turn"] is None
+
+
+def test_detached_turn_can_be_cancelled_explicitly(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     _setup_env(monkeypatch, tmp_path)
     srv, port, _ = _start_sse_llm(text="chunk", chunk_count=60, chunk_delay=0.05)
     monkeypatch.setattr(agent_core, "model_registry", None)
@@ -277,73 +389,36 @@ def test_asgi_http_disconnect_cancels_real_stream(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(agent_core, "MODEL_NAME", "mock-llm")
 
     async def scenario() -> None:
-        in_q: asyncio.Queue[dict] = asyncio.Queue()
-        out_q: asyncio.Queue[dict] = asyncio.Queue()
-        await in_q.put(
-            {
-                "type": "http.request",
-                "body": json.dumps({"text": "long streaming request"}).encode("utf-8"),
-                "more_body": False,
-            }
-        )
-        auth_b64 = base64.b64encode(b"admin:admin-pass-123").decode("ascii")
-        scope = {
-            "type": "http",
-            "asgi": {"version": "3.0"},
-            "http_version": "1.1",
-            "method": "POST",
-            "scheme": "http",
-            "path": "/api/chat",
-            "raw_path": b"/api/chat",
-            "query_string": b"",
-            "headers": [
-                (b"authorization", f"Basic {auth_b64}".encode("ascii")),
-                (b"x-miyori-request", b"1"),
-                (b"content-type", b"application/json"),
-            ],
-            "client": ("127.0.0.1", 12345),
-            "server": ("127.0.0.1", 9444),
-        }
-
-        async def receive() -> dict:
-            return await in_q.get()
-
-        async def send(msg: dict) -> None:
-            await out_q.put(msg)
-
-        app_task = asyncio.create_task(agent_app.app(scope, receive, send))
-        sent: list[dict] = []
-        got_turn = False
-        try:
-            deadline = time.monotonic() + 5.0
-            while time.monotonic() < deadline:
-                msg = await asyncio.wait_for(out_q.get(), timeout=2.0)
-                sent.append(msg)
-                if msg.get("type") == "http.response.body" and b'"type": "turn"' in (msg.get("body") or b""):
-                    got_turn = True
-                    break
-            assert got_turn
-            await in_q.put({"type": "http.disconnect"})
-            await asyncio.wait_for(app_task, timeout=5.0)
-        finally:
-            if not app_task.done():
-                app_task.cancel()
-                try:
-                    await app_task
-                except BaseException:
-                    pass
-
-        while not out_q.empty():
-            sent.append(out_q.get_nowait())
-
-        assert not any(
-            m.get("type") == "http.response.body" and b'"type": "eof"' in (m.get("body") or b"")
-            for m in sent
-        )
-        turns = agent_store.list_turns(owner="admin", allow_legacy=True, limit=10)
-        assert len(turns) == 1
-        assert turns[0]["status"] == "cancelled"
+        _, _sid, tid = await _run_asgi_disconnect({"text": "long streaming request"})
+        assert tid in agent_core._active_turns
+        res = agent_core.cancel_turn(tid, owner="admin", allow_legacy=True)
+        assert res is not None and res["ok"] is True
+        deadline = time.monotonic() + 5.0
+        while tid in agent_core._active_turns and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
         assert agent_core._active_turns == {}
+        row = agent_store.get_turn(tid, owner="admin", allow_legacy=True)
+        assert row is not None and row["status"] == "cancelled"
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_ephemeral_disconnect_cancels_turn(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    _setup_env(monkeypatch, tmp_path)
+    srv, port, _ = _start_sse_llm(text="chunk", chunk_count=60, chunk_delay=0.05)
+    monkeypatch.setattr(agent_core, "model_registry", None)
+    monkeypatch.setattr(agent_core, "MODEL_BASE", f"http://127.0.0.1:{port}")
+    monkeypatch.setattr(agent_core, "MODEL_NAME", "mock-llm")
+
+    async def scenario() -> None:
+        _, _sid, tid = await _run_asgi_disconnect({"text": "ephemeral request", "ephemeral": True})
+        assert tid not in agent_core._active_turns
+        assert agent_core._active_turns == {}
+        assert agent_store.get_turn(tid, owner="admin", allow_legacy=True) is None
 
     try:
         asyncio.run(scenario())
