@@ -49,6 +49,45 @@ STOP_TIMEOUT = int(os.environ.get("MIYORI_MODEL_STOP_TIMEOUT", "20"))
 # its own `context` block.
 PLATFORM_CONTEXT_DEFAULT = int(os.environ.get("MIYORI_CONTEXT_DEFAULT", "524288"))
 
+_VALID_THINKING_MODES = frozenset({"toggle", "always", "none"})
+_ALWAYS_THINKING_RE = re.compile(
+    r"(muse-glimmer|nemochonk|\bo1\b|\bo3\b|\bo4(?:-mini)?\b|deepseek-r1|reasoner|\bqwq\b|\br1\b|-thinking\b)",
+    re.IGNORECASE,
+)
+_NO_THINKING_RE = re.compile(
+    r"(gpt-4o|gpt-4\.1|gpt-4-turbo|gpt-3\.5|codestral|whisper|tts-|embedding)",
+    re.IGNORECASE,
+)
+_NON_LLM_ID_RE = re.compile(r"(comfyui|-asr\b|-tts\b)", re.IGNORECASE)
+
+
+def infer_thinking_mode(model_id: str, spec: dict | None = None) -> str:
+    """Return 'always', 'none', or 'toggle' for a catalog model profile."""
+    prof = spec if isinstance(spec, dict) else {}
+    explicit = str(prof.get("thinking_mode") or "").strip().lower()
+    if explicit in _VALID_THINKING_MODES:
+        return explicit
+    ctx_max = 0
+    ctx_block = prof.get("context")
+    if isinstance(ctx_block, dict):
+        try:
+            ctx_max = int(ctx_block.get("max") or 0)
+        except (TypeError, ValueError):
+            ctx_max = 0
+    backend = str(prof.get("backend") or "").strip().lower()
+    group = str(prof.get("group") or "").strip().lower()
+    mid = str(model_id or "").strip()
+    if (backend == "external" and ctx_max == 0) or group == "voice" or _NON_LLM_ID_RE.search(mid):
+        return "none"
+    probe = " ".join(
+        p for p in (mid, str(prof.get("alias") or ""), str(prof.get("label") or "")) if p
+    )
+    if _ALWAYS_THINKING_RE.search(probe):
+        return "always"
+    if _NO_THINKING_RE.search(mid):
+        return "none"
+    return "toggle"
+
 
 class RegistryError(RuntimeError):
     """The catalog or the state file cannot be read - working blind is worse."""
@@ -994,6 +1033,7 @@ def status() -> dict:
             "badge": str(prof.get("badge") or ""),
             "recommended": bool(prof.get("recommended", False)),
             "systemd_unit": str(prof.get("systemd_unit") or ""),
+            "thinking_mode": infer_thinking_mode(mid, prof),
             "context": context,
             "context_error": context_error,
             "roles": [r for r, m in cat["roles"].items() if m == mid],

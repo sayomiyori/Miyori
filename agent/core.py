@@ -535,10 +535,10 @@ _TURN_OPTS: contextvars.ContextVar[dict[str, Any]] = contextvars.ContextVar(
 )
 
 EFFORT_PROFILES: dict[str, dict[str, Any]] = {
-    "low": {"max_steps": 16, "max_tokens": 2048, "reasoning_effort": "low"},
-    "medium": {"max_steps": 48, "max_tokens": 4096, "reasoning_effort": "medium"},
-    "high": {"max_steps": 96, "max_tokens": 12288, "reasoning_effort": "high"},
-    "max": {"max_steps": 160, "max_tokens": 16384, "reasoning_effort": "high"},
+    "low": {"max_steps": 48, "max_tokens": 8192, "reasoning_effort": "low"},
+    "medium": {"max_steps": 64, "max_tokens": 12288, "reasoning_effort": "medium"},
+    "high": {"max_steps": 96, "max_tokens": 16384, "reasoning_effort": "high"},
+    "max": {"max_steps": 160, "max_tokens": 24576, "reasoning_effort": "high"},
 }
 
 
@@ -814,6 +814,104 @@ def _chat_template_kwargs(thinking: bool | None = None) -> dict[str, Any]:
 
 
 _REASONING_MODEL_RE = re.compile(r"(o1|o3|o4|gpt-5|reasoner|qwq|\br1\b|thinking)", re.IGNORECASE)
+_API_TOGGLE_EFFORT_RE = re.compile(
+    r"(deepseek-v4|glm-5|qwen3|qwen4|gemini-2\.5|gemini-3|gemini-4|gpt-5)",
+    re.IGNORECASE,
+)
+
+
+def _model_thinking_mode(model_id: str, protocol: str = "local") -> str:
+    mid = str(model_id or "").strip()
+    if protocol == "local" and model_registry is not None:
+        try:
+            cat = model_registry.catalog()
+            prof = (cat.get("profiles") or {}).get(mid)
+            if isinstance(prof, dict):
+                return model_registry.infer_thinking_mode(mid, prof)
+        except Exception:
+            pass
+        if hasattr(model_registry, "infer_thinking_mode"):
+            return model_registry.infer_thinking_mode(mid, None)
+    return providers_mod.infer_thinking_mode(mid, protocol)
+
+
+def _local_always_thinking_effort(model_id: str, effort: str | None) -> str | None:
+    """Map UI effort level to the valid template keyword for always-thinking local models."""
+    key = str(effort or "medium").strip().lower()
+    low_id = str(model_id or "").lower()
+    if "nemochonk" in low_id:
+        return {"low": "low", "medium": "high", "high": "high", "max": "max"}.get(key, "high")
+    if "muse-glimmer" in low_id:
+        return {"low": "low", "medium": "medium", "high": "high", "max": "xhigh"}.get(key, "medium")
+    return None
+
+
+class _InlineThinkSplitter:
+    """Split leading inline <think>...</think> blocks out of delta.content during streaming."""
+
+    _OPEN = "<think>"
+    _CLOSE = "</think>"
+
+    def __init__(self) -> None:
+        self._state = "start"  # "start" | "in_think" | "content"
+        self._buf = ""
+
+    def feed(self, piece: str) -> tuple[str, str]:
+        if not piece:
+            return "", ""
+        if self._state == "content":
+            return "", piece
+        self._buf += piece
+        if self._state == "start":
+            stripped = self._buf.lstrip()
+            if not stripped:
+                return "", ""
+            if stripped.startswith(self._OPEN):
+                idx = self._buf.index(self._OPEN) + len(self._OPEN)
+                self._buf = self._buf[idx:]
+                self._state = "in_think"
+                return self._drain_think()
+            if self._OPEN.startswith(stripped):
+                return "", ""
+            out = self._buf
+            self._buf = ""
+            self._state = "content"
+            return "", out
+        return self._drain_think()
+
+    def _drain_think(self) -> tuple[str, str]:
+        end_idx = self._buf.find(self._CLOSE)
+        if end_idx >= 0:
+            r_part = self._buf[:end_idx]
+            c_part = self._buf[end_idx + len(self._CLOSE):].lstrip("\r\n")
+            self._buf = ""
+            self._state = "content"
+            return r_part, c_part
+        # Keep trailing characters that could be the prefix of "</think>".
+        keep = 0
+        max_k = min(len(self._CLOSE) - 1, len(self._buf))
+        for k in range(max_k, 0, -1):
+            if self._CLOSE.startswith(self._buf[-k:]):
+                keep = k
+                break
+        if keep:
+            r_part = self._buf[:-keep]
+            self._buf = self._buf[-keep:]
+        else:
+            r_part = self._buf
+            self._buf = ""
+        return r_part, ""
+
+    def flush(self) -> tuple[str, str]:
+        if not self._buf:
+            return "", ""
+        rem = self._buf
+        self._buf = ""
+        if self._state == "in_think":
+            self._state = "content"
+            return rem, ""
+        self._state = "content"
+        return "", rem
 
 
 async def _chat_stream(messages: list[dict], schema: list[dict],
@@ -823,6 +921,7 @@ async def _chat_stream(messages: list[dict], schema: list[dict],
                        effort: str | None = None,
                        protocol: str | None = None,
                        on_reasoning: Callable[[str], Awaitable[None]] | None = None,
+                       on_content: Callable[[str], Awaitable[None]] | None = None,
                        record_model_id: str = "") -> tuple[str, str, list[dict], dict]:
     """One model round. Returns (content, reasoning, tool_calls, usage)."""
     opts = _TURN_OPTS.get()
@@ -833,6 +932,7 @@ async def _chat_stream(messages: list[dict], schema: list[dict],
     eff_max_tokens = MAX_TOKENS if max_tokens is None else int(max_tokens)
     cancel_ev: asyncio.Event | None = opts.get("cancel_event")
     eff_on_reasoning = on_reasoning if on_reasoning is not None else opts.get("_on_reasoning")
+    eff_on_content = on_content if on_content is not None else opts.get("_on_content")
     if cancel_ev is not None and cancel_ev.is_set():
         raise asyncio.CancelledError()
 
@@ -847,10 +947,18 @@ async def _chat_stream(messages: list[dict], schema: list[dict],
             if eff_on_reasoning is not None:
                 await eff_on_reasoning(chunk)
 
+        async def _anth_content_wrap(chunk: str) -> None:
+            nonlocal first_chunk_t
+            if chunk and first_chunk_t is None:
+                first_chunk_t = time.perf_counter()
+            if eff_on_content is not None:
+                await eff_on_content(chunk)
+
         a_content, a_reasoning, a_calls, a_usage = await providers_mod.stream_anthropic(
             messages, schema, base, name, token, eff_max_tokens,
             thinking=bool(eff_thinking), effort=str(eff_effort or "medium"),
             cancel_event=cancel_ev, on_reasoning=_anth_reason_wrap,
+            on_content=_anth_content_wrap if eff_on_content is not None else None,
             session_id=str(opts.get("session_id") or ""),
         )
         end_t = time.perf_counter()
@@ -892,31 +1000,84 @@ async def _chat_stream(messages: list[dict], schema: list[dict],
         "max_tokens": eff_max_tokens,
         "stream_options": {"include_usage": True},
     }
+    tmode = _model_thinking_mode(eff_record_id or name, eff_protocol)
     if eff_protocol == "local":
         body["cache_prompt"] = True if opt_cache is None else bool(opt_cache)
-        ct_kwargs = _chat_template_kwargs(eff_thinking)
+        if tmode == "always":
+            # Never contradict always-thinking Jinja templates with enable_thinking=False.
+            ct_kwargs = _chat_template_kwargs(None)
+            ct_kwargs.pop("enable_thinking", None)
+            mapped_eff = _local_always_thinking_effort(eff_record_id or name, eff_effort)
+            if mapped_eff:
+                ct_kwargs["reasoning_effort"] = mapped_eff
+        else:
+            ct_kwargs = _chat_template_kwargs(eff_thinking)
         if ct_kwargs:
             body["chat_template_kwargs"] = ct_kwargs
         url = f"{base.rstrip('/')}/v1/chat/completions"
     else:
         # External OpenAI-compatible provider
         url = providers_mod.openai_chat_url(base)
-        if eff_thinking and eff_effort and _REASONING_MODEL_RE.search(name):
+        supports_effort_toggle = bool(
+            _API_TOGGLE_EFFORT_RE.search(name) or "opencode.ai/zen/go" in url.lower()
+        )
+        if tmode != "always" and eff_thinking is False and supports_effort_toggle:
+            body["reasoning_effort"] = "none"
+        elif (
+            (eff_thinking or tmode == "always")
+            and eff_effort
+            and (_REASONING_MODEL_RE.search(name) or supports_effort_toggle)
+        ):
             prof = EFFORT_PROFILES.get(str(eff_effort).lower(), EFFORT_PROFILES["medium"])
             body["reasoning_effort"] = prof["reasoning_effort"]
     if schema:
         body["tools"] = schema
         body["tool_choice"] = "auto"
     content: list[str] = []
+    content_buf: list[str] = []
+    content_buf_len = 0
+    last_c_flush = time.perf_counter()
     reasoning: list[str] = []
     reasoning_buf: list[str] = []
     reasoning_buf_len = 0
     last_r_flush = time.perf_counter()
+    think_splitter = _InlineThinkSplitter()
+    saw_structured_think = False
     calls: list[dict] = []
     usage: dict[str, Any] = {}
     t_req = time.perf_counter()
     first_chunk_t: float | None = None
     engine_tps: float | None = None
+
+    async def _push_reasoning(chunk: str) -> None:
+        nonlocal reasoning_buf_len, last_r_flush
+        if not chunk:
+            return
+        reasoning.append(chunk)
+        if eff_on_reasoning is not None:
+            reasoning_buf.append(chunk)
+            reasoning_buf_len += len(chunk)
+            now_r = time.perf_counter()
+            if reasoning_buf_len >= 48 or (now_r - last_r_flush) >= 0.08:
+                await eff_on_reasoning("".join(reasoning_buf))
+                reasoning_buf.clear()
+                reasoning_buf_len = 0
+                last_r_flush = now_r
+
+    async def _push_content(chunk: str) -> None:
+        nonlocal content_buf_len, last_c_flush
+        if not chunk:
+            return
+        content.append(chunk)
+        if eff_on_content is not None:
+            content_buf.append(chunk)
+            content_buf_len += len(chunk)
+            now_c = time.perf_counter()
+            if content_buf_len >= 24 or (now_c - last_c_flush) >= 0.035:
+                await eff_on_content("".join(content_buf))
+                content_buf.clear()
+                content_buf_len = 0
+                last_c_flush = now_c
     sem = _local_semaphore() if eff_protocol == "local" else None
     async with (sem if sem is not None else contextlib.nullcontext()):
         if cancel_ev is not None and cancel_ev.is_set():
@@ -967,22 +1128,21 @@ async def _chat_stream(messages: list[dict], schema: list[dict],
                         for ch in obj.get("choices", []):
                             delta = ch.get("delta") or {}
                             piece = delta.get("content") or ""
-                            think = delta.get("reasoning_content") or ""
+                            think = delta.get("reasoning_content") or delta.get("reasoning") or ""
                             if first_chunk_t is None and (piece or think or delta.get("tool_calls")):
                                 first_chunk_t = time.perf_counter()
                             if think:
-                                reasoning.append(think)
-                                if eff_on_reasoning is not None:
-                                    reasoning_buf.append(think)
-                                    reasoning_buf_len += len(think)
-                                    now_r = time.perf_counter()
-                                    if reasoning_buf_len >= 48 or (now_r - last_r_flush) >= 0.08:
-                                        await eff_on_reasoning("".join(reasoning_buf))
-                                        reasoning_buf.clear()
-                                        reasoning_buf_len = 0
-                                        last_r_flush = now_r
+                                saw_structured_think = True
+                                await _push_reasoning(think)
                             if piece:
-                                content.append(piece)
+                                if saw_structured_think:
+                                    await _push_content(piece)
+                                else:
+                                    r_split, c_split = think_splitter.feed(piece)
+                                    if r_split:
+                                        await _push_reasoning(r_split)
+                                    if c_split:
+                                        await _push_content(c_split)
                             for tc in delta.get("tool_calls") or []:
                                 idx = int(tc.get("index", 0))
                                 while len(calls) <= idx:
@@ -997,9 +1157,18 @@ async def _chat_stream(messages: list[dict], schema: list[dict],
                                 if fn.get("arguments"):
                                     slot["function"]["arguments"] += fn["arguments"]
                     break
+    if not saw_structured_think:
+        r_tail, c_tail = think_splitter.flush()
+        if r_tail:
+            await _push_reasoning(r_tail)
+        if c_tail:
+            await _push_content(c_tail)
     if eff_on_reasoning is not None and reasoning_buf:
         await eff_on_reasoning("".join(reasoning_buf))
         reasoning_buf.clear()
+    if eff_on_content is not None and content_buf:
+        await eff_on_content("".join(content_buf))
+        content_buf.clear()
     end_t = time.perf_counter()
     wall_s = max(0.01, end_t - t_req)
     full_content = "".join(content)
@@ -2551,15 +2720,22 @@ async def _run_turn_inner(
                 "step_limit": max_steps,
             })
             streamed_reasoning = [False]
+            streamed_content = [False]
 
             async def _on_reasoning_delta(chunk: str) -> None:
                 if chunk:
                     streamed_reasoning[0] = True
                     await emit({"type": "reasoning_delta", "text": chunk})
 
+            async def _on_content_delta(chunk: str) -> None:
+                if chunk:
+                    streamed_content[0] = True
+                    await emit({"type": "assistant_delta", "text": chunk})
+
             cur_opts = _TURN_OPTS.get()
             if isinstance(cur_opts, dict):
                 cur_opts["_on_reasoning"] = _on_reasoning_delta
+                cur_opts["_on_content"] = _on_content_delta
             try:
                 try:
                     content, reasoning, calls, usage = await _chat_stream(
@@ -2594,6 +2770,66 @@ async def _run_turn_inner(
                             raise
                     else:
                         raise
+
+                # Recover if a reasoning model exhausted its token budget inside <think> with no answer/tools.
+                if not content.strip() and not calls and reasoning.strip():
+                    await emit({
+                        "type": "status",
+                        "text": "Продолжаю генерацию ответа после размышления…",
+                        "model": active_id,
+                        "step": step + 1,
+                        "step_limit": max_steps,
+                    })
+                    tmode_cur = _model_thinking_mode(active_id or model_name, protocol)
+                    retry_msgs = [
+                        *messages,
+                        {
+                            "role": "user",
+                            "content": (
+                                "[System notice: your previous generation spent its entire token budget inside "
+                                "<think> before outputting any answer or tool call. Output the final answer or "
+                                "tool call directly right now without repeating reasoning.]"
+                            ),
+                        },
+                    ]
+                    prev_desired = cur_opts.get("desired_max_tokens") if isinstance(cur_opts, dict) else None
+                    retry_desired = max(desired_tok * 2, 16384)
+                    if isinstance(cur_opts, dict):
+                        cur_opts["desired_max_tokens"] = retry_desired
+                    try:
+                        r_budget, r_err = _context_budget(
+                            active_id if api_ctx_max is not None else model_name,
+                            retry_msgs,
+                        )
+                        if not r_err and r_budget > 0:
+                            r_content, r_reasoning, r_calls, r_usage = await _chat_stream(
+                                retry_msgs,
+                                schema,
+                                base,
+                                model_name,
+                                token,
+                                max_tokens=r_budget,
+                                thinking=(None if tmode_cur == "always" else False),
+                                effort=("low" if tmode_cur == "always" else None),
+                            )
+                            if r_content.strip() or r_calls:
+                                content = r_content
+                                calls = r_calls
+                                if r_reasoning.strip():
+                                    reasoning = f"{reasoning}\n\n{r_reasoning}"
+                                if isinstance(r_usage, dict) and r_usage:
+                                    merged_usage = dict(r_usage)
+                                    prev_ct = int((usage or {}).get("completion_tokens") or 0)
+                                    new_ct = int(r_usage.get("completion_tokens") or 0)
+                                    if prev_ct or new_ct:
+                                        merged_usage["completion_tokens"] = prev_ct + new_ct
+                                    usage = merged_usage
+                    finally:
+                        if isinstance(cur_opts, dict):
+                            if prev_desired is None:
+                                cur_opts.pop("desired_max_tokens", None)
+                            else:
+                                cur_opts["desired_max_tokens"] = prev_desired
             except (httpx.HTTPError, RuntimeError) as exc:
                 err_msg = f"{model_name} did not answer: {exc}"
                 await emit({"type": "error", "text": err_msg})
@@ -2601,6 +2837,7 @@ async def _run_turn_inner(
             finally:
                 if isinstance(cur_opts, dict):
                     cur_opts.pop("_on_reasoning", None)
+                    cur_opts.pop("_on_content", None)
             if isinstance(usage, dict) and int(usage.get("prompt_tokens") or 0) > 0:
                 last_prompt_tokens = int(usage["prompt_tokens"])
                 last_est_tokens = estimate_tokens(messages)
@@ -2618,7 +2855,10 @@ async def _run_turn_inner(
                     ev_r["streamed"] = True
                 await emit(ev_r)
             if content:
-                await emit({"type": "assistant", "text": content})
+                ev_a: dict[str, Any] = {"type": "assistant", "text": content}
+                if streamed_content[0]:
+                    ev_a["streamed"] = True
+                await emit(ev_a)
             if usage:
                 await emit({"type": "usage", "text": json.dumps(usage, ensure_ascii=False)})
 

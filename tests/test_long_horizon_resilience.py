@@ -279,7 +279,8 @@ def test_tier4_reactive_fallback_on_http_413_and_pinned_state(monkeypatch, tmp_p
 def test_effort_step_budget_soft_warning_and_continue_event(monkeypatch, tmp_path):
     _, core, store, _ = _setup(monkeypatch, tmp_path)
     monkeypatch.setattr(core, "model_registry", _StubRegistry(524288))
-    assert core.EFFORT_PROFILES["medium"]["max_steps"] == 48
+    assert core.EFFORT_PROFILES["low"]["max_steps"] == 48
+    assert core.EFFORT_PROFILES["medium"]["max_steps"] == 64
     assert core.EFFORT_PROFILES["high"]["max_steps"] == 96
     assert core.EFFORT_PROFILES["max"]["max_steps"] == 160
 
@@ -316,7 +317,7 @@ def test_effort_step_budget_soft_warning_and_continue_event(monkeypatch, tmp_pat
     assert err_ev["can_continue"] is True
     assert err_ev["steps"] == 4
 
-    # Verify max_steps_override=0 uses effort profile ("low" -> 16 steps)
+    # Verify max_steps_override=0 uses effort profile ("low" -> 48 steps)
     sid2 = store.new_session("qwen-test")
     events2 = []
 
@@ -325,10 +326,10 @@ def test_effort_step_budget_soft_warning_and_continue_event(monkeypatch, tmp_pat
 
     asyncio.run(core.run_turn(sid2, "Loop auto", emit2, model="qwen-test", effort="low", max_steps_override=0))
     assert [(ev["step"], ev["step_limit"]) for ev in events2 if "step_limit" in ev] == [
-        (step, 16) for step in range(1, 17)
+        (step, 48) for step in range(1, 49)
     ]
     err_ev2 = [e for e in events2 if e["type"] == "error"][-1]
-    assert err_ev2["steps"] == 16
+    assert err_ev2["steps"] == 48
     assert err_ev2["can_continue"] is True
 
 

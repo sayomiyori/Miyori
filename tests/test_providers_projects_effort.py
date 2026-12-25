@@ -247,7 +247,7 @@ def test_thinking_effort_demeanor_and_providers_orchestrator(monkeypatch, tmp_pa
         orch_req = seen_bodies[0]
         assert "warm, empathetic" in orch_req["messages"][0]["content"]
         assert "Do not use emojis." in orch_req["messages"][0]["content"]
-        assert orch_req["max_tokens"] == 12288
+        assert orch_req["max_tokens"] == 16384
 
         # Now disable orchestrator and verify direct worker request carries enable_thinking=True
         events.clear()
@@ -259,7 +259,7 @@ def test_thinking_effort_demeanor_and_providers_orchestrator(monkeypatch, tmp_pa
             use_orchestrator=False, owner="admin", admin_user="admin",
         ))
         assert seen_bodies[0]["chat_template_kwargs"]["enable_thinking"] is True
-        assert seen_bodies[0]["max_tokens"] == 2048
+        assert seen_bodies[0]["max_tokens"] == 8192
         assert "executive business tone" in seen_bodies[0]["messages"][0]["content"]
     finally:
         srv.shutdown()

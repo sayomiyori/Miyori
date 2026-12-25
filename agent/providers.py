@@ -360,6 +360,33 @@ def _is_local_url(base: str) -> bool:
     return bool(re.match(r"^https?://(127\.0\.0\.1|localhost|192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)", base, re.I))
 
 
+_ALWAYS_THINKING_RE = re.compile(
+    r"(muse-glimmer|nemochonk|\bo1\b|\bo3\b|\bo4(?:-mini)?\b|deepseek-r1|reasoner|\bqwq\b|\br1\b|-thinking\b)",
+    re.IGNORECASE,
+)
+_NO_THINKING_RE = re.compile(
+    r"(gpt-4o|gpt-4\.1|gpt-4-turbo|gpt-3\.5|codestral|whisper|tts-|embedding)",
+    re.IGNORECASE,
+)
+
+
+def infer_thinking_mode(model_id: str, protocol: str = "openai") -> str:
+    """Return 'always', 'none', or 'toggle' for an external/API model id."""
+    _ = protocol
+    raw = str(model_id or "").strip()
+    if raw.startswith("api:"):
+        rest = raw[4:]
+        if "/" in rest:
+            raw = rest.split("/", 1)[1]
+        elif ":" in rest:
+            raw = rest.split(":", 1)[1]
+    if _ALWAYS_THINKING_RE.search(raw):
+        return "always"
+    if _NO_THINKING_RE.search(raw):
+        return "none"
+    return "toggle"
+
+
 def as_model_cards() -> list[dict[str, Any]]:
     st = _read_state()
     orch = st["orchestrator_model"] if st["orchestrator_enabled"] else ""
@@ -390,6 +417,7 @@ def as_model_cards() -> list[dict[str, Any]]:
                 "roles": roles,
                 "group": f"api:{pid}",
                 "group_label": str(prov.get("label") or pid),
+                "thinking_mode": infer_thinking_mode(rname, str(prov.get("protocol") or "openai")),
                 "note": f"API · {prov.get('base', '')}",
             })
     return cards
@@ -574,6 +602,7 @@ async def stream_anthropic(
     effort: str = "medium",
     cancel_event: asyncio.Event | None = None,
     on_reasoning: Callable[[str], Awaitable[None]] | None = None,
+    on_content: Callable[[str], Awaitable[None]] | None = None,
     session_id: str = "",
 ) -> tuple[str, str, list[dict], dict]:
     """Call Anthropic native /v1/messages SSE stream and return OpenAI-compatible 4-tuple."""
@@ -604,6 +633,9 @@ async def stream_anthropic(
         **extra_request_headers(url, session_id),
     }
     content: list[str] = []
+    content_buf: list[str] = []
+    content_buf_len = 0
+    last_c_flush = time.perf_counter()
     reasoning: list[str] = []
     reasoning_buf: list[str] = []
     reasoning_buf_len = 0
@@ -651,7 +683,18 @@ async def stream_anthropic(
                     delta = ev.get("delta") or {}
                     dtype = delta.get("type")
                     if dtype == "text_delta":
-                        content.append(str(delta.get("text") or ""))
+                        piece = str(delta.get("text") or "")
+                        if piece:
+                            content.append(piece)
+                            if on_content is not None:
+                                content_buf.append(piece)
+                                content_buf_len += len(piece)
+                                now_c = time.perf_counter()
+                                if content_buf_len >= 24 or (now_c - last_c_flush) >= 0.035:
+                                    await on_content("".join(content_buf))
+                                    content_buf.clear()
+                                    content_buf_len = 0
+                                    last_c_flush = now_c
                     elif dtype == "thinking_delta":
                         tpiece = str(delta.get("thinking") or "")
                         if tpiece:
@@ -671,6 +714,9 @@ async def stream_anthropic(
     if on_reasoning is not None and reasoning_buf:
         await on_reasoning("".join(reasoning_buf))
         reasoning_buf.clear()
+    if on_content is not None and content_buf:
+        await on_content("".join(content_buf))
+        content_buf.clear()
 
     calls = [tool_blocks[k] for k in sorted(tool_blocks)]
     if "prompt_tokens" in usage or "completion_tokens" in usage:
