@@ -254,6 +254,8 @@ export function AppShell() {
 
   const abortRef = useRef<AbortController | null>(null);
   const activeTurnIdRef = useRef<string>("");
+  const sidRef = useRef<string>(sid);
+  sidRef.current = sid;
   const runIdRef = useRef(0);
   const hydratedRef = useRef(false);
   const restoredSidRef = useRef(false);
@@ -283,12 +285,31 @@ export function AppShell() {
 
   const cancelActiveRun = useCallback(async (keepQueue = false) => {
     const tid = activeTurnIdRef.current;
+    const hadLocalStream = abortRef.current !== null;
     activeTurnIdRef.current = "";
     setBgTurnId("");
     if (!keepQueue) setQueuedFollowUp("");
     setPendingApprovals([]);
     abortRef.current?.abort();
-    if (tid) {
+    if (!hadLocalStream) {
+      abortRef.current = null;
+      setLiveStream((prev) => ({ ...prev, active: false }));
+      setIsRunning(false);
+      setMessages((prev) => {
+        const last = prev[prev.length - 1];
+        if (!last || last.role !== "assistant") return prev;
+        const hasBody = Boolean(last.text?.trim() || (last.tools && last.tools.length));
+        return [
+          ...prev.slice(0, -1),
+          {
+            ...last,
+            statusNote: undefined,
+            error: hasBody ? last.error : last.error || (ru ? "Генерация отменена" : "Generation cancelled"),
+          },
+        ];
+      });
+    }
+    if (tid && !(ephemeralChat && hadLocalStream)) {
       try {
         await Promise.race([
           api.cancelTurn(tid),
@@ -298,7 +319,7 @@ export function AppShell() {
         // ignore cancel network error
       }
     }
-  }, []);
+  }, [ephemeralChat, ru]);
 
   const handleSendNow = useCallback(
     async (explicitText?: string) => {
@@ -728,17 +749,24 @@ export function AppShell() {
       toast.info(ru ? "Сначала откройте или начните диалог." : "Open or start a thread before compacting.");
       return;
     }
+    const targetSid = sid;
     setIsCompacting(true);
     try {
-      const res = await api.compactSession(sid, selectedModel);
+      const res = await api.compactSession(targetSid, selectedModel);
+      if (sidRef.current !== targetSid) return;
       if (!res.compacted) {
         toast.info(ru ? "Диалог ещё короткий — сжимать нечего." : "Thread is still short; nothing to compact yet.");
       } else {
-        const refreshed = await api.getMessages(sid);
+        const refreshed = await api.getMessages(targetSid);
+        if (sidRef.current !== targetSid) return;
         setMessages(mapStoredMessages(refreshed.messages || []));
         setPromptTokens(res.after_tokens || 0);
         await refreshMemories();
-        toast.success(ru ? `Сжато сообщений: ${res.before} → ${res.after}` : `Compacted ${res.before} -> ${res.after}`);
+        toast.success(
+          ru
+            ? `Сжато сообщений: было ${res.before}, стало ${res.after}`
+            : `Compacted messages: ${res.before} to ${res.after}`,
+        );
       }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Compact failed");
@@ -1267,10 +1295,17 @@ export function AppShell() {
         if (res.active_turn?.id) {
           setMessages(applyBackgroundStatus(mapped, res.active_turn));
           activeTurnIdRef.current = res.active_turn.id;
+          try {
+            const ap = await api.listApprovals(sid);
+            if (!cancelled) setPendingApprovals(ap.approvals || []);
+          } catch {
+            // keep existing approvals until next poll
+          }
         } else {
           setMessages(mapped);
           setBgTurnId("");
           setIsRunning(false);
+          setPendingApprovals([]);
           activeTurnIdRef.current = "";
           void refreshSessions();
           setFilesRefreshTick((n) => n + 1);
@@ -1584,7 +1619,7 @@ export function AppShell() {
       </nav>
 
       {/* Collapsible Gemini/Antigravity Projects + Recent Threads */}
-      <div className="mt-3 flex-1 overflow-y-auto border-t border-[var(--border)] px-2.5 py-2.5">
+      <div className="mt-3 min-h-[140px] flex-1 overflow-y-auto border-t border-[var(--border)] px-2.5 py-2.5">
         {/* Projects Header + [📁+] Popover */}
         <div className="relative mb-1.5 flex items-center justify-between px-1">
           <button
@@ -1694,6 +1729,7 @@ export function AppShell() {
                           onClick={() => {
                             prefs.setPref("activeProjectId", p.id);
                             setArtifactMode("files");
+                            setArtifactTargetPath("");
                             setArtifactDrawerOpen(true);
                             setDrawerOpen(false);
                           }}
@@ -1776,7 +1812,7 @@ export function AppShell() {
           <TelemetryHud
             lang={prefs.lang}
             mode="docked"
-            collapsed={false}
+            collapsed={prefs.telemetryHudCollapsed}
             pos={prefs.telemetryHudPos}
             snapshot={telemetrySnapshot}
             history={telemetryHistory}
@@ -1788,7 +1824,7 @@ export function AppShell() {
             agentMode={prefs.agentMode}
             orchestratorModel={prefs.orchestratorModel}
             onToggleMode={() => prefs.patchPrefs({ telemetryHudMode: "floating", telemetryHudCollapsed: false })}
-            onToggleCollapsed={() => {}}
+            onToggleCollapsed={() => prefs.setPref("telemetryHudCollapsed", !prefs.telemetryHudCollapsed)}
             onChangePos={(p) => prefs.setPref("telemetryHudPos", p)}
             onOpenFullPage={() => {
               setTab("telemetry");
@@ -2345,6 +2381,8 @@ export function AppShell() {
                   if (targetPath) {
                     setArtifactTargetPath(targetPath);
                     setArtifactTargetNonce((n) => n + 1);
+                  } else {
+                    setArtifactTargetPath("");
                   }
                   setArtifactDrawerOpen(true);
                 }}
@@ -2413,7 +2451,10 @@ export function AppShell() {
               refreshSignal={filesRefreshTick}
               targetPath={artifactTargetPath}
               targetPathNonce={artifactTargetNonce}
-              onClose={() => setArtifactDrawerOpen(false)}
+              onClose={() => {
+                setArtifactDrawerOpen(false);
+                setArtifactTargetPath("");
+              }}
             />
           )}
         </main>

@@ -238,6 +238,139 @@ export function extractSyncablePrefs(state: PrefsData): Partial<PrefsData> {
   };
 }
 
+export function sanitizePrefsPatch(raw: unknown): Partial<PrefsData> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const src = raw as Record<string, unknown>;
+  const out: Partial<PrefsData> = {};
+
+  const boolKeys: (keyof PrefsData)[] = [
+    "atmosphereSnow", "zenMode", "showTelemetry", "autoScroll",
+    "autoExpandThinking", "autoExpandTools", "soundOnDone",
+    "telemetryHudEnabled", "telemetryHudCollapsed", "memoryEnabled",
+    "autoExtractMemory", "thinking", "cachePrompt", "autoCompact",
+    "sttAutoSend", "ttsEnabled", "useOrchestrator",
+  ];
+  for (const k of boolKeys) {
+    if (typeof src[k] === "boolean") {
+      (out as Record<string, unknown>)[k] = src[k];
+    }
+  }
+
+  const strKeys: (keyof PrefsData)[] = [
+    "themePreset", "customBg", "customSurface", "customText", "customAccent",
+    "wallpaperUrl", "grafanaEmbedUrl", "aboutUser", "customTone", "ttsVoice",
+    "activeProjectId", "orchestratorModel", "workerModel", "reviewModel",
+  ];
+  for (const k of strKeys) {
+    if (typeof src[k] === "string") {
+      (out as Record<string, unknown>)[k] = src[k];
+    }
+  }
+
+  const numBounds: [keyof PrefsData, number, number][] = [
+    ["glassBlur", 0, 40],
+    ["surfaceOpacity", 20, 100],
+    ["fontSize", 11, 24],
+    ["temperature", 0, 2],
+    ["topP", 0, 1],
+    ["maxSteps", 0, 500],
+    ["maxStepsSchema", 0, 10],
+    ["autoCompactThreshold", 30, 99],
+    ["ctxExternalizeChars", 1000, 500000],
+    ["ttsRate", 0.25, 3],
+  ];
+  for (const [k, min, max] of numBounds) {
+    const v = src[k];
+    if (typeof v === "number" && Number.isFinite(v)) {
+      (out as Record<string, unknown>)[k] = Math.max(min, Math.min(max, v));
+    }
+  }
+
+  if (src.cornerRadius === 0 || src.cornerRadius === 6 || src.cornerRadius === 12 || src.cornerRadius === 16 || src.cornerRadius === 24) {
+    out.cornerRadius = src.cornerRadius;
+  }
+  if (src.chatWidth === 680 || src.chatWidth === 780 || src.chatWidth === 960) {
+    out.chatWidth = src.chatWidth;
+  }
+
+  if (src.lang === "ru" || src.lang === "en") out.lang = src.lang;
+  if (src.telemetryHudMode === "docked" || src.telemetryHudMode === "floating") out.telemetryHudMode = src.telemetryHudMode;
+  if (src.sendKey === "enter" || src.sendKey === "ctrl_enter") out.sendKey = src.sendKey;
+  if (src.effort === "low" || src.effort === "medium" || src.effort === "high" || src.effort === "max") out.effort = src.effort;
+  if (src.permissionMode === "auto" || src.permissionMode === "ask" || src.permissionMode === "safe_read" || src.permissionMode === "no_shell") {
+    out.permissionMode = src.permissionMode;
+  }
+  if (src.agentMode === "direct" || src.agentMode === "orchestrator" || src.agentMode === "auto_review") out.agentMode = src.agentMode;
+  if (src.autoReviewTrigger === "after_edits" || src.autoReviewTrigger === "always") out.autoReviewTrigger = src.autoReviewTrigger;
+  if (src.autoReviewMaxRounds === 1 || src.autoReviewMaxRounds === 2 || src.autoReviewMaxRounds === 3) out.autoReviewMaxRounds = src.autoReviewMaxRounds;
+  if (src.uiStyle === "antigravity" || src.uiStyle === "claude" || src.uiStyle === "codex" || src.uiStyle === "opencode") {
+    out.uiStyle = src.uiStyle;
+  }
+  if (
+    src.bgGradient === "none" ||
+    src.bgGradient === "warm-glow" ||
+    src.bgGradient === "northern-mist" ||
+    src.bgGradient === "crimson-aurora" ||
+    src.bgGradient === "midnight-grid"
+  ) {
+    out.bgGradient = src.bgGradient;
+  }
+  if (src.uiFont === "ibm" || src.uiFont === "inter" || src.uiFont === "system" || src.uiFont === "mono") {
+    out.uiFont = src.uiFont;
+  }
+  if (src.chatFont === "ibm" || src.chatFont === "inter" || src.chatFont === "system" || src.chatFont === "mono") {
+    out.chatFont = src.chatFont;
+  }
+  if (src.codeFont === "ibm" || src.codeFont === "inter" || src.codeFont === "system" || src.codeFont === "mono") {
+    out.codeFont = src.codeFont;
+  }
+  if (src.accountProfile === "auto" || src.accountProfile === "team" || src.accountProfile === "engineering") {
+    out.accountProfile = src.accountProfile;
+  }
+  if (typeof src.defaultTone === "string") {
+    out.defaultTone = src.defaultTone as TonePreset;
+  }
+
+  if (src.telemetryHudPos && typeof src.telemetryHudPos === "object" && !Array.isArray(src.telemetryHudPos)) {
+    const p = src.telemetryHudPos as { x?: unknown; y?: unknown };
+    if (typeof p.x === "number" && Number.isFinite(p.x) && typeof p.y === "number" && Number.isFinite(p.y)) {
+      out.telemetryHudPos = { x: Math.round(p.x), y: Math.round(p.y) };
+    }
+  }
+
+  if (Array.isArray(src.disabledTools)) {
+    out.disabledTools = src.disabledTools.filter((x): x is string => typeof x === "string");
+  }
+  if (Array.isArray(src.promptHistory)) {
+    out.promptHistory = src.promptHistory.filter((x): x is string => typeof x === "string").slice(0, 20);
+  }
+  if (Array.isArray(src.savedPresets)) {
+    out.savedPresets = src.savedPresets.filter(
+      (x): x is SavedRudexPreset =>
+        Boolean(x) && typeof x === "object" && !Array.isArray(x) &&
+        typeof (x as SavedRudexPreset).id === "string" &&
+        typeof (x as SavedRudexPreset).name === "string",
+    );
+  }
+  if (src.modelPrompts && typeof src.modelPrompts === "object" && !Array.isArray(src.modelPrompts)) {
+    const cleanMp: Record<string, string> = {};
+    for (const [k, v] of Object.entries(src.modelPrompts as Record<string, unknown>)) {
+      if (typeof v === "string") cleanMp[k] = v;
+    }
+    out.modelPrompts = cleanMp;
+  }
+  if (src.traits && typeof src.traits === "object" && !Array.isArray(src.traits)) {
+    const tr = src.traits as Record<string, unknown>;
+    out.traits = {
+      warmth: typeof tr.warmth === "string" ? (tr.warmth as AgentTraits["warmth"]) : DEFAULT_PREFS.traits.warmth,
+      brevity: typeof tr.brevity === "string" ? (tr.brevity as AgentTraits["brevity"]) : DEFAULT_PREFS.traits.brevity,
+      structure: typeof tr.structure === "string" ? (tr.structure as AgentTraits["structure"]) : DEFAULT_PREFS.traits.structure,
+      emoji: typeof tr.emoji === "string" ? (tr.emoji as AgentTraits["emoji"]) : DEFAULT_PREFS.traits.emoji,
+    };
+  }
+  return out;
+}
+
 export const usePrefsStore = create<PrefsState>()(
   persist(
     (set, get) => ({
@@ -249,7 +382,7 @@ export const usePrefsStore = create<PrefsState>()(
             : ({ [key]: val } as Partial<PrefsState>),
         ),
       patchPrefs: (partial) => {
-        const next: Partial<PrefsState> = { ...partial };
+        const next: Partial<PrefsState> = sanitizePrefsPatch(partial);
         if (next.maxSteps === 32 && (next.maxStepsSchema ?? 0) < 2) {
           next.maxSteps = 0;
           next.maxStepsSchema = 2;
@@ -285,13 +418,17 @@ export const usePrefsStore = create<PrefsState>()(
       name: "miyori-studio-prefs-v2",
       version: 2,
       migrate: (persisted, version) => {
-        const data = (persisted && typeof persisted === "object" ? { ...(persisted as Partial<PrefsData>) } : {}) as Partial<PrefsData>;
+        const data = sanitizePrefsPatch(persisted);
         if (version < 2 && data.maxSteps === 32 && (data.maxStepsSchema ?? 0) < 2) {
           data.maxSteps = 0;
           data.maxStepsSchema = 2;
         }
         return data as PrefsState;
       },
+      merge: (persisted, current) => ({
+        ...current,
+        ...sanitizePrefsPatch(persisted),
+      }),
     },
   ),
 );

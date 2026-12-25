@@ -135,14 +135,31 @@ export function ArtifactDrawer({
     }
   }, []);
 
+  const resizeCleanupRef = useRef<(() => void) | null>(null);
+  const selectedPathRef = useRef(selectedPath);
+  selectedPathRef.current = selectedPath;
+  const targetPathRef = useRef(targetPath);
+  targetPathRef.current = targetPath;
+  const targetNonceRef = useRef(targetPathNonce);
+  targetNonceRef.current = targetPathNonce;
+  const appliedNonceRef = useRef(-1);
+
   useEffect(() => {
-    if (!open || !isMaximized) return;
+    if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setIsMaximized(false);
+      if (e.key !== "Escape") return;
+      if (isMaximized) setIsMaximized(false);
+      else onClose();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [open, isMaximized]);
+  }, [open, isMaximized, onClose]);
+
+  useEffect(() => {
+    return () => {
+      resizeCleanupRef.current?.();
+    };
+  }, []);
 
   useEffect(() => {
     setImageZoom("fit");
@@ -150,6 +167,7 @@ export function ArtifactDrawer({
 
   const startResize = useCallback((e: React.PointerEvent) => {
     e.preventDefault();
+    resizeCleanupRef.current?.();
     setResizing(true);
     let latestWidth = drawerWidth;
     const onMove = (ev: PointerEvent) => {
@@ -158,18 +176,24 @@ export function ArtifactDrawer({
       latestWidth = next;
       setDrawerWidth(next);
     };
-    const onUp = () => {
+    const cleanup = () => {
       setResizing(false);
       window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointerup", cleanup);
+      window.removeEventListener("pointercancel", cleanup);
+      window.removeEventListener("blur", cleanup);
+      resizeCleanupRef.current = null;
       try {
         localStorage.setItem("miyori-drawer-width", String(latestWidth));
       } catch {
         // ignore storage errors
       }
     };
+    resizeCleanupRef.current = cleanup;
     window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointerup", cleanup);
+    window.addEventListener("pointercancel", cleanup);
+    window.addEventListener("blur", cleanup);
   }, [drawerWidth]);
 
   useEffect(() => {
@@ -180,7 +204,8 @@ export function ArtifactDrawer({
   }, [pid]);
 
   useEffect(() => {
-    if (!open || mode !== "files" || !targetPath) return;
+    if (!open || mode !== "files" || !targetPath || appliedNonceRef.current === targetPathNonce) return;
+    appliedNonceRef.current = targetPathNonce;
     setSelectedPath(targetPath);
     setViewTab(detectFileKind(targetPath) !== "code" ? "preview" : "code");
     if (typeof window !== "undefined" && window.innerWidth < 780) {
@@ -193,19 +218,29 @@ export function ArtifactDrawer({
     setFilesError("");
     try {
       const res = await api.listProjectFiles(pid || undefined);
-      setFiles(res.files || []);
+      const nextFiles = res.files || [];
+      setFiles(nextFiles);
       setEntryHtml(res.entry_html || "");
       setPreviewToken(res.preview_token || "");
       setPreviewUser(res.preview_user || "");
       setWsRoot(res.root || "");
-      if (targetPath) {
-        setSelectedPath(targetPath);
-        setViewTab(detectFileKind(targetPath) !== "code" ? "preview" : "code");
-      } else if (res.entry_html && !selectedPath) {
+      const pendingTarget =
+        targetPathRef.current && appliedNonceRef.current !== targetNonceRef.current
+          ? targetPathRef.current
+          : "";
+      const curSelected = selectedPathRef.current;
+      const curStillExists = curSelected && nextFiles.some((f) => f.path === curSelected);
+      if (pendingTarget) {
+        appliedNonceRef.current = targetNonceRef.current;
+        setSelectedPath(pendingTarget);
+        setViewTab(detectFileKind(pendingTarget) !== "code" ? "preview" : "code");
+      } else if (curStillExists) {
+        // Keep user's selected file stable across background refreshes.
+      } else if (res.entry_html) {
         setSelectedPath(res.entry_html);
         setViewTab("preview");
-      } else if (res.files?.length && !selectedPath) {
-        const first = res.files[0].path;
+      } else if (nextFiles.length) {
+        const first = nextFiles[0].path;
         setSelectedPath(first);
         setViewTab(detectFileKind(first) !== "code" ? "preview" : "code");
       }
@@ -215,7 +250,7 @@ export function ArtifactDrawer({
     } finally {
       setLoadingFiles(false);
     }
-  }, [pid, selectedPath, targetPath]);
+  }, [pid]);
 
   useEffect(() => {
     if (!open || mode !== "files") return;

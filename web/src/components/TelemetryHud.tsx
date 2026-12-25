@@ -104,13 +104,23 @@ export function TelemetryHud({
 }: TelemetryHudProps) {
   const ru = lang !== "en";
   const gradId = useId().replace(/[:]/g, "_");
+  const cardRef = useRef<HTMLDivElement>(null);
   const dragRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
+  const gpusCount = snapshot?.gpus?.length || 0;
 
   useEffect(() => {
     if (mode !== "floating" || typeof window === "undefined") return;
     const clampPos = () => {
-      const maxX = Math.max(16, window.innerWidth - 280);
-      const maxY = Math.max(16, window.innerHeight - 120);
+      if (!Number.isFinite(pos.x) || !Number.isFinite(pos.y)) {
+        onChangePos({ x: 24, y: 84 });
+        return;
+      }
+      // Floating HUD is hidden on <lg; never overwrite desktop coordinates during mobile resize.
+      if (window.innerWidth < 1024) return;
+      const rectW = cardRef.current?.offsetWidth || (collapsed ? 190 : 264);
+      const rectH = cardRef.current?.offsetHeight || (collapsed ? 42 : 360);
+      const maxX = Math.max(8, window.innerWidth - rectW - 8);
+      const maxY = Math.max(8, window.innerHeight - rectH - 8);
       const nx = Math.max(8, Math.min(maxX, pos.x));
       const ny = Math.max(8, Math.min(maxY, pos.y));
       if (nx !== pos.x || ny !== pos.y) {
@@ -120,7 +130,7 @@ export function TelemetryHud({
     clampPos();
     window.addEventListener("resize", clampPos);
     return () => window.removeEventListener("resize", clampPos);
-  }, [mode, pos.x, pos.y, onChangePos]);
+  }, [mode, collapsed, gpusCount, pos.x, pos.y, onChangePos]);
 
   const eng = snapshot?.engine;
   const gpus = snapshot?.gpus || [];
@@ -188,8 +198,10 @@ export function TelemetryHud({
     if (!dragRef.current || mode !== "floating") return;
     const dx = e.clientX - dragRef.current.startX;
     const dy = e.clientY - dragRef.current.startY;
-    const maxX = typeof window !== "undefined" ? Math.max(16, window.innerWidth - 280) : 1000;
-    const maxY = typeof window !== "undefined" ? Math.max(16, window.innerHeight - 120) : 700;
+    const rectW = cardRef.current?.offsetWidth || (collapsed ? 190 : 264);
+    const rectH = cardRef.current?.offsetHeight || (collapsed ? 42 : 360);
+    const maxX = typeof window !== "undefined" ? Math.max(8, window.innerWidth - rectW - 8) : 1000;
+    const maxY = typeof window !== "undefined" ? Math.max(8, window.innerHeight - rectH - 8) : 700;
     onChangePos({
       x: Math.max(8, Math.min(maxX, Math.round(dragRef.current.origX + dx))),
       y: Math.max(8, Math.min(maxY, Math.round(dragRef.current.origY + dy))),
@@ -209,9 +221,11 @@ export function TelemetryHud({
   if (mode === "floating" && collapsed) {
     return (
       <div
+        ref={cardRef}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
+        onPointerCancel={handlePointerUp}
         style={{ left: `${pos.x}px`, top: `${pos.y}px` }}
         className="fixed z-40 flex touch-none select-none items-center gap-2 rounded-full border border-[var(--border-strong)] bg-[var(--surface)]/95 px-3 py-1.5 font-mono text-xs shadow-xl backdrop-blur-md"
       >
@@ -239,6 +253,48 @@ export function TelemetryHud({
     );
   }
 
+  if (mode === "docked" && collapsed) {
+    return (
+      <div className="mx-2 mb-2 flex items-center justify-between gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface-2)]/70 px-2.5 py-1.5 font-mono text-xs">
+        <div className="flex min-w-0 items-center gap-1.5">
+          <span className={`h-2 w-2 shrink-0 rounded-full ${statusTone}`} />
+          <span className="truncate font-semibold tabular-nums text-[var(--text)]">
+            {displayTps > 0 ? `${displayTps.toFixed(1)} tok/s` : apiProviderShort}
+          </span>
+        </div>
+        <div className="flex shrink-0 items-center gap-0.5">
+          <button
+            type="button"
+            onClick={onToggleMode}
+            title={ru ? "Открепить (свободное перемещение)" : "Undock (free floating HUD)"}
+            aria-label={ru ? "Открепить HUD" : "Undock HUD"}
+            className="cursor-pointer rounded p-0.5 text-[var(--muted)] hover:text-[var(--accent)]"
+          >
+            <PinOff className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={onToggleCollapsed}
+            title={ru ? "Развернуть HUD" : "Expand HUD"}
+            aria-label={ru ? "Развернуть HUD" : "Expand HUD"}
+            className="cursor-pointer rounded p-0.5 text-[var(--muted)] hover:text-[var(--text)]"
+          >
+            <ChevronUp className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={onClose}
+            title={ru ? "Скрыть HUD" : "Hide HUD"}
+            aria-label={ru ? "Скрыть HUD" : "Hide HUD"}
+            className="cursor-pointer rounded p-0.5 text-[var(--muted)] hover:text-[var(--danger)]"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   const cardBody = (
     <div className="space-y-2.5 p-3">
       {/* Header / Drag handle */}
@@ -246,6 +302,7 @@ export function TelemetryHud({
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
+        onPointerCancel={handlePointerUp}
         className={`flex items-center justify-between gap-1.5 ${
           mode === "floating" ? "cursor-move touch-none select-none" : ""
         }`}
@@ -281,16 +338,15 @@ export function TelemetryHud({
           >
             <ExternalLink className="h-3.5 w-3.5" />
           </button>
-          {mode === "floating" && (
-            <button
-              type="button"
-              onClick={onToggleCollapsed}
-              title={ru ? "Свернуть в пилюлю" : "Collapse to pill"}
-              className="cursor-pointer rounded p-1 text-[var(--muted)] hover:bg-[var(--surface-2)] hover:text-[var(--text)]"
-            >
-              <ChevronUp className="h-3.5 w-3.5" />
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={onToggleCollapsed}
+            title={ru ? "Свернуть HUD" : "Collapse HUD"}
+            aria-label={ru ? "Свернуть HUD" : "Collapse HUD"}
+            className="cursor-pointer rounded p-1 text-[var(--muted)] hover:bg-[var(--surface-2)] hover:text-[var(--text)]"
+          >
+            {mode === "docked" ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronUp className="h-3.5 w-3.5" />}
+          </button>
           <button
             type="button"
             onClick={onClose}
@@ -316,7 +372,7 @@ export function TelemetryHud({
           </span>
         </div>
 
-        <svg viewBox="0 0 216 38" preserveAspectRatio="none" className="mt-1 h-8 w-full overflow-visible">
+        <svg viewBox="0 0 216 38" preserveAspectRatio="none" className={`mt-1 w-full overflow-visible ${mode === "docked" ? "h-6" : "h-8"}`}>
           <defs>
             <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
               <stop offset="0%" stopColor="var(--accent)" stopOpacity="0.28" />
@@ -395,6 +451,7 @@ export function TelemetryHud({
   if (mode === "floating") {
     return (
       <div
+        ref={cardRef}
         style={{ left: `${pos.x}px`, top: `${pos.y}px` }}
         className="fixed z-40 w-[264px] rounded-2xl border border-[var(--border-strong)] bg-[var(--surface)]/95 shadow-2xl backdrop-blur-md"
       >
@@ -404,7 +461,7 @@ export function TelemetryHud({
   }
 
   return (
-    <div className="mx-2 mb-2 overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--surface)] shadow-xs">
+    <div className="mx-2 mb-2 max-h-[32vh] overflow-y-auto rounded-xl border border-[var(--border)] bg-[var(--surface)] shadow-xs">
       {cardBody}
     </div>
   );

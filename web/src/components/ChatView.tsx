@@ -1406,6 +1406,9 @@ export function ChatView(props: ChatViewProps) {
   const dragDepthRef = useRef(0);
 
   const draftStorageKey = `miyori-draft:${sessionKey || "new"}`;
+  const draftStorageKeyRef = useRef(draftStorageKey);
+  const prevDraftKeyRef = useRef(draftStorageKey);
+  draftStorageKeyRef.current = draftStorageKey;
 
   useEffect(() => {
     try {
@@ -1416,7 +1419,25 @@ export function ChatView(props: ChatViewProps) {
       draftRef.current = "";
       setDraft("");
     }
+    if (prevDraftKeyRef.current !== draftStorageKey) {
+      prevDraftKeyRef.current = draftStorageKey;
+      setPendingImages([]);
+      setPendingAttachments([]);
+    }
   }, [draftStorageKey]);
+
+  useEffect(() => {
+    return () => {
+      if (recognitionRef.current) {
+        try {
+          recognitionRef.current.stop();
+        } catch {
+          // ignore stop errors on unmount
+        }
+        recognitionRef.current = null;
+      }
+    };
+  }, []);
 
   const updateDraft = (val: string) => {
     if (val !== draftRef.current) bumpHolo();
@@ -1535,14 +1556,24 @@ export function ChatView(props: ChatViewProps) {
 
   const handleFiles = async (input: FileList | File[] | null) => {
     if (!input) return;
-    const list = Array.from(input).slice(0, 6);
+    const allFiles = Array.from(input);
+    if (allFiles.length > 6) {
+      toast.info(ru ? "Можно прикрепить не более 6 файлов за раз" : "Up to 6 files can be attached at once");
+    }
+    const list = allFiles.slice(0, 6);
     if (list.length === 0) return;
+    const uploadSessionKey = draftStorageKey;
     bumpHolo();
 
     for (const f of list) {
+      if (f.size > 60 * 1024 * 1024) {
+        toast.error(ru ? `Файл слишком большой (лимит 60 МБ): ${f.name}` : `File too large (60 MB limit): ${f.name}`);
+        continue;
+      }
       if (f.type.startsWith("image/")) {
         const reader = new FileReader();
         reader.onload = () => {
+          if (draftStorageKeyRef.current !== uploadSessionKey) return;
           if (typeof reader.result === "string") {
             setPendingImages((prev) => [...prev.slice(0, 5), reader.result as string]);
           }
@@ -1550,14 +1581,12 @@ export function ChatView(props: ChatViewProps) {
         reader.readAsDataURL(f);
         continue;
       }
-      if (f.size > 60 * 1024 * 1024) {
-        toast.error(ru ? `Файл слишком большой (>60 МБ): ${f.name}` : `File too large (>60 MB): ${f.name}`);
-        continue;
-      }
       setUploadingCount((c) => c + 1);
       try {
         const uploaded = await api.uploadWorkspaceFile(f, activeProject?.id);
-        setPendingAttachments((prev) => [...prev.slice(0, 7), uploaded]);
+        if (draftStorageKeyRef.current === uploadSessionKey) {
+          setPendingAttachments((prev) => [...prev.slice(0, 7), uploaded]);
+        }
       } catch (err) {
         toast.error(
           `${f.name}: ${err instanceof Error ? err.message : ru ? "ошибка загрузки" : "upload failed"}`,
@@ -1641,7 +1670,16 @@ export function ChatView(props: ChatViewProps) {
               toast.error(String(t.voiceUnsupported));
             }
           };
-          recognitionRef.current = { stop: () => rec.stop() };
+          recognitionRef.current = {
+            stop: () => {
+              try {
+                if (rec.state !== "inactive") rec.stop();
+              } catch {
+                // ignore stop error
+              }
+              stream.getTracks().forEach((tr) => tr.stop());
+            },
+          };
           setListening(true);
           rec.start();
           return;
@@ -2052,7 +2090,7 @@ export function ChatView(props: ChatViewProps) {
               </div>
             )}
 
-            <ComposerPrimitive.Root className="miyori-card miyori-composer-box border border-[var(--border-strong)] bg-[var(--surface)] p-2 shadow-sm transition-colors focus-within:border-[var(--accent)] sm:p-2.5">
+            <ComposerPrimitive.Root className="@container miyori-card miyori-composer-box border border-[var(--border-strong)] bg-[var(--surface)] p-2 shadow-sm transition-colors focus-within:border-[var(--accent)] sm:p-2.5">
               {!isHeroStage && (
                 <HoloProgressBar
                   embedded
@@ -2386,9 +2424,9 @@ export function ChatView(props: ChatViewProps) {
                 className="max-h-36 min-h-[36px] w-full resize-none rounded-lg bg-transparent px-1.5 py-1 text-[16px] leading-snug text-[var(--text)] placeholder:text-[var(--muted)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] sm:min-h-[44px] sm:text-[15px]"
               />
 
-              {/* Single-row responsive bottom action bar */}
-              <div className="relative mt-1 flex flex-nowrap items-center justify-between gap-1.5 border-t border-[var(--border)] pt-1.5 sm:mt-1.5 sm:pt-2">
-                <div className="flex min-w-0 flex-1 flex-nowrap items-center gap-1 sm:gap-1.5">
+              {/* Responsive bottom action bar (compacts cleanly when side drawer narrows chat) */}
+              <div className="relative mt-1 flex flex-wrap items-center justify-between gap-1.5 border-t border-[var(--border)] pt-1.5 sm:mt-1.5 sm:pt-2">
+                <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1 sm:gap-1.5">
                   <input
                     ref={fileRef}
                     type="file"
@@ -2446,7 +2484,7 @@ export function ChatView(props: ChatViewProps) {
                       }`}
                     >
                       <Brain className="h-3.5 w-3.5 shrink-0" />
-                      <span className="hidden sm:inline">{t.thinkingLabel}</span>
+                      <span className="hidden @sm:inline">{t.thinkingLabel}</span>
                     </button>
                   )}
                   {activeThinkingMode === "always" && (
@@ -2457,7 +2495,7 @@ export function ChatView(props: ChatViewProps) {
                       className="inline-flex h-8 shrink-0 cursor-default select-none items-center gap-1 rounded-lg border border-[var(--accent)]/40 bg-[var(--accent-soft)]/60 px-2 text-xs font-medium text-[var(--accent)] sm:px-2.5"
                     >
                       <Brain className="h-3.5 w-3.5 shrink-0" />
-                      <span className="hidden sm:inline">{t.thinkingAlwaysLabel}</span>
+                      <span className="hidden @sm:inline">{t.thinkingAlwaysLabel}</span>
                     </span>
                   )}
 
@@ -2486,7 +2524,7 @@ export function ChatView(props: ChatViewProps) {
                     type="button"
                     onClick={() => setHistoryOpen((v) => !v)}
                     title={String(t.historyBtn)}
-                    className="hidden h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-[var(--border)] text-[var(--text-2)] hover:border-[var(--accent)] sm:inline-flex"
+                    className="hidden h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-[var(--border)] text-[var(--text-2)] hover:border-[var(--accent)] @sm:inline-flex"
                   >
                     <History className="h-3.5 w-3.5" />
                   </button>
@@ -2495,25 +2533,25 @@ export function ChatView(props: ChatViewProps) {
                     type="button"
                     onClick={() => onOpenProjectFiles()}
                     title={String(t.filesDrawerBtn)}
-                    className="hidden h-8 shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-[var(--border)] px-2 text-xs text-[var(--text-2)] hover:border-[var(--accent)] hover:text-[var(--accent)] sm:inline-flex"
+                    className="hidden h-8 shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-[var(--border)] px-2 text-xs text-[var(--text-2)] hover:border-[var(--accent)] hover:text-[var(--accent)] @sm:inline-flex"
                   >
                     <FolderArchive className="h-3.5 w-3.5" />
-                    <span className="hidden md:inline">{ru ? "Файлы" : "Files"}</span>
+                    <span className="hidden @md:inline">{ru ? "Файлы" : "Files"}</span>
                   </button>
 
-                  {/* Compact mobile overflow menu for History & Files */}
+                  {/* Compact mobile / narrow-pane overflow menu for History & Files */}
                   <button
                     type="button"
                     onClick={() => setMobileToolsOpen((v) => !v)}
                     aria-label={ru ? "Дополнительно" : "More tools"}
-                    className="inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-[var(--border)] text-[var(--text-2)] hover:border-[var(--accent)] sm:hidden"
+                    className="inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-[var(--border)] text-[var(--text-2)] hover:border-[var(--accent)] @sm:hidden"
                   >
                     <MoreHorizontal className="h-4 w-4" />
                   </button>
                 </div>
 
                 {mobileToolsOpen && (
-                  <div className="absolute bottom-full left-0 z-30 mb-2 w-48 rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] p-1 shadow-xl sm:hidden">
+                  <div className="absolute bottom-full left-0 z-30 mb-2 w-48 rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] p-1 shadow-xl @sm:hidden">
                     <button
                       type="button"
                       onClick={() => {
@@ -2539,7 +2577,7 @@ export function ChatView(props: ChatViewProps) {
                   </div>
                 )}
 
-                <div className="flex shrink-0 items-center gap-1.5">
+                <div className="ml-auto flex shrink-0 items-center gap-1.5">
                   {isRunning ? (
                     <>
                       {draft.trim() && (
@@ -2548,10 +2586,10 @@ export function ChatView(props: ChatViewProps) {
                             type="button"
                             aria-label={String(t.queueBtn)}
                             onClick={() => void triggerSend()}
-                            className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg border border-[var(--accent)] bg-[var(--accent-soft)] px-2 text-xs font-medium text-[var(--accent)] sm:px-2.5"
+                            className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg border border-[var(--accent)] bg-[var(--accent-soft)] px-2 text-xs font-medium text-[var(--accent)] @sm:px-2.5"
                           >
                             <ArrowUp className="h-3.5 w-3.5" />
-                            <span className="hidden sm:inline">{t.queueBtn}</span>
+                            <span className="hidden @sm:inline">{t.queueBtn}</span>
                           </button>
                           {onSendNow && (
                             <button
@@ -2563,10 +2601,10 @@ export function ChatView(props: ChatViewProps) {
                                 updateDraft("");
                                 onSendNow(txt);
                               }}
-                              className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg bg-[var(--accent)] px-2 text-xs font-medium text-white hover:bg-[var(--accent-hover)] sm:px-2.5"
+                              className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg bg-[var(--accent)] px-2 text-xs font-medium text-white hover:bg-[var(--accent-hover)] @sm:px-2.5"
                             >
                               <ArrowUp className="h-3.5 w-3.5" />
-                              <span className="hidden sm:inline">{ru ? "Сейчас" : "Now"}</span>
+                              <span className="hidden @sm:inline">{ru ? "Сейчас" : "Now"}</span>
                             </button>
                           )}
                         </>
@@ -2575,10 +2613,10 @@ export function ChatView(props: ChatViewProps) {
                         type="button"
                         aria-label={String(t.stopBtn)}
                         onClick={onCancelRun}
-                        className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg bg-[var(--accent)] px-2.5 text-xs font-medium text-white hover:bg-[var(--accent-hover)] sm:px-3"
+                        className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg bg-[var(--accent)] px-2.5 text-xs font-medium text-white hover:bg-[var(--accent-hover)] @sm:px-3"
                       >
                         <Square className="h-3.5 w-3.5 fill-current" />
-                        <span className="hidden sm:inline">{t.stopBtn}</span>
+                        <span className="hidden @sm:inline">{t.stopBtn}</span>
                       </button>
                     </>
                   ) : (
@@ -2590,10 +2628,10 @@ export function ChatView(props: ChatViewProps) {
                         (!draft.trim() && pendingImages.length === 0 && pendingAttachments.length === 0)
                       }
                       onClick={() => void triggerSend()}
-                      className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg bg-[var(--accent)] px-2.5 text-xs font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-45 sm:px-3.5"
+                      className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg bg-[var(--accent)] px-2.5 text-xs font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-45 @sm:px-3.5"
                     >
                       <ArrowUp className="h-3.5 w-3.5" />
-                      <span className="hidden sm:inline">{t.sendBtn}</span>
+                      <span className="hidden @sm:inline">{t.sendBtn}</span>
                     </button>
                   )}
                 </div>
