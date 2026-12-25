@@ -183,12 +183,12 @@ export function SettingsDialog({
       const st = usePrefsStore.getState();
       const nextModel = res.orchestrator_model || st.orchestratorModel;
       const nextEnabled = Boolean(res.orchestrator_enabled);
-      if (nextModel !== st.orchestratorModel || nextEnabled !== st.useOrchestrator) {
-        st.patchPrefs({
-          orchestratorModel: nextModel,
-          useOrchestrator: nextEnabled,
-        });
-      }
+      const nextReview = res.review_model || "";
+      const patch: Partial<ReturnType<typeof extractSyncablePrefs>> = {};
+      if (nextModel !== st.orchestratorModel) patch.orchestratorModel = nextModel;
+      if (nextEnabled !== st.useOrchestrator) patch.useOrchestrator = nextEnabled;
+      if (nextReview !== st.reviewModel) patch.reviewModel = nextReview;
+      if (Object.keys(patch).length > 0) st.patchPrefs(patch);
     } catch {
       // ignore if unauthorized
     }
@@ -282,7 +282,10 @@ export function SettingsDialog({
         if (list.length > 0) setVoices(list);
       };
       updateVoices();
-      window.speechSynthesis.onvoiceschanged = updateVoices;
+      window.speechSynthesis.addEventListener?.("voiceschanged", updateVoices);
+      return () => {
+        window.speechSynthesis.removeEventListener?.("voiceschanged", updateVoices);
+      };
     }
   }, [open, loadProviders, loadToolsAndSkills, loadUsers]);
 
@@ -368,6 +371,9 @@ export function SettingsDialog({
   };
 
   const handleDeleteProvider = async (pid: string) => {
+    if (typeof window !== "undefined" && !window.confirm(ru ? "Удалить этого API-провайдера?" : "Remove this API provider?")) {
+      return;
+    }
     try {
       await api.deleteProvider(pid);
       toast.success(ru ? "Провайдер удалён" : "Provider removed");
@@ -386,6 +392,7 @@ export function SettingsDialog({
       prefs.patchPrefs({
         orchestratorModel: res.model,
         useOrchestrator: res.enabled,
+        agentMode: res.enabled ? "orchestrator" : prefs.agentMode === "orchestrator" ? "direct" : prefs.agentMode,
       });
       toast.success(
         res.enabled
@@ -407,6 +414,7 @@ export function SettingsDialog({
     try {
       const res = await api.setReviewModel(model);
       setReviewModel(res.model || "");
+      prefs.setPref("reviewModel", res.model || "");
       toast.success(
         res.model
           ? ru
@@ -510,11 +518,15 @@ export function SettingsDialog({
   };
 
   const playTestChime = () => {
-    if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
+    if (typeof window === "undefined" || !("speechSynthesis" in window)) {
+      toast.error(ru ? "Озвучивание не поддерживается браузером" : "Voice synthesis is not supported in this browser");
+      return;
+    }
     window.speechSynthesis.cancel();
     const u = new SpeechSynthesisUtterance(
       ru ? `Привет! Голосовое озвучивание ${brand.brandName} настроено.` : `Hello! ${brand.brandName} voice output is ready.`,
     );
+    u.lang = ru ? "ru-RU" : "en-US";
     u.rate = prefs.ttsRate || 1;
     const matchVoice = window.speechSynthesis.getVoices().find((v) => v.name === prefs.ttsVoice);
     if (matchVoice) u.voice = matchVoice;
@@ -557,6 +569,10 @@ export function SettingsDialog({
     },
   ];
 
+  const allNavItems = NAV_GROUPS.flatMap((g) => g.items);
+  const matchingTabs = q
+    ? allNavItems.filter((item) => item.label.toLowerCase().includes(q) || item.keywords.toLowerCase().includes(q))
+    : allNavItems;
   const apiOrAllModels = models.filter((m) => m.id.startsWith("api:") || m.backend !== "external");
 
   return (
@@ -599,9 +615,10 @@ export function SettingsDialog({
 
         {/* Mobile horizontal section tabs */}
         <div className="flex shrink-0 gap-1 overflow-x-auto border-b border-[var(--border)] bg-[var(--surface-2)] px-3 py-2 md:hidden">
-          {NAV_GROUPS.flatMap((g) => g.items).map((tItem) => {
+          {allNavItems.map((tItem) => {
             const Icon = tItem.icon;
             const active = tab === tItem.id;
+            const dimmed = q && !tItem.label.toLowerCase().includes(q) && !tItem.keywords.toLowerCase().includes(q);
             return (
               <button
                 key={tItem.id}
@@ -611,7 +628,7 @@ export function SettingsDialog({
                   active
                     ? "border border-[var(--accent-border)] bg-[var(--surface)] text-[var(--accent)]"
                     : "text-[var(--text-2)]"
-                }`}
+                } ${dimmed ? "opacity-40" : ""}`}
               >
                 <Icon className="h-3.5 w-3.5" />
                 <span>{tItem.label}</span>
@@ -659,6 +676,40 @@ export function SettingsDialog({
 
           {/* Right Content Pane */}
           <div className="min-w-0 flex-1 overflow-y-auto p-4 text-sm sm:p-6">
+            {q && (
+              <div className="mb-4 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-3 text-xs">
+                {matchingTabs.length > 0 ? (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="mr-1 text-[var(--muted)]">{ru ? "Найдено в разделах:" : "Matching sections:"}</span>
+                    {matchingTabs.map((mt) => (
+                      <button
+                        key={mt.id}
+                        type="button"
+                        onClick={() => setTab(mt.id)}
+                        className={`cursor-pointer rounded-lg border px-2 py-1 text-xs font-medium ${
+                          tab === mt.id
+                            ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                            : "border-[var(--border)] bg-[var(--surface)] text-[var(--text-2)] hover:border-[var(--accent)]"
+                        }`}
+                      >
+                        {mt.label}
+                      </button>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="flex items-center justify-between gap-2 text-[var(--muted)]">
+                    <span>{ru ? `Ничего не найдено по запросу «${search.trim()}»` : `No settings matched "${search.trim()}"`}</span>
+                    <button
+                      type="button"
+                      onClick={() => setSearch("")}
+                      className="cursor-pointer rounded-md border border-[var(--border)] px-2 py-0.5 text-[var(--text-2)] hover:text-[var(--text)]"
+                    >
+                      {ru ? "Сбросить" : "Clear"}
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
             {/* 1. GENERAL & HUD */}
             {tab === "general" && (
               <div className="space-y-5">
@@ -702,14 +753,6 @@ export function SettingsDialog({
                     <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5">
                       <span>{ru ? "Автоматически раскрывать блок «Мышление» (<think>)" : "Auto-expand Thinking blocks by default"}</span>
                       <input type="checkbox" checked={prefs.autoExpandThinking} onChange={(e) => prefs.setPref("autoExpandThinking", e.target.checked)} className="accent-[var(--accent)]" />
-                    </label>
-                    <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5">
-                      <span>{ru ? "Автоматически раскрывать шаги инструментов (Tool steps)" : "Auto-expand Tool steps by default"}</span>
-                      <input type="checkbox" checked={prefs.autoExpandTools} onChange={(e) => prefs.setPref("autoExpandTools", e.target.checked)} className="accent-[var(--accent)]" />
-                    </label>
-                    <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5">
-                      <span>{ru ? "Показывать метрики скорости (tok/s · кэш) под сообщениями" : "Show telemetry metrics under assistant replies"}</span>
-                      <input type="checkbox" checked={prefs.showTelemetry} onChange={(e) => prefs.setPref("showTelemetry", e.target.checked)} className="accent-[var(--accent)]" />
                     </label>
                     <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5">
                       <span>{ru ? "Мягкий звуковой сигнал по завершении длинного ответа" : "Play subtle sound chime when reply finishes"}</span>
@@ -1610,6 +1653,9 @@ export function SettingsDialog({
                                 type="button"
                                 aria-label={ru ? `Удалить навык ${sk.name}` : `Delete skill ${sk.name}`}
                                 onClick={async () => {
+                                  if (typeof window !== "undefined" && !window.confirm(ru ? `Удалить навык «${sk.name}»?` : `Delete skill "${sk.name}"?`)) {
+                                    return;
+                                  }
                                   try {
                                     await api.deleteSkill(sk.slug || sk.name);
                                     toast.success(ru ? `Навык ${sk.name} удалён` : "Skill deleted");
@@ -2089,7 +2135,7 @@ export function SettingsDialog({
                   </div>
                 )}
 
-                {match("радиус", "скругление", "граф", "фон", "стекло", "обои", "снег", "radius", "glass", "gradient") && (
+                {match("радиус", "скругление", "граф", "фон", "стекло", "обои", "снег", "дзен", "zen", "atmosphere", "radius", "glass", "gradient") && (
                   <div className="grid grid-cols-1 gap-4 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-3.5 sm:grid-cols-2">
                     <div>
                       <label className="mb-1.5 block text-xs font-medium text-[var(--text-2)]">
@@ -2464,9 +2510,13 @@ export function SettingsDialog({
                     <button
                       type="button"
                       onClick={async () => {
-                        const res = await api.purgeCtxIndex();
-                        toast.success(ru ? `Удалено источников FTS5: ${res.purged}` : `Purged ${res.purged} FTS5 sources`);
-                        await loadToolsAndSkills();
+                        try {
+                          const res = await api.purgeCtxIndex();
+                          toast.success(ru ? `Удалено источников FTS5: ${res.purged}` : `Purged ${res.purged} FTS5 sources`);
+                          await loadToolsAndSkills();
+                        } catch (e) {
+                          toast.error(e instanceof Error ? e.message : String(e));
+                        }
                       }}
                       className="cursor-pointer rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-1.5 font-medium text-[var(--text)] hover:border-[var(--accent)]"
                     >
@@ -2492,10 +2542,14 @@ export function SettingsDialog({
                         <button
                           type="button"
                           onClick={async () => {
-                            const res = await api.dropAllSessions();
-                            setConfirmClearChats(false);
-                            toast.success(ru ? `Удалено сессий: ${res.deleted}` : `Deleted ${res.deleted} chats`);
-                            if (onDataChanged) await onDataChanged();
+                            try {
+                              const res = await api.dropAllSessions();
+                              setConfirmClearChats(false);
+                              toast.success(ru ? `Удалено сессий: ${res.deleted}` : `Deleted ${res.deleted} chats`);
+                              if (onDataChanged) await onDataChanged();
+                            } catch (e) {
+                              toast.error(e instanceof Error ? e.message : String(e));
+                            }
                           }}
                           className="cursor-pointer rounded-xl bg-[var(--danger)] px-3 py-1.5 font-medium text-white"
                         >
@@ -2624,9 +2678,16 @@ export function SettingsDialog({
                             <button
                               type="button"
                               onClick={async () => {
-                                await api.deleteUser(u.username);
-                                toast.success(ru ? "Аккаунт удалён" : "Account removed");
-                                await loadUsers();
+                                if (typeof window !== "undefined" && !window.confirm(ru ? `Удалить аккаунт «${u.username}»?` : `Delete account "${u.username}"?`)) {
+                                  return;
+                                }
+                                try {
+                                  await api.deleteUser(u.username);
+                                  toast.success(ru ? "Аккаунт удалён" : "Account removed");
+                                  await loadUsers();
+                                } catch (e) {
+                                  toast.error(e instanceof Error ? e.message : String(e));
+                                }
                               }}
                               className="cursor-pointer p-1 text-[var(--muted)] hover:text-[var(--danger)]"
                             >

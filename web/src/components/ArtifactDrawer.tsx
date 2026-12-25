@@ -999,7 +999,7 @@ export function ArtifactDrawer({
                 ) : isMermaidSnippet ? (
                   <MermaidBlock code={artifact.content} lang={lang} />
                 ) : artifact.language === "markdown" || artifact.language === "md" ? (
-                  <MarkdownView text={artifact.content} />
+                  <MarkdownView text={artifact.content} lang={lang} activeProjectId={pid || undefined} />
                 ) : (
                   <pre className="overflow-x-auto rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-3 font-mono text-xs leading-relaxed text-[var(--text)]">
                     <code>{artifact.content}</code>

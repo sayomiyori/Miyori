@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useState } from "react";
-import { Brain, Plus, Trash2 } from "lucide-react";
+import { Brain, Plus, Search, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "@/lib/api";
 import type { MemoryItem, ProjectItem } from "@/lib/types";
@@ -20,6 +20,7 @@ export function MemoryView({ memories, projects, onRefresh }: MemoryViewProps) {
   const [scope, setScope] = useState("global");
   const [category, setCategory] = useState("general");
   const [filterCat, setFilterCat] = useState("all");
+  const [query, setQuery] = useState("");
 
   const categories = [
     { id: "general", label: ru ? "Общее" : "General" },
@@ -30,8 +31,16 @@ export function MemoryView({ memories, projects, onRefresh }: MemoryViewProps) {
   ];
 
   const catLabel = (c?: string) => categories.find((x) => x.id === (c || "general"))?.label || c || "general";
-  const visibleMemories =
-    filterCat === "all" ? memories : memories.filter((m) => (m.category || "general") === filterCat);
+  const q = query.trim().toLowerCase();
+  const visibleMemories = memories.filter((m) => {
+    if (filterCat !== "all" && (m.category || "general") !== filterCat) return false;
+    if (!q) return true;
+    return (
+      m.content.toLowerCase().includes(q) ||
+      (m.category || "general").toLowerCase().includes(q) ||
+      (m.scope || "global").toLowerCase().includes(q)
+    );
+  });
 
   const add = async () => {
     if (!content.trim()) return;
@@ -72,8 +81,8 @@ export function MemoryView({ memories, projects, onRefresh }: MemoryViewProps) {
           </h1>
           <p className="text-sm text-[var(--muted)]">
             {ru
-              ? "Каждый активный факт прозрачно передаётся агенту и отображается под ответом («Память (N)»). Никаких скрытых сокращений и строгий контекст 512K."
-              : "Every enabled memory item is transparently injected and reported under replies. Zero hidden truncation."}
+              ? "Каждый активный факт прозрачно передаётся агенту. Никаких скрытых сокращений и строгий контекст 512K."
+              : "Every enabled memory item is transparently injected into the agent context. Zero hidden truncation."}
           </p>
         </div>
 
@@ -125,39 +134,57 @@ export function MemoryView({ memories, projects, onRefresh }: MemoryViewProps) {
           </button>
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5">
-          <button
-            type="button"
-            onClick={() => setFilterCat("all")}
-            className={`cursor-pointer rounded-lg border px-2.5 py-1 text-xs ${
-              filterCat === "all"
-                ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
-                : "border-[var(--border)] bg-[var(--surface)] text-[var(--text-2)]"
-            }`}
-          >
-            {ru ? `Все (${memories.length})` : `All (${memories.length})`}
-          </button>
-          {categories.map((c) => (
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
             <button
-              key={c.id}
               type="button"
-              onClick={() => setFilterCat(c.id)}
+              onClick={() => setFilterCat("all")}
               className={`cursor-pointer rounded-lg border px-2.5 py-1 text-xs ${
-                filterCat === c.id
+                filterCat === "all"
                   ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
                   : "border-[var(--border)] bg-[var(--surface)] text-[var(--text-2)]"
               }`}
             >
-              {c.label}
+              {ru ? `Все (${memories.length})` : `All (${memories.length})`}
             </button>
-          ))}
+            {categories.map((c) => (
+              <button
+                key={c.id}
+                type="button"
+                onClick={() => setFilterCat(c.id)}
+                className={`cursor-pointer rounded-lg border px-2.5 py-1 text-xs ${
+                  filterCat === c.id
+                    ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                    : "border-[var(--border)] bg-[var(--surface)] text-[var(--text-2)]"
+                }`}
+              >
+                {c.label}
+              </button>
+            ))}
+          </div>
+          <div className="relative ml-auto min-w-[180px] flex-1 sm:max-w-xs">
+            <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-[var(--muted)]" />
+            <input
+              aria-label={ru ? "Поиск по памяти" : "Search memories"}
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder={ru ? "Поиск по фактам..." : "Search memories..."}
+              className="h-7 w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] pl-8 pr-2 text-xs text-[var(--text)] focus:border-[var(--accent)] focus-visible:ring-2 focus-visible:ring-[var(--accent)] focus:outline-none"
+            />
+          </div>
         </div>
 
         <div className="space-y-2">
           {visibleMemories.length === 0 ? (
             <div className="rounded-2xl border border-dashed border-[var(--border)] p-8 text-center text-sm text-[var(--muted)]">
               <Brain className="mx-auto mb-2 h-6 w-6 opacity-50" />
-              {ru ? "Сохранённых фактов пока нет" : "No saved memories"}
+              {q
+                ? ru
+                  ? "Ничего не найдено по вашему запросу"
+                  : "No memories match your search"
+                : ru
+                  ? "Сохранённых фактов пока нет"
+                  : "No saved memories"}
             </div>
           ) : (
             visibleMemories.map((m) => (

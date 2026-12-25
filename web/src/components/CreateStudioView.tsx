@@ -179,9 +179,17 @@ export function CreateStudioView({
 
   const handleStudioUpload = (files: FileList | null) => {
     if (!files || files.length === 0) return;
-    Array.from(files)
+    const allFiles = Array.from(files);
+    if (allFiles.length > 20) {
+      toast.info(ru ? "Можно загрузить не более 20 фото за раз" : "Up to 20 photos can be uploaded at once");
+    }
+    allFiles
       .slice(0, 20)
       .forEach((file) => {
+        if (file.size > 30 * 1024 * 1024) {
+          toast.error(ru ? `Файл слишком большой (лимит 30 МБ): ${file.name}` : `File too large (30 MB limit): ${file.name}`);
+          return;
+        }
         const reader = new FileReader();
         reader.onload = () => {
           if (typeof reader.result !== "string") return;
@@ -350,6 +358,38 @@ export function CreateStudioView({
     } finally {
       setRunning(false);
     }
+  };
+
+  const handleAskAgent = async () => {
+    if (mode === "upscale") {
+      if (!sourceImage.trim()) return;
+      let targetPath = sourceImage;
+      if (sourceImage.startsWith("data:")) {
+        try {
+          const resp = await fetch(sourceImage);
+          const blob = await resp.blob();
+          const ext = blob.type.split("/")[1]?.replace("jpeg", "jpg") || "png";
+          const file = new File([blob], `studio-source-${Date.now()}.${ext}`, { type: blob.type || "image/png" });
+          const uploaded = await api.uploadWorkspaceFile(file);
+          targetPath = uploaded.workspace_path;
+        } catch (e) {
+          toast.error(e instanceof Error ? e.message : ru ? "Не удалось загрузить исходник" : "Failed to upload source image");
+          return;
+        }
+      }
+      onSendPromptToChat(
+        ru
+          ? `Выполни апскейл изображения (${scale}x${modelPreset ? `, модель ${modelPreset}` : ""}) через mcp__comfy__upscale_image для: ${targetPath}`
+          : `Upscale image (${scale}x${modelPreset ? `, model ${modelPreset}` : ""}) via mcp__comfy__upscale_image for path: ${targetPath}`,
+      );
+      return;
+    }
+    if (!prompt.trim()) return;
+    onSendPromptToChat(
+      ru
+        ? `Доработай и запусти генерацию (${mode}) на GPU 2 через mcp__comfy по описанию: ${prompt}`
+        : `Refine and run this ${mode} job on GPU 2 via mcp__comfy: ${prompt}`,
+    );
   };
 
   return (
@@ -859,17 +899,7 @@ export function CreateStudioView({
               <button
                 type="button"
                 disabled={mode === "upscale" ? !sourceImage.trim() : !prompt.trim()}
-                onClick={() =>
-                  onSendPromptToChat(
-                    mode === "upscale"
-                      ? ru
-                        ? `Выполни апскейл изображения (${scale}x${modelPreset ? `, модель ${modelPreset}` : ""}) через mcp__comfy__upscale_image для: ${sourceImage.startsWith("data:") ? "загруженного в студии изображения (используй текущий путь или сгенерируй сперва файл)" : sourceImage}`
-                        : `Upscale image (${scale}x${modelPreset ? `, model ${modelPreset}` : ""}) via mcp__comfy__upscale_image for path: ${sourceImage.startsWith("data:") ? "uploaded studio image" : sourceImage}`
-                      : ru
-                        ? `Доработай и запусти генерацию (${mode}) на GPU 2 через mcp__comfy по описанию: ${prompt}`
-                        : `Refine and run this ${mode} job on GPU 2 via mcp__comfy: ${prompt}`,
-                  )
-                }
+                onClick={() => void handleAskAgent()}
                 className="cursor-pointer rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 text-xs font-medium text-[var(--text-2)] hover:border-[var(--accent)] disabled:opacity-45"
               >
                 {ru ? "Через агента" : "Ask Agent"}

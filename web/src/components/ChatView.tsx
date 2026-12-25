@@ -47,13 +47,12 @@ import {
   Square,
   Volume2,
   VolumeX,
-  Wrench,
   X,
   Zap,
 } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "@/lib/api";
-import { dict, effortLabel, humanToolName, pluralSteps } from "@/lib/i18n";
+import { dict, effortLabel, humanToolName } from "@/lib/i18n";
 import type {
   AgentMode,
   ArtifactItem,
@@ -107,11 +106,9 @@ interface ChatViewProps {
   onOpenProvidersSettings: () => void;
   activeProject?: ProjectItem | null;
   chatWidth: number;
-  showTelemetry: boolean;
   sendKey: SendKeyMode;
   autoScroll: boolean;
   autoExpandThinking: boolean;
-  autoExpandTools: boolean;
   permissionMode: PermissionMode;
   ephemeralChat: boolean;
   sttAutoSend: boolean;
@@ -121,7 +118,7 @@ interface ChatViewProps {
   onOpenPermissionSettings: () => void;
   promptHistory: string[];
   queuedFollowUp: string;
-  onQueueFollowUp: (txt: string) => void;
+  onQueueFollowUp: (txt: string, images?: string[], attachments?: ChatAttachment[]) => void;
   onSendNow?: (text?: string) => void;
   onSendMessage: (text: string, images: string[], attachments?: ChatAttachment[]) => Promise<void>;
   onCancelRun: () => void;
@@ -345,27 +342,23 @@ function isInnerToolError(raw?: string): string | null {
   return msgMatch ? msgMatch[1] : null;
 }
 
-function formatUsage(m: UiChatMessage, ru: boolean): string {
-  const u = m.usage;
-  const parts: string[] = [];
-  if (u?.prompt_tokens !== undefined) parts.push(`${u.prompt_tokens.toLocaleString()} ${ru ? "вх" : "in"}`);
-  if (u?.completion_tokens !== undefined) parts.push(`${u.completion_tokens.toLocaleString()} ${ru ? "вых" : "out"}`);
-  const cached = u?.prompt_tokens_details?.cached_tokens;
-  if (u?.prompt_tokens && cached) {
-    parts.push(`${Math.round((cached / u.prompt_tokens) * 100)}% ${ru ? "кэш" : "cached"}`);
+let activeTtsStop: (() => void) | null = null;
+function stopGlobalTts() {
+  if (activeTtsStop) {
+    const fn = activeTtsStop;
+    activeTtsStop = null;
+    fn();
   }
-  if (m.wall_s !== undefined) parts.push(`${m.wall_s} ${ru ? "с" : "s"}`);
-  if (m.tok_s && m.tok_s > 0) parts.push(`${m.tok_s} tok/s`);
-  return parts.join(" · ");
+  if (typeof window !== "undefined" && "speechSynthesis" in window) {
+    window.speechSynthesis.cancel();
+  }
 }
 
 function MiyoriAssistantMessage({
   msg,
   lang,
   isStreaming,
-  showTelemetry,
   autoExpandThinking,
-  autoExpandTools,
   ttsEnabled,
   ttsRate,
   ttsVoice,
@@ -379,9 +372,7 @@ function MiyoriAssistantMessage({
   msg: UiChatMessage;
   lang: UiLang;
   isStreaming: boolean;
-  showTelemetry: boolean;
   autoExpandThinking: boolean;
-  autoExpandTools: boolean;
   ttsEnabled: boolean;
   ttsRate: number;
   ttsVoice: string;
@@ -397,10 +388,10 @@ function MiyoriAssistantMessage({
   const brand = useBrand();
   const [thinkOpen, setThinkOpen] = useState(autoExpandThinking);
   const [thinkUserToggled, setThinkUserToggled] = useState(false);
-  const [toolsOpen, setToolsOpen] = useState(autoExpandTools);
-  const [memOpen, setMemOpen] = useState(false);
   const [speaking, setSpeaking] = useState(false);
   const speakAudioRef = useRef<HTMLAudioElement | null>(null);
+  const speakBlobUrlRef = useRef<string | null>(null);
+  const speakAbortRef = useRef<AbortController | null>(null);
   const thinkPreRef = useRef<HTMLPreElement>(null);
 
   const hasAnswerText = Boolean(msg.text.trim());
@@ -414,78 +405,99 @@ function MiyoriAssistantMessage({
     }
   }, [msg.reasoning, isStreaming, showThinkBody]);
 
+  const stopLocalSpeak = useCallback(() => {
+    if (speakAbortRef.current) {
+      speakAbortRef.current.abort();
+      speakAbortRef.current = null;
+    }
+    if (speakAudioRef.current) {
+      speakAudioRef.current.pause();
+      speakAudioRef.current.src = "";
+      speakAudioRef.current = null;
+    }
+    if (speakBlobUrlRef.current) {
+      URL.revokeObjectURL(speakBlobUrlRef.current);
+      speakBlobUrlRef.current = null;
+    }
+    setSpeaking(false);
+  }, []);
+
   useEffect(() => {
     return () => {
-      if (speakAudioRef.current) {
-        speakAudioRef.current.pause();
-        speakAudioRef.current = null;
-      }
+      if (activeTtsStop === stopLocalSpeak) activeTtsStop = null;
+      stopLocalSpeak();
       if (typeof window !== "undefined" && "speechSynthesis" in window) {
         window.speechSynthesis.cancel();
       }
     };
-  }, []);
+  }, [stopLocalSpeak]);
 
   const toggleSpeak = async () => {
     if (speaking) {
-      if (speakAudioRef.current) {
-        speakAudioRef.current.pause();
-        speakAudioRef.current = null;
-      }
-      if (typeof window !== "undefined" && "speechSynthesis" in window) {
-        window.speechSynthesis.cancel();
-      }
-      setSpeaking(false);
+      stopGlobalTts();
       return;
     }
-    if (typeof window !== "undefined" && "speechSynthesis" in window) {
-      window.speechSynthesis.cancel();
-    }
+    stopGlobalTts();
     const clean = msg.text.replace(/```[\s\S]*?```/g, " ").replace(/[#*_`>|]/g, " ").trim().slice(0, 3500);
     if (!clean) return;
 
+    const ac = new AbortController();
+    speakAbortRef.current = ac;
+    activeTtsStop = stopLocalSpeak;
     setSpeaking(true);
     try {
       const resp = await fetch("/agent/api/voice/speak", {
         method: "POST",
         credentials: "include",
+        signal: ac.signal,
         headers: { "Content-Type": "application/json", "X-Miyori-Request": "1" },
         body: JSON.stringify({ text: clean, voice: ttsVoice || undefined }),
       });
+      if (ac.signal.aborted) return;
       if (resp.ok) {
         const blob = await resp.blob();
+        if (ac.signal.aborted) return;
         const url = URL.createObjectURL(blob);
+        speakBlobUrlRef.current = url;
         const audio = new Audio(url);
+        audio.playbackRate = Math.max(0.5, Math.min(2.5, ttsRate || 1.0));
         speakAudioRef.current = audio;
         audio.onended = () => {
-          URL.revokeObjectURL(url);
-          speakAudioRef.current = null;
-          setSpeaking(false);
+          if (activeTtsStop === stopLocalSpeak) activeTtsStop = null;
+          stopLocalSpeak();
         };
         audio.onerror = () => {
-          URL.revokeObjectURL(url);
-          speakAudioRef.current = null;
-          setSpeaking(false);
+          if (activeTtsStop === stopLocalSpeak) activeTtsStop = null;
+          stopLocalSpeak();
         };
         await audio.play();
         return;
       }
     } catch {
+      if (ac.signal.aborted) return;
       // Fall back to browser Web Speech API when server TTS is not configured
     }
 
+    if (ac.signal.aborted) return;
     if (typeof window === "undefined" || !("speechSynthesis" in window)) {
-      setSpeaking(false);
+      if (activeTtsStop === stopLocalSpeak) activeTtsStop = null;
+      stopLocalSpeak();
       toast.error(ru ? "Озвучивание не поддерживается браузером" : "TTS unsupported");
       return;
     }
     const u = new SpeechSynthesisUtterance(clean);
-    u.rate = ttsRate || 1.0;
+    u.rate = Math.max(0.5, Math.min(2.5, ttsRate || 1.0));
     u.lang = ru ? "ru-RU" : "en-US";
     const found = window.speechSynthesis.getVoices().find((v) => v.name === ttsVoice);
     if (found) u.voice = found;
-    u.onend = () => setSpeaking(false);
-    u.onerror = () => setSpeaking(false);
+    u.onend = () => {
+      if (activeTtsStop === stopLocalSpeak) activeTtsStop = null;
+      setSpeaking(false);
+    };
+    u.onerror = () => {
+      if (activeTtsStop === stopLocalSpeak) activeTtsStop = null;
+      setSpeaking(false);
+    };
     window.speechSynthesis.speak(u);
   };
 
@@ -519,7 +531,6 @@ function MiyoriAssistantMessage({
     [workspaceMedia, failedMediaPaths]
   );
   const createdFilePaths = useMemo(() => createdFiles.map((f) => f.path), [createdFiles]);
-  const usageText = showTelemetry ? formatUsage(msg, ru) : "";
   const buildDownloadUrl = (filePath: string) =>
     activeProjectId
       ? `/agent/api/projects/${encodeURIComponent(activeProjectId)}/file?path=${encodeURIComponent(filePath)}&download=1`
@@ -992,14 +1003,13 @@ interface ChatMessagesContextValue {
   isRunning: boolean;
   lang: UiLang;
   t: ReturnType<typeof dict>;
-  showTelemetry: boolean;
   autoExpandThinking: boolean;
-  autoExpandTools: boolean;
   ttsEnabled: boolean;
   ttsRate: number;
   ttsVoice: string;
   activeProjectId?: string;
   updateDraft: (val: string) => void;
+  onLoadMessageForEdit: (msg: UiChatMessage) => void;
   onEditResend: (userText: string) => void;
   onRegenerate: (assistantMsgId: string) => void;
   onContinueStepLimit?: () => void;
@@ -1089,9 +1099,9 @@ function StableUserMessage() {
         <button
           type="button"
           onClick={() => {
-            ctx.updateDraft(cleanText);
+            if (raw) ctx.onLoadMessageForEdit(raw);
+            else ctx.updateDraft(cleanText);
             ctx.onEditResend(cleanText);
-            requestAnimationFrame(() => ctx.textareaRef.current?.focus());
           }}
           aria-label={String(ctx.t.editResend)}
           title={String(ctx.t.editResend)}
@@ -1137,9 +1147,7 @@ function StableAssistantMessage() {
         msg={raw}
         lang={ctx.lang}
         isStreaming={ctx.isRunning && isLast}
-        showTelemetry={ctx.showTelemetry}
         autoExpandThinking={ctx.autoExpandThinking}
-        autoExpandTools={ctx.autoExpandTools}
         ttsEnabled={ctx.ttsEnabled}
         ttsRate={ctx.ttsRate}
         ttsVoice={ctx.ttsVoice}
@@ -1199,11 +1207,9 @@ export function ChatView(props: ChatViewProps) {
     onOpenProvidersSettings,
     activeProject,
     chatWidth,
-    showTelemetry,
     sendKey,
     autoScroll,
     autoExpandThinking,
-    autoExpandTools,
     permissionMode,
     ephemeralChat,
     sttAutoSend,
@@ -1242,6 +1248,8 @@ export function ChatView(props: ChatViewProps) {
   const [historyOpen, setHistoryOpen] = useState(false);
   const [mobileToolsOpen, setMobileToolsOpen] = useState(false);
   const [agentMenuOpen, setAgentMenuOpen] = useState(false);
+  const [slashIdx, setSlashIdx] = useState(0);
+  const [slashDismissed, setSlashDismissed] = useState(false);
   const [showScrollBtn, setShowScrollBtn] = useState(false);
   const [listening, setListening] = useState(false);
   const [holoImpulse, setHoloImpulse] = useState(0);
@@ -1440,7 +1448,11 @@ export function ChatView(props: ChatViewProps) {
   }, []);
 
   const updateDraft = (val: string) => {
-    if (val !== draftRef.current) bumpHolo();
+    if (val !== draftRef.current) {
+      bumpHolo();
+      setSlashDismissed(false);
+      setSlashIdx(0);
+    }
     draftRef.current = val;
     setDraft(val);
     try {
@@ -1450,6 +1462,16 @@ export function ChatView(props: ChatViewProps) {
       // ignore storage quota errors
     }
   };
+
+  const loadMessageForEdit = useCallback((raw: UiChatMessage) => {
+    const cleanText = raw.text === "[image]" ? "" : raw.text || "";
+    updateDraft(cleanText);
+    setPendingImages(raw.images ? [...raw.images] : []);
+    setPendingAttachments(raw.attachments ? [...raw.attachments] : []);
+    toast.info(ru ? "Сообщение загружено в поле ввода" : "Message loaded into composer");
+    requestAnimationFrame(() => textareaRef.current?.focus());
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ru, draftStorageKey]);
 
   const SLASH_COMMANDS = useMemo(
     () => [
@@ -1465,17 +1487,32 @@ export function ChatView(props: ChatViewProps) {
       { cmd: "/orchestrate", desc: ru ? "Переключить режим API-оркестратора" : "Toggle API orchestrator mode" },
       { cmd: "/memory", desc: ru ? "Открыть вкладку Память" : "Open Memory tab" },
       { cmd: "/export", desc: ru ? "Скачать диалог в Markdown (.md)" : "Export chat as Markdown" },
+      { cmd: "/help", desc: ru ? "Показать список доступных команд" : "Show available slash commands" },
       { cmd: "/clear", desc: ru ? "Начать новый чат" : "Start a fresh chat" },
     ],
     [ru],
   );
 
-  const slashOpen = draft.startsWith("/") && !draft.includes(" ") && !draft.includes("\n");
+  const slashOpen = !slashDismissed && draft.startsWith("/") && !draft.includes(" ") && !draft.includes("\n");
   const filteredSlash = useMemo(() => {
     if (!slashOpen) return [];
     const q = draft.toLowerCase();
     return SLASH_COMMANDS.filter((s) => s.cmd.startsWith(q));
   }, [slashOpen, draft, SLASH_COMMANDS]);
+
+  const runSlashItem = (item: (typeof SLASH_COMMANDS)[number]) => {
+    if (item.insertOnly) {
+      updateDraft(`${item.cmd} `);
+      requestAnimationFrame(() => textareaRef.current?.focus());
+      return;
+    }
+    if (item.cmd === "/compact" && isRunning) {
+      toast.info(ru ? "Дождитесь завершения ответа перед сжатием истории" : "Wait for the current turn to finish before compacting");
+      return;
+    }
+    updateDraft("");
+    onSlashCommand(item.cmd);
+  };
 
   const msgMap = useMemo(() => new Map(messages.map((m) => [m.id, m])), [messages]);
 
@@ -1490,7 +1527,7 @@ export function ChatView(props: ChatViewProps) {
   );
 
   const triggerSend = async (explicitText?: string) => {
-    const raw = (explicitText !== undefined ? explicitText : draft).trim();
+    let raw = (explicitText !== undefined ? explicitText : draft).trim();
     const imgs = [...pendingImages];
     const atts = [...pendingAttachments];
     if (uploadingCount > 0) {
@@ -1500,18 +1537,35 @@ export function ChatView(props: ChatViewProps) {
     if (!raw && imgs.length === 0 && atts.length === 0) return;
 
     if (raw.startsWith("/")) {
-      const head = raw.split(/\s+/)[0].toLowerCase();
-      if (["/compact", "/orchestrate", "/memory", "/export", "/clear"].includes(head)) {
+      const m = raw.match(/^(\/[a-zA-Z0-9_-]+)(?:\s+([\s\S]*))?$/);
+      const head = m?.[1]?.toLowerCase() || raw.split(/\s+/)[0].toLowerCase();
+      const rest = (m?.[2] || "").trim();
+      if (["/compact", "/orchestrate", "/memory", "/export", "/clear", "/help"].includes(head)) {
+        if (head === "/compact" && isRunning) {
+          toast.info(ru ? "Дождитесь завершения ответа перед сжатием истории" : "Wait for the current turn to finish before compacting");
+          return;
+        }
         updateDraft("");
         onSlashCommand(head);
         return;
       }
+      if (head === "/build" && rest) {
+        raw = ru
+          ? `Собери готовый запускаемый проект в файлах рабочей директории (при необходимости с превью .html/.js/.py) по задаче:\n\n${rest}`
+          : `Build a complete runnable project in workspace files (with previewable .html/.js/.py where applicable) for:\n\n${rest}`;
+      } else if (head === "/plan" && rest) {
+        raw = ru
+          ? `Составь подробный пошаговый план выполнения задачи (пока без внесения изменений):\n\n${rest}`
+          : `Draft a clear step-by-step plan for this task (do not modify files yet):\n\n${rest}`;
+      }
     }
 
     if (isRunning) {
-      if (raw) {
-        onQueueFollowUp(raw);
+      if (raw || imgs.length > 0 || atts.length > 0) {
+        onQueueFollowUp(raw, imgs, atts);
         updateDraft("");
+        setPendingImages([]);
+        setPendingAttachments([]);
         toast.info(ru ? "Добавлено в очередь — отправится после ответа" : "Queued for next turn");
       }
       return;
@@ -1624,9 +1678,7 @@ export function ChatView(props: ChatViewProps) {
 
   const toggleVoice = async () => {
     // Barge-in: starting mic or stopping mic cancels any active speech synthesis
-    if (typeof window !== "undefined" && "speechSynthesis" in window) {
-      window.speechSynthesis.cancel();
-    }
+    stopGlobalTts();
     if (listening && recognitionRef.current) {
       recognitionRef.current.stop();
       setListening(false);
@@ -1754,14 +1806,13 @@ export function ChatView(props: ChatViewProps) {
       isRunning,
       lang,
       t,
-      showTelemetry,
       autoExpandThinking,
-      autoExpandTools,
       ttsEnabled,
       ttsRate,
       ttsVoice,
       activeProjectId: activeProject?.id,
       updateDraft,
+      onLoadMessageForEdit: loadMessageForEdit,
       onEditResend,
       onRegenerate,
       onContinueStepLimit,
@@ -1777,12 +1828,11 @@ export function ChatView(props: ChatViewProps) {
       isRunning,
       lang,
       t,
-      showTelemetry,
       autoExpandThinking,
-      autoExpandTools,
       ttsEnabled,
       ttsRate,
       ttsVoice,
+      loadMessageForEdit,
       onEditResend,
       onRegenerate,
       onContinueStepLimit,
@@ -1969,20 +2019,22 @@ export function ChatView(props: ChatViewProps) {
 
             {/* Slash command palette */}
             {filteredSlash.length > 0 && (
-              <div className="absolute bottom-full left-0 right-0 z-30 mb-2 overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] shadow-xl">
-                {filteredSlash.map((item) => (
+              <div
+                role="listbox"
+                aria-label={ru ? "Слэш-команды" : "Slash commands"}
+                className="absolute bottom-full left-0 right-0 z-30 mb-2 overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] shadow-xl"
+              >
+                {filteredSlash.map((item, idx) => (
                   <button
                     key={item.cmd}
                     type="button"
-                    onClick={() => {
-                      if (item.insertOnly) {
-                        updateDraft(`${item.cmd} `);
-                      } else {
-                        updateDraft("");
-                        onSlashCommand(item.cmd);
-                      }
-                    }}
-                    className="flex w-full cursor-pointer items-center justify-between gap-3 border-b border-[var(--border)] px-3.5 py-2 text-left text-xs last:border-b-0 hover:bg-[var(--surface-2)]"
+                    role="option"
+                    aria-selected={idx === slashIdx}
+                    onMouseEnter={() => setSlashIdx(idx)}
+                    onClick={() => runSlashItem(item)}
+                    className={`flex w-full cursor-pointer items-center justify-between gap-3 border-b border-[var(--border)] px-3.5 py-2 text-left text-xs last:border-b-0 ${
+                      idx === slashIdx ? "bg-[var(--accent-soft)]" : "hover:bg-[var(--surface-2)]"
+                    }`}
                   >
                     <span className="font-mono font-semibold text-[var(--accent)]">{item.cmd}</span>
                     <span className="truncate text-[var(--text-2)]">{item.desc}</span>
@@ -2307,7 +2359,7 @@ export function ChatView(props: ChatViewProps) {
                             <div className="flex items-center justify-between gap-2">
                               <span className="text-[11px] text-[var(--muted)]">{ru ? "Макс. кругов:" : "Max rounds:"}</span>
                               <div className="flex rounded-lg bg-[var(--surface-2)] p-0.5 text-[11px]">
-                                {([1, 2] as const).map((r) => (
+                                {([1, 2, 3] as const).map((r) => (
                                   <button
                                     key={r}
                                     type="button"
@@ -2398,6 +2450,38 @@ export function ChatView(props: ChatViewProps) {
                 onBlur={() => setComposerFocused(false)}
                 onChange={(e) => updateDraft(e.target.value)}
                 onKeyDown={(e) => {
+                  if (filteredSlash.length > 0) {
+                    if (e.key === "ArrowDown") {
+                      e.preventDefault();
+                      setSlashIdx((i) => (i + 1) % filteredSlash.length);
+                      return;
+                    }
+                    if (e.key === "ArrowUp") {
+                      e.preventDefault();
+                      setSlashIdx((i) => (i - 1 + filteredSlash.length) % filteredSlash.length);
+                      return;
+                    }
+                    if (e.key === "Escape") {
+                      e.preventDefault();
+                      setSlashDismissed(true);
+                      return;
+                    }
+                    if (e.key === "Tab") {
+                      e.preventDefault();
+                      const picked = filteredSlash[slashIdx % filteredSlash.length];
+                      if (picked) {
+                        updateDraft(`${picked.cmd} `);
+                        setSlashDismissed(true);
+                      }
+                      return;
+                    }
+                    if (e.key === "Enter" && !e.shiftKey) {
+                      e.preventDefault();
+                      const picked = filteredSlash[slashIdx % filteredSlash.length];
+                      if (picked) runSlashItem(picked);
+                      return;
+                    }
+                  }
                   if (e.key === "Enter") {
                     if (sendKey === "ctrl_enter") {
                       if (e.ctrlKey || e.metaKey) {

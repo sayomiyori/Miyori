@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Check, ChevronDown, ChevronRight, ChevronUp, Cpu, Loader2, X } from "lucide-react";
+import { Check, ChevronDown, ChevronRight, ChevronUp, Cpu, Loader2, Search, X } from "lucide-react";
 import { toast } from "sonner";
 import type { ModelCard, UiLang } from "@/lib/types";
 
@@ -40,6 +40,7 @@ export function ModelPicker({
 }: ModelPickerProps) {
   const ru = lang !== "en";
   const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState("");
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const rootRef = useRef<HTMLDivElement>(null);
 
@@ -56,7 +57,10 @@ export function ModelPicker({
   }, []);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setQuery("");
+      return;
+    }
     const onDown = (e: MouseEvent) => {
       if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
         setOpen(false);
@@ -73,9 +77,19 @@ export function ModelPicker({
     };
   }, [open]);
 
+  const q = query.trim().toLowerCase();
   const llmModels = useMemo(
-    () => models.filter((m) => !(m.backend === "external" && (m.context?.max ?? 0) === 0)),
-    [models],
+    () =>
+      models.filter((m) => {
+        if (m.backend === "external" && (m.context?.max ?? 0) === 0) return false;
+        if (!q) return true;
+        return (
+          m.label.toLowerCase().includes(q) ||
+          m.id.toLowerCase().includes(q) ||
+          m.backend.toLowerCase().includes(q)
+        );
+      }),
+    [models, q],
   );
 
   const groups = useMemo<ModelGroup[]>(() => {
@@ -217,9 +231,25 @@ export function ModelPicker({
             </div>
           </div>
 
+          <div className="relative mb-2">
+            <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-[var(--muted)]" />
+            <input
+              aria-label={ru ? "Поиск модели" : "Search models"}
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder={ru ? "Поиск модели..." : "Search models..."}
+              className="h-7 w-full rounded-lg border border-[var(--border)] bg-[var(--surface-2)] pl-8 pr-2 text-xs text-[var(--text)] focus:border-[var(--accent)] focus-visible:ring-2 focus-visible:ring-[var(--accent)] focus:outline-none"
+            />
+          </div>
+
           <div className="max-h-72 space-y-1.5 overflow-y-auto pr-0.5">
+            {groups.length === 0 && (
+              <div className="px-2 py-4 text-center text-xs text-[var(--muted)]">
+                {ru ? "Модели не найдены" : "No matching models"}
+              </div>
+            )}
             {groups.map((grp) => {
-              const isCollapsed = Boolean(collapsedGroups[grp.key]);
+              const isCollapsed = !q && Boolean(collapsedGroups[grp.key]);
               const hasSelected = grp.items.some((m) => m.id === selectedModel);
               return (
                 <div key={grp.key} className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)]/40">

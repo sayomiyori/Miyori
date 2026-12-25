@@ -247,6 +247,7 @@ export function AppShell() {
   const [isCompacting, setIsCompacting] = useState(false);
   const [promptTokens, setPromptTokens] = useState(0);
   const [queuedFollowUp, setQueuedFollowUp] = useState("");
+  const queuedPayloadRef = useRef<{ text: string; images: string[]; attachments: ChatAttachment[] } | null>(null);
   const [pendingApprovals, setPendingApprovals] = useState<PendingApproval[]>([]);
 
   const [editingSid, setEditingSid] = useState<string>("");
@@ -321,11 +322,30 @@ export function AppShell() {
     }
   }, [ephemeralChat, ru]);
 
+  const queueFollowUp = useCallback((text: string, images: string[] = [], attachments: ChatAttachment[] = []) => {
+    if (!text.trim() && images.length === 0 && attachments.length === 0) {
+      queuedPayloadRef.current = null;
+      setQueuedFollowUp("");
+      return;
+    }
+    queuedPayloadRef.current = { text, images, attachments };
+    setQueuedFollowUp(text || (attachments.length > 0 ? attachments.map((a) => a.name).join(", ") : "[image]"));
+  }, []);
+
   const handleSendNow = useCallback(
     async (explicitText?: string) => {
       const target = (explicitText !== undefined ? explicitText : queuedFollowUp).trim();
-      if (!target) return;
-      setQueuedFollowUp(target);
+      const prev = queuedPayloadRef.current;
+      if (!target && !(prev && (prev.images.length > 0 || prev.attachments.length > 0))) return;
+      if (explicitText !== undefined) {
+        queuedPayloadRef.current = { text: target, images: [], attachments: [] };
+        setQueuedFollowUp(target);
+      } else if (prev) {
+        setQueuedFollowUp(prev.text || "[image]");
+      } else {
+        queuedPayloadRef.current = { text: target, images: [], attachments: [] };
+        setQueuedFollowUp(target);
+      }
       await cancelActiveRun(true);
     },
     [queuedFollowUp, cancelActiveRun],
@@ -713,9 +733,12 @@ export function AppShell() {
   };
 
   const handleDeleteSession = async (sessionId: string) => {
+    if (typeof window !== "undefined" && !window.confirm(ru ? "Удалить этот диалог?" : "Delete this conversation?")) {
+      return;
+    }
     if (sid === sessionId) {
       runIdRef.current += 1;
-      setQueuedFollowUp("");
+      queueFollowUp("");
       await cancelActiveRun();
       setIsRunning(false);
     }
@@ -783,8 +806,18 @@ export function AppShell() {
     const title = activeSession?.title || "miyori-chat";
     const lines = [`# ${title}`, ""];
     for (const m of messages) {
-      lines.push(`## ${m.role === "user" ? (ru ? "Пользователь" : "User") : ru ? brand.agentNameRu : brand.agentNameEn}`);
-      lines.push(m.text || "");
+      const roleLabel =
+        m.role === "user"
+          ? ru
+            ? "Пользователь"
+            : "User"
+          : m.role === "system"
+            ? "System"
+            : ru
+              ? brand.agentNameRu
+              : brand.agentNameEn;
+      lines.push(`## ${roleLabel}`);
+      lines.push(m.text || m.error || "");
       lines.push("");
     }
     const blob = new Blob([lines.join("\n")], { type: "text/markdown;charset=utf-8" });
@@ -951,25 +984,19 @@ export function AppShell() {
       const dec = new TextDecoder();
       let buf = "";
 
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done || runIdRef.current !== myRun) break;
-        buf += dec.decode(value, { stream: true });
-        const frames = buf.split(/\r?\n\r?\n/);
-        buf = frames.pop() ?? "";
-        for (const frame of frames) {
-          for (const line of frame.split(/\r?\n/)) {
-            if (!line.startsWith("data:")) continue;
-            const raw = line.slice(5).trim();
-            if (!raw) continue;
-            let ev: Record<string, unknown>;
-            try {
-              ev = JSON.parse(raw);
-            } catch {
-              continue;
-            }
-            const kind = String(ev.type || "");
-            if (kind === "session" && typeof ev.id === "string") {
+      const processSseFrame = (frame: string) => {
+        for (const line of frame.split(/\r?\n/)) {
+          if (!line.startsWith("data:")) continue;
+          const raw = line.slice(5).trim();
+          if (!raw) continue;
+          let ev: Record<string, unknown>;
+          try {
+            ev = JSON.parse(raw);
+          } catch {
+            continue;
+          }
+          const kind = String(ev.type || "");
+          if (kind === "session" && typeof ev.id === "string") {
               streamSid = ev.id;
               if (runIdRef.current === myRun && !isEphem) setSid(ev.id);
             } else if (kind === "turn" && typeof ev.id === "string") {
@@ -1199,7 +1226,27 @@ export function AppShell() {
               void refreshTelemetry();
               if (prefs.soundOnDone) playDoneChime();
             }
+        }
+      };
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (runIdRef.current !== myRun) break;
+        if (done) {
+          buf += dec.decode();
+          if (buf.trim()) {
+            for (const tail of buf.split(/\r?\n\r?\n/)) {
+              if (tail.trim()) processSseFrame(tail);
+            }
+            buf = "";
           }
+          break;
+        }
+        buf += dec.decode(value, { stream: true });
+        const frames = buf.split(/\r?\n\r?\n/);
+        buf = frames.pop() ?? "";
+        for (const frame of frames) {
+          if (frame.trim()) processSseFrame(frame);
         }
       }
       if (runIdRef.current === myRun) {
@@ -1324,10 +1371,11 @@ export function AppShell() {
 
   // Auto-dispatch queued follow-up once streaming ends
   useEffect(() => {
-    if (!isRunning && queuedFollowUp.trim()) {
-      const next = queuedFollowUp;
+    if (!isRunning && (queuedFollowUp.trim() || queuedPayloadRef.current)) {
+      const payload = queuedPayloadRef.current || { text: queuedFollowUp, images: [], attachments: [] };
+      queuedPayloadRef.current = null;
       setQueuedFollowUp("");
-      void handleSendMessage(next, []);
+      void handleSendMessage(payload.text, payload.images, payload.attachments);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isRunning, queuedFollowUp]);
@@ -1336,7 +1384,7 @@ export function AppShell() {
     const idx = messages.findIndex((m) => m.id === assistantMsgId);
     for (let i = idx - 1; i >= 0; i--) {
       if (messages[i].role === "user") {
-        void handleSendMessage(messages[i].text, messages[i].images || []);
+        void handleSendMessage(messages[i].text, messages[i].images || [], messages[i].attachments || []);
         return;
       }
     }
@@ -1355,11 +1403,26 @@ export function AppShell() {
   };
 
   const handleSlashCommand = (cmd: string) => {
-    if (cmd === "/compact") void handleCompact();
-    else if (cmd === "/memory") setTab("memory");
+    if (cmd === "/compact") {
+      if (isRunning || isCompacting || !sid || ephemeralChat) {
+        toast.info(
+          ru
+            ? "Сжатие доступно для сохранённого диалога вне активной генерации"
+            : "Compact is available for saved threads when idle",
+        );
+        return;
+      }
+      void handleCompact();
+    } else if (cmd === "/memory") setTab("memory");
     else if (cmd === "/export") handleExportMarkdown();
     else if (cmd === "/clear") handleNewThread();
-    else if (cmd === "/orchestrate") {
+    else if (cmd === "/help") {
+      toast.info(
+        ru
+          ? "Команды: /build <задача>, /plan <задача>, /compact, /orchestrate, /memory, /export, /clear, /help"
+          : "Commands: /build <task>, /plan <task>, /compact, /orchestrate, /memory, /export, /clear, /help",
+      );
+    } else if (cmd === "/orchestrate") {
       if (user?.role !== "admin") {
         toast.error(ru ? "Оркестратором управляет администратор" : "Orchestrator routing requires admin role");
       } else if (!prefs.orchestratorModel) {
@@ -1367,11 +1430,14 @@ export function AppShell() {
         setSettingsOpen(true);
         toast.info(ru ? "Сначала подключите модель-оркестратор" : "Connect an orchestrator model first");
       } else {
-        const next = !prefs.useOrchestrator;
+        const next = !(prefs.agentMode === "orchestrator" || prefs.useOrchestrator);
         void api
           .setOrchestrator(prefs.orchestratorModel, next)
           .then((res) => {
-            prefs.setPref("useOrchestrator", res.enabled);
+            prefs.patchPrefs({
+              useOrchestrator: res.enabled,
+              agentMode: res.enabled ? "orchestrator" : prefs.agentMode === "orchestrator" ? "direct" : prefs.agentMode,
+            });
           })
           .catch((e) => {
             toast.error(e instanceof Error ? e.message : String(e));
@@ -1753,6 +1819,9 @@ export function AppShell() {
                           type="button"
                           title={ru ? "Удалить проект" : "Delete project"}
                           onClick={async () => {
+                            if (typeof window !== "undefined" && !window.confirm(ru ? `Удалить проект «${p.name}»?` : `Delete project "${p.name}"?`)) {
+                              return;
+                            }
                             try {
                               await api.deleteProject(p.id);
                               if (prefs.activeProjectId === p.id) prefs.setPref("activeProjectId", "");
@@ -2330,12 +2399,30 @@ export function AppShell() {
                 useOrchestrator={prefs.useOrchestrator}
                 orchestratorModel={prefs.orchestratorModel}
                 agentMode={prefs.agentMode}
-                onChangeAgentMode={(m) => prefs.setPref("agentMode", m)}
-                onChangeOrchestratorModel={(m) => prefs.setPref("orchestratorModel", m)}
+                onChangeAgentMode={(m) => {
+                  prefs.patchPrefs({
+                    agentMode: m,
+                    useOrchestrator: m === "orchestrator",
+                  });
+                  if (user?.role === "admin" && prefs.orchestratorModel) {
+                    void api.setOrchestrator(prefs.orchestratorModel, m === "orchestrator").catch(() => {});
+                  }
+                }}
+                onChangeOrchestratorModel={(m) => {
+                  prefs.setPref("orchestratorModel", m);
+                  if (user?.role === "admin" && m) {
+                    void api.setOrchestrator(m, prefs.agentMode === "orchestrator").catch(() => {});
+                  }
+                }}
                 workerModel={prefs.workerModel}
                 onChangeWorkerModel={(m) => prefs.setPref("workerModel", m)}
                 reviewModel={prefs.reviewModel}
-                onChangeReviewModel={(m) => prefs.setPref("reviewModel", m)}
+                onChangeReviewModel={(m) => {
+                  prefs.setPref("reviewModel", m);
+                  if (user?.role === "admin") {
+                    void api.setReviewModel(m).catch(() => {});
+                  }
+                }}
                 autoReviewTrigger={prefs.autoReviewTrigger}
                 onChangeAutoReviewTrigger={(tr) => prefs.setPref("autoReviewTrigger", tr)}
                 autoReviewMaxRounds={prefs.autoReviewMaxRounds}
@@ -2346,11 +2433,9 @@ export function AppShell() {
                 }}
                 activeProject={activeProject}
                 chatWidth={prefs.chatWidth}
-                showTelemetry={prefs.showTelemetry}
                 sendKey={prefs.sendKey}
                 autoScroll={prefs.autoScroll}
                 autoExpandThinking={prefs.autoExpandThinking}
-                autoExpandTools={prefs.autoExpandTools}
                 permissionMode={prefs.permissionMode}
                 ephemeralChat={ephemeralChat}
                 sttAutoSend={prefs.sttAutoSend}
@@ -2363,7 +2448,7 @@ export function AppShell() {
                 }}
                 promptHistory={prefs.promptHistory}
                 queuedFollowUp={queuedFollowUp}
-                onQueueFollowUp={setQueuedFollowUp}
+                onQueueFollowUp={queueFollowUp}
                 onSendNow={(txt) => void handleSendNow(txt)}
                 onSendMessage={handleSendMessage}
                 onCancelRun={() => void cancelActiveRun()}

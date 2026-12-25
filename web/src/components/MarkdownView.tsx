@@ -10,6 +10,23 @@ import type { ArtifactItem, UiLang } from "@/lib/types";
 import { ChartBlock } from "./ChartBlock";
 import { MermaidBlock } from "./MermaidBlock";
 
+const CODE_EXT_MAP: Record<string, string> = {
+  python: "py",
+  typescript: "ts",
+  javascript: "js",
+  bash: "sh",
+  shell: "sh",
+  powershell: "ps1",
+  markdown: "md",
+  yml: "yaml",
+  rust: "rs",
+  csharp: "cs",
+  kotlin: "kt",
+  ruby: "rb",
+  code: "txt",
+  text: "txt",
+};
+
 function CodeBlock({
   className,
   children,
@@ -79,7 +96,7 @@ function CodeBlock({
               type="button"
               onClick={() =>
                 onOpenArtifact({
-                  title: `snippet.${codeLang === "code" ? "txt" : codeLang}`,
+                  title: `snippet.${CODE_EXT_MAP[codeLang] || codeLang}`,
                   language: codeLang,
                   content: text,
                 })
