@@ -259,6 +259,7 @@ export function AppShell() {
   sidRef.current = sid;
   const runIdRef = useRef(0);
   const hydratedRef = useRef(false);
+  const projectMenuRef = useRef<HTMLDivElement>(null);
   const restoredSidRef = useRef(false);
 
   const applyBackgroundStatus = useCallback(
@@ -562,6 +563,29 @@ export function AppShell() {
       refreshMedia(),
     ]);
   }, [refreshModels, refreshProjects, refreshMemories, refreshSessions, refreshMedia]);
+
+  // Dismiss transient menus & mobile drawer on Escape / outside click
+  useEffect(() => {
+    if (!projectMenuOpen && !mobileHeaderMenuOpen && !drawerOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (projectMenuOpen && projectMenuRef.current && !projectMenuRef.current.contains(e.target as Node)) {
+        setProjectMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setProjectMenuOpen(false);
+        setMobileHeaderMenuOpen(false);
+        setDrawerOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [projectMenuOpen, mobileHeaderMenuOpen, drawerOpen]);
 
   // Initial auth check
   useEffect(() => {
@@ -1687,7 +1711,7 @@ export function AppShell() {
       {/* Collapsible Gemini/Antigravity Projects + Recent Threads */}
       <div className="mt-3 min-h-[140px] flex-1 overflow-y-auto border-t border-[var(--border)] px-2.5 py-2.5">
         {/* Projects Header + [📁+] Popover */}
-        <div className="relative mb-1.5 flex items-center justify-between px-1">
+        <div ref={projectMenuRef} className="relative mb-1.5 flex items-center justify-between px-1">
           <button
             type="button"
             onClick={() => setProjectsOpen((v) => !v)}
@@ -1708,7 +1732,7 @@ export function AppShell() {
           </button>
 
           {projectMenuOpen && (
-            <div className="absolute right-0 top-7 z-30 w-44 rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] p-1 shadow-xl">
+            <div className="miyori-pop-down-right absolute right-0 top-7 z-30 w-44 rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] p-1 shadow-xl">
               <button
                 type="button"
                 onClick={() => {
@@ -2233,7 +2257,7 @@ export function AppShell() {
                   onClick={() => setMobileHeaderMenuOpen(false)}
                   className="fixed inset-0 z-30 sm:hidden"
                 />
-                <div className="absolute right-2.5 top-[calc(100%-2px)] z-40 w-60 rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] p-1.5 text-xs shadow-xl sm:hidden">
+                <div className="miyori-pop-down-right absolute right-2.5 top-[calc(100%-2px)] z-40 w-60 rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] p-1.5 text-xs shadow-xl sm:hidden">
                   {tab === "chat" && effectiveMaxCtx > 0 && <div className="mb-1 flex items-center justify-between rounded-lg bg-[var(--surface-2)] px-2.5 py-1.5 font-mono text-[11px] tabular-nums text-[var(--text-2)]">
                     <span>{ru ? "Контекст" : "Context"}</span>
                     <span>

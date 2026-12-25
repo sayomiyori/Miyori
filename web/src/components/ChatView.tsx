@@ -885,7 +885,7 @@ function MiyoriAssistantMessage({
             />
           </button>
           <div
-            className={`grid transition-[grid-template-rows,opacity] duration-200 ease-out ${
+            className={`grid transition-[grid-template-rows,opacity] duration-200 ease-[cubic-bezier(0.23,1,0.32,1)] ${
               showThinkBody ? "grid-rows-[1fr] opacity-100" : "grid-rows-[0fr] opacity-0"
             }`}
           >
@@ -1269,6 +1269,8 @@ export function ChatView(props: ChatViewProps) {
   const fileRef = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const agentMenuRef = useRef<HTMLDivElement>(null);
+  const historyRef = useRef<HTMLDivElement>(null);
+  const mobileToolsRef = useRef<HTMLDivElement>(null);
   const heroStageWrapRef = useRef<HTMLDivElement>(null);
   const heroMetricsRef = useRef<HoloSphereMetrics | null>(null);
   const composerOrbSlotRef = useRef<HTMLDivElement>(null);
@@ -1346,7 +1348,7 @@ export function ChatView(props: ChatViewProps) {
           opacity: 1,
         },
       ],
-      { duration: 660, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "forwards" },
+      { duration: 240, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "forwards" },
     );
     let done = false;
     const finish = () => {
@@ -1355,7 +1357,7 @@ export function ChatView(props: ChatViewProps) {
       setFlightState(null);
     };
     anim.onfinish = finish;
-    const timer = window.setTimeout(finish, 700);
+    const timer = window.setTimeout(finish, 280);
     return () => {
       done = true;
       window.clearTimeout(timer);
@@ -1364,14 +1366,25 @@ export function ChatView(props: ChatViewProps) {
   }, [flightState]);
 
   useEffect(() => {
-    if (!agentMenuOpen) return;
+    if (!agentMenuOpen && !historyOpen && !mobileToolsOpen) return;
     const onDown = (e: MouseEvent) => {
-      if (agentMenuRef.current && !agentMenuRef.current.contains(e.target as Node)) {
+      const target = e.target as Node;
+      if (agentMenuOpen && agentMenuRef.current && !agentMenuRef.current.contains(target)) {
         setAgentMenuOpen(false);
+      }
+      if (historyOpen && historyRef.current && !historyRef.current.contains(target)) {
+        setHistoryOpen(false);
+      }
+      if (mobileToolsOpen && mobileToolsRef.current && !mobileToolsRef.current.contains(target)) {
+        setMobileToolsOpen(false);
       }
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setAgentMenuOpen(false);
+      if (e.key === "Escape") {
+        setAgentMenuOpen(false);
+        setHistoryOpen(false);
+        setMobileToolsOpen(false);
+      }
     };
     document.addEventListener("mousedown", onDown);
     window.addEventListener("keydown", onKey);
@@ -1379,7 +1392,7 @@ export function ChatView(props: ChatViewProps) {
       document.removeEventListener("mousedown", onDown);
       window.removeEventListener("keydown", onKey);
     };
-  }, [agentMenuOpen]);
+  }, [agentMenuOpen, historyOpen, mobileToolsOpen]);
 
   const shortModelLabel = (id: string) => {
     const clean = (id || "").trim();
@@ -1449,7 +1462,6 @@ export function ChatView(props: ChatViewProps) {
 
   const updateDraft = (val: string) => {
     if (val !== draftRef.current) {
-      bumpHolo();
       setSlashDismissed(false);
       setSlashIdx(0);
     }
@@ -2022,7 +2034,7 @@ export function ChatView(props: ChatViewProps) {
               <div
                 role="listbox"
                 aria-label={ru ? "Слэш-команды" : "Slash commands"}
-                className="absolute bottom-full left-0 right-0 z-30 mb-2 overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] shadow-xl"
+                className="miyori-pop-up-left absolute bottom-full left-0 right-0 z-30 mb-2 overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] shadow-xl"
               >
                 {filteredSlash.map((item, idx) => (
                   <button
@@ -2045,7 +2057,7 @@ export function ChatView(props: ChatViewProps) {
 
             {/* Prompt History Popover */}
             {historyOpen && (
-              <div className="absolute bottom-full left-0 z-30 mb-2 w-80 max-w-full rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] p-2 shadow-xl">
+              <div ref={historyRef} className="miyori-pop-up-left absolute bottom-full left-0 z-30 mb-2 w-80 max-w-full rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] p-2 shadow-xl">
                 <div className="mb-1 flex items-center justify-between px-2 text-xs font-medium text-[var(--muted)]">
                   <span>{ru ? "Недавние запросы" : "Prompt history"}</span>
                   <button type="button" onClick={() => setHistoryOpen(false)} className="cursor-pointer">
@@ -2217,7 +2229,7 @@ export function ChatView(props: ChatViewProps) {
                     </button>
 
                     {agentMenuOpen && (
-                      <div className="absolute bottom-full right-0 z-40 mb-2 w-80 max-w-[92vw] rounded-2xl border border-[var(--border-strong)] bg-[var(--surface)] p-3 text-xs shadow-2xl">
+                      <div className="miyori-pop-up-right absolute bottom-full right-0 z-40 mb-2 w-80 max-w-[92vw] rounded-2xl border border-[var(--border-strong)] bg-[var(--surface)] p-3 text-xs shadow-2xl">
                         <div className="mb-2 flex items-center justify-between">
                           <span className="font-semibold text-[var(--text)]">
                             {ru ? "Режим работы агента" : "Agent Mode"}
@@ -2635,7 +2647,7 @@ export function ChatView(props: ChatViewProps) {
                 </div>
 
                 {mobileToolsOpen && (
-                  <div className="absolute bottom-full left-0 z-30 mb-2 w-48 rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] p-1 shadow-xl @sm:hidden">
+                  <div ref={mobileToolsRef} className="miyori-pop-up-left absolute bottom-full left-0 z-30 mb-2 w-48 rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] p-1 shadow-xl @sm:hidden">
                     <button
                       type="button"
                       onClick={() => {

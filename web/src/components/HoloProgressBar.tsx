@@ -848,14 +848,14 @@ export function MorphOrb({
   }
 
   const isAnimated =
-    mode === "idle" ||
     mode === "listening" ||
     mode === "solving" ||
     mode === "searching" ||
     mode === "working" ||
     mode === "composing" ||
     mode === "connecting" ||
-    mode === "breathing";
+    mode === "breathing" ||
+    (fullStage && mode === "idle");
   const prevModeRef = useRef<OrbMode>(mode);
   const prevImpulseRef = useRef<number>(reaction?.impulseTick ?? 0);
   const prevGreetKeyRef = useRef<string | number | undefined>(greetKey);
@@ -950,10 +950,12 @@ export function MorphOrb({
 
     syncCanvasSize();
 
-    const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    const motionMq = typeof window.matchMedia === "function" ? window.matchMedia("(prefers-reduced-motion: reduce)") : null;
+    let reduced = Boolean(motionMq?.matches);
     let rafId = 0;
     let lastMs = 0;
     let lastStyleMs = -1000;
+    let lastFrameMs = 0;
     let cachedPalette: OrbThemePalette = {
       isDark: true,
       mono: [243, 239, 238],
@@ -985,8 +987,10 @@ export function MorphOrb({
       refreshTheme(now);
       const { w, h } = dimsRef.current;
       const idleEdgeBoost = st.mode === "idle" ? st.hoverProx * 0.44 : 0;
+      const idleCalm = st.fullStage && st.mode === "idle" && st.hoverProx < 0.05;
       ctx.save();
       ctx.setTransform(currentDpr, 0, 0, currentDpr, 0, 0);
+      ctx.globalAlpha = idleCalm ? 0.72 : 1;
       drawMorphOrb(
         ctx,
         w,
@@ -1047,13 +1051,6 @@ export function MorphOrb({
       ro.observe(wrap);
     }
 
-    if (reduced) {
-      snapToTarget();
-      return () => {
-        if (ro) ro.disconnect();
-      };
-    }
-
     const step = (now: number) => {
       rafId = 0;
       const st = stateRef.current;
@@ -1061,6 +1058,12 @@ export function MorphOrb({
         lastMs = 0;
         return;
       }
+      // Throttle full-stage idle ambient orb to ~30fps to cut GPU/CPU overhead.
+      if (st.fullStage && st.mode === "idle" && st.hoverProx < 0.05 && st.pulse < 0.02 && st.ripple < 0.02 && now - lastFrameMs < 32) {
+        rafId = requestAnimationFrame(step);
+        return;
+      }
+      lastFrameMs = now;
       const dt = lastMs ? Math.min(0.05, Math.max(0.001, (now - lastMs) / 1000)) : 0.016;
       lastMs = now;
       if (st.isAnimated) st.t += dt;
@@ -1160,7 +1163,7 @@ export function MorphOrb({
     }
 
     const onPointerMove = (e: PointerEvent) => {
-      if (!interactive) return;
+      if (!interactive || e.pointerType === "touch") return;
       const st = stateRef.current;
       if (!st || !st.visible) return;
       const rect = wrap.getBoundingClientRect();
@@ -1212,18 +1215,37 @@ export function MorphOrb({
       st.wake?.();
     };
 
+    const onMotionChange = (e: MediaQueryListEvent) => {
+      reduced = e.matches;
+      if (reduced) {
+        if (rafId) {
+          cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+        snapToTarget();
+      } else {
+        wake();
+      }
+    };
+    motionMq?.addEventListener?.("change", onMotionChange);
     document.addEventListener("visibilitychange", onVis);
-    window.addEventListener("pointermove", onPointerMove, { passive: true });
+    if (interactive) {
+      window.addEventListener("pointermove", onPointerMove, { passive: true });
+    }
     document.documentElement.addEventListener("mouseleave", resetPointer);
     window.addEventListener("blur", resetPointer);
-    wake();
+    if (reduced) snapToTarget();
+    else wake();
 
     return () => {
       stopped = true;
+      motionMq?.removeEventListener?.("change", onMotionChange);
       if (io) io.disconnect();
       if (ro) ro.disconnect();
       document.removeEventListener("visibilitychange", onVis);
-      window.removeEventListener("pointermove", onPointerMove);
+      if (interactive) {
+        window.removeEventListener("pointermove", onPointerMove);
+      }
       document.documentElement.removeEventListener("mouseleave", resetPointer);
       window.removeEventListener("blur", resetPointer);
       if (rafId) cancelAnimationFrame(rafId);
@@ -1603,10 +1625,10 @@ export function HoloProgressBar({
         aria-valuemax={100}
       >
         <div
-          className={`h-full rounded-full transition-[width] duration-300 ${
+          className={`h-full w-full origin-left rounded-full transition-transform duration-300 ${
             isErr ? "bg-[var(--danger)]" : isDone ? "bg-[var(--ok)]" : "bg-[var(--accent)]"
           }`}
-          style={{ width: `${pct}%` }}
+          style={{ transform: `scaleX(${Math.max(0, Math.min(100, pct)) / 100})` }}
         />
       </div>
 
@@ -1625,7 +1647,7 @@ export function HoloProgressBar({
           return (
             <span
               key={idx}
-              className={`h-1.5 w-1.5 rounded-full transition-all duration-300 ${
+              className={`h-1.5 w-1.5 rounded-full transition-[transform,background-color,box-shadow] duration-300 ${
                 isIdle
                   ? "bg-[var(--border-strong)]/45"
                   : isHead

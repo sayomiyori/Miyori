@@ -466,6 +466,39 @@ html[data-ui-style="opencode"] .miyori-composer-box {
   animation: miyoriCaretPulse 900ms cubic-bezier(0.23, 1, 0.32, 1) infinite;
 }
 
+/* Trigger-anchored popover entrances */
+.miyori-pop-up-left,
+.miyori-pop-up-right,
+.miyori-pop-down-right {
+  opacity: 1;
+  transform: scale(1) translateY(0);
+  transition: opacity 140ms cubic-bezier(0.23, 1, 0.32, 1), transform 140ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+.miyori-pop-up-left {
+  transform-origin: bottom left;
+}
+
+.miyori-pop-up-right {
+  transform-origin: bottom right;
+}
+
+.miyori-pop-down-right {
+  transform-origin: top right;
+}
+
+@starting-style {
+  .miyori-pop-up-left,
+  .miyori-pop-up-right {
+    opacity: 0;
+    transform: scale(0.96) translateY(4px);
+  }
+  .miyori-pop-down-right {
+    opacity: 0;
+    transform: scale(0.96) translateY(-4px);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

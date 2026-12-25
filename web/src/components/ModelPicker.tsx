@@ -210,7 +210,7 @@ export function ModelPicker({
       </button>
 
       {open && (
-        <div className="absolute bottom-full left-0 z-40 mb-2 w-80 max-w-[92vw] rounded-2xl border border-[var(--border-strong)] bg-[var(--surface)] p-2.5 text-xs shadow-2xl">
+        <div className="miyori-pop-up-left absolute bottom-full left-0 z-40 mb-2 w-80 max-w-[92vw] rounded-2xl border border-[var(--border-strong)] bg-[var(--surface)] p-2.5 text-xs shadow-2xl">
           <div className="mb-2 flex items-center justify-between gap-2 px-1">
             <span className="font-semibold text-[var(--text)]">{ru ? "Выбор модели" : "Models"}</span>
             <div className="flex items-center gap-2">

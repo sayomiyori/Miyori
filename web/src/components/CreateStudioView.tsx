@@ -20,7 +20,7 @@ function StudioThumbnail({ item, ru }: { item: MediaItem; ru: boolean }) {
           {ru ? "Предпросмотр недоступен" : "Preview unavailable"}
         </span>
       ) : item.kind === "video" ? (
-        <video src={mediaHref(item.url)} muted playsInline preload="metadata"
+        <video src={mediaHref(item.url)} muted playsInline preload="none"
           className="h-full w-full object-contain" onError={() => setUnavailable(true)} />
       ) : (
         <img src={mediaHref(item.url)} alt="" loading="lazy" decoding="async"

@@ -9,12 +9,26 @@ function prefersReducedMotion(): boolean {
   return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 }
 
+function usePrefersReducedMotion(): boolean {
+  const [reduced, setReduced] = useState(() => prefersReducedMotion());
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia("(prefers-reduced-motion: reduce)");
+    const onChange = (e: MediaQueryListEvent) => setReduced(e.matches);
+    setReduced(mq.matches);
+    mq.addEventListener?.("change", onChange);
+    return () => mq.removeEventListener?.("change", onChange);
+  }, []);
+  return reduced;
+}
+
 /**
  * Adaptive requestAnimationFrame reveal buffer for streaming LLM text.
  * Smooths bursty speculative-decoding chunks into a steady 60fps flow while
  * snapping instantly once streaming ends or when reduced motion is requested.
  */
 export function useSmoothStream(targetText: string, active: boolean): string {
+  const reduced = usePrefersReducedMotion();
   const [shown, setShown] = useState(targetText);
   const shownLenRef = useRef(targetText.length);
   const targetRef = useRef(targetText);
@@ -28,7 +42,7 @@ export function useSmoothStream(targetText: string, active: boolean): string {
       rafRef.current = null;
     }
 
-    if (!active || prefersReducedMotion()) {
+    if (!active || reduced) {
       shownLenRef.current = targetText.length;
       setShown(targetText);
       return;
@@ -80,7 +94,7 @@ export function useSmoothStream(targetText: string, active: boolean): string {
         rafRef.current = null;
       }
     };
-  }, [targetText, active]);
+  }, [targetText, active, reduced]);
 
-  return !active || prefersReducedMotion() ? targetText : shown;
+  return !active || reduced ? targetText : shown;
 }

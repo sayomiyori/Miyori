@@ -306,7 +306,7 @@ function PptxViewer({ data }: { data: Extract<OfficePreviewPayload, { kind: "ppt
                 key={s.index}
                 type="button"
                 onClick={() => setIdx(sIdx)}
-                className={`relative shrink-0 rounded overflow-hidden border transition ${
+                className={`relative shrink-0 rounded overflow-hidden border transition-opacity duration-150 ${
                   active
                     ? "border-[var(--accent)] ring-2 ring-[var(--accent)]/40"
                     : "border-[var(--border)] opacity-75 hover:opacity-100"

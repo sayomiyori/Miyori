@@ -74,8 +74,8 @@ function MiniBar({ label, valText, pct, tone = "accent" }: {
       </div>
       <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--surface-2)]">
         <div
-          className={`h-full rounded-full transition-[width] duration-300 motion-reduce:transition-none ${color}`}
-          style={{ width: `${clamped}%` }}
+          className={`h-full w-full origin-left rounded-full transition-transform duration-300 motion-reduce:transition-none ${color}`}
+          style={{ transform: `scaleX(${clamped / 100})` }}
         />
       </div>
     </div>

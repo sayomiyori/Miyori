@@ -189,8 +189,8 @@ export function GlobalHoloSidebarCard({
             className="pointer-events-none absolute inset-x-0 bottom-0 h-[3px] bg-[var(--border)]/60"
           >
             <span
-              className="block h-full bg-[var(--accent)] transition-all duration-300"
-              style={{ width: `${progress.pct}%` }}
+              className="block h-full w-full origin-left bg-[var(--accent)] transition-transform duration-300"
+              style={{ transform: `scaleX(${Math.max(0, Math.min(100, progress.pct)) / 100})` }}
             />
           </span>
         )}
