@@ -3,6 +3,7 @@ export type ThemeMode = "light" | "dark" | "system";
 export type AccentTone = "crimson" | "rose" | "terracotta" | "graphite";
 export type FontChoice = "ibm" | "inter" | "system" | "mono";
 export type EffortLevel = "low" | "medium" | "high" | "max";
+export type ThinkingMode = "toggle" | "always" | "none";
 export type AccountPromptProfile = "auto" | "team" | "engineering";
 export type UiStyleId = "antigravity" | "claude" | "codex" | "opencode";
 export type BgGradientId = "none" | "warm-glow" | "northern-mist" | "crimson-aurora" | "midnight-grid";
@@ -60,6 +61,7 @@ export interface ModelCard {
   kv_quant?: string | null;
   vision_quant?: string | null;
   drafter?: string | null;
+  thinking_mode?: ThinkingMode;
 }
 
 export interface GpuInfo {

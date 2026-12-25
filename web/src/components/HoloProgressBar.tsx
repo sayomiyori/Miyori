@@ -1327,9 +1327,6 @@ export function computeHoloProgress({
   const isErr = orbMode === "error";
 
   const turnStep = activeMsg?.turnStep;
-  const stepText = turnStep && turnStep.limit > 0
-    ? ru ? `Шаг ${turnStep.current} из ${turnStep.limit}` : `Step ${turnStep.current} of ${turnStep.limit}`
-    : undefined;
   const pct = isDone ? 100 : isIdle || !turnStep || turnStep.limit <= 0
     ? 0
     : Math.max(0, Math.min(99, Math.floor((turnStep.current - 1) / turnStep.limit * 100)));
@@ -1392,15 +1389,20 @@ export function computeHoloProgress({
             : "Task completed"
           : isErr
             ? activeMsg?.error || (ru ? "Выполнение прервано" : "Execution failed")
-            : (activeMsg?.statusNote && !/^step \d+:/i.test(activeMsg.statusNote) ? activeMsg.statusNote : undefined) ||
-              stepText ||
-              (runningTool
+            : runningTool
+              ? ru
+                ? `Выполняется: ${humanToolName(runningTool.name, lang)}`
+                : `Running: ${humanToolName(runningTool.name, lang)}`
+              : activeMsg?.text?.trim()
                 ? ru
-                  ? `Шаг ${tools.length}: ${humanToolName(runningTool.name, lang)}`
-                  : `Step ${tools.length}: ${humanToolName(runningTool.name, lang)}`
-                : ru
-                  ? "Потоковая обработка ответа…"
-                  : "Processing stream…");
+                  ? "Потоковая запись ответа…"
+                  : "Streaming response…"
+                : activeMsg?.reasoning?.trim()
+                  ? ru
+                    ? `Размышляет · ${activeMsg.reasoning.length.toLocaleString()} симв.`
+                    : `Reasoning · ${activeMsg.reasoning.length.toLocaleString()} chars`
+                  : (activeMsg?.statusNote && !/^step \d+:/i.test(activeMsg.statusNote) ? activeMsg.statusNote : undefined) ||
+                    (ru ? "Подготовка и чтение контекста…" : "Preparing context…");
 
   return {
     orbMode,

@@ -9,6 +9,8 @@ the code exists.
 |---|---|
 | Model telemetry and turn progress | Verify model isolation, all reported GPUs, and step budgets through a long tool turn. |
 | Media results | Verify one gallery result per upscale, uploads excluded, distinct result types, downloads and responsive layout with model guidance. |
+| Per-model thinking mode | Expose `thinking_mode` (`toggle`/`always`/`none`) on `/api/models`, replace or hide the composer thinking toggle on always-thinking and non-thinking models, and send `reasoning_effort="none"` when thinking is off on toggleable OpenAI-compatible models. |
+| Live decode streaming and chat declutter | Stream `assistant_delta` chunks with `requestAnimationFrame` reveal, split inline `<think>` blocks, recover when thinking exhausts `max_tokens`, move reasoning below the answer, declutter picker/HUD/footer, fix selection and screenshot paste dedup, and configure vLLM tool/reasoning parsers. |
 
 - **CPU background removal after CUDA isolation** · completed 2026-12-24. A systemd drop-in applies `CUDA_VISIBLE_DEVICES=-1` for the CPU worker. BiRefNet CPU weights use FP32. Six worker tests passed, and a live request returned an RGBA PNG while the media router stayed ready.
 

@@ -5,6 +5,7 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Check, Code2, Copy, ExternalLink, FileText, ImageOff } from "lucide-react";
 import { closeOpenMarkdown, resolveChatImageSrc } from "@/lib/streaming-markdown";
+import { useSmoothStream } from "@/lib/smooth-stream";
 import type { ArtifactItem, UiLang } from "@/lib/types";
 import { ChartBlock } from "./ChartBlock";
 import { MermaidBlock } from "./MermaidBlock";
@@ -127,9 +128,15 @@ export function MarkdownView({
   workspaceFilePaths?: string[];
   activeProjectId?: string;
 }) {
-  const prepared = streaming ? closeOpenMarkdown(text) : text;
+  const smoothed = useSmoothStream(text, streaming);
+  const prepared = streaming ? closeOpenMarkdown(smoothed) : smoothed;
+  const showCaret = streaming && smoothed.length > 0;
   return (
-    <div className="miyori-chat-prose space-y-3 text-[15px] leading-[1.68] text-[var(--text)]">
+    <div
+      className={`miyori-chat-prose space-y-3 text-[15px] leading-[1.68] text-[var(--text)] ${
+        streaming ? "miyori-stream-active" : ""
+      }`}
+    >
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
         components={{
@@ -228,6 +235,7 @@ export function MarkdownView({
       >
         {prepared}
       </ReactMarkdown>
+      {showCaret && <span className="miyori-stream-caret" aria-hidden="true" />}
     </div>
   );
 }

@@ -56,8 +56,27 @@ html.dark {
 }
 
 ::selection {
-  background: var(--accent-soft);
+  background-color: rgba(178, 76, 74, 0.28);
+  background-color: color-mix(in srgb, var(--accent) 34%, transparent);
   color: var(--text);
+}
+
+::-moz-selection {
+  background-color: rgba(178, 76, 74, 0.28);
+  background-color: color-mix(in srgb, var(--accent) 34%, transparent);
+  color: var(--text);
+}
+
+html.dark ::selection {
+  background-color: rgba(201, 104, 102, 0.4);
+  background-color: color-mix(in srgb, var(--accent) 44%, transparent);
+  color: #ffffff;
+}
+
+html.dark ::-moz-selection {
+  background-color: rgba(201, 104, 102, 0.4);
+  background-color: color-mix(in srgb, var(--accent) 44%, transparent);
+  color: #ffffff;
 }
 
 /* Legacy fallback for older WebKit/Safari without standard scrollbar-color */
@@ -410,6 +429,43 @@ html[data-ui-style="opencode"] .miyori-composer-box {
   }
 }
 
+/* Live streaming decode block entrance & trailing caret */
+@keyframes miyoriBlockReveal {
+  from {
+    opacity: 0.45;
+    transform: translateY(2px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes miyoriCaretPulse {
+  0%,
+  100% {
+    opacity: 0.95;
+  }
+  50% {
+    opacity: 0.2;
+  }
+}
+
+.miyori-stream-active > *:last-child {
+  animation: miyoriBlockReveal 160ms cubic-bezier(0.23, 1, 0.32, 1) both;
+}
+
+.miyori-stream-caret {
+  display: inline-block;
+  width: 2px;
+  height: 1.05em;
+  margin-left: 2px;
+  border-radius: 1px;
+  background-color: var(--accent);
+  vertical-align: -0.16em;
+  animation: miyoriCaretPulse 900ms cubic-bezier(0.23, 1, 0.32, 1) infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
@@ -426,5 +482,12 @@ html[data-ui-style="opencode"] .miyori-composer-box {
   .miyori-shimmer-text {
     background: none;
     color: var(--text-2);
+  }
+  .miyori-stream-active > *:last-child {
+    animation: none !important;
+  }
+  .miyori-stream-caret {
+    animation: none !important;
+    opacity: 0.75;
   }
 }

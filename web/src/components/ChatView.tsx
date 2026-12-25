@@ -64,6 +64,7 @@ import type {
   PermissionMode,
   ProjectItem,
   SendKeyMode,
+  ThinkingMode,
   UiChatMessage,
   UiLang,
 } from "@/lib/types";
@@ -402,7 +403,10 @@ function MiyoriAssistantMessage({
   const speakAudioRef = useRef<HTMLAudioElement | null>(null);
   const thinkPreRef = useRef<HTMLPreElement>(null);
 
-  const showThinkBody = thinkUserToggled ? thinkOpen : autoExpandThinking || isStreaming;
+  const hasAnswerText = Boolean(msg.text.trim());
+  const showThinkBody = thinkUserToggled
+    ? thinkOpen
+    : autoExpandThinking || (isStreaming && !hasAnswerText);
 
   useEffect(() => {
     if (isStreaming && showThinkBody && thinkPreRef.current) {
@@ -529,50 +533,6 @@ function MiyoriAssistantMessage({
           <span>
             {t.orchestratorActive}: {msg.orchestrator}
           </span>
-        </div>
-      )}
-
-      {msg.reasoning && (
-        <div className="text-xs">
-          <button
-            type="button"
-            aria-expanded={showThinkBody}
-            onClick={() => {
-              const next = !showThinkBody;
-              setThinkUserToggled(true);
-              setThinkOpen(next);
-            }}
-            className={`group flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[13px] transition-colors duration-150 ${
-              showThinkBody
-                ? "bg-[var(--surface-2)]/60 text-[var(--text-2)]"
-                : "text-[var(--muted)] hover:bg-[var(--surface-2)]/80 hover:text-[var(--text)]"
-            }`}
-          >
-            {isStreaming && <span className="miyori-breathe-dot" aria-hidden="true" />}
-            <span className={isStreaming ? "miyori-shimmer-text font-medium" : "font-normal"}>
-              {t.thinkingChars} · {msg.reasoning.length.toLocaleString()} {ru ? "симв." : "chars"}
-              {isStreaming ? (ru ? " · в процессе" : " · live") : ""}
-            </span>
-            <ChevronRight
-              className={`h-3.5 w-3.5 shrink-0 text-[var(--muted)] transition-transform duration-200 group-hover:text-[var(--text)] ${
-                showThinkBody ? "rotate-90" : ""
-              }`}
-            />
-          </button>
-          <div
-            className={`grid transition-[grid-template-rows,opacity] duration-200 ease-out ${
-              showThinkBody ? "grid-rows-[1fr] opacity-100" : "grid-rows-[0fr] opacity-0"
-            }`}
-          >
-            <div className="overflow-hidden">
-              <pre
-                ref={thinkPreRef}
-                className="ml-2 mt-1 max-h-44 overflow-y-auto whitespace-pre-wrap border-l border-[var(--border)] pl-3 py-1 font-mono text-[12px] leading-relaxed text-[var(--muted)]"
-              >
-                {msg.reasoning}
-              </pre>
-            </div>
-          </div>
         </div>
       )}
 
@@ -849,70 +809,6 @@ function MiyoriAssistantMessage({
         </div>
       )}
 
-      {regularTools.length > 0 && (
-        <div className="text-xs">
-          <button
-            type="button"
-            aria-expanded={toolsOpen}
-            onClick={() => setToolsOpen((v) => !v)}
-            className={`group flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[13px] transition-colors duration-150 ${
-              toolsOpen
-                ? "bg-[var(--surface-2)]/65 text-[var(--text)]"
-                : "text-[var(--muted)] hover:bg-[var(--surface-2)]/80 hover:text-[var(--text)]"
-            }`}
-          >
-            {isStreaming && <span className="miyori-breathe-dot" aria-hidden="true" />}
-            <span className={isStreaming ? "miyori-shimmer-text font-medium" : ""}>
-              {regularTools.length} {pluralSteps(regularTools.length, lang)} · {t.toolLatest}:{" "}
-              {humanToolName(regularTools[regularTools.length - 1].name, lang)}
-            </span>
-            <ChevronRight
-              className={`h-3.5 w-3.5 shrink-0 text-[var(--muted)] transition-transform duration-200 group-hover:text-[var(--text)] ${
-                toolsOpen ? "rotate-90" : ""
-              }`}
-            />
-          </button>
-          <div
-            className={`grid transition-[grid-template-rows,opacity] duration-200 ease-out ${
-              toolsOpen ? "grid-rows-[1fr] opacity-100" : "grid-rows-[0fr] opacity-0"
-            }`}
-          >
-            <div className="overflow-hidden">
-              <div className="ml-2 mt-1 space-y-2 border-l border-[var(--border)] pl-3 py-1">
-                {regularTools.map((tool, idx) => {
-                  const running = isStreaming && tool.resultText === undefined;
-                  return (
-                    <div
-                      key={tool.id}
-                      className="rounded-lg bg-[var(--surface-2)]/45 px-2.5 py-2 font-mono text-xs transition-colors hover:bg-[var(--surface-2)]/80"
-                    >
-                      <div className="flex items-center gap-2 font-medium text-[var(--text)]" title={tool.name}>
-                        {running ? (
-                          <span className="miyori-breathe-dot" aria-hidden="true" />
-                        ) : (
-                          <Wrench className="h-3 w-3 shrink-0 text-[var(--muted)]" />
-                        )}
-                        <span className={running ? "miyori-shimmer-text" : ""}>
-                          {idx + 1}. {humanToolName(tool.name, lang)}
-                        </span>
-                      </div>
-                      {tool.argsText && (
-                        <pre className="mt-1 overflow-x-auto text-[11px] text-[var(--muted)]">{tool.argsText}</pre>
-                      )}
-                      {tool.resultText && (
-                        <pre className="mt-1.5 max-h-40 overflow-auto border-t border-[var(--border)]/70 pt-1.5 text-[11px] text-[var(--text-2)]">
-                          {tool.resultText}
-                        </pre>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
       {builtFiles && createdFiles.length === 0 && !isStreaming && (
         <button
           type="button"
@@ -924,12 +820,69 @@ function MiyoriAssistantMessage({
         </button>
       )}
 
-      {isStreaming && !msg.error && regularTools.length === 0 && !msg.text.trim() && (
+      {isStreaming && !msg.error && !hasAnswerText && (
         <div className="flex items-center gap-2.5 px-2 py-1 text-xs">
           <span className="miyori-breathe-dot" aria-hidden="true" />
           <span className="miyori-shimmer-text font-mono text-[12px] font-medium">
-            {msg.statusNote || t.workingStatus}
+            {hasRunningTool
+              ? (() => {
+                  const activeTool = [...regularTools].reverse().find((tool) => tool.resultText === undefined);
+                  return activeTool
+                    ? `${ru ? "Выполняется" : "Running"}: ${humanToolName(activeTool.name, lang)}`
+                    : t.workingStatus;
+                })()
+              : msg.statusNote && !/^step \d+:/i.test(msg.statusNote)
+                ? msg.statusNote
+                : msg.reasoning
+                  ? ru
+                    ? `Размышляет · ${msg.reasoning.length.toLocaleString()} симв.`
+                    : `Reasoning · ${msg.reasoning.length.toLocaleString()} chars`
+                  : t.workingStatus}
           </span>
+        </div>
+      )}
+
+      {msg.reasoning && (
+        <div className="text-xs">
+          <button
+            type="button"
+            aria-expanded={showThinkBody}
+            onClick={() => {
+              const next = !showThinkBody;
+              setThinkUserToggled(true);
+              setThinkOpen(next);
+            }}
+            className={`group flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[13px] transition-colors duration-150 ${
+              showThinkBody
+                ? "bg-[var(--surface-2)]/60 text-[var(--text-2)]"
+                : "text-[var(--muted)] hover:bg-[var(--surface-2)]/80 hover:text-[var(--text)]"
+            }`}
+          >
+            {isStreaming && !hasAnswerText && <span className="miyori-breathe-dot" aria-hidden="true" />}
+            <span className={isStreaming && !hasAnswerText ? "miyori-shimmer-text font-medium" : "font-normal"}>
+              {t.thinkingChars} · {msg.reasoning.length.toLocaleString()} {ru ? "симв." : "chars"}
+              {isStreaming && !hasAnswerText ? (ru ? " · в процессе" : " · live") : ""}
+            </span>
+            <ChevronRight
+              className={`h-3.5 w-3.5 shrink-0 text-[var(--muted)] transition-transform duration-200 group-hover:text-[var(--text)] ${
+                showThinkBody ? "rotate-90" : ""
+              }`}
+            />
+          </button>
+          <div
+            className={`grid transition-[grid-template-rows,opacity] duration-200 ease-out ${
+              showThinkBody ? "grid-rows-[1fr] opacity-100" : "grid-rows-[0fr] opacity-0"
+            }`}
+          >
+            <div className="overflow-hidden">
+              <pre
+                ref={thinkPreRef}
+                className="ml-2 mt-1 max-h-44 overflow-y-auto whitespace-pre-wrap border-l border-[var(--border)] pl-3 py-1 font-mono text-[12px] leading-relaxed text-[var(--muted)]"
+              >
+                {msg.reasoning}
+              </pre>
+            </div>
+          </div>
         </div>
       )}
 
@@ -955,24 +908,8 @@ function MiyoriAssistantMessage({
         </div>
       )}
 
-      {/* Telemetry + Actions row */}
-      <div className="flex flex-wrap items-center justify-between gap-1.5 px-1 text-[11px] text-[var(--muted)] sm:gap-2 sm:text-xs">
-        <div className="flex flex-wrap items-center gap-2 font-mono tabular-nums">
-          {usageText && <span>{usageText}</span>}
-          {msg.memories && msg.memories.length > 0 && (
-            <button
-              type="button"
-              onClick={() => setMemOpen((v) => !v)}
-              className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-[var(--border)] bg-[var(--surface-2)] px-2 py-0.5 text-[var(--text-2)] hover:border-[var(--accent)]"
-            >
-              <Brain className="h-3 w-3 text-[var(--accent)]" />
-              <span>
-                {t.memoryCount} ({msg.memories.length})
-              </span>
-            </button>
-          )}
-        </div>
-
+      {/* Actions row */}
+      <div className="flex flex-wrap items-center justify-end gap-1 px-1 text-[11px] text-[var(--muted)] sm:text-xs">
         {!isStreaming && msg.text.trim() && (
           <div className="flex flex-wrap items-center gap-0.5 sm:gap-1">
             {ttsEnabled && (
@@ -1041,16 +978,6 @@ function MiyoriAssistantMessage({
           </div>
         )}
       </div>
-
-      {memOpen && msg.memories && (
-        <div className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface-2)] p-2 text-xs text-[var(--text-2)]">
-          {msg.memories.map((m) => (
-            <div key={m.id}>
-              <span className="text-[var(--accent)]">[{m.scope}]</span> {m.content}
-            </div>
-          ))}
-        </div>
-      )}
     </div>
   );
 }
@@ -1297,6 +1224,11 @@ export function ChatView(props: ChatViewProps) {
   const t = dict(lang);
   const ru = lang !== "en";
   const brand = useBrand();
+  const activeModelCard = useMemo(
+    () => models.find((m) => m.id === selectedModel) || null,
+    [models, selectedModel],
+  );
+  const activeThinkingMode: ThinkingMode = activeModelCard?.thinking_mode ?? "toggle";
   const [draft, setDraft] = useState("");
   const [pendingImages, setPendingImages] = useState<string[]>([]);
   const [pendingAttachments, setPendingAttachments] = useState<ChatAttachment[]>([]);
@@ -1635,20 +1567,22 @@ export function ChatView(props: ChatViewProps) {
   const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
     const dt = e.clipboardData;
     if (!dt) return;
+    const rawFiles =
+      dt.files && dt.files.length > 0
+        ? Array.from(dt.files)
+        : Array.from(dt.items || [])
+            .filter((item) => item.kind === "file")
+            .map((item) => item.getAsFile())
+            .filter((f): f is File => f !== null);
     const collected: File[] = [];
     const seen = new Set<string>();
-    const pushUnique = (f: File | null) => {
-      if (!f) return;
-      const key = `${f.name}:${f.size}:${f.lastModified}`;
+    for (const f of rawFiles) {
+      const key = `${f.type}:${f.size}:${f.name}`;
       if (!seen.has(key)) {
         seen.add(key);
         collected.push(f);
       }
-    };
-    Array.from(dt.files || []).forEach(pushUnique);
-    Array.from(dt.items || []).forEach((item) => {
-      if (item.kind === "file") pushUnique(item.getAsFile());
-    });
+    }
     if (collected.length > 0) {
       e.preventDefault();
       void handleFiles(collected);
@@ -2490,25 +2424,38 @@ export function ChatView(props: ChatViewProps) {
                     {listening ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
                   </button>
 
-                  {/* Thinking ON/OFF toggle */}
-                  <button
-                    type="button"
-                    aria-pressed={thinking}
-                    aria-label={String(t.thinkingLabel)}
-                    onClick={() => {
-                      bumpHolo();
-                      onToggleThinking();
-                    }}
-                    title={thinking ? String(t.thinkingOnTitle) : String(t.thinkingOffTitle)}
-                    className={`inline-flex h-8 shrink-0 cursor-pointer items-center gap-1 rounded-lg border px-2 text-xs font-medium transition-colors sm:px-2.5 ${
-                      thinking
-                        ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
-                        : "border-[var(--border)] bg-[var(--surface-2)] text-[var(--text-2)] hover:border-[var(--accent)]"
-                    }`}
-                  >
-                    <Brain className="h-3.5 w-3.5 shrink-0" />
-                    <span className="hidden sm:inline">{t.thinkingLabel}</span>
-                  </button>
+                  {/* Thinking mode control: toggleable button, always-on badge, or hidden */}
+                  {activeThinkingMode === "toggle" && (
+                    <button
+                      type="button"
+                      aria-pressed={thinking}
+                      aria-label={String(t.thinkingLabel)}
+                      onClick={() => {
+                        bumpHolo();
+                        onToggleThinking();
+                      }}
+                      title={thinking ? String(t.thinkingOnTitle) : String(t.thinkingOffTitle)}
+                      className={`inline-flex h-8 shrink-0 cursor-pointer items-center gap-1 rounded-lg border px-2 text-xs font-medium transition-colors sm:px-2.5 ${
+                        thinking
+                          ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                          : "border-[var(--border)] bg-[var(--surface-2)] text-[var(--text-2)] hover:border-[var(--accent)]"
+                      }`}
+                    >
+                      <Brain className="h-3.5 w-3.5 shrink-0" />
+                      <span className="hidden sm:inline">{t.thinkingLabel}</span>
+                    </button>
+                  )}
+                  {activeThinkingMode === "always" && (
+                    <span
+                      role="status"
+                      title={String(t.thinkingAlwaysTitle)}
+                      aria-label={String(t.thinkingAlwaysTitle)}
+                      className="inline-flex h-8 shrink-0 cursor-default select-none items-center gap-1 rounded-lg border border-[var(--accent)]/40 bg-[var(--accent-soft)]/60 px-2 text-xs font-medium text-[var(--accent)] sm:px-2.5"
+                    >
+                      <Brain className="h-3.5 w-3.5 shrink-0" />
+                      <span className="hidden sm:inline">{t.thinkingAlwaysLabel}</span>
+                    </span>
+                  )}
 
                   {/* Effort selector */}
                   <div className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-1.5 text-xs text-[var(--text-2)] sm:px-2">

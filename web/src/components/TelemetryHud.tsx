@@ -217,7 +217,7 @@ export function TelemetryHud({
       >
         <span className={`h-2 w-2 rounded-full ${statusTone}`} />
         <span className="cursor-move font-semibold tabular-nums text-[var(--text)]">
-          {displayTps > 0 ? `${isLiveOnActive ? "≈" : ""}${displayTps.toFixed(1)} tok/s` : apiProviderShort}
+          {displayTps > 0 ? `${displayTps.toFixed(1)} tok/s` : apiProviderShort}
         </span>
         <button
           type="button"
@@ -307,7 +307,7 @@ export function TelemetryHud({
         <div className="flex items-baseline justify-between">
           <div className="flex items-baseline gap-1 font-mono tabular-nums">
             <span className="text-xl font-bold text-[var(--accent)]">
-              {displayTps > 0 ? `${isLiveOnActive ? "≈" : ""}${displayTps.toFixed(1)}` : "—"}
+              {displayTps > 0 ? displayTps.toFixed(1) : "—"}
             </span>
             <span className="text-[10px] text-[var(--muted)]">tok/s</span>
           </div>
@@ -337,7 +337,7 @@ export function TelemetryHud({
         </svg>
 
         <div className="mt-1 flex items-center justify-between font-mono text-[10px] tabular-nums text-[var(--muted)]">
-          <span>tok: {displayTokens > 0 ? `${isLiveOnActive ? "≈" : ""}${displayTokens}` : "—"}</span>
+          <span>tok: {displayTokens > 0 ? displayTokens : "—"}</span>
           <span>ttft: {displayTtft !== null && displayTtft > 0 ? `${displayTtft.toFixed(2)}s` : "—"}</span>
           {ctxMax > 0 && <span>ctx {fmtTok(ctxUsed)}/{fmtTok(ctxMax)}</span>}
         </div>

@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Check, ChevronDown, ChevronRight, ChevronUp, Cpu, Flame, Loader2, Sparkles, X } from "lucide-react";
+import { Check, ChevronDown, ChevronRight, ChevronUp, Cpu, Loader2, X } from "lucide-react";
 import { toast } from "sonner";
 import type { ModelCard, UiLang } from "@/lib/types";
 
@@ -100,7 +100,7 @@ export function ModelPicker({
 
     const out: ModelGroup[] = [];
     if (stock.length > 0) {
-      out.push({ key: "local-stock", title: ru ? "Локальные · GPU 0" : "Local · GPU 0", items: stock });
+      out.push({ key: "local-stock", title: ru ? "Локальные модели" : "Local models", items: stock });
     }
     if (uncensored.length > 0) {
       out.push({
@@ -115,17 +115,6 @@ export function ModelPicker({
     }
     return out;
   }, [llmModels, ru]);
-
-  const bestUncensored = useMemo(() => {
-    const grp = groups.find((g) => g.key === "local-uncensored");
-    if (!grp || grp.items.length === 0) return null;
-    return grp.items.find((m) => m.recommended) || grp.items[0];
-  }, [groups]);
-
-  const stockDefault = useMemo(() => {
-    const grp = groups.find((g) => g.key === "local-stock");
-    return grp?.items.find((m) => m.id === "qwen4-35b-a3b") || grp?.items[0] || null;
-  }, [groups]);
 
   const selectedCard = useMemo(
     () => llmModels.find((m) => m.id === selectedModel) || llmModels[0] || null,
@@ -158,8 +147,8 @@ export function ModelPicker({
       if (!isAdmin) {
         toast.info(
           ru
-            ? "Переключение профиля GPU 0 доступно администратору"
-            : "Switching GPU 0 profiles requires admin rights",
+            ? "Переключение профилей локальных GPU доступно администратору"
+            : "Switching local GPU profiles requires admin rights",
         );
         return;
       }
@@ -172,7 +161,6 @@ export function ModelPicker({
   };
 
   const busySwitching = Boolean(switchingModelId);
-  const uncensoredActive = Boolean(bestUncensored && selectedModel === bestUncensored.id && bestUncensored.online);
 
   return (
     <div ref={rootRef} className="relative flex min-w-[150px] max-w-full flex-1 items-center gap-1.5 sm:max-w-[300px]">
@@ -229,51 +217,6 @@ export function ModelPicker({
             </div>
           </div>
 
-          {bestUncensored && (
-            <div className="mb-2.5 rounded-xl border border-[var(--accent-border)] bg-[var(--accent-soft)] p-2">
-              <div className="flex items-center justify-between gap-2">
-                <div className="min-w-0">
-                  <div className="flex items-center gap-1 font-semibold text-[var(--accent)]">
-                    <Flame className="h-3.5 w-3.5 shrink-0" />
-                    <span className="truncate">
-                      {ru ? "Лучший Uncensored-конфиг" : "Best Uncensored Config"}
-                    </span>
-                  </div>
-                  <div className="mt-0.5 truncate text-[11px] font-medium text-[var(--text)]">
-                    {bestUncensored.label}
-                  </div>
-                  <div className="truncate font-mono text-[10px] text-[var(--muted)]">
-                    seppia · DFlash2 · seal2 512K · Vision
-                  </div>
-                </div>
-                {uncensoredActive ? (
-                  <div className="flex shrink-0 flex-col items-end gap-1">
-                    <span className="rounded-md bg-[var(--ok)]/15 px-1.5 py-0.5 text-[10px] font-semibold text-[var(--ok)]">
-                      {ru ? "Активен" : "Active"}
-                    </span>
-                    {stockDefault && (
-                      <button
-                        type="button"
-                        onClick={() => void handlePickModel(stockDefault)}
-                        className="cursor-pointer text-[10px] text-[var(--muted)] underline hover:text-[var(--text)]"
-                      >
-                        {ru ? "Вернуть Сток" : "Back to Stock"}
-                      </button>
-                    )}
-                  </div>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => void handlePickModel(bestUncensored)}
-                    className="shrink-0 cursor-pointer rounded-lg bg-[var(--accent)] px-2.5 py-1.5 text-[11px] font-medium text-white hover:bg-[var(--accent-hover)]"
-                  >
-                    {bestUncensored.online ? (ru ? "Выбрать" : "Select") : ru ? "Включить" : "Launch"}
-                  </button>
-                )}
-              </div>
-            </div>
-          )}
-
           <div className="max-h-72 space-y-1.5 overflow-y-auto pr-0.5">
             {groups.map((grp) => {
               const isCollapsed = Boolean(collapsedGroups[grp.key]);
@@ -291,11 +234,7 @@ export function ModelPicker({
                       ) : (
                         <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--muted)]" />
                       )}
-                      {grp.isUncensored ? (
-                        <Sparkles className="h-3 w-3 shrink-0 text-[var(--accent)]" />
-                      ) : (
-                        <Cpu className="h-3 w-3 shrink-0 text-[var(--muted)]" />
-                      )}
+                      <Cpu className={`h-3 w-3 shrink-0 ${grp.isUncensored ? "text-[var(--accent)]" : "text-[var(--muted)]"}`} />
                       <span className="truncate text-[11px] font-semibold text-[var(--text-2)]">{grp.title}</span>
                     </span>
                     <span className="flex shrink-0 items-center gap-1.5">
@@ -328,22 +267,11 @@ export function ModelPicker({
                                   m.online ? "bg-[var(--ok)]" : "bg-[var(--muted)]/50"
                                 }`}
                               />
-                              <span className="truncate font-medium">{m.label}</span>
+                              <span className="truncate font-medium" title={m.label}>{m.label}</span>
                             </span>
                             <span className="flex shrink-0 items-center gap-1">
-                              {m.badge && (
-                                <span
-                                  className={`rounded px-1.5 py-0.5 font-mono text-[10px] ${
-                                    m.recommended
-                                      ? "bg-[var(--accent)]/15 text-[var(--accent)] font-semibold"
-                                      : "bg-[var(--surface-2)] text-[var(--muted)]"
-                                  }`}
-                                >
-                                  {m.badge}
-                                </span>
-                              )}
                               {canSwitch && (
-                                <span className="rounded border border-[var(--border)] px-1 py-0.5 text-[10px] text-[var(--muted)]">
+                                <span className="rounded border border-[var(--border)] px-1.5 py-0.5 text-[10px] text-[var(--muted)]">
                                   {ru ? "Запуск" : "Start"}
                                 </span>
                               )}

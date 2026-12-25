@@ -483,19 +483,22 @@ export function AppShell() {
 
   const handleSwitchLocalModel = useCallback(async (id: string) => {
     setSwitchingModelId(id);
-    const tid = toast.loading(ru ? `Запускаю профиль ${id} на GPU 0…` : `Starting ${id} on GPU 0…`);
+    const card = models.find((m) => m.id === id);
+    const gpus = card?.gpus && card.gpus.length > 0 ? card.gpus : [0];
+    const gpuLabel = gpus.map((g) => `GPU ${g}`).join(" + ");
+    const tid = toast.loading(ru ? `Запускаю профиль ${id} на ${gpuLabel}…` : `Starting ${id} on ${gpuLabel}…`);
     try {
       await api.switchModel(id);
       await refreshModels();
       await refreshTelemetry();
       setSelectedModel(id);
-      toast.success(ru ? `Профиль ${id} активен на GPU 0` : `Switched GPU 0 to ${id}`, { id: tid });
+      toast.success(ru ? `Профиль ${id} активен на ${gpuLabel}` : `Switched ${gpuLabel} to ${id}`, { id: tid });
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err), { id: tid });
     } finally {
       setSwitchingModelId("");
     }
-  }, [refreshModels, refreshTelemetry, ru]);
+  }, [models, refreshModels, refreshTelemetry, ru]);
 
   const needTelemetryPoll =
     Boolean(user) &&
@@ -835,6 +838,7 @@ export function AppShell() {
     abortRef.current = ac;
     let touchedFiles = false;
     let needReasoningBreak = false;
+    let needAssistantBreak = false;
     let streamSid = sid;
     let handedToBg = false;
 
@@ -868,7 +872,12 @@ export function AppShell() {
           traits: prefs.traits,
           memory_enabled: prefs.memoryEnabled,
           auto_extract_memory: prefs.autoExtractMemory,
-          thinking: prefs.thinking,
+          thinking: (() => {
+            const tm = models.find((m) => m.id === selectedModel)?.thinking_mode;
+            if (tm === "always") return true;
+            if (tm === "none") return false;
+            return prefs.thinking;
+          })(),
           effort: prefs.effort,
           temperature: prefs.temperature,
           top_p: prefs.topP,
@@ -1034,8 +1043,33 @@ export function AppShell() {
                     : next,
                 }));
               }
+            } else if (kind === "assistant_delta") {
+              const chunk = String(ev.text || "");
+              if (chunk) {
+                bumpStreamStats(chunk.length);
+                const addBreak = needAssistantBreak;
+                needAssistantBreak = false;
+                patchAssistant((cur) => ({
+                  ...cur,
+                  text: cur.text
+                    ? addBreak
+                      ? `${cur.text}\n\n${chunk}`
+                      : `${cur.text}${chunk}`
+                    : chunk,
+                  statusNote: undefined,
+                }));
+              }
             } else if (kind === "assistant") {
+              needAssistantBreak = true;
               const chunkText = String(ev.text || "");
+              if (ev.streamed === true) {
+                patchAssistant((cur) => ({
+                  ...cur,
+                  text: cur.text ? cur.text : chunkText,
+                  statusNote: undefined,
+                }));
+                continue;
+              }
               bumpStreamStats(chunkText.length);
               patchAssistant((cur) => ({
                 ...cur,
@@ -1044,6 +1078,7 @@ export function AppShell() {
               }));
             } else if (kind === "tool") {
               needReasoningBreak = true;
+              needAssistantBreak = true;
               const tname = String(ev.name || "tool");
               if (tname === "write_file" || tname === "edit_file") touchedFiles = true;
               const targs = ev.args ? JSON.stringify(ev.args) : "";
