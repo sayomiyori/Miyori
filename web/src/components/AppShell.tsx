@@ -37,7 +37,7 @@ import {
   X,
 } from "lucide-react";
 import { api, createTraceparent } from "@/lib/api";
-import { dict } from "@/lib/i18n";
+import { dict, humanToolName } from "@/lib/i18n";
 import { applyRudexDomTheme } from "@/lib/rudex-themes";
 import type {
   ArtifactItem,
@@ -1076,14 +1076,24 @@ export function AppShell() {
                 text: cur.text ? `${cur.text}\n\n${chunkText}` : chunkText,
                 statusNote: undefined,
               }));
+            } else if (kind === "tool_prepare") {
+              const tname = String(ev.name || "tool");
+              const label = humanToolName(tname, prefs.lang);
+              bumpStreamStats(1);
+              patchAssistant((cur) => ({
+                ...cur,
+                statusNote: ru ? `Готовит: ${label}…` : `Preparing: ${label}…`,
+              }));
             } else if (kind === "tool") {
               needReasoningBreak = true;
               needAssistantBreak = true;
               const tname = String(ev.name || "tool");
               if (tname === "write_file" || tname === "edit_file") touchedFiles = true;
               const targs = ev.args ? JSON.stringify(ev.args) : "";
+              bumpStreamStats(targs.length);
               patchAssistant((cur) => ({
                 ...cur,
+                statusNote: undefined,
                 tools: [
                   ...(cur.tools || []),
                   {

@@ -281,3 +281,54 @@ def test_live_assistant_delta_inline_think_and_truncated_recovery(monkeypatch, t
         assert "Recovered final code" in done_ev["text"]
     finally:
         srv.shutdown()
+
+
+def test_chat_stream_emits_on_tool_prepare_for_chunked_tool_calls(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("MIYORI_ROOT", str(tmp_path))
+    monkeypatch.setenv("MIYORI_WORKSPACE", str(tmp_path / "ws"))
+    monkeypatch.setenv("MIYORI_SESSIONS_DB", str(tmp_path / "sessions.sqlite"))
+    monkeypatch.setenv("MIYORI_MCP_CONFIG", str(tmp_path / "missing-mcp.json"))
+    monkeypatch.setenv("MIYORI_PROVIDERS_FILE", str(tmp_path / "providers.json"))
+
+    from agent import core
+    importlib.reload(core)
+    monkeypatch.setattr(core, "model_registry", None)
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            return
+
+        def do_POST(self):
+            ln = int(self.headers.get("Content-Length") or "0")
+            self.rfile.read(ln)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            chunks = [
+                {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "call_1", "function": {"name": "write_file", "arguments": ""}}]}}]},
+                {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "function": {"arguments": "{\"path\":\"a.py\","}}]}}]},
+                {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "function": {"arguments": "\"content\":\"x=1\"}"}}]}}]},
+            ]
+            for ev in chunks:
+                self.wfile.write(("data: " + json.dumps(ev) + "\n\n").encode())
+            self.wfile.write(b"data: [DONE]\n\n")
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        prepared: list[str] = []
+
+        async def _on_prep(name: str) -> None:
+            prepared.append(name)
+
+        _c, _r, calls, _u = asyncio.run(core._chat_stream(
+            [{"role": "user", "content": "write file"}], [], base, "qwen4-35b-a3b",
+            thinking=False, protocol="local", on_tool_prepare=_on_prep,
+        ))
+        assert prepared == ["write_file"]
+        assert len(calls) == 1
+        assert calls[0]["function"]["name"] == "write_file"
+    finally:
+        srv.shutdown()

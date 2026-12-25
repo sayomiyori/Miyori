@@ -837,7 +837,11 @@ function MiyoriAssistantMessage({
                   ? ru
                     ? `Размышляет · ${msg.reasoning.length.toLocaleString()} симв.`
                     : `Reasoning · ${msg.reasoning.length.toLocaleString()} chars`
-                  : t.workingStatus}
+                  : regularTools.length > 0
+                    ? `${ru ? "Шаг" : "Step"} ${regularTools.length}: ${humanToolName(regularTools[regularTools.length - 1].name, lang)}…`
+                    : ru
+                      ? "Генерирует ответ…"
+                      : "Generating response…"}
           </span>
         </div>
       )}

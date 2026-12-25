@@ -603,6 +603,7 @@ async def stream_anthropic(
     cancel_event: asyncio.Event | None = None,
     on_reasoning: Callable[[str], Awaitable[None]] | None = None,
     on_content: Callable[[str], Awaitable[None]] | None = None,
+    on_tool_prepare: Callable[[str], Awaitable[None]] | None = None,
     session_id: str = "",
 ) -> tuple[str, str, list[dict], dict]:
     """Call Anthropic native /v1/messages SSE stream and return OpenAI-compatible 4-tuple."""
@@ -673,11 +674,14 @@ async def stream_anthropic(
                     idx = int(ev.get("index", 0))
                     cb = ev.get("content_block") or {}
                     if cb.get("type") == "tool_use":
+                        tool_name = str(cb.get("name") or "")
                         tool_blocks[idx] = {
                             "id": str(cb.get("id") or f"call_{idx}"),
                             "type": "function",
-                            "function": {"name": str(cb.get("name") or ""), "arguments": ""},
+                            "function": {"name": tool_name, "arguments": ""},
                         }
+                        if on_tool_prepare is not None and tool_name:
+                            await on_tool_prepare(tool_name)
                 elif etype == "content_block_delta":
                     idx = int(ev.get("index", 0))
                     delta = ev.get("delta") or {}

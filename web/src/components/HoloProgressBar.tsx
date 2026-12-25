@@ -1331,6 +1331,12 @@ export function computeHoloProgress({
     ? 0
     : Math.max(0, Math.min(99, Math.floor((turnStep.current - 1) / turnStep.limit * 100)));
 
+  const hasReasoning = Boolean(activeMsg?.reasoning?.trim());
+  const customNote =
+    activeMsg?.statusNote && !/^step \d+:/i.test(activeMsg.statusNote)
+      ? activeMsg.statusNote
+      : undefined;
+
   const modeLabel =
     orbMode === "listening"
       ? ru
@@ -1370,9 +1376,17 @@ export function computeHoloProgress({
                       ? ru
                         ? "Формирует ответ"
                         : "Composing response"
-                      : ru
-                        ? "Думает над задачей"
-                        : "Solving & reasoning";
+                      : hasReasoning
+                        ? ru
+                          ? "Думает над задачей"
+                          : "Solving & reasoning"
+                        : customNote || tools.length > 0
+                          ? ru
+                            ? "Выполняет задачу"
+                            : "Working on task"
+                          : ru
+                            ? "Генерирует ответ"
+                            : "Generating response";
 
   const subtitle =
     orbMode === "listening"
@@ -1397,12 +1411,19 @@ export function computeHoloProgress({
                 ? ru
                   ? "Потоковая запись ответа…"
                   : "Streaming response…"
-                : activeMsg?.reasoning?.trim()
-                  ? ru
-                    ? `Размышляет · ${activeMsg.reasoning.length.toLocaleString()} симв.`
-                    : `Reasoning · ${activeMsg.reasoning.length.toLocaleString()} chars`
-                  : (activeMsg?.statusNote && !/^step \d+:/i.test(activeMsg.statusNote) ? activeMsg.statusNote : undefined) ||
-                    (ru ? "Подготовка и чтение контекста…" : "Preparing context…");
+                : customNote
+                  ? customNote
+                  : hasReasoning
+                    ? ru
+                      ? `Размышляет · ${activeMsg!.reasoning!.length.toLocaleString()} симв.`
+                      : `Reasoning · ${activeMsg!.reasoning!.length.toLocaleString()} chars`
+                    : tools.length > 0
+                      ? ru
+                        ? `Шаг выполнен: ${humanToolName(tools[tools.length - 1].name, lang)}`
+                        : `Completed: ${humanToolName(tools[tools.length - 1].name, lang)}`
+                      : ru
+                        ? "Обработка запроса…"
+                        : "Processing request…";
 
   return {
     orbMode,

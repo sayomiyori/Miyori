@@ -922,6 +922,7 @@ async def _chat_stream(messages: list[dict], schema: list[dict],
                        protocol: str | None = None,
                        on_reasoning: Callable[[str], Awaitable[None]] | None = None,
                        on_content: Callable[[str], Awaitable[None]] | None = None,
+                       on_tool_prepare: Callable[[str], Awaitable[None]] | None = None,
                        record_model_id: str = "") -> tuple[str, str, list[dict], dict]:
     """One model round. Returns (content, reasoning, tool_calls, usage)."""
     opts = _TURN_OPTS.get()
@@ -933,6 +934,7 @@ async def _chat_stream(messages: list[dict], schema: list[dict],
     cancel_ev: asyncio.Event | None = opts.get("cancel_event")
     eff_on_reasoning = on_reasoning if on_reasoning is not None else opts.get("_on_reasoning")
     eff_on_content = on_content if on_content is not None else opts.get("_on_content")
+    eff_on_tool_prepare = on_tool_prepare if on_tool_prepare is not None else opts.get("_on_tool_prepare")
     if cancel_ev is not None and cancel_ev.is_set():
         raise asyncio.CancelledError()
 
@@ -959,6 +961,7 @@ async def _chat_stream(messages: list[dict], schema: list[dict],
             thinking=bool(eff_thinking), effort=str(eff_effort or "medium"),
             cancel_event=cancel_ev, on_reasoning=_anth_reason_wrap,
             on_content=_anth_content_wrap if eff_on_content is not None else None,
+            on_tool_prepare=eff_on_tool_prepare,
             session_id=str(opts.get("session_id") or ""),
         )
         end_t = time.perf_counter()
@@ -1044,6 +1047,7 @@ async def _chat_stream(messages: list[dict], schema: list[dict],
     think_splitter = _InlineThinkSplitter()
     saw_structured_think = False
     calls: list[dict] = []
+    announced_tools: set[int] = set()
     usage: dict[str, Any] = {}
     t_req = time.perf_counter()
     first_chunk_t: float | None = None
@@ -1156,6 +1160,14 @@ async def _chat_stream(messages: list[dict], schema: list[dict],
                                     slot["function"]["name"] += fn["name"]
                                 if fn.get("arguments"):
                                     slot["function"]["arguments"] += fn["arguments"]
+                                if (
+                                    eff_on_tool_prepare is not None
+                                    and idx not in announced_tools
+                                    and slot["function"]["name"]
+                                    and fn.get("arguments")
+                                ):
+                                    announced_tools.add(idx)
+                                    await eff_on_tool_prepare(slot["function"]["name"])
                     break
     if not saw_structured_think:
         r_tail, c_tail = think_splitter.flush()
@@ -1684,6 +1696,10 @@ _READONLY_SHELL_CMDS = frozenset({
     "ls", "stat", "file", "ffprobe", "md5sum", "sha256sum",
     "cat", "head", "tail", "wc", "pwd", "find", "grep", "rg",
 })
+_SHELL_MUTATION_TOKENS = (
+    ">", ">>", "sed -i", "tee ", "rm ", "mv ", "cp ",
+    "mkdir ", "touch ", "chmod ", "patch ", "git ", "pip ", "npm ",
+)
 _CITED_PATH_RE = re.compile(r"(?:`([^`\n]{2,180})`|((?:media|users/[^/\s`\"']+/media)/[A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8}))")
 
 
@@ -2675,6 +2691,7 @@ async def _run_turn_inner(
     soft_warned = False
     recent_call_sigs: dict[str, int] = {}
     recent_fail_sigs: dict[str, int] = {}
+    seen_mutations: set[str] = set()
     doom_blocks = 0
     doom_limit = max(2, int(os.environ.get("MIYORI_DOOM_LOOP_LIMIT", "3")))
     try:
@@ -2732,10 +2749,15 @@ async def _run_turn_inner(
                     streamed_content[0] = True
                     await emit({"type": "assistant_delta", "text": chunk})
 
+            async def _on_tool_prepare(tname: str) -> None:
+                if tname:
+                    await emit({"type": "tool_prepare", "name": tname})
+
             cur_opts = _TURN_OPTS.get()
             if isinstance(cur_opts, dict):
                 cur_opts["_on_reasoning"] = _on_reasoning_delta
                 cur_opts["_on_content"] = _on_content_delta
+                cur_opts["_on_tool_prepare"] = _on_tool_prepare
             try:
                 try:
                     content, reasoning, calls, usage = await _chat_stream(
@@ -2838,6 +2860,7 @@ async def _run_turn_inner(
                 if isinstance(cur_opts, dict):
                     cur_opts.pop("_on_reasoning", None)
                     cur_opts.pop("_on_content", None)
+                    cur_opts.pop("_on_tool_prepare", None)
             if isinstance(usage, dict) and int(usage.get("prompt_tokens") or 0) > 0:
                 last_prompt_tokens = int(usage["prompt_tokens"])
                 last_est_tokens = estimate_tokens(messages)
@@ -3049,7 +3072,8 @@ async def _run_turn_inner(
                                         action_log.append(f"subagent[{sub_role}]: {sub_task[:80]}")
                                     else:
                                         if name == "shell":
-                                            if not _is_readonly_shell_cmd(str(args.get("command") or "")):
+                                            shell_cmd_str = str(args.get("cmd") or args.get("command") or "")
+                                            if not _is_readonly_shell_cmd(shell_cmd_str):
                                                 mutated_in_turn = True
                                         elif _is_mutating_tool(name, args):
                                             mutated_in_turn = True
@@ -3067,9 +3091,23 @@ async def _run_turn_inner(
                                                 res_snip = f" -> {raw_snip[:180]}"
                                         arg_snip = ", ".join(f"{k}={str(v)[:50]}" for k, v in list(args.items())[:2])
                                         action_log.append(f"{name}({arg_snip}) [ok={res_ok}{res_exit}]{res_snip}")
-                                    recent_call_sigs[call_sig] = prior_calls + 1
-                                    if _tool_result_failed(result):
-                                        recent_fail_sigs[call_sig] = prior_fails + 1
+                                    failed_call = _tool_result_failed(result)
+                                    did_mutate_state = (not failed_call) and (
+                                        (name != "shell" and _is_mutating_tool(name, args))
+                                        or (
+                                            name == "shell"
+                                            and any(tok in str(args.get("cmd") or args.get("command") or "") for tok in _SHELL_MUTATION_TOKENS)
+                                        )
+                                    )
+                                    if did_mutate_state and call_sig not in seen_mutations:
+                                        seen_mutations.add(call_sig)
+                                        recent_fail_sigs.clear()
+                                        recent_call_sigs.clear()
+                                        doom_blocks = 0
+                                    else:
+                                        recent_call_sigs[call_sig] = prior_calls + 1
+                                        if failed_call:
+                                            recent_fail_sigs[call_sig] = prior_fails + 1
                     result = json_safe(result)
                     await emit({"type": "tool_result", "name": name, "result": result})
                     full_payload = json.dumps(result, ensure_ascii=False)

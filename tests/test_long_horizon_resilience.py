@@ -372,3 +372,97 @@ def test_doom_loop_breaker_blocks_repeated_failing_tool_calls(monkeypatch, tmp_p
     assert err_ev["code"] == "doom_loop"
     assert err_ev["can_continue"] is True
     assert err_ev["steps"] < 10
+
+
+def test_doom_loop_resets_after_distinct_mutation_but_catches_oscillation(monkeypatch, tmp_path):
+    import json
+
+    _, core, store, _ = _setup(monkeypatch, tmp_path)
+    monkeypatch.setattr(core, "model_registry", _StubRegistry(524288))
+
+    # 1) Edit-test-fix cycle with distinct write_file mutations resets doom-loop counters cleanly.
+    sid_ok = store.new_session("qwen-test")
+    shell_runs = 0
+    seq_ok = [
+        ("write_file", {"path": "app.py", "content": "v1"}),
+        ("shell", {"cmd": "python3 -m unittest"}),
+        ("write_file", {"path": "app.py", "content": "v2"}),
+        ("shell", {"cmd": "python3 -m unittest"}),
+        ("write_file", {"path": "app.py", "content": "v3"}),
+        ("shell", {"cmd": "python3 -m unittest"}),
+    ]
+    idx_ok = [0]
+
+    def call_ok(name, args):
+        nonlocal shell_runs
+        if name == "write_file":
+            return {"ok": True, "path": args["path"], "bytes": len(args["content"])}
+        shell_runs += 1
+        if shell_runs < 3:
+            return {"ok": False, "exit": 1, "stderr": f"fail {shell_runs}"}
+        return {"ok": True, "exit": 0, "stdout": "OK"}
+
+    async def model_ok(messages, schema, base, name, token="", max_tokens=None):
+        if idx_ok[0] < len(seq_ok):
+            tname, targs = seq_ok[idx_ok[0]]
+            idx_ok[0] += 1
+            return "", "", [{
+                "id": f"tc_{idx_ok[0]}",
+                "type": "function",
+                "function": {"name": tname, "arguments": json.dumps(targs)},
+            }], {"prompt_tokens": 100, "completion_tokens": 5}
+        return "All tests pass", "", [], {"prompt_tokens": 100, "completion_tokens": 5}
+
+    monkeypatch.setattr(core.tools, "call", call_ok)
+    monkeypatch.setattr(core, "_chat_stream", model_ok)
+    events_ok = []
+
+    async def emit_ok(ev):
+        events_ok.append(ev)
+
+    asyncio.run(core.run_turn(sid_ok, "Fix tests", emit_ok, model="qwen-test", effort="low", max_steps_override=0))
+    assert shell_runs == 3
+    assert any(e["type"] == "done" and e["text"] == "All tests pass" for e in events_ok)
+    assert not any("doom_loop_blocked" in str((e.get("result") or {}).get("error", "")) for e in events_ok if e["type"] == "tool_result")
+
+    # 2) Repeating an already-seen write_file(v1) does NOT reset failing test counter -> aborts as doom_loop.
+    sid_osc = store.new_session("qwen-test")
+    seq_osc = [
+        ("write_file", {"path": "app.py", "content": "v1"}),
+        ("shell", {"cmd": "python3 -m unittest"}),
+        ("write_file", {"path": "app.py", "content": "v1"}),
+        ("shell", {"cmd": "python3 -m unittest"}),
+    ]
+    idx_osc = [0]
+
+    def call_osc(name, args):
+        if name == "write_file":
+            return {"ok": True, "path": args["path"], "bytes": len(args["content"])}
+        return {"ok": False, "exit": 1, "stderr": "still failing"}
+
+    async def model_osc(messages, schema, base, name, token="", max_tokens=None):
+        if idx_osc[0] < len(seq_osc):
+            tname, targs = seq_osc[idx_osc[0]]
+            idx_osc[0] += 1
+            return "", "", [{
+                "id": f"to_{idx_osc[0]}",
+                "type": "function",
+                "function": {"name": tname, "arguments": json.dumps(targs)},
+            }], {"prompt_tokens": 100, "completion_tokens": 5}
+        return "", "", [{
+            "id": "to_rep",
+            "type": "function",
+            "function": {"name": "shell", "arguments": json.dumps({"cmd": "python3 -m unittest"})},
+        }], {"prompt_tokens": 100, "completion_tokens": 5}
+
+    monkeypatch.setattr(core.tools, "call", call_osc)
+    monkeypatch.setattr(core, "_chat_stream", model_osc)
+    events_osc = []
+
+    async def emit_osc(ev):
+        events_osc.append(ev)
+
+    asyncio.run(core.run_turn(sid_osc, "Oscillate", emit_osc, model="qwen-test", effort="low", max_steps_override=0))
+    err_osc = [e for e in events_osc if e["type"] == "error"][-1]
+    assert err_osc["code"] == "doom_loop"
+    assert err_osc["can_continue"] is True
