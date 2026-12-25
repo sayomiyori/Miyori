@@ -5,7 +5,6 @@ import {
   Activity,
   ChevronDown,
   ChevronUp,
-  ExternalLink,
   Pin,
   PinOff,
   X,
@@ -348,7 +347,7 @@ export function TelemetryHud({
             title={ru ? "Полный монитор и графики" : "Full server monitor"}
             className="inline-flex min-h-6 min-w-6 cursor-pointer items-center justify-center rounded p-1 text-[var(--muted)] hover:bg-[var(--surface-2)] hover:text-[var(--accent)]"
           >
-            <ExternalLink className="h-3.5 w-3.5" />
+            <Activity className="h-3.5 w-3.5" />
           </button>
           <button
             type="button"

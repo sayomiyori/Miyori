@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useEffect, useRef, useState } from "react";
-import { Cloud, Folder, FolderPlus, Monitor, Plus, ArrowUp, X, Loader2 } from "lucide-react";
+import { Cloud, Folder, FolderOpen, FolderPlus, Monitor, Plus, X, Loader2 } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "@/lib/api";
 import { useFocusTrap } from "@/lib/use-focus-trap";
@@ -295,7 +295,7 @@ export function ProjectCreateModal({
                     onClick={() => void loadDirs(parentDir)}
                     className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1 hover:border-[var(--accent)]"
                   >
-                    <ArrowUp className="h-3 w-3" />
+                    <FolderOpen className="h-3 w-3" />
                     <span>..</span>
                   </button>
                 )}

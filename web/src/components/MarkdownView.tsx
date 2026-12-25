@@ -3,7 +3,7 @@
 import React, { useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { Check, Code2, Copy, ExternalLink, FileText, ImageOff } from "lucide-react";
+import { Check, Code2, Copy, FileText, ImageOff } from "lucide-react";
 import { closeOpenMarkdown, resolveChatImageSrc } from "@/lib/streaming-markdown";
 import { useSmoothStream } from "@/lib/smooth-stream";
 import type { ArtifactItem, UiLang } from "@/lib/types";
@@ -72,7 +72,7 @@ function CodeBlock({
           type="button"
           onClick={() => onOpenWorkspaceFile(matchedPath)}
           title={lang === "en" ? `Open ${matchedPath}` : `Открыть ${matchedPath}`}
-          className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-[var(--accent-border)] bg-[var(--accent-soft)] px-1.5 py-[1px] font-mono text-[0.86em] text-[var(--accent)] underline decoration-dotted underline-offset-2 transition-colors hover:bg-[var(--accent)] hover:text-[var(--on-accent)]"
+          className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-[var(--accent-border)] bg-[var(--accent-soft)] px-1.5 py-[1px] font-mono text-[0.86em] text-[var(--accent)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--on-accent)]"
         >
           <FileText className="h-3 w-3 shrink-0" />
           <span>{children}</span>
@@ -195,17 +195,16 @@ export function MarkdownView({
             const clean = typeof href === "string" ? href.trim() : "";
             const safe = /^(https?:\/\/|mailto:|\/|#)/i.test(clean);
             if (!safe) {
-              return <span className="underline decoration-dotted underline-offset-2">{children}</span>;
+              return <span className="text-[var(--text-2)]">{children}</span>;
             }
             return (
               <a
                 href={clean}
                 target="_blank"
                 rel="noreferrer noopener"
-                className="inline-flex items-baseline gap-0.5 text-[var(--accent)] underline decoration-[var(--accent)]/40 underline-offset-2 transition-colors hover:decoration-[var(--accent)]"
+                className="font-medium text-[var(--accent)] transition-colors hover:text-[var(--accent-hover)]"
               >
-                <span>{children}</span>
-                <ExternalLink className="inline h-3 w-3 shrink-0 self-center opacity-75" />
+                {children}
               </a>
             );
           },

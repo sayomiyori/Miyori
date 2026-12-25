@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useEffect, useRef, useState } from "react";
-import { ArrowUpRight, Check, EyeOff, Pencil, RotateCcw, Square, X } from "lucide-react";
+import { Check, Crosshair, EyeOff, Pencil, RotateCcw, Square, X } from "lucide-react";
 import { toast } from "sonner";
 import { useFocusTrap } from "@/lib/use-focus-trap";
 import type { UiLang } from "@/lib/types";
@@ -188,7 +188,7 @@ export function ImageAnnotatorModal({ open, src, lang, onClose, onSave }: ImageA
           <div className="flex items-center gap-1.5">
             {(
               [
-                { id: "arrow", label: ru ? "Стрелка" : "Arrow", icon: ArrowUpRight },
+                { id: "arrow", label: ru ? "Указатель" : "Pointer", icon: Crosshair },
                 { id: "rect", label: ru ? "Рамка" : "Box", icon: Square },
                 { id: "pen", label: ru ? "Маркер" : "Pen", icon: Pencil },
                 { id: "redact", label: ru ? "Скрыть" : "Redact", icon: EyeOff },

@@ -17,12 +17,12 @@ import {
 } from "recharts";
 import {
   Activity,
-  ArrowLeft,
   Copy,
   Cpu,
   Database,
-  ExternalLink,
   HardDrive,
+  Maximize2,
+  MessageSquare,
   Pause,
   Play,
   RefreshCw,
@@ -124,7 +124,7 @@ export function TelemetryView({
                   onClick={onBackToChat}
                   className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1 text-xs text-[var(--text-2)] hover:border-[var(--accent)]"
                 >
-                  <ArrowLeft className="h-3.5 w-3.5" />
+                  <MessageSquare className="h-3.5 w-3.5" />
                   <span>{ru ? "К чату" : "Back to Chat"}</span>
                 </button>
               )}
@@ -146,7 +146,7 @@ export function TelemetryView({
                 rel="noreferrer"
                 className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3 py-1.5 text-xs font-medium text-[var(--accent)] hover:bg-[var(--accent)] hover:text-[var(--on-accent)]"
               >
-                <ExternalLink className="h-3.5 w-3.5" />
+                <Maximize2 className="h-3.5 w-3.5" />
                 <span>{ru ? "Отдельное окно" : "Open Standalone"}</span>
               </a>
             )}

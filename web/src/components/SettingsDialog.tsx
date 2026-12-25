@@ -10,7 +10,6 @@ import {
   Cpu,
   Database,
   Download,
-  ExternalLink,
   Ghost,
   KeyRound,
   Layers,
@@ -833,7 +832,7 @@ export function SettingsDialog({
                         }}
                         className="inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-[var(--accent)] px-3 py-1.5 text-xs font-medium text-[var(--on-accent)] hover:bg-[var(--accent-hover)]"
                       >
-                        <ExternalLink className="h-3.5 w-3.5" />
+                        <Activity className="h-3.5 w-3.5" />
                         <span>{ru ? "Открыть полную страницу графиков" : "Open Full Telemetry Page"}</span>
                       </button>
                     )}
@@ -859,7 +858,7 @@ export function SettingsDialog({
                   </div>
                   <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
                     {([
-                      { id: "auto", title: ru ? "Авто (по роли)" : "Auto (by role)", desc: ru ? "team/member -> Команда, admin -> Инженер" : "team/member -> Team, admin -> Eng" },
+                      { id: "auto", title: ru ? "Авто (по роли)" : "Auto (by role)", desc: ru ? "team/member: Команда · admin: Инженер" : "team/member: Team · admin: Engineering" },
                       { id: "team", title: ru ? "Команда (team)" : "Team", desc: ru ? "Документы, 1С, дизайн, медиа, чистый русский" : "Docs, 1C, design, media" },
                       { id: "engineering", title: ru ? "Инженерный" : "Engineering", desc: ru ? "Код, сервер, тесты, AGENTS.md" : "Code, ops, tests, AGENTS.md" },
                     ] as { id: AccountPromptProfile; title: string; desc: string }[]).map((ap) => (
@@ -1858,7 +1857,7 @@ export function SettingsDialog({
                     {(provKind === "opencode" || provKind === "opencode-go") && (
                       <p className="text-[11px] text-[var(--muted)]">
                         {ru
-                          ? "OpenCode Zen / Go: вставьте API-ключ из консоли OpenCode и нажмите «Сохранить» → «Проверить», чтобы загрузить доступные модели."
+                          ? "OpenCode Zen / Go: вставьте API-ключ из консоли OpenCode, нажмите «Сохранить» и затем «Проверить», чтобы загрузить доступные модели."
                           : "OpenCode Zen / Go: paste your OpenCode API key, click Save and Test to fetch live models."}
                       </p>
                     )}

@@ -9,7 +9,6 @@ import {
   Code2,
   Copy,
   Download,
-  ExternalLink,
   Eye,
   FileCode2,
   FileSpreadsheet,
@@ -775,7 +774,7 @@ export function ArtifactDrawer({
                       title={ru ? "Открыть в новой вкладке браузера" : "Open in browser tab"}
                       className="inline-flex min-h-6 min-w-6 items-center justify-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 py-1 text-[var(--text-2)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
                     >
-                      <ExternalLink className="h-3.5 w-3.5" />
+                      <Globe className="h-3.5 w-3.5" />
                     </a>
                   )}
                   {selectedPath && (
@@ -817,7 +816,7 @@ export function ArtifactDrawer({
                     title={ru ? "Открыть в браузере" : "Open in browser"}
                     className="inline-flex items-center gap-1 rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-0.5 text-[11px] text-[var(--text-2)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
                   >
-                    <ExternalLink className="h-3 w-3" />
+                    <Globe className="h-3 w-3" />
                     <span>{ru ? "Браузер" : "Open"}</span>
                   </a>
                 </div>

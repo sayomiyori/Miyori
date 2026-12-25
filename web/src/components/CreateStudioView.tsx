@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { ArrowUpRight, Download, ExternalLink, Film, Image as ImageIcon, Layers, Loader2, RefreshCw, Upload, X } from "lucide-react";
+import { Download, Eye, Film, Image as ImageIcon, Layers, Loader2, Maximize2, RefreshCw, Upload, X } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "@/lib/api";
 import { useFocusTrap } from "@/lib/use-focus-trap";
@@ -421,7 +421,7 @@ export function CreateStudioView({
                 [
                   { id: "image", label: ru ? "Создать" : "Image", icon: ImageIcon },
                   { id: "video", label: ru ? "Видео" : "Video", icon: Film },
-                  { id: "upscale", label: ru ? "Апскейл" : "Upscale", icon: ArrowUpRight },
+                  { id: "upscale", label: ru ? "Апскейл" : "Upscale", icon: Maximize2 },
                   { id: "studio2k", label: ru ? "Студия 2K" : "Studio 2K", icon: Layers },
                 ] as const
               ).map((tab) => {
@@ -460,7 +460,7 @@ export function CreateStudioView({
                     <button
                       type="button"
                       onClick={() => setSourceImage("")}
-                      className="cursor-pointer text-xs text-[var(--accent)] underline"
+                      className="cursor-pointer rounded-lg border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2.5 py-1 text-xs font-medium text-[var(--accent)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--on-accent)]"
                     >
                       {ru ? "Очистить исходник" : "Clear source image"}
                     </button>
@@ -1017,7 +1017,7 @@ export function CreateStudioView({
                   rel="noreferrer"
                   className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-1 text-[var(--text)] hover:border-[var(--accent)]"
                 >
-                  <ExternalLink className="h-3.5 w-3.5" />
+                  <Eye className="h-3.5 w-3.5" />
                   <span>{ru ? "Открыть" : "Open"}</span>
                 </a>
                 <a

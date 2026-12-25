@@ -12,15 +12,12 @@ import {
   type ThreadMessageLike,
 } from "@assistant-ui/react";
 import {
-  ArrowDown,
-  ArrowUp,
   BookmarkPlus,
   Brain,
   ChevronRight,
   Code2,
   Copy,
   Download,
-  ExternalLink,
   Eye,
   FileCode2,
   FileSpreadsheet,
@@ -30,6 +27,8 @@ import {
   Ghost,
   GitBranch,
   History,
+  ListEnd,
+  ListPlus,
   Loader2,
   Lock,
   Mic,
@@ -40,6 +39,7 @@ import {
   Paperclip,
   Pencil,
   RefreshCw,
+  Send,
   Shield,
   ShieldCheck,
   Shuffle,
@@ -602,10 +602,11 @@ function MiyoriAssistantMessage({
                           href={item.url}
                           target="_blank"
                           rel="noopener noreferrer"
+                          aria-label={ru ? "Открыть в браузере" : "Open in browser"}
                           title={ru ? "Открыть в браузере" : "Open in browser"}
                           className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[var(--text-2)] hover:bg-[var(--surface)] hover:text-[var(--accent)]"
                         >
-                          <ExternalLink className="h-3 w-3" />
+                          <Eye className="h-3 w-3" />
                         </a>
                         <a
                           href={item.url}
@@ -699,10 +700,11 @@ function MiyoriAssistantMessage({
                     href={m.url}
                     target="_blank"
                     rel="noopener noreferrer"
+                    aria-label={ru ? "Открыть в браузере" : "Open in browser"}
                     title={ru ? "Открыть в браузере" : "Open in browser"}
                     className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[var(--text-2)] hover:bg-[var(--surface-2)] hover:text-[var(--accent)]"
                   >
-                    <ExternalLink className="h-3 w-3" />
+                    <Eye className="h-3 w-3" />
                   </a>
                   <a
                     href={m.downloadUrl}
@@ -725,8 +727,8 @@ function MiyoriAssistantMessage({
             <Minimize2 className="h-3.5 w-3.5" />
             <span>
               {ru
-                ? `Контекст ${msg.compaction.mode === "auto" ? "авто-сжат" : "сжат"} (${msg.compaction.tier}): ${msg.compaction.before_tokens.toLocaleString()} → ${msg.compaction.after_tokens.toLocaleString()} tok`
-                : `Context ${msg.compaction.mode === "auto" ? "auto-compressed" : "compacted"} (${msg.compaction.tier}): ${msg.compaction.before_tokens.toLocaleString()} → ${msg.compaction.after_tokens.toLocaleString()} tok`}
+                ? `Контекст ${msg.compaction.mode === "auto" ? "авто-сжат" : "сжат"} (${msg.compaction.tier}): было ${msg.compaction.before_tokens.toLocaleString()}, стало ${msg.compaction.after_tokens.toLocaleString()} tok`
+                : `Context ${msg.compaction.mode === "auto" ? "auto-compressed" : "compacted"} (${msg.compaction.tier}): ${msg.compaction.before_tokens.toLocaleString()} to ${msg.compaction.after_tokens.toLocaleString()} tok`}
             </span>
           </div>
         </div>
@@ -1037,7 +1039,7 @@ function StableUserMessage() {
                 key={idx}
                 src={src}
                 alt="user upload"
-                className="max-h-32 rounded-lg border border-[var(--border)] object-cover"
+                className="max-h-40 max-w-full rounded-lg border border-[var(--border)] bg-[var(--surface)]/70 p-1 object-contain"
               />
             ))}
           </div>
@@ -1994,7 +1996,7 @@ export function ChatView(props: ChatViewProps) {
               onClick={() => viewportRef.current?.scrollTo({ top: viewportRef.current.scrollHeight, behavior: "smooth" })}
               className="absolute -top-9 left-1/2 z-20 inline-flex -translate-x-1/2 cursor-pointer items-center gap-1.5 rounded-full border border-[var(--accent-border)] bg-[var(--surface)]/95 px-3 py-1 text-xs font-medium text-[var(--accent)] shadow-md backdrop-blur-sm transition-colors hover:border-[var(--accent)]"
             >
-              <ArrowDown className="h-3.5 w-3.5" />
+              <ListEnd className="h-3.5 w-3.5" />
               <span>{isRunning ? t.workingStatus : t.scrollLatest}</span>
             </button>
           )}
@@ -2013,7 +2015,7 @@ export function ChatView(props: ChatViewProps) {
                       onClick={() => onSendNow()}
                       className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-[var(--accent)] px-2.5 py-1 text-[11px] font-medium text-[var(--on-accent)] hover:bg-[var(--accent-hover)]"
                     >
-                      <ArrowUp className="h-3 w-3" />
+                      <Zap className="h-3 w-3" />
                       <span>{ru ? "Отправить сейчас" : "Send now"}</span>
                     </button>
                   )}
@@ -2132,7 +2134,7 @@ export function ChatView(props: ChatViewProps) {
                     <img
                       src={src}
                       alt="attachment preview"
-                      className="h-16 w-16 rounded-lg border border-[var(--border)] object-cover"
+                      className="h-16 w-16 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] p-0.5 object-contain"
                     />
                     <button
                       type="button"
@@ -2221,9 +2223,9 @@ export function ChatView(props: ChatViewProps) {
                       </span>
                       <span className="hidden max-w-[190px] truncate sm:inline">
                         {agentMode === "orchestrator"
-                          ? `${ru ? "Оркестратор" : "Orchestrator"}: ${shortModelLabel(orchestratorModel)} → ${shortModelLabel(workerModel || defaultLocalId)}`
+                          ? `${ru ? "Оркестратор" : "Orchestrator"}: ${shortModelLabel(orchestratorModel)} · ${shortModelLabel(workerModel || defaultLocalId)}`
                           : agentMode === "auto_review"
-                            ? `${ru ? "Авто-ревью" : "Auto-Review"}: ${shortModelLabel(selectedModel)} → ${shortModelLabel(reviewModel)}`
+                            ? `${ru ? "Авто-ревью" : "Auto-Review"}: ${shortModelLabel(selectedModel)} · ${shortModelLabel(reviewModel)}`
                             : ru
                               ? "Обычный"
                               : "Direct"}
@@ -2281,8 +2283,8 @@ export function ChatView(props: ChatViewProps) {
                           <div className="mt-2.5 space-y-2">
                             <div className="rounded-lg border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--accent)]">
                               {ru
-                                ? "Лид (план) → Субагент (файлы, Shell, MCP)"
-                                : "Lead (plan) → Subagent (files, Shell, MCP)"}
+                                ? "Лид (план) · Субагент (файлы, Shell, MCP)"
+                                : "Lead (plan) · Subagent (files, Shell, MCP)"}
                             </div>
                             <label className="block space-y-1">
                               <span className="text-[11px] text-[var(--muted)]">
@@ -2324,8 +2326,8 @@ export function ChatView(props: ChatViewProps) {
                           <div className="mt-2.5 space-y-2">
                             <div className="rounded-lg border border-[var(--ok)]/40 bg-[var(--ok)]/10 px-2.5 py-1.5 text-[11px] font-medium text-[var(--ok)]">
                               {ru
-                                ? "Исполнитель → Ревьюер → Исправления"
-                                : "Worker → Reviewer → Fixes"}
+                                ? "Исполнитель · Ревьюер · Исправления"
+                                : "Worker · Reviewer · Fixes"}
                             </div>
                             <label className="block space-y-1">
                               <span className="text-[11px] text-[var(--muted)]">
@@ -2400,7 +2402,7 @@ export function ChatView(props: ChatViewProps) {
                               setAgentMenuOpen(false);
                               onOpenProvidersSettings();
                             }}
-                            className="cursor-pointer text-[11px] font-medium text-[var(--accent)] hover:underline"
+                            className="cursor-pointer rounded-md px-1.5 py-0.5 text-[11px] font-medium text-[var(--accent)] transition-colors hover:bg-[var(--accent-soft)]"
                           >
                             {ru ? "Настроить API-провайдеры…" : "Configure API providers…"}
                           </button>
@@ -2687,7 +2689,7 @@ export function ChatView(props: ChatViewProps) {
                             onClick={() => void triggerSend()}
                             className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg border border-[var(--accent)] bg-[var(--accent-soft)] px-2 text-xs font-medium text-[var(--accent)] @sm:px-2.5"
                           >
-                            <ArrowUp className="h-3.5 w-3.5" />
+                            <ListPlus className="h-3.5 w-3.5" />
                             <span className="hidden @sm:inline">{t.queueBtn}</span>
                           </button>
                           {onSendNow && (
@@ -2702,7 +2704,7 @@ export function ChatView(props: ChatViewProps) {
                               }}
                               className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg bg-[var(--accent)] px-2 text-xs font-medium text-[var(--on-accent)] hover:bg-[var(--accent-hover)] @sm:px-2.5"
                             >
-                              <ArrowUp className="h-3.5 w-3.5" />
+                              <Zap className="h-3.5 w-3.5" />
                               <span className="hidden @sm:inline">{ru ? "Сейчас" : "Now"}</span>
                             </button>
                           )}
@@ -2729,7 +2731,7 @@ export function ChatView(props: ChatViewProps) {
                       onClick={() => void triggerSend()}
                       className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg bg-[var(--accent)] px-2.5 text-xs font-medium text-[var(--on-accent)] hover:bg-[var(--accent-hover)] disabled:opacity-45 @sm:px-3.5"
                     >
-                      <ArrowUp className="h-3.5 w-3.5" />
+                      <Send className="h-3.5 w-3.5" />
                       <span className="hidden @sm:inline">{t.sendBtn}</span>
                     </button>
                   )}
@@ -2740,7 +2742,7 @@ export function ChatView(props: ChatViewProps) {
         </div>
       </ThreadPrimitive.Root>
 
-      {/* Seamless FLIP glide overlay from Full-Page Hero Sphere -> Composer Progress Bar */}
+      {/* Seamless FLIP glide overlay from Full-Page Hero Sphere to Composer Progress Bar */}
       {flightState && (
         <div
           ref={flightElRef}
