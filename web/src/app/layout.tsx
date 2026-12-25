@@ -78,7 +78,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
   const initialBrand = readServerBrand();
   return (
     <html
-      lang="en"
+      lang="ru"
       suppressHydrationWarning
       className={`${ibmPlex.variable} ${inter.variable} ${jetbrainsMono.variable}`}
     >

@@ -36,7 +36,7 @@ export function BrandMark({ size = "sm" }: { size?: "sm" | "md" }) {
   if (brand.logoBadge) {
     return (
       <span
-        className={`inline-flex shrink-0 items-center justify-center bg-[var(--accent)] font-mono font-bold tracking-tight text-white shadow-sm select-none ${dim}`}
+        className={`inline-flex shrink-0 items-center justify-center bg-[var(--accent)] font-mono font-bold tracking-tight text-[var(--on-accent)] shadow-sm select-none ${dim}`}
         aria-hidden="true"
       >
         {brand.logoBadge}

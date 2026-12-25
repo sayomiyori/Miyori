@@ -1,9 +1,10 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { Cloud, Folder, FolderPlus, Monitor, Plus, ArrowUp, X, Loader2 } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "@/lib/api";
+import { useFocusTrap } from "@/lib/use-focus-trap";
 import type { FsDirEntry, ProjectItem, UiLang } from "@/lib/types";
 
 interface ProjectCreateModalProps {
@@ -39,6 +40,8 @@ export function ProjectCreateModal({
   const [dirs, setDirs] = useState<FsDirEntry[]>([]);
   const [newFolderName, setNewFolderName] = useState("");
   const [saving, setSaving] = useState(false);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useFocusTrap(dialogRef, open);
 
   useEffect(() => {
     if (!open) return;
@@ -154,6 +157,7 @@ export function ProjectCreateModal({
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-[2px]">
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-labelledby="project-modal-title"
@@ -165,9 +169,9 @@ export function ProjectCreateModal({
           </h2>
           <button
             type="button"
-            aria-label="Close modal"
+            aria-label={ru ? "Закрыть окно проекта" : "Close modal"}
             onClick={onClose}
-            className="cursor-pointer rounded-lg p-1 text-[var(--muted)] hover:text-[var(--text)]"
+            className="inline-flex min-h-6 min-w-6 cursor-pointer items-center justify-center rounded-lg p-1 text-[var(--muted)] hover:text-[var(--text)]"
           >
             <X className="h-4 w-4" />
           </button>
@@ -363,7 +367,7 @@ export function ProjectCreateModal({
                       setShowBrowser(false);
                     }
                   }}
-                  className="cursor-pointer rounded-lg bg-[var(--accent)] px-2.5 py-1 font-medium text-white"
+                  className="cursor-pointer rounded-lg bg-[var(--accent)] px-2.5 py-1 font-medium text-[var(--on-accent)]"
                 >
                   {ru ? "Выбрать эту" : "Use current"}
                 </button>
@@ -405,7 +409,7 @@ export function ProjectCreateModal({
             type="button"
             disabled={saving}
             onClick={() => void submit(false)}
-            className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-[var(--accent)] px-4 py-2 text-xs font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
+            className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-[var(--accent)] px-4 py-2 text-xs font-medium text-[var(--on-accent)] hover:bg-[var(--accent-hover)] disabled:opacity-50"
           >
             {saving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
             <span>

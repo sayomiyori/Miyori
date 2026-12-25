@@ -7,6 +7,7 @@ export interface BuiltinPreset {
   descRu: string;
   descEn: string;
   badges: string[];
+  badgesEn: string[];
   accentHex: string;
   bgHex: string;
   patch: Partial<PrefsData>;
@@ -20,6 +21,7 @@ export const STARTER_PRESETS: BuiltinPreset[] = [
     descRu: "Строгий корпоративный тон, низкая температура для точных OData/SQL-запросов, панель телеметрии слева.",
     descEn: "Structured 1C tone, low temperature for accurate queries, docked server HUD.",
     badges: ["Codex Светлая", "1C Корп.", "Temp 0.2", "Автопилот"],
+    badgesEn: ["Codex Light", "1C Corp.", "Temp 0.2", "Auto"],
     accentHex: "#0e9070",
     bgHex: "#f7f8fa",
     patch: {
@@ -42,6 +44,7 @@ export const STARTER_PRESETS: BuiltinPreset[] = [
     descRu: "Тёмная тема Tokyo Night, макет Codex, включённое мышление и высокое усилие для сложного рефакторинга.",
     descEn: "Tokyo Night dark palette, Codex layout, thinking enabled with high effort.",
     badges: ["Токийская ночь", "Codex", "Мышление ВКЛ", "Temp 0.3"],
+    badgesEn: ["Tokyo Night", "Codex", "Thinking ON", "Temp 0.3"],
     accentHex: "#7aa2f7",
     bgHex: "#16161e",
     patch: {
@@ -64,6 +67,7 @@ export const STARTER_PRESETS: BuiltinPreset[] = [
     descRu: "Спокойный скандинавский стиль Claude и режим «Только чтение»: агент не сможет менять файлы или запускать shell.",
     descEn: "Calm Nordic layout in Read-Only mode: blocks shell & file writes cleanly.",
     badges: ["Скандинавский лёд", "Claude", "🔒 Read-Only", "Temp 0.2"],
+    badgesEn: ["Nordic Ice", "Claude", "🔒 Read-Only", "Temp 0.2"],
     accentHex: "#5e81ac",
     bgHex: "#eceff4",
     patch: {
@@ -83,6 +87,7 @@ export const STARTER_PRESETS: BuiltinPreset[] = [
     descRu: "Стеклянное оформление Obsidian Glass, выразительный стиль общения и повышенная креативность для ComfyUI.",
     descEn: "Obsidian Glass aesthetic, expressive tone and higher temperature for media briefs.",
     badges: ["Обсидиан", "Аврора", "Креативный", "Temp 0.85"],
+    badgesEn: ["Obsidian", "Aurora", "Creative", "Temp 0.85"],
     accentHex: "#a78bfa",
     bgHex: "#090a0d",
     patch: {
@@ -105,6 +110,7 @@ export const STARTER_PRESETS: BuiltinPreset[] = [
     descRu: "Узкая читаемая колонка 680px, мягкий фон Claude Светлая, краткие ответы без лишней телеметрии.",
     descEn: "Narrow 680px reading column, Claude Light surface, concise replies without extra telemetry.",
     badges: ["Claude Светлая", "680px", "Краткий", "Тихий UI"],
+    badgesEn: ["Claude Light", "680px", "Concise", "Quiet UI"],
     accentHex: "#c96442",
     bgHex: "#f7f3ec",
     patch: {
@@ -114,7 +120,6 @@ export const STARTER_PRESETS: BuiltinPreset[] = [
       chatWidth: 680,
       bgGradient: "none",
       defaultTone: "concise",
-      showTelemetry: false,
       telemetryHudEnabled: false,
       temperature: 0.5,
     },
@@ -126,6 +131,7 @@ export const STARTER_PRESETS: BuiltinPreset[] = [
     descRu: "Контрастный терминальный шрифт JetBrains Mono, макет OpenCode и плавающий HUD телеметрии.",
     descEn: "High-contrast terminal typography with OpenCode layout and floating telemetry HUD.",
     badges: ["Claude Terminal", "OpenCode", "JetBrains Mono", "HUD Плавающий"],
+    badgesEn: ["Claude Terminal", "OpenCode", "JetBrains Mono", "Floating HUD"],
     accentHex: "#f59e0b",
     bgHex: "#0f0e0d",
     patch: {

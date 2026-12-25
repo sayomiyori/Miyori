@@ -484,8 +484,9 @@ export function ArtifactDrawer({
               <button
                 type="button"
                 onClick={() => setListOpen((v) => !v)}
+                aria-label={listOpen ? (ru ? "Скрыть дерево файлов" : "Hide file tree") : (ru ? "Показать дерево файлов" : "Show file tree")}
                 title={listOpen ? (ru ? "Скрыть дерево файлов" : "Hide file tree") : (ru ? "Показать дерево файлов" : "Show file tree")}
-                className={`cursor-pointer rounded-lg p-1.5 transition-colors ${
+                className={`inline-flex min-h-6 min-w-6 cursor-pointer items-center justify-center rounded-lg p-1.5 transition-colors ${
                   listOpen ? "text-[var(--accent)] bg-[var(--accent-soft)]" : "text-[var(--muted)] hover:text-[var(--text)]"
                 }`}
               >
@@ -495,8 +496,9 @@ export function ArtifactDrawer({
             <button
               type="button"
               onClick={() => setIsMaximized((v) => !v)}
+              aria-label={isMaximized ? (ru ? "Свернуть панель" : "Restore drawer") : (ru ? "Развернуть на весь экран" : "Maximize drawer")}
               title={isMaximized ? (ru ? "Свернуть (Esc)" : "Restore (Esc)") : (ru ? "На весь экран" : "Maximize")}
-              className="hidden sm:inline-flex cursor-pointer rounded-lg p-1.5 text-[var(--muted)] hover:text-[var(--text)]"
+              className="hidden sm:inline-flex min-h-6 min-w-6 cursor-pointer items-center justify-center rounded-lg p-1.5 text-[var(--muted)] hover:text-[var(--text)]"
             >
               {isMaximized ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}
             </button>
@@ -506,8 +508,8 @@ export function ArtifactDrawer({
                 setIsMaximized(false);
                 onClose();
               }}
-              aria-label="Close drawer"
-              className="cursor-pointer rounded-lg p-1.5 text-[var(--muted)] hover:text-[var(--text)]"
+              aria-label={ru ? "Закрыть панель файлов" : "Close drawer"}
+              className="inline-flex min-h-6 min-w-6 cursor-pointer items-center justify-center rounded-lg p-1.5 text-[var(--muted)] hover:text-[var(--text)]"
             >
               <X className="h-4 w-4" />
             </button>
@@ -552,15 +554,16 @@ export function ArtifactDrawer({
               <button
                 type="button"
                 onClick={() => void refreshFiles()}
+                aria-label={ru ? "Обновить список файлов" : "Refresh files"}
                 title={ru ? "Обновить список файлов" : "Refresh files"}
-                className="cursor-pointer rounded-lg border border-[var(--border)] bg-[var(--surface)] p-1.5 text-[var(--text-2)] hover:border-[var(--accent)]"
+                className="inline-flex min-h-6 min-w-6 cursor-pointer items-center justify-center rounded-lg border border-[var(--border)] bg-[var(--surface)] p-1.5 text-[var(--text-2)] hover:border-[var(--accent)]"
               >
                 <RefreshCw className={`h-3.5 w-3.5 ${loadingFiles ? "animate-spin" : ""}`} />
               </button>
               <a
                 href={zipUrl}
                 download
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-2.5 py-1.5 text-xs font-medium text-white hover:bg-[var(--accent-hover)]"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-2.5 py-1.5 text-xs font-medium text-[var(--on-accent)] hover:bg-[var(--accent-hover)]"
               >
                 <Archive className="h-3.5 w-3.5" />
                 <span>.zip</span>
@@ -624,6 +627,7 @@ export function ArtifactDrawer({
                       <div className="relative min-w-[140px] flex-1">
                         <Search className="pointer-events-none absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
                         <input
+                          aria-label={ru ? "Поиск по файлам" : "Search files"}
                           type="text"
                           value={searchQuery}
                           onChange={(e) => setSearchQuery(e.target.value)}
@@ -701,8 +705,9 @@ export function ArtifactDrawer({
                                     <a
                                       href={downloadFileUrl(f.path)}
                                       download
+                                      aria-label={ru ? `Скачать ${baseName}` : `Download ${baseName}`}
                                       title={ru ? "Скачать" : "Download"}
-                                      className="rounded p-0.5 text-[var(--muted)] opacity-75 hover:text-[var(--accent)] group-hover:opacity-100"
+                                      className="inline-flex min-h-6 min-w-6 items-center justify-center rounded p-0.5 text-[var(--muted)] opacity-75 hover:text-[var(--accent)] group-hover:opacity-100"
                                     >
                                       <Download className="h-3 w-3" />
                                     </a>
@@ -766,8 +771,9 @@ export function ArtifactDrawer({
                       href={previewUrl}
                       target="_blank"
                       rel="noopener noreferrer"
+                      aria-label={ru ? "Открыть в новой вкладке браузера" : "Open in browser tab"}
                       title={ru ? "Открыть в новой вкладке браузера" : "Open in browser tab"}
-                      className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 py-1 text-[var(--text-2)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                      className="inline-flex min-h-6 min-w-6 items-center justify-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 py-1 text-[var(--text-2)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
                     >
                       <ExternalLink className="h-3.5 w-3.5" />
                     </a>
@@ -798,8 +804,9 @@ export function ArtifactDrawer({
                   <button
                     type="button"
                     onClick={() => setPreviewNonce((n) => n + 1)}
+                    aria-label={ru ? "Перезагрузить превью" : "Reload preview"}
                     title={ru ? "Перезагрузить превью" : "Reload preview"}
-                    className="cursor-pointer rounded-md p-1 text-[var(--muted)] hover:bg-[var(--surface)] hover:text-[var(--text)]"
+                    className="inline-flex min-h-6 min-w-6 cursor-pointer items-center justify-center rounded-md p-1 text-[var(--muted)] hover:bg-[var(--surface)] hover:text-[var(--text)]"
                   >
                     <RefreshCw className="h-3 w-3" />
                   </button>
@@ -831,7 +838,8 @@ export function ArtifactDrawer({
                       <button
                         type="button"
                         onClick={() => setImageZoom((z) => Math.max(25, (z === "fit" ? 100 : z) - 25))}
-                        className="cursor-pointer rounded p-1 text-[var(--muted)] hover:text-[var(--text)]"
+                        aria-label={ru ? "Уменьшить" : "Zoom out"}
+                        className="inline-flex min-h-6 min-w-6 cursor-pointer items-center justify-center rounded p-1 text-[var(--muted)] hover:text-[var(--text)]"
                         title={ru ? "Уменьшить" : "Zoom out"}
                       >
                         <ZoomOut className="h-3.5 w-3.5" />
@@ -846,7 +854,8 @@ export function ArtifactDrawer({
                       <button
                         type="button"
                         onClick={() => setImageZoom((z) => Math.min(400, (z === "fit" ? 100 : z) + 25))}
-                        className="cursor-pointer rounded p-1 text-[var(--muted)] hover:text-[var(--text)]"
+                        aria-label={ru ? "Увеличить" : "Zoom in"}
+                        className="inline-flex min-h-6 min-w-6 cursor-pointer items-center justify-center rounded p-1 text-[var(--muted)] hover:text-[var(--text)]"
                         title={ru ? "Увеличить" : "Zoom in"}
                       >
                         <ZoomIn className="h-3.5 w-3.5" />
@@ -897,6 +906,7 @@ export function ArtifactDrawer({
                   <OfficePreview
                     path={selectedPath}
                     projectId={pid || undefined}
+                    lang={lang}
                     onDownload={() => {
                       if (!selectedPath) return;
                       const a = document.createElement("a");
@@ -979,7 +989,7 @@ export function ArtifactDrawer({
                   <button
                     type="button"
                     onClick={handleDownloadSnippet}
-                    className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-[var(--accent)] px-2.5 py-1 text-white"
+                    className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-[var(--accent)] px-2.5 py-1 text-[var(--on-accent)]"
                   >
                     <Download className="h-3.5 w-3.5" />
                     <span>{ru ? "Скачать" : "Download"}</span>

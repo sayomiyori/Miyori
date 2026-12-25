@@ -1,9 +1,10 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowUpRight, Download, ExternalLink, Film, Image as ImageIcon, Layers, Loader2, RefreshCw, Upload, X } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "@/lib/api";
+import { useFocusTrap } from "@/lib/use-focus-trap";
 import type { MediaItem, StudioFlowResultItem, StudioFlowStatus, StudioFlowTrack } from "@/lib/types";
 import { usePrefsStore } from "@/store/prefs";
 
@@ -59,6 +60,8 @@ export function CreateStudioView({
   const [running, setRunning] = useState(false);
   const [lastOutput, setLastOutput] = useState("");
   const [previewItem, setPreviewItem] = useState<MediaItem | null>(null);
+  const previewDialogRef = useRef<HTMLDivElement>(null);
+  useFocusTrap(previewDialogRef, Boolean(previewItem));
   const [galleryFilter, setGalleryFilter] = useState<"all" | "image" | "video" | "upscale">("all");
 
   // StudioFlow-2K state
@@ -664,6 +667,7 @@ export function CreateStudioView({
                         <span className="font-mono">{sfLightMix.toFixed(2)}</span>
                       </div>
                       <input
+                        aria-label={ru ? "Сила студийного света" : "Studio Relight Mix"}
                         type="range"
                         min={0}
                         max={0.8}
@@ -687,9 +691,9 @@ export function CreateStudioView({
                       onChange={(e) => setSfCreativity((Number(e.target.value) as 1 | 2 | 3) || 2)}
                       className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 py-1.5 font-mono text-xs text-[var(--text)]"
                     >
-                      <option value={1}>1 (conservative)</option>
-                      <option value={2}>2 (balanced)</option>
-                      <option value={3}>3 (detailed)</option>
+                      <option value={1}>{ru ? "1 (аккуратно)" : "1 (conservative)"}</option>
+                      <option value={2}>{ru ? "2 (баланс)" : "2 (balanced)"}</option>
+                      <option value={3}>{ru ? "3 (детально)" : "3 (detailed)"}</option>
                     </select>
                   </div>
                 )}
@@ -745,8 +749,8 @@ export function CreateStudioView({
                     >
                       <option value="1:1">1:1 (1024)</option>
                       <option value="16:9">16:9 HD</option>
-                      <option value="9:16">9:16 Вертик.</option>
-                      <option value="4:3">4:3 Студия</option>
+                      <option value="9:16">{ru ? "9:16 Вертик." : "9:16 Portrait"}</option>
+                      <option value="4:3">{ru ? "4:3 Студия" : "4:3 Studio"}</option>
                     </select>
                   </div>
                   <div>
@@ -874,7 +878,7 @@ export function CreateStudioView({
                 type="button"
                 disabled={running || !canRun}
                 onClick={submit}
-                className="flex flex-1 cursor-pointer items-center justify-center gap-2 rounded-xl bg-[var(--accent)] py-2.5 text-sm font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-45"
+                className="flex flex-1 cursor-pointer items-center justify-center gap-2 rounded-xl bg-[var(--accent)] py-2.5 text-sm font-medium text-[var(--on-accent)] hover:bg-[var(--accent-hover)] disabled:opacity-45"
               >
                 {running ? <Loader2 className="h-4 w-4 animate-spin" /> : mode === "studio2k" ? <Layers className="h-4 w-4" /> : <ImageIcon className="h-4 w-4" />}
                 <span>
@@ -997,6 +1001,10 @@ export function CreateStudioView({
           onClick={() => setPreviewItem(null)}
         >
           <div
+            ref={previewDialogRef}
+            role="dialog"
+            aria-modal="true"
+            aria-label={previewItem.name}
             className="flex max-h-[92vh] max-w-[92vw] flex-col overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface)] shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
@@ -1015,7 +1023,7 @@ export function CreateStudioView({
                 <a
                   href={mediaHref(previewItem.url)}
                   download={previewItem.name}
-                  className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent)] px-2.5 py-1 font-medium text-white hover:bg-[var(--accent-hover)]"
+                  className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent)] px-2.5 py-1 font-medium text-[var(--on-accent)] hover:bg-[var(--accent-hover)]"
                 >
                   <Download className="h-3.5 w-3.5" />
                   <span>{ru ? "Скачать" : "Download"}</span>

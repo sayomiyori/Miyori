@@ -29,10 +29,10 @@ export const RUDEX_THEMES: RudexThemeDef[] = [
     surface: "#ffffff",
     surface2: "#f4f1ef",
     border: "#e6e0de",
-    borderStrong: "#d5ccca",
+    borderStrong: "#bfb3b0",
     text: "#1b1717",
     text2: "#524949",
-    muted: "#847878",
+    muted: "#6e6262",
     accent: "#b24c4a",
     accentHover: "#963937",
     accentSoft: "#f8eded",
@@ -47,10 +47,10 @@ export const RUDEX_THEMES: RudexThemeDef[] = [
     surface: "#1a1718",
     surface2: "#221e20",
     border: "#2f292b",
-    borderStrong: "#403639",
+    borderStrong: "#4d4145",
     text: "#f3efee",
     text2: "#c9bebe",
-    muted: "#8f8284",
+    muted: "#a19396",
     accent: "#c96866",
     accentHover: "#d87a78",
     accentSoft: "#261819",
@@ -65,10 +65,10 @@ export const RUDEX_THEMES: RudexThemeDef[] = [
     surface: "#1f1c19",
     surface2: "#282420",
     border: "#36302b",
-    borderStrong: "#4a413a",
+    borderStrong: "#574c44",
     text: "#f3ece4",
     text2: "#cbbeb0",
-    muted: "#918477",
+    muted: "#a59789",
     accent: "#d97757",
     accentHover: "#e48869",
     accentSoft: "#2c1e18",
@@ -83,10 +83,10 @@ export const RUDEX_THEMES: RudexThemeDef[] = [
     surface: "#fffdf9",
     surface2: "#efe9df",
     border: "#e2d9cb",
-    borderStrong: "#cfc2af",
+    borderStrong: "#bfb09b",
     text: "#231e18",
     text2: "#594e42",
-    muted: "#8a7d6e",
+    muted: "#6e6255",
     accent: "#c96442",
     accentHover: "#ad5132",
     accentSoft: "#faece6",
@@ -101,10 +101,10 @@ export const RUDEX_THEMES: RudexThemeDef[] = [
     surface: "#171513",
     surface2: "#211d1a",
     border: "#302924",
-    borderStrong: "#443a32",
+    borderStrong: "#52463c",
     text: "#f5e6d3",
     text2: "#cbb79f",
-    muted: "#8d7b68",
+    muted: "#a3907b",
     accent: "#f59e0b",
     accentHover: "#fbbf24",
     accentSoft: "#291f0d",
@@ -119,10 +119,10 @@ export const RUDEX_THEMES: RudexThemeDef[] = [
     surface: "#14181d",
     surface2: "#1c2128",
     border: "#2a313b",
-    borderStrong: "#3a4452",
+    borderStrong: "#465263",
     text: "#f0f4f8",
     text2: "#bac4d0",
-    muted: "#7d8896",
+    muted: "#929dad",
     accent: "#10a37f",
     accentHover: "#19b991",
     accentSoft: "#112822",
@@ -137,10 +137,10 @@ export const RUDEX_THEMES: RudexThemeDef[] = [
     surface: "#ffffff",
     surface2: "#eef1f5",
     border: "#dfe4ec",
-    borderStrong: "#c8d1dd",
+    borderStrong: "#b3bfce",
     text: "#14181f",
     text2: "#475261",
-    muted: "#768394",
+    muted: "#5c6878",
     accent: "#0e9070",
     accentHover: "#0b755b",
     accentSoft: "#e7f6f2",
@@ -155,10 +155,10 @@ export const RUDEX_THEMES: RudexThemeDef[] = [
     surface: "#181a1d",
     surface2: "#212428",
     border: "#2e3238",
-    borderStrong: "#40454e",
+    borderStrong: "#4c525d",
     text: "#eceff4",
     text2: "#b7bec9",
-    muted: "#7e8591",
+    muted: "#949ca9",
     accent: "#60a5fa",
     accentHover: "#7cb6fc",
     accentSoft: "#172233",
@@ -173,10 +173,10 @@ export const RUDEX_THEMES: RudexThemeDef[] = [
     surface: "#ffffff",
     surface2: "#eceef2",
     border: "#dce0e7",
-    borderStrong: "#c4cbd6",
+    borderStrong: "#b2bac8",
     text: "#181c22",
     text2: "#4c5460",
-    muted: "#78808d",
+    muted: "#5e6673",
     accent: "#2563eb",
     accentHover: "#1d4ed8",
     accentSoft: "#eaf0fe",
@@ -191,10 +191,10 @@ export const RUDEX_THEMES: RudexThemeDef[] = [
     surface: "#fbf8f2",
     surface2: "#ebe3d5",
     border: "#ddd2c0",
-    borderStrong: "#c8b9a1",
+    borderStrong: "#b6a68d",
     text: "#241f18",
     text2: "#574e41",
-    muted: "#877c6d",
+    muted: "#6b6153",
     accent: "#9f4d3b",
     accentHover: "#833d2e",
     accentSoft: "#f5e9e5",
@@ -209,10 +209,10 @@ export const RUDEX_THEMES: RudexThemeDef[] = [
     surface: "#242220",
     surface2: "#2d2a27",
     border: "#3d3935",
-    borderStrong: "#514b46",
+    borderStrong: "#5e5751",
     text: "#f1ede8",
     text2: "#c8c0b8",
-    muted: "#90867d",
+    muted: "#a69c92",
     accent: "#d4845a",
     accentHover: "#e0966e",
     accentSoft: "#2d211a",
@@ -227,10 +227,10 @@ export const RUDEX_THEMES: RudexThemeDef[] = [
     surface: "#1a1b26",
     surface2: "#24283b",
     border: "#2f354d",
-    borderStrong: "#414868",
+    borderStrong: "#4e567a",
     text: "#c0caf5",
     text2: "#9aa5ce",
-    muted: "#6d78a6",
+    muted: "#8995c4",
     accent: "#7aa2f7",
     accentHover: "#89b4fa",
     accentSoft: "#1d243b",
@@ -245,10 +245,10 @@ export const RUDEX_THEMES: RudexThemeDef[] = [
     surface: "#12141a",
     surface2: "#1a1d26",
     border: "#272b38",
-    borderStrong: "#383e52",
+    borderStrong: "#454c63",
     text: "#f2f4fa",
     text2: "#b8bfd1",
-    muted: "#778099",
+    muted: "#8e97b2",
     accent: "#a78bfa",
     accentHover: "#b9a1fc",
     accentSoft: "#1f1b33",
@@ -263,10 +263,10 @@ export const RUDEX_THEMES: RudexThemeDef[] = [
     surface: "#f8fafc",
     surface2: "#e5e9f0",
     border: "#d8dee9",
-    borderStrong: "#c1cad9",
+    borderStrong: "#aeb9cc",
     text: "#2e3440",
     text2: "#4c566a",
-    muted: "#6e7a91",
+    muted: "#59647a",
     accent: "#5e81ac",
     accentHover: "#4c6d96",
     accentSoft: "#e9eff6",
@@ -281,10 +281,10 @@ export const RUDEX_THEMES: RudexThemeDef[] = [
     surface: "#141f1a",
     surface2: "#1c2b24",
     border: "#283d33",
-    borderStrong: "#395749",
+    borderStrong: "#456858",
     text: "#e9f3ee",
     text2: "#b2cbc0",
-    muted: "#779688",
+    muted: "#8fb0a1",
     accent: "#34d399",
     accentHover: "#4adeaa",
     accentSoft: "#132921",
@@ -366,6 +366,20 @@ export function fontStack(choice: FontChoice): string {
   return 'var(--font-ibm), "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
 }
 
+export function onAccentColor(hex: string): string {
+  const clean = hex.trim().replace(/^#/, "");
+  if (!/^[0-9a-fA-F]{6}$/.test(clean)) return "#ffffff";
+  const linearize = (v: number) => {
+    const c = v / 255;
+    return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+  };
+  const r = linearize(parseInt(clean.slice(0, 2), 16));
+  const g = linearize(parseInt(clean.slice(2, 4), 16));
+  const b = linearize(parseInt(clean.slice(4, 6), 16));
+  const L = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  return L > 0.179 ? "#111318" : "#ffffff";
+}
+
 function hexToRgb(hex: string): string | null {
   const clean = hex.trim().replace(/^#/, "");
   if (!/^[0-9a-fA-F]{6}$/.test(clean)) return null;
@@ -439,6 +453,7 @@ export function applyRudexDomTheme(input: RudexDomInput, resolvedNextTheme?: str
   root.style.setProperty("--accent-hover", vars.accentHover);
   root.style.setProperty("--accent-soft", vars.accentSoft);
   root.style.setProperty("--accent-border", vars.accentBorder);
+  root.style.setProperty("--on-accent", onAccentColor(vars.accent));
   root.style.setProperty("--ok", vars.isDark ? "#4ade80" : "#1f7a53");
   root.style.setProperty("--warn", vars.isDark ? "#f59e0b" : "#a66914");
   root.style.setProperty("--danger", vars.isDark ? "#f87171" : "#b91c1c");

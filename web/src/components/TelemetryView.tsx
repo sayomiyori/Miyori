@@ -144,7 +144,7 @@ export function TelemetryView({
                 href="/?view=telemetry"
                 target="_blank"
                 rel="noreferrer"
-                className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3 py-1.5 text-xs font-medium text-[var(--accent)] hover:bg-[var(--accent)] hover:text-white"
+                className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3 py-1.5 text-xs font-medium text-[var(--accent)] hover:bg-[var(--accent)] hover:text-[var(--on-accent)]"
               >
                 <ExternalLink className="h-3.5 w-3.5" />
                 <span>{ru ? "Отдельное окно" : "Open Standalone"}</span>
@@ -181,7 +181,7 @@ export function TelemetryView({
         {snapshot?.regression?.alert && (
           <div
             role="alert"
-            className="miyori-card flex flex-wrap items-center justify-between gap-2 border border-rose-500/40 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-700 dark:text-rose-200"
+            className="miyori-card flex flex-wrap items-center justify-between gap-2 border border-[var(--danger)]/50 bg-[var(--accent-soft)] px-4 py-2.5 text-xs text-[var(--danger)]"
           >
             <div>
               <span className="font-semibold">
@@ -398,9 +398,9 @@ export function TelemetryView({
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-[var(--muted)]">{ru ? "Очередь движка" : "Engine Queue"}</span>
                 <div className="flex items-center gap-2 tabular-nums">
-                  <span>{eng?.queue?.running || 0} run</span>
-                  <span>{eng?.queue?.waiting || 0} wait</span>
-                  <span>vision {eng?.has_vision ? "on" : "off"}</span>
+                  <span>{eng?.queue?.running || 0} {ru ? "в работе" : "running"}</span>
+                  <span>{eng?.queue?.waiting || 0} {ru ? "в очереди" : "waiting"}</span>
+                  <span>vision {eng?.has_vision ? (ru ? "вкл" : "on") : ru ? "выкл" : "off"}</span>
                 </div>
               </div>
             </div>

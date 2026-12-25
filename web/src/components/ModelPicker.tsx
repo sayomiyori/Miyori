@@ -223,8 +223,9 @@ export function ModelPicker({
               </button>
               <button
                 type="button"
+                aria-label={ru ? "Закрыть выбор модели" : "Close model picker"}
                 onClick={() => setOpen(false)}
-                className="cursor-pointer rounded p-0.5 text-[var(--muted)] hover:text-[var(--text)]"
+                className="inline-flex min-h-6 min-w-6 cursor-pointer items-center justify-center rounded p-0.5 text-[var(--muted)] hover:text-[var(--text)]"
               >
                 <X className="h-3.5 w-3.5" />
               </button>

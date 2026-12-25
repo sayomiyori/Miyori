@@ -39,12 +39,10 @@ export interface PrefsData {
   codeFont: FontChoice;
   fontSize: number;
   chatWidth: 680 | 780 | 960;
-  showTelemetry: boolean;
   // Chat behavior & telemetry HUD
   sendKey: SendKeyMode;
   autoScroll: boolean;
   autoExpandThinking: boolean;
-  autoExpandTools: boolean;
   soundOnDone: boolean;
   telemetryHudEnabled: boolean;
   telemetryHudMode: TelemetryHudMode;
@@ -112,11 +110,9 @@ export const DEFAULT_PREFS: PrefsData = {
   codeFont: "mono",
   fontSize: 15,
   chatWidth: 780,
-  showTelemetry: true,
   sendKey: "enter",
   autoScroll: true,
   autoExpandThinking: false,
-  autoExpandTools: false,
   soundOnDone: false,
   telemetryHudEnabled: true,
   telemetryHudMode: "docked",
@@ -192,11 +188,9 @@ export function extractSyncablePrefs(state: PrefsData): Partial<PrefsData> {
     codeFont: state.codeFont,
     fontSize: state.fontSize,
     chatWidth: state.chatWidth,
-    showTelemetry: state.showTelemetry,
     sendKey: state.sendKey,
     autoScroll: state.autoScroll,
     autoExpandThinking: state.autoExpandThinking,
-    autoExpandTools: state.autoExpandTools,
     soundOnDone: state.soundOnDone,
     telemetryHudEnabled: state.telemetryHudEnabled,
     telemetryHudMode: state.telemetryHudMode,
@@ -244,8 +238,8 @@ export function sanitizePrefsPatch(raw: unknown): Partial<PrefsData> {
   const out: Partial<PrefsData> = {};
 
   const boolKeys: (keyof PrefsData)[] = [
-    "atmosphereSnow", "zenMode", "showTelemetry", "autoScroll",
-    "autoExpandThinking", "autoExpandTools", "soundOnDone",
+    "atmosphereSnow", "zenMode", "autoScroll",
+    "autoExpandThinking", "soundOnDone",
     "telemetryHudEnabled", "telemetryHudCollapsed", "memoryEnabled",
     "autoExtractMemory", "thinking", "cachePrompt", "autoCompact",
     "sttAutoSend", "ttsEnabled", "useOrchestrator",

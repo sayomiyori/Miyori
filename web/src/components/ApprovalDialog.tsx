@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { AlertTriangle, Check, ShieldAlert, Square, X } from "lucide-react";
 import { api } from "@/lib/api";
+import { useFocusTrap } from "@/lib/use-focus-trap";
 import type { PendingApproval, UiLang } from "@/lib/types";
 
 interface ApprovalDialogProps {
@@ -22,7 +23,9 @@ export function ApprovalDialog({ approvals, lang, onResolved, onCancelTurn }: Ap
   const inFlightIdRef = useRef<string | null>(null);
   const activeIdRef = useRef<string | undefined>(item?.id);
   const approveBtnRef = useRef<HTMLButtonElement | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
   activeIdRef.current = item?.id;
+  useFocusTrap(dialogRef, Boolean(item));
 
   const ru = lang !== "en";
 
@@ -98,13 +101,13 @@ export function ApprovalDialog({ approvals, lang, onResolved, onCancelTurn }: Ap
         }
       }}
     >
-      <div className="w-full max-w-lg rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-5 shadow-2xl space-y-4">
+      <div ref={dialogRef} className="w-full max-w-lg rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-5 shadow-2xl space-y-4">
         <div className="flex items-start justify-between gap-3">
           <div className="flex items-center gap-2.5">
             <div
               className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border ${
                 isDangerous
-                  ? "border-red-500/40 bg-red-500/15 text-red-400"
+                  ? "border-[var(--danger)]/40 bg-[var(--danger)]/10 text-[var(--danger)]"
                   : "border-[var(--warn)]/40 bg-[var(--warn)]/15 text-[var(--warn)]"
               }`}
             >
@@ -142,7 +145,7 @@ export function ApprovalDialog({ approvals, lang, onResolved, onCancelTurn }: Ap
           <span
             className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase ${
               isDangerous
-                ? "border-red-500/40 bg-red-500/10 text-red-400"
+                ? "border-[var(--danger)]/40 bg-[var(--danger)]/10 text-[var(--danger)]"
                 : "border-[var(--warn)]/40 bg-[var(--warn)]/10 text-[var(--warn)]"
             }`}
           >
@@ -170,7 +173,7 @@ export function ApprovalDialog({ approvals, lang, onResolved, onCancelTurn }: Ap
         />
 
         {errMsg && (
-          <div className="rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs text-red-400">
+          <div role="alert" className="rounded-lg border border-[var(--danger)]/40 bg-[var(--danger)]/10 px-3 py-2 text-xs text-[var(--danger)]">
             {errMsg}
           </div>
         )}
@@ -181,7 +184,7 @@ export function ApprovalDialog({ approvals, lang, onResolved, onCancelTurn }: Ap
               type="button"
               disabled={submitting}
               onClick={onCancelTurn}
-              className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-[var(--border)] bg-transparent px-3 py-2 text-xs font-medium text-[var(--muted)] hover:border-red-500/40 hover:text-red-400 disabled:opacity-50"
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-[var(--border)] bg-transparent px-3 py-2 text-xs font-medium text-[var(--muted)] hover:border-[var(--danger)]/50 hover:text-[var(--danger)] disabled:opacity-50"
             >
               <Square className="h-3 w-3" />
               <span>{ru ? "Остановить ход" : "Stop Turn"}</span>
@@ -194,7 +197,7 @@ export function ApprovalDialog({ approvals, lang, onResolved, onCancelTurn }: Ap
               type="button"
               disabled={submitting}
               onClick={() => void handleDecision("deny")}
-              className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3.5 py-2 text-xs font-medium text-[var(--text)] hover:border-red-500/50 hover:text-red-400 disabled:opacity-50"
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3.5 py-2 text-xs font-medium text-[var(--text)] hover:border-[var(--danger)]/50 hover:text-[var(--danger)] disabled:opacity-50"
             >
               <X className="h-3.5 w-3.5" />
               <span>{ru ? "Отклонить" : "Deny"}</span>
@@ -204,7 +207,7 @@ export function ApprovalDialog({ approvals, lang, onResolved, onCancelTurn }: Ap
               type="button"
               disabled={submitting || isExpired}
               onClick={() => void handleDecision("approve")}
-              className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-[var(--accent)] px-4 py-2 text-xs font-semibold text-white hover:opacity-90 disabled:opacity-50"
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-[var(--accent)] px-4 py-2 text-xs font-semibold text-[var(--on-accent)] hover:opacity-90 disabled:opacity-50"
             >
               <Check className="h-3.5 w-3.5" />
               <span>{ru ? "Разрешить" : "Approve"}</span>

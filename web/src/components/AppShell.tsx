@@ -367,6 +367,11 @@ export function AppShell() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Sync document <html lang> with active UI language
+  useEffect(() => {
+    document.documentElement.lang = prefs.lang === "en" ? "en" : "ru";
+  }, [prefs.lang]);
+
   // Rudex DOM application
   useEffect(() => {
     const dark = applyRudexDomTheme(
@@ -1596,20 +1601,20 @@ export function AppShell() {
           >
             <button
               type="button"
-              aria-label="Rename thread"
+              aria-label={ru ? "Переименовать диалог" : "Rename thread"}
               onClick={() => {
                 setEditingSid(s.id);
                 setEditingTitle(s.title);
               }}
-              className="cursor-pointer p-1 text-[var(--muted)] hover:text-[var(--text)]"
+              className="inline-flex min-h-6 min-w-6 cursor-pointer items-center justify-center rounded p-1 text-[var(--muted)] hover:text-[var(--text)]"
             >
               <Pencil className="h-3 w-3" />
             </button>
             <button
               type="button"
-              aria-label="Delete thread"
+              aria-label={ru ? "Удалить диалог" : "Delete thread"}
               onClick={() => void handleDeleteSession(s.id)}
-              className="cursor-pointer p-1 text-[var(--muted)] hover:text-[var(--danger)]"
+              className="inline-flex min-h-6 min-w-6 cursor-pointer items-center justify-center rounded p-1 text-[var(--muted)] hover:text-[var(--danger)]"
             >
               <Trash2 className="h-3 w-3" />
             </button>
@@ -1655,7 +1660,7 @@ export function AppShell() {
         <button
           type="button"
           onClick={() => handleNewThread("")}
-          className="flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-[var(--accent)] px-3 py-2 text-xs font-medium text-white shadow-sm transition-colors hover:bg-[var(--accent-hover)]"
+          className="flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-[var(--accent)] px-3 py-2 text-xs font-medium text-[var(--on-accent)] shadow-sm transition-colors hover:bg-[var(--accent-hover)]"
         >
           <Plus className="h-3.5 w-3.5" />
           <span>{t.newChat}</span>

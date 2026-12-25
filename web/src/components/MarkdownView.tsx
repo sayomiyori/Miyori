@@ -72,7 +72,7 @@ function CodeBlock({
           type="button"
           onClick={() => onOpenWorkspaceFile(matchedPath)}
           title={lang === "en" ? `Open ${matchedPath}` : `Открыть ${matchedPath}`}
-          className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-[var(--accent-border)] bg-[var(--accent-soft)] px-1.5 py-[1px] font-mono text-[0.86em] text-[var(--accent)] underline decoration-dotted underline-offset-2 transition-colors hover:bg-[var(--accent)] hover:text-white"
+          className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-[var(--accent-border)] bg-[var(--accent-soft)] px-1.5 py-[1px] font-mono text-[0.86em] text-[var(--accent)] underline decoration-dotted underline-offset-2 transition-colors hover:bg-[var(--accent)] hover:text-[var(--on-accent)]"
         >
           <FileText className="h-3 w-3 shrink-0" />
           <span>{children}</span>

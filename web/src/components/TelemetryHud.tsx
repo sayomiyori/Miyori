@@ -236,16 +236,18 @@ export function TelemetryHud({
         <button
           type="button"
           onClick={onToggleCollapsed}
+          aria-label={ru ? "Развернуть HUD" : "Expand HUD"}
           title={ru ? "Развернуть HUD" : "Expand HUD"}
-          className="cursor-pointer rounded p-0.5 text-[var(--muted)] hover:text-[var(--text)]"
+          className="inline-flex min-h-6 min-w-6 cursor-pointer items-center justify-center rounded p-0.5 text-[var(--muted)] hover:text-[var(--text)]"
         >
           <ChevronDown className="h-3.5 w-3.5" />
         </button>
         <button
           type="button"
           onClick={onClose}
+          aria-label={ru ? "Скрыть HUD" : "Hide HUD"}
           title={ru ? "Скрыть HUD" : "Hide HUD"}
-          className="cursor-pointer rounded p-0.5 text-[var(--muted)] hover:text-[var(--danger)]"
+          className="inline-flex min-h-6 min-w-6 cursor-pointer items-center justify-center rounded p-0.5 text-[var(--muted)] hover:text-[var(--danger)]"
         >
           <X className="h-3.5 w-3.5" />
         </button>
@@ -317,6 +319,15 @@ export function TelemetryHud({
           <button
             type="button"
             onClick={onToggleMode}
+            aria-label={
+              mode === "docked"
+                ? ru
+                  ? "Открепить HUD"
+                  : "Undock HUD"
+                : ru
+                  ? "Закрепить HUD"
+                  : "Dock HUD"
+            }
             title={
               mode === "docked"
                 ? ru
@@ -326,15 +337,16 @@ export function TelemetryHud({
                   ? "Закрепить в левой панели"
                   : "Dock to left sidebar"
             }
-            className="cursor-pointer rounded p-1 text-[var(--muted)] hover:bg-[var(--surface-2)] hover:text-[var(--accent)]"
+            className="inline-flex min-h-6 min-w-6 cursor-pointer items-center justify-center rounded p-1 text-[var(--muted)] hover:bg-[var(--surface-2)] hover:text-[var(--accent)]"
           >
             {mode === "docked" ? <PinOff className="h-3.5 w-3.5" /> : <Pin className="h-3.5 w-3.5" />}
           </button>
           <button
             type="button"
             onClick={onOpenFullPage}
+            aria-label={ru ? "Полный монитор и графики" : "Full server monitor"}
             title={ru ? "Полный монитор и графики" : "Full server monitor"}
-            className="cursor-pointer rounded p-1 text-[var(--muted)] hover:bg-[var(--surface-2)] hover:text-[var(--accent)]"
+            className="inline-flex min-h-6 min-w-6 cursor-pointer items-center justify-center rounded p-1 text-[var(--muted)] hover:bg-[var(--surface-2)] hover:text-[var(--accent)]"
           >
             <ExternalLink className="h-3.5 w-3.5" />
           </button>
@@ -343,15 +355,16 @@ export function TelemetryHud({
             onClick={onToggleCollapsed}
             title={ru ? "Свернуть HUD" : "Collapse HUD"}
             aria-label={ru ? "Свернуть HUD" : "Collapse HUD"}
-            className="cursor-pointer rounded p-1 text-[var(--muted)] hover:bg-[var(--surface-2)] hover:text-[var(--text)]"
+            className="inline-flex min-h-6 min-w-6 cursor-pointer items-center justify-center rounded p-1 text-[var(--muted)] hover:bg-[var(--surface-2)] hover:text-[var(--text)]"
           >
             {mode === "docked" ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronUp className="h-3.5 w-3.5" />}
           </button>
           <button
             type="button"
             onClick={onClose}
+            aria-label={ru ? "Скрыть виджет телеметрии" : "Hide telemetry widget"}
             title={ru ? "Скрыть виджет" : "Hide widget"}
-            className="cursor-pointer rounded p-1 text-[var(--muted)] hover:bg-[var(--surface-2)] hover:text-[var(--danger)]"
+            className="inline-flex min-h-6 min-w-6 cursor-pointer items-center justify-center rounded p-1 text-[var(--muted)] hover:bg-[var(--surface-2)] hover:text-[var(--danger)]"
           >
             <X className="h-3.5 w-3.5" />
           </button>

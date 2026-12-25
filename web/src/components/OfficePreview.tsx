@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { ChevronLeft, ChevronRight, Download, FileArchive, Folder, FileText, Loader2, Search } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "@/lib/api";
+import type { UiLang } from "@/lib/types";
 
 export interface PptxRun {
   text: string;
@@ -204,7 +205,7 @@ function SlideCanvas({
   );
 }
 
-function PptxViewer({ data }: { data: Extract<OfficePreviewPayload, { kind: "pptx" }> }) {
+function PptxViewer({ data, ru }: { data: Extract<OfficePreviewPayload, { kind: "pptx" }>; ru: boolean }) {
   const [idx, setIdx] = useState(0);
   const stageRef = useRef<HTMLDivElement>(null);
   const [stageWidth, setStageWidth] = useState(640);
@@ -245,22 +246,23 @@ function PptxViewer({ data }: { data: Extract<OfficePreviewPayload, { kind: "ppt
   }, [slideCount]);
 
   if (!activeSlide) {
-    return <div className="p-6 text-center text-xs text-[var(--muted)]">Презентация пуста</div>;
+    return <div className="p-6 text-center text-xs text-[var(--muted)]">{ru ? "Презентация пуста" : "Presentation is empty"}</div>;
   }
 
   return (
     <div className="flex flex-col h-full min-h-0 bg-[var(--bg)]">
       <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-[var(--border)] bg-[var(--surface-2)]/60">
         <span className="text-xs font-medium text-[var(--muted)]">
-          Слайд {idx + 1} из {slideCount}
+          {ru ? `Слайд ${idx + 1} из ${slideCount}` : `Slide ${idx + 1} of ${slideCount}`}
         </span>
         <div className="flex items-center gap-1">
           <button
             type="button"
             disabled={idx === 0}
             onClick={() => setIdx((i) => Math.max(0, i - 1))}
-            className="inline-flex items-center justify-center w-7 h-7 rounded-md border border-[var(--border)] bg-[var(--surface)] text-[var(--fg)] disabled:opacity-40 hover:border-[var(--accent)]"
-            title="Предыдущий слайд (←)"
+            aria-label={ru ? "Предыдущий слайд" : "Previous slide"}
+            className="inline-flex cursor-pointer items-center justify-center w-7 h-7 rounded-md border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] disabled:opacity-40 hover:border-[var(--accent)]"
+            title={ru ? "Предыдущий слайд" : "Previous slide"}
           >
             <ChevronLeft className="w-4 h-4" />
           </button>
@@ -268,8 +270,9 @@ function PptxViewer({ data }: { data: Extract<OfficePreviewPayload, { kind: "ppt
             type="button"
             disabled={idx >= slideCount - 1}
             onClick={() => setIdx((i) => Math.min(slideCount - 1, i + 1))}
-            className="inline-flex items-center justify-center w-7 h-7 rounded-md border border-[var(--border)] bg-[var(--surface)] text-[var(--fg)] disabled:opacity-40 hover:border-[var(--accent)]"
-            title="Следующий слайд (→)"
+            aria-label={ru ? "Следующий слайд" : "Next slide"}
+            className="inline-flex cursor-pointer items-center justify-center w-7 h-7 rounded-md border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] disabled:opacity-40 hover:border-[var(--accent)]"
+            title={ru ? "Следующий слайд" : "Next slide"}
           >
             <ChevronRight className="w-4 h-4" />
           </button>
@@ -288,7 +291,7 @@ function PptxViewer({ data }: { data: Extract<OfficePreviewPayload, { kind: "ppt
 
         {activeSlide.notes ? (
           <div className="w-full max-w-3xl rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2 text-xs text-[var(--muted)]">
-            <div className="font-medium text-[var(--fg)] mb-1">Заметки к слайду</div>
+            <div className="font-medium text-[var(--text)] mb-1">{ru ? "Заметки к слайду" : "Speaker notes"}</div>
             <p className="whitespace-pre-wrap">{activeSlide.notes}</p>
           </div>
         ) : null}
@@ -312,7 +315,7 @@ function PptxViewer({ data }: { data: Extract<OfficePreviewPayload, { kind: "ppt
                     : "border-[var(--border)] opacity-75 hover:opacity-100"
                 }`}
                 style={{ width: thumbW, height: thumbH }}
-                title={`Слайд ${s.index}`}
+                title={ru ? `Слайд ${s.index}` : `Slide ${s.index}`}
               >
                 <div style={{ width: virtualW, height: virtualH, transform: `scale(${thumbScale})`, transformOrigin: "top left", pointerEvents: "none" }}>
                   <SlideCanvas slide={s} widthPx={virtualW} heightPx={virtualH} />
@@ -329,9 +332,9 @@ function PptxViewer({ data }: { data: Extract<OfficePreviewPayload, { kind: "ppt
   );
 }
 
-function DocxViewer({ data }: { data: Extract<OfficePreviewPayload, { kind: "docx" }> }) {
+function DocxViewer({ data, ru }: { data: Extract<OfficePreviewPayload, { kind: "docx" }>; ru: boolean }) {
   if (!data.blocks.length) {
-    return <div className="p-6 text-center text-xs text-[var(--muted)]">Документ пуст</div>;
+    return <div className="p-6 text-center text-xs text-[var(--muted)]">{ru ? "Документ пуст" : "Document is empty"}</div>;
   }
   return (
     <div className="h-full overflow-auto p-4 bg-[var(--bg)]">
@@ -396,7 +399,7 @@ function DocxViewer({ data }: { data: Extract<OfficePreviewPayload, { kind: "doc
   );
 }
 
-function SpreadsheetViewer({ data }: { data: Extract<OfficePreviewPayload, { kind: "spreadsheet" }> }) {
+function SpreadsheetViewer({ data, ru }: { data: Extract<OfficePreviewPayload, { kind: "spreadsheet" }>; ru: boolean }) {
   const [sheetIdx, setSheetIdx] = useState(0);
   const [query, setQuery] = useState("");
   const activeSheet = data.sheets[Math.min(sheetIdx, Math.max(0, data.sheets.length - 1))];
@@ -414,7 +417,7 @@ function SpreadsheetViewer({ data }: { data: Extract<OfficePreviewPayload, { kin
   }, [activeSheet, query]);
 
   if (!activeSheet) {
-    return <div className="p-6 text-center text-xs text-[var(--muted)]">Таблица пуста</div>;
+    return <div className="p-6 text-center text-xs text-[var(--muted)]">{ru ? "Таблица пуста" : "Spreadsheet is empty"}</div>;
   }
 
   return (
@@ -426,10 +429,10 @@ function SpreadsheetViewer({ data }: { data: Extract<OfficePreviewPayload, { kin
               key={sh.name}
               type="button"
               onClick={() => setSheetIdx(i)}
-              className={`px-2.5 py-1 rounded-md text-xs border ${
+              className={`cursor-pointer px-2.5 py-1 rounded-md text-xs border ${
                 i === sheetIdx
-                  ? "bg-[var(--accent)]/15 border-[var(--accent)] text-[var(--fg)] font-medium"
-                  : "border-[var(--border)] text-[var(--muted)] hover:text-[var(--fg)]"
+                  ? "bg-[var(--accent)]/15 border-[var(--accent)] text-[var(--text)] font-medium"
+                  : "border-[var(--border)] text-[var(--muted)] hover:text-[var(--text)]"
               }`}
             >
               {sh.name}
@@ -439,17 +442,20 @@ function SpreadsheetViewer({ data }: { data: Extract<OfficePreviewPayload, { kin
         <div className="relative">
           <Search className="w-3.5 h-3.5 absolute left-2 top-1/2 -translate-y-1/2 text-[var(--muted)]" />
           <input
+            aria-label={ru ? "Фильтр строк таблицы" : "Filter spreadsheet rows"}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Фильтр строк…"
-            className="pl-7 pr-2.5 py-1 rounded-md text-xs bg-[var(--surface)] border border-[var(--border)] text-[var(--fg)] outline-none focus:border-[var(--accent)]"
+            placeholder={ru ? "Фильтр строк…" : "Filter rows…"}
+            className="pl-7 pr-2.5 py-1 rounded-md text-xs bg-[var(--surface)] border border-[var(--border)] text-[var(--text)] outline-none focus:border-[var(--accent)]"
           />
         </div>
       </div>
 
       {activeSheet.truncated ? (
-        <div className="px-3 py-1.5 text-[11px] text-amber-300 bg-amber-500/10 border-b border-[var(--border)]">
-          Показаны первые {activeSheet.rows.length} из {activeSheet.total_rows} строк.
+        <div className="px-3 py-1.5 text-[11px] font-medium text-[var(--warn)] bg-[var(--surface-2)] border-b border-[var(--border)]">
+          {ru
+            ? `Показаны первые ${activeSheet.rows.length} из ${activeSheet.total_rows} строк.`
+            : `Showing first ${activeSheet.rows.length} of ${activeSheet.total_rows} rows.`}
         </div>
       ) : null}
 
@@ -466,9 +472,9 @@ function SpreadsheetViewer({ data }: { data: Extract<OfficePreviewPayload, { kin
                     key={ci}
                     onClick={() => {
                       navigator.clipboard?.writeText(cell);
-                      toast.success("Ячейка скопирована");
+                      toast.success(ru ? "Ячейка скопирована" : "Cell copied");
                     }}
-                    title="Нажмите, чтобы скопировать"
+                    title={ru ? "Нажмите, чтобы скопировать" : "Click to copy"}
                     className="border-b border-r border-[var(--border)] px-2.5 py-1.5 max-w-[260px] truncate cursor-pointer hover:bg-[var(--accent)]/10"
                   >
                     {cell}
@@ -483,7 +489,7 @@ function SpreadsheetViewer({ data }: { data: Extract<OfficePreviewPayload, { kin
   );
 }
 
-function ArchiveViewer({ data }: { data: Extract<OfficePreviewPayload, { kind: "archive" }> }) {
+function ArchiveViewer({ data, ru }: { data: Extract<OfficePreviewPayload, { kind: "archive" }>; ru: boolean }) {
   const [query, setQuery] = useState("");
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -496,15 +502,16 @@ function ArchiveViewer({ data }: { data: Extract<OfficePreviewPayload, { kind: "
       <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-[var(--border)] bg-[var(--surface-2)]/60">
         <span className="inline-flex items-center gap-1.5 text-xs text-[var(--muted)]">
           <FileArchive className="w-3.5 h-3.5" />
-          Файлов в архиве: {data.total}
+          {ru ? `Файлов в архиве: ${data.total}` : `Files in archive: ${data.total}`}
         </span>
         <div className="relative">
           <Search className="w-3.5 h-3.5 absolute left-2 top-1/2 -translate-y-1/2 text-[var(--muted)]" />
           <input
+            aria-label={ru ? "Поиск в архиве" : "Search archive"}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Поиск в архиве…"
-            className="pl-7 pr-2.5 py-1 rounded-md text-xs bg-[var(--surface)] border border-[var(--border)] text-[var(--fg)] outline-none focus:border-[var(--accent)]"
+            placeholder={ru ? "Поиск в архиве…" : "Search archive…"}
+            className="pl-7 pr-2.5 py-1 rounded-md text-xs bg-[var(--surface)] border border-[var(--border)] text-[var(--text)] outline-none focus:border-[var(--accent)]"
           />
         </div>
       </div>
@@ -512,11 +519,11 @@ function ArchiveViewer({ data }: { data: Extract<OfficePreviewPayload, { kind: "
         {filtered.map((entry) => (
           <div key={entry.path} className="flex items-center justify-between gap-3 px-3 py-2 text-xs">
             <span className="inline-flex items-center gap-2 min-w-0">
-              {entry.is_dir ? <Folder className="w-3.5 h-3.5 text-amber-400 shrink-0" /> : <FileText className="w-3.5 h-3.5 text-[var(--muted)] shrink-0" />}
+              {entry.is_dir ? <Folder className="w-3.5 h-3.5 text-[var(--warn)] shrink-0" /> : <FileText className="w-3.5 h-3.5 text-[var(--muted)] shrink-0" />}
               <span className="truncate font-mono">{entry.path}</span>
             </span>
             <span className="shrink-0 text-[11px] text-[var(--muted)] tabular-nums">
-              {entry.is_dir ? "папка" : formatBytes(entry.size)}
+              {entry.is_dir ? (ru ? "папка" : "folder") : formatBytes(entry.size)}
             </span>
           </div>
         ))}
@@ -528,12 +535,15 @@ function ArchiveViewer({ data }: { data: Extract<OfficePreviewPayload, { kind: "
 export function OfficePreview({
   path,
   projectId,
+  lang = "ru",
   onDownload,
 }: {
   path: string;
   projectId?: string;
+  lang?: UiLang;
   onDownload?: () => void;
 }) {
+  const ru = lang !== "en";
   const [data, setData] = useState<OfficePreviewPayload | null>(null);
   const [loading, setLoading] = useState(true);
 
@@ -561,7 +571,7 @@ export function OfficePreview({
     return (
       <div className="flex-1 h-full flex flex-col items-center justify-center gap-2 text-xs text-[var(--muted)]">
         <Loader2 className="w-5 h-5 animate-spin text-[var(--accent)]" />
-        <span>Подготовка предпросмотра…</span>
+        <span>{ru ? "Подготовка предпросмотра…" : "Preparing preview…"}</span>
       </div>
     );
   }
@@ -569,24 +579,24 @@ export function OfficePreview({
   if (!data || !data.ok) {
     return (
       <div className="flex-1 h-full flex flex-col items-center justify-center gap-3 p-6 text-center">
-        <p className="text-sm font-medium text-[var(--fg)]">Не удалось построить предпросмотр</p>
-        <p className="text-xs text-[var(--muted)] max-w-md">{data?.error || "Неизвестная ошибка"}</p>
+        <p className="text-sm font-medium text-[var(--text)]">{ru ? "Не удалось построить предпросмотр" : "Preview unavailable"}</p>
+        <p className="text-xs text-[var(--muted)] max-w-md">{data?.error || (ru ? "Неизвестная ошибка" : "Unknown error")}</p>
         {onDownload ? (
           <button
             type="button"
             onClick={onDownload}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--accent)] text-white text-xs font-medium"
+            className="inline-flex cursor-pointer items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--accent)] text-[var(--on-accent)] text-xs font-medium"
           >
             <Download className="w-3.5 h-3.5" />
-            Скачать файл
+            {ru ? "Скачать файл" : "Download file"}
           </button>
         ) : null}
       </div>
     );
   }
 
-  if (data.kind === "pptx") return <PptxViewer data={data} />;
-  if (data.kind === "docx") return <DocxViewer data={data} />;
-  if (data.kind === "spreadsheet") return <SpreadsheetViewer data={data} />;
-  return <ArchiveViewer data={data} />;
+  if (data.kind === "pptx") return <PptxViewer data={data} ru={ru} />;
+  if (data.kind === "docx") return <DocxViewer data={data} ru={ru} />;
+  if (data.kind === "spreadsheet") return <SpreadsheetViewer data={data} ru={ru} />;
+  return <ArchiveViewer data={data} ru={ru} />;
 }

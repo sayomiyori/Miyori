@@ -799,7 +799,7 @@ function MiyoriAssistantMessage({
                     type="button"
                     onClick={() => onOpenProjectFiles(f.path)}
                     aria-label={ru ? `Открыть ${f.name}` : `Open ${f.name}`}
-                    className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg bg-[var(--accent-soft)] px-2.5 text-xs font-medium text-[var(--accent)] transition-colors hover:bg-[var(--accent)] hover:text-white"
+                    className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg bg-[var(--accent-soft)] px-2.5 text-xs font-medium text-[var(--accent)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--on-accent)]"
                   >
                     <Eye className="h-3.5 w-3.5 shrink-0" />
                     <span>{ru ? "Открыть" : "Open"}</span>
@@ -824,7 +824,7 @@ function MiyoriAssistantMessage({
         <button
           type="button"
           onClick={() => onOpenProjectFiles()}
-          className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3 py-1.5 text-xs font-medium text-[var(--accent)] hover:bg-[var(--accent)] hover:text-white"
+          className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3 py-1.5 text-xs font-medium text-[var(--accent)] hover:bg-[var(--accent)] hover:text-[var(--on-accent)]"
         >
           <FolderArchive className="h-3.5 w-3.5" />
           <span>{t.openProjectFilesCard}</span>
@@ -915,7 +915,7 @@ function MiyoriAssistantMessage({
               type="button"
               disabled={isStreaming}
               onClick={onContinueStepLimit}
-              className="cursor-pointer rounded-lg border border-[var(--accent-border)] bg-[var(--accent)] px-3 py-1 text-xs font-medium text-white hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
+              className="cursor-pointer rounded-lg border border-[var(--accent-border)] bg-[var(--accent)] px-3 py-1 text-xs font-medium text-[var(--on-accent)] hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
             >
               {ru ? "Продолжить" : "Continue"}
             </button>
@@ -2011,7 +2011,7 @@ export function ChatView(props: ChatViewProps) {
                     <button
                       type="button"
                       onClick={() => onSendNow()}
-                      className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-[var(--accent)] px-2.5 py-1 text-[11px] font-medium text-white hover:bg-[var(--accent-hover)]"
+                      className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-[var(--accent)] px-2.5 py-1 text-[11px] font-medium text-[var(--on-accent)] hover:bg-[var(--accent-hover)]"
                     >
                       <ArrowUp className="h-3 w-3" />
                       <span>{ru ? "Отправить сейчас" : "Send now"}</span>
@@ -2136,16 +2136,18 @@ export function ChatView(props: ChatViewProps) {
                     />
                     <button
                       type="button"
+                      aria-label={String(t.annotateImage)}
                       title={String(t.annotateImage)}
                       onClick={() => setAnnotateIndex(i)}
-                      className="absolute bottom-1 left-1 cursor-pointer rounded bg-black/75 p-1 text-white hover:bg-[var(--accent)]"
+                      className="absolute bottom-1 left-1 inline-flex min-h-6 min-w-6 cursor-pointer items-center justify-center rounded bg-black/75 p-1 text-white hover:bg-[var(--accent)] hover:text-[var(--on-accent)]"
                     >
                       <Pencil className="h-3 w-3" />
                     </button>
                     <button
                       type="button"
+                      aria-label={ru ? "Убрать изображение" : "Remove image"}
                       onClick={() => setPendingImages((p) => p.filter((_, idx) => idx !== i))}
-                      className="absolute -right-1.5 -top-1.5 cursor-pointer rounded-full bg-[var(--text)] p-0.5 text-[var(--surface)]"
+                      className="absolute -right-1.5 -top-1.5 inline-flex min-h-6 min-w-6 cursor-pointer items-center justify-center rounded-full bg-[var(--text)] p-0.5 text-[var(--surface)]"
                     >
                       <X className="h-3 w-3" />
                     </button>
@@ -2236,8 +2238,9 @@ export function ChatView(props: ChatViewProps) {
                           </span>
                           <button
                             type="button"
+                            aria-label={ru ? "Закрыть меню режима агента" : "Close agent mode menu"}
                             onClick={() => setAgentMenuOpen(false)}
-                            className="cursor-pointer rounded p-0.5 text-[var(--muted)] hover:text-[var(--text)]"
+                            className="inline-flex min-h-6 min-w-6 cursor-pointer items-center justify-center rounded p-0.5 text-[var(--muted)] hover:text-[var(--text)]"
                           >
                             <X className="h-3.5 w-3.5" />
                           </button>
@@ -2697,7 +2700,7 @@ export function ChatView(props: ChatViewProps) {
                                 updateDraft("");
                                 onSendNow(txt);
                               }}
-                              className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg bg-[var(--accent)] px-2 text-xs font-medium text-white hover:bg-[var(--accent-hover)] @sm:px-2.5"
+                              className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg bg-[var(--accent)] px-2 text-xs font-medium text-[var(--on-accent)] hover:bg-[var(--accent-hover)] @sm:px-2.5"
                             >
                               <ArrowUp className="h-3.5 w-3.5" />
                               <span className="hidden @sm:inline">{ru ? "Сейчас" : "Now"}</span>
@@ -2709,7 +2712,7 @@ export function ChatView(props: ChatViewProps) {
                         type="button"
                         aria-label={String(t.stopBtn)}
                         onClick={onCancelRun}
-                        className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg bg-[var(--accent)] px-2.5 text-xs font-medium text-white hover:bg-[var(--accent-hover)] @sm:px-3"
+                        className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg bg-[var(--accent)] px-2.5 text-xs font-medium text-[var(--on-accent)] hover:bg-[var(--accent-hover)] @sm:px-3"
                       >
                         <Square className="h-3.5 w-3.5 fill-current" />
                         <span className="hidden @sm:inline">{t.stopBtn}</span>
@@ -2724,7 +2727,7 @@ export function ChatView(props: ChatViewProps) {
                         (!draft.trim() && pendingImages.length === 0 && pendingAttachments.length === 0)
                       }
                       onClick={() => void triggerSend()}
-                      className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg bg-[var(--accent)] px-2.5 text-xs font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-45 @sm:px-3.5"
+                      className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg bg-[var(--accent)] px-2.5 text-xs font-medium text-[var(--on-accent)] hover:bg-[var(--accent-hover)] disabled:opacity-45 @sm:px-3.5"
                     >
                       <ArrowUp className="h-3.5 w-3.5" />
                       <span className="hidden @sm:inline">{t.sendBtn}</span>

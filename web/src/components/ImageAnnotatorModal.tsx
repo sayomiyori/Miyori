@@ -2,6 +2,8 @@
 
 import React, { useEffect, useRef, useState } from "react";
 import { ArrowUpRight, Check, EyeOff, Pencil, RotateCcw, Square, X } from "lucide-react";
+import { toast } from "sonner";
+import { useFocusTrap } from "@/lib/use-focus-trap";
 import type { UiLang } from "@/lib/types";
 
 interface ImageAnnotatorModalProps {
@@ -17,6 +19,8 @@ type ToolKind = "arrow" | "rect" | "pen" | "redact";
 export function ImageAnnotatorModal({ open, src, lang, onClose, onSave }: ImageAnnotatorModalProps) {
   const ru = lang !== "en";
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useFocusTrap(dialogRef, open);
   const [tool, setTool] = useState<ToolKind>("arrow");
   const [color, setColor] = useState("#dc2626");
   const [history, setHistory] = useState<ImageData[]>([]);
@@ -53,8 +57,12 @@ export function ImageAnnotatorModal({ open, src, lang, onClose, onSave }: ImageA
       ctx.drawImage(img, 0, 0);
       setHistory([ctx.getImageData(0, 0, cvs.width, cvs.height)]);
     };
+    img.onerror = () => {
+      toast.error(ru ? "Не удалось загрузить изображение для разметки" : "Failed to load image for annotation");
+      onClose();
+    };
     img.src = src;
-  }, [open, src]);
+  }, [open, src, ru, onClose]);
 
   if (!open) return null;
 
@@ -86,6 +94,7 @@ export function ImageAnnotatorModal({ open, src, lang, onClose, onSave }: ImageA
     const cvs = canvasRef.current;
     const ctx = cvs?.getContext("2d");
     if (!cvs || !ctx) return;
+    cvs.setPointerCapture?.(e.pointerId);
     const { x, y } = coords(e);
     const snap = ctx.getImageData(0, 0, cvs.width, cvs.height);
     drawingRef.current = { active: true, x0: x, y0: y, snap };
@@ -138,6 +147,17 @@ export function ImageAnnotatorModal({ open, src, lang, onClose, onSave }: ImageA
     }
   };
 
+  const onPointerCancel = () => {
+    if (!drawingRef.current.active) return;
+    const cvs = canvasRef.current;
+    const ctx = cvs?.getContext("2d");
+    if (cvs && ctx && drawingRef.current.snap) {
+      ctx.putImageData(drawingRef.current.snap, 0, 0);
+    }
+    drawingRef.current.active = false;
+    drawingRef.current.snap = null;
+  };
+
   const handleUndo = () => {
     if (history.length <= 1) return;
     const cvs = canvasRef.current;
@@ -157,7 +177,13 @@ export function ImageAnnotatorModal({ open, src, lang, onClose, onSave }: ImageA
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
-      <div className="miyori-card flex max-h-[92vh] w-full max-w-3xl flex-col border border-[var(--border)] bg-[var(--surface)] p-4 shadow-2xl">
+      <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label={ru ? "Редактор разметки изображения" : "Image annotator"}
+        className="miyori-card flex max-h-[92vh] w-full max-w-3xl flex-col border border-[var(--border)] bg-[var(--surface)] p-4 shadow-2xl"
+      >
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] pb-3">
           <div className="flex items-center gap-1.5">
             {(
@@ -190,9 +216,10 @@ export function ImageAnnotatorModal({ open, src, lang, onClose, onSave }: ImageA
                 <button
                   key={c}
                   type="button"
-                  aria-label={`Stroke color ${c}`}
+                  aria-label={ru ? `Цвет линии ${c}` : `Stroke color ${c}`}
+                  aria-pressed={color === c}
                   onClick={() => setColor(c)}
-                  className={`h-5 w-5 cursor-pointer rounded-full border ${
+                  className={`h-6 w-6 cursor-pointer rounded-full border ${
                     color === c ? "ring-2 ring-[var(--accent)] ring-offset-1" : "border-[var(--border-strong)]"
                   }`}
                   style={{ backgroundColor: c }}
@@ -214,7 +241,7 @@ export function ImageAnnotatorModal({ open, src, lang, onClose, onSave }: ImageA
             <button
               type="button"
               onClick={handleSave}
-              className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-xs font-medium text-white"
+              className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-xs font-medium text-[var(--on-accent)]"
             >
               <Check className="h-3.5 w-3.5" />
               <span>{ru ? "Готово" : "Apply"}</span>
@@ -236,6 +263,7 @@ export function ImageAnnotatorModal({ open, src, lang, onClose, onSave }: ImageA
             onPointerDown={onPointerDown}
             onPointerMove={onPointerMove}
             onPointerUp={onPointerUp}
+            onPointerCancel={onPointerCancel}
             className="max-h-[70vh] max-w-full cursor-crosshair rounded-lg object-contain touch-none"
           />
         </div>

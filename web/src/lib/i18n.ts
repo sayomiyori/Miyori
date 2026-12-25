@@ -224,7 +224,7 @@ export function effortLabel(effort: EffortLevel, lang: UiLang): string {
 export function humanToolName(raw: string, lang: UiLang = "ru"): string {
   if (!raw) return lang === "en" ? "Tool" : "Инструмент";
   if (raw.startsWith("mcp__browser-fast__")) return "Obscura: " + raw.slice(19);
-  if (raw.startsWith("mcp__docs__")) return "Документы: " + raw.slice(11);
+  if (raw.startsWith("mcp__docs__")) return (lang === "en" ? "Docs: " : "Документы: ") + raw.slice(11);
   if (raw.startsWith("mcp__comfy__")) return "ComfyUI GPU 2: " + raw.slice(12);
   if (raw.startsWith("mcp__onec__")) return "1C: " + raw.slice(11);
   if (raw.startsWith("mcp__")) {

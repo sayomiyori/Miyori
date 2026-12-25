@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { Globe, Lock, LogIn } from "lucide-react";
 import { dict } from "@/lib/i18n";
 import { usePrefsStore } from "@/store/prefs";
@@ -22,6 +22,10 @@ export function LoginView({ onLogin }: LoginViewProps) {
   const [error, setError] = useState("");
   const [focused, setFocused] = useState(false);
   const [impulseTick, setImpulseTick] = useState(0);
+
+  useEffect(() => {
+    document.documentElement.lang = prefs.lang === "en" ? "en" : "ru";
+  }, [prefs.lang]);
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -129,7 +133,7 @@ export function LoginView({ onLogin }: LoginViewProps) {
         <button
           type="submit"
           disabled={busy || !username.trim() || !password}
-          className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-xl bg-[var(--accent)] py-2.5 text-sm font-medium text-white shadow-sm transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-45"
+          className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-xl bg-[var(--accent)] py-2.5 text-sm font-medium text-[var(--on-accent)] shadow-sm transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-45"
         >
           <LogIn className="h-4 w-4" />
           <span>{busy ? t.loginSigningIn : t.loginSubmit}</span>

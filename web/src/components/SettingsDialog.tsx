@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
   Activity,
@@ -33,6 +33,7 @@ import {
 } from "lucide-react";
 import { api } from "@/lib/api";
 import { toneLabel } from "@/lib/i18n";
+import { useFocusTrap } from "@/lib/use-focus-trap";
 import { useBrand } from "./BrandProvider";
 import { STARTER_PRESETS } from "@/lib/presets";
 import {
@@ -108,6 +109,8 @@ export function SettingsDialog({
 
   const [tab, setTab] = useState<StudioTab>(initialTab);
   const [search, setSearch] = useState("");
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useFocusTrap(dialogRef, open);
 
   // Providers state
   const [providers, setProviders] = useState<ProviderItem[]>([]);
@@ -578,6 +581,7 @@ export function SettingsDialog({
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-0 backdrop-blur-[2px] sm:p-4">
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-labelledby="settings-dialog-title"
@@ -604,9 +608,9 @@ export function SettingsDialog({
             </div>
             <button
               type="button"
-              aria-label="Close settings"
+              aria-label={ru ? "Закрыть настройки" : "Close settings"}
               onClick={onClose}
-              className="cursor-pointer rounded-lg p-1.5 text-[var(--muted)] hover:text-[var(--text)]"
+              className="inline-flex min-h-6 min-w-6 cursor-pointer items-center justify-center rounded-lg p-1.5 text-[var(--muted)] hover:text-[var(--text)]"
             >
               <X className="h-4 w-4" />
             </button>
@@ -614,7 +618,11 @@ export function SettingsDialog({
         </div>
 
         {/* Mobile horizontal section tabs */}
-        <div className="flex shrink-0 gap-1 overflow-x-auto border-b border-[var(--border)] bg-[var(--surface-2)] px-3 py-2 md:hidden">
+        <div
+          role="tablist"
+          aria-label={ru ? "Разделы настроек" : "Settings sections"}
+          className="flex shrink-0 gap-1 overflow-x-auto border-b border-[var(--border)] bg-[var(--surface-2)] px-3 py-2 md:hidden"
+        >
           {allNavItems.map((tItem) => {
             const Icon = tItem.icon;
             const active = tab === tItem.id;
@@ -623,6 +631,8 @@ export function SettingsDialog({
               <button
                 key={tItem.id}
                 type="button"
+                role="tab"
+                aria-selected={active}
                 onClick={() => setTab(tItem.id)}
                 className={`flex shrink-0 cursor-pointer items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-xs font-medium ${
                   active
@@ -821,7 +831,7 @@ export function SettingsDialog({
                           onClose();
                           onOpenTelemetryPage();
                         }}
-                        className="inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-[var(--accent)] px-3 py-1.5 text-xs font-medium text-white hover:bg-[var(--accent-hover)]"
+                        className="inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-[var(--accent)] px-3 py-1.5 text-xs font-medium text-[var(--on-accent)] hover:bg-[var(--accent-hover)]"
                       >
                         <ExternalLink className="h-3.5 w-3.5" />
                         <span>{ru ? "Открыть полную страницу графиков" : "Open Full Telemetry Page"}</span>
@@ -948,7 +958,7 @@ export function SettingsDialog({
                               setPromptSaveBusy(false);
                             }
                           }}
-                          className="cursor-pointer rounded-lg border border-[var(--accent)]/50 bg-[var(--accent-soft)] px-2.5 py-1 text-[11px] font-medium text-[var(--accent)] hover:bg-[var(--accent)] hover:text-white disabled:opacity-50"
+                          className="cursor-pointer rounded-lg border border-[var(--accent)]/50 bg-[var(--accent-soft)] px-2.5 py-1 text-[11px] font-medium text-[var(--accent)] hover:bg-[var(--accent)] hover:text-[var(--on-accent)] disabled:opacity-50"
                         >
                           {ru ? "Сохранить как серверный дефолт (вкл. team)" : "Save as server default"}
                         </button>
@@ -1016,7 +1026,7 @@ export function SettingsDialog({
                           type="button"
                           onClick={() => prefs.setPref("traits", { ...prefs.traits, warmth: opt.v })}
                           className={`cursor-pointer rounded-lg py-1.5 text-xs ${
-                            prefs.traits.warmth === opt.v ? "bg-[var(--accent)] text-white" : "bg-[var(--surface)] text-[var(--text-2)]"
+                            prefs.traits.warmth === opt.v ? "bg-[var(--accent)] text-[var(--on-accent)]" : "bg-[var(--surface)] text-[var(--text-2)]"
                           }`}
                         >
                           {opt.l}
@@ -1038,7 +1048,7 @@ export function SettingsDialog({
                           type="button"
                           onClick={() => prefs.setPref("traits", { ...prefs.traits, brevity: opt.v })}
                           className={`cursor-pointer rounded-lg py-1.5 text-xs ${
-                            prefs.traits.brevity === opt.v ? "bg-[var(--accent)] text-white" : "bg-[var(--surface)] text-[var(--text-2)]"
+                            prefs.traits.brevity === opt.v ? "bg-[var(--accent)] text-[var(--on-accent)]" : "bg-[var(--surface)] text-[var(--text-2)]"
                           }`}
                         >
                           {opt.l}
@@ -1060,7 +1070,7 @@ export function SettingsDialog({
                           type="button"
                           onClick={() => prefs.setPref("traits", { ...prefs.traits, structure: opt.v })}
                           className={`cursor-pointer rounded-lg py-1.5 text-xs ${
-                            prefs.traits.structure === opt.v ? "bg-[var(--accent)] text-white" : "bg-[var(--surface)] text-[var(--text-2)]"
+                            prefs.traits.structure === opt.v ? "bg-[var(--accent)] text-[var(--on-accent)]" : "bg-[var(--surface)] text-[var(--text-2)]"
                           }`}
                         >
                           {opt.l}
@@ -1082,7 +1092,7 @@ export function SettingsDialog({
                           type="button"
                           onClick={() => prefs.setPref("traits", { ...prefs.traits, emoji: opt.v })}
                           className={`cursor-pointer rounded-lg py-1.5 text-xs ${
-                            prefs.traits.emoji === opt.v ? "bg-[var(--accent)] text-white" : "bg-[var(--surface)] text-[var(--text-2)]"
+                            prefs.traits.emoji === opt.v ? "bg-[var(--accent)] text-[var(--on-accent)]" : "bg-[var(--surface)] text-[var(--text-2)]"
                           }`}
                         >
                           {opt.l}
@@ -1130,6 +1140,7 @@ export function SettingsDialog({
                       <span className="font-mono text-[var(--accent)]">{prefs.temperature.toFixed(2)}</span>
                     </div>
                     <input
+                      aria-label="Temperature"
                       type="range"
                       min={0}
                       max={1.5}
@@ -1149,6 +1160,7 @@ export function SettingsDialog({
                       <span className="font-mono text-[var(--accent)]">{prefs.topP.toFixed(2)}</span>
                     </div>
                     <input
+                      aria-label="Top-P"
                       type="range"
                       min={0.1}
                       max={1.0}
@@ -1170,6 +1182,7 @@ export function SettingsDialog({
                       </span>
                     </div>
                     <input
+                      aria-label={ru ? "Максимум шагов агента" : "Max Agent Steps"}
                       type="range"
                       min={0}
                       max={256}
@@ -1190,7 +1203,7 @@ export function SettingsDialog({
                       <div className="font-medium text-[var(--text)]">KV Cache Prompt</div>
                       <div className="text-[11px] text-[var(--muted)]">{ru ? "Ускоряет повторный TTFT на GPU 0 seppia" : "Reuse KV prefix on local engine"}</div>
                     </div>
-                    <input type="checkbox" checked={prefs.cachePrompt} onChange={(e) => prefs.setPref("cachePrompt", e.target.checked)} className="accent-[var(--accent)]" />
+                    <input aria-label="KV Cache Prompt" type="checkbox" checked={prefs.cachePrompt} onChange={(e) => prefs.setPref("cachePrompt", e.target.checked)} className="accent-[var(--accent)]" />
                   </div>
                 </div>
 
@@ -1216,6 +1229,7 @@ export function SettingsDialog({
                         {ru ? "Порог авто-сжатия (% от 512K)" : "Auto-compact trigger threshold"}
                       </label>
                       <select
+                        aria-label={ru ? "Порог авто-сжатия" : "Auto-compact trigger threshold"}
                         value={prefs.autoCompactThreshold}
                         onChange={(e) => prefs.setPref("autoCompactThreshold", Number(e.target.value))}
                         className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] px-2.5 py-2 text-xs"
@@ -1231,6 +1245,7 @@ export function SettingsDialog({
                         {ru ? "Выгрузка больших выводов в FTS5 при >" : "Externalize tool output to FTS5 above"}
                       </label>
                       <select
+                        aria-label={ru ? "Порог выгрузки в FTS5" : "Externalize tool output to FTS5 above"}
                         value={prefs.ctxExternalizeChars}
                         onChange={(e) => prefs.setPref("ctxExternalizeChars", Number(e.target.value))}
                         className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] px-2.5 py-2 text-xs"
@@ -1721,7 +1736,7 @@ export function SettingsDialog({
                           type="button"
                           disabled={!skillName.trim() || !skillBody.trim()}
                           onClick={() => void handleSaveSkill()}
-                          className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-[var(--accent)] px-3.5 py-1.5 text-xs font-medium text-white disabled:opacity-45"
+                          className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-[var(--accent)] px-3.5 py-1.5 text-xs font-medium text-[var(--on-accent)] disabled:opacity-45"
                         >
                           <Plus className="h-3.5 w-3.5" />
                           <span>{ru ? "Добавить навык" : "Create Skill"}</span>
@@ -1895,7 +1910,7 @@ export function SettingsDialog({
                         type="button"
                         disabled={provBusy || !provBase.trim()}
                         onClick={() => void handleSaveProvider()}
-                        className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-[var(--accent)] px-4 py-2 text-xs font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-45"
+                        className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-[var(--accent)] px-4 py-2 text-xs font-medium text-[var(--on-accent)] hover:bg-[var(--accent-hover)] disabled:opacity-45"
                       >
                         {provBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plus className="h-3.5 w-3.5" />}
                         <span>{ru ? "Сохранить провайдера" : "Save provider"}</span>
@@ -1952,9 +1967,9 @@ export function SettingsDialog({
                             </button>
                             <button
                               type="button"
-                              aria-label="Delete provider"
+                              aria-label={ru ? `Удалить провайдера ${p.label}` : `Delete provider ${p.label}`}
                               onClick={() => void handleDeleteProvider(p.id)}
-                              className="cursor-pointer rounded-lg p-1.5 text-[var(--muted)] hover:text-[var(--danger)]"
+                              className="inline-flex min-h-6 min-w-6 cursor-pointer items-center justify-center rounded-lg p-1.5 text-[var(--muted)] hover:text-[var(--danger)]"
                             >
                               <Trash2 className="h-4 w-4" />
                             </button>
@@ -1991,6 +2006,7 @@ export function SettingsDialog({
                         {ru ? "Системный голос" : "System Voice"}
                       </label>
                       <select
+                        aria-label={ru ? "Системный голос" : "System Voice"}
                         value={prefs.ttsVoice}
                         onChange={(e) => prefs.setPref("ttsVoice", e.target.value)}
                         className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] px-2.5 py-2 text-xs"
@@ -2009,6 +2025,7 @@ export function SettingsDialog({
                         <span className="font-mono text-[var(--accent)]">{prefs.ttsRate.toFixed(1)}x</span>
                       </div>
                       <input
+                        aria-label={ru ? "Скорость речи" : "Speech rate"}
                         type="range"
                         min={0.7}
                         max={1.6}
@@ -2186,6 +2203,7 @@ export function SettingsDialog({
                         {ru ? `Размытие стекла (${prefs.glassBlur}px)` : `Glass Blur (${prefs.glassBlur}px)`}
                       </label>
                       <input
+                        aria-label={ru ? "Размытие стекла" : "Glass Blur"}
                         type="range"
                         min={0}
                         max={20}
@@ -2200,6 +2218,7 @@ export function SettingsDialog({
                         {ru ? `Плотность карточек (${prefs.surfaceOpacity}%)` : `Card Opacity (${prefs.surfaceOpacity}%)`}
                       </label>
                       <input
+                        aria-label={ru ? "Плотность карточек" : "Card Opacity"}
                         type="range"
                         min={75}
                         max={100}
@@ -2236,6 +2255,7 @@ export function SettingsDialog({
                     <div>
                       <label className="mb-1 block text-xs text-[var(--text-2)]">{ru ? "Шрифт UI" : "UI Font"}</label>
                       <select
+                        aria-label={ru ? "Шрифт UI" : "UI Font"}
                         value={prefs.uiFont}
                         onChange={(e) => prefs.setPref("uiFont", e.target.value as FontChoice)}
                         className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-2 text-xs"
@@ -2249,6 +2269,7 @@ export function SettingsDialog({
                     <div>
                       <label className="mb-1 block text-xs text-[var(--text-2)]">{ru ? "Шрифт чата" : "Chat Font"}</label>
                       <select
+                        aria-label={ru ? "Шрифт чата" : "Chat Font"}
                         value={prefs.chatFont}
                         onChange={(e) => prefs.setPref("chatFont", e.target.value as FontChoice)}
                         className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-2 text-xs"
@@ -2262,6 +2283,7 @@ export function SettingsDialog({
                     <div>
                       <label className="mb-1 block text-xs text-[var(--text-2)]">{ru ? "Шрифт кода" : "Code Font"}</label>
                       <select
+                        aria-label={ru ? "Шрифт кода" : "Code Font"}
                         value={prefs.codeFont}
                         onChange={(e) => prefs.setPref("codeFont", e.target.value as FontChoice)}
                         className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-2 text-xs"
@@ -2274,6 +2296,7 @@ export function SettingsDialog({
                     <div>
                       <label className="mb-1 block text-xs text-[var(--text-2)]">{ru ? `Размер (${prefs.fontSize}px)` : `Size (${prefs.fontSize}px)`}</label>
                       <input
+                        aria-label={ru ? "Размер шрифта" : "Font size"}
                         type="range"
                         min={13}
                         max={18}
@@ -2285,6 +2308,7 @@ export function SettingsDialog({
                     <div>
                       <label className="mb-1 block text-xs text-[var(--text-2)]">{ru ? "Ширина ленты" : "Thread Width"}</label>
                       <select
+                        aria-label={ru ? "Ширина ленты" : "Thread Width"}
                         value={prefs.chatWidth}
                         onChange={(e) => prefs.setPref("chatWidth", Number(e.target.value) as 680 | 780 | 960)}
                         className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-2 text-xs"
@@ -2338,7 +2362,7 @@ export function SettingsDialog({
                             {ru ? sp.descRu : sp.descEn}
                           </p>
                           <div className="mt-2 flex flex-wrap gap-1">
-                            {sp.badges.map((b) => (
+                            {(ru ? sp.badges : sp.badgesEn).map((b) => (
                               <span
                                 key={b}
                                 className="rounded-md border border-[var(--border)] bg-[var(--surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--muted)]"
@@ -2355,7 +2379,7 @@ export function SettingsDialog({
                               prefs.patchPrefs(sp.patch);
                               toast.success(ru ? `Применён профиль «${sp.nameRu}»` : `Applied "${sp.nameEn}"`);
                             }}
-                            className="cursor-pointer rounded-lg border border-[var(--accent-border)] bg-[var(--surface)] px-3 py-1 font-medium text-[var(--accent)] hover:bg-[var(--accent)] hover:text-white"
+                            className="cursor-pointer rounded-lg border border-[var(--accent-border)] bg-[var(--surface)] px-3 py-1 font-medium text-[var(--accent)] hover:bg-[var(--accent)] hover:text-[var(--on-accent)]"
                           >
                             {ru ? "Применить" : "Apply"}
                           </button>
@@ -2382,7 +2406,7 @@ export function SettingsDialog({
                       type="button"
                       disabled={!presetName.trim()}
                       onClick={handleSavePreset}
-                      className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-[var(--accent)] px-3.5 py-2 text-xs font-medium text-white disabled:opacity-45"
+                      className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-[var(--accent)] px-3.5 py-2 text-xs font-medium text-[var(--on-accent)] disabled:opacity-45"
                     >
                       <Plus className="h-3.5 w-3.5" />
                       <span>{ru ? "Сохранить текущее окружение" : "Save current setup"}</span>
@@ -2410,13 +2434,14 @@ export function SettingsDialog({
                             </button>
                             <button
                               type="button"
+                              aria-label={ru ? `Удалить пресет ${pr.name}` : `Delete preset ${pr.name}`}
                               onClick={() =>
                                 prefs.setPref(
                                   "savedPresets",
                                   prefs.savedPresets.filter((x) => x.id !== pr.id),
                                 )
                               }
-                              className="cursor-pointer p-1 text-[var(--muted)] hover:text-[var(--danger)]"
+                              className="inline-flex min-h-6 min-w-6 cursor-pointer items-center justify-center rounded p-1 text-[var(--muted)] hover:text-[var(--danger)]"
                             >
                               <Trash2 className="h-3.5 w-3.5" />
                             </button>
@@ -2471,6 +2496,7 @@ export function SettingsDialog({
                       <span>{ru ? "Временный чат (Режим инкогнито)" : "Temporary Chat (Incognito Mode)"}</span>
                     </div>
                     <input
+                      aria-label={ru ? "Временный чат (режим инкогнито)" : "Temporary Chat (Incognito Mode)"}
                       type="checkbox"
                       checked={ephemeralChat}
                       onChange={(e) => onToggleEphemeral(e.target.checked)}
@@ -2654,7 +2680,7 @@ export function SettingsDialog({
                         type="button"
                         disabled={!newUser.trim() || newUserPass.length < 4}
                         onClick={() => void handleCreateUser()}
-                        className="inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-[var(--accent)] px-3 py-2 text-xs font-medium text-white disabled:opacity-45"
+                        className="inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-[var(--accent)] px-3 py-2 text-xs font-medium text-[var(--on-accent)] disabled:opacity-45"
                       >
                         <UserPlus className="h-3.5 w-3.5" />
                         <span>{ru ? "Добавить" : "Create"}</span>
@@ -2677,6 +2703,7 @@ export function SettingsDialog({
                           {u.role !== "admin" && (
                             <button
                               type="button"
+                              aria-label={ru ? `Удалить аккаунт ${u.username}` : `Delete account ${u.username}`}
                               onClick={async () => {
                                 if (typeof window !== "undefined" && !window.confirm(ru ? `Удалить аккаунт «${u.username}»?` : `Delete account "${u.username}"?`)) {
                                   return;

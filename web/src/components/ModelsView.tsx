@@ -212,7 +212,7 @@ export function ModelsView({ models, gpus, isAdmin = false, onRefresh, onOpenApi
                     <button
                       type="button"
                       onClick={() => switchModel(m.id)}
-                      className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3 py-1.5 text-xs font-medium text-[var(--accent)] hover:bg-[var(--accent)] hover:text-white"
+                      className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3 py-1.5 text-xs font-medium text-[var(--accent)] hover:bg-[var(--accent)] hover:text-[var(--on-accent)]"
                     >
                       <HardDrive className="h-3.5 w-3.5" />
                       <span>{ru ? "Выбрать для агента" : "Use for Agent"}</span>

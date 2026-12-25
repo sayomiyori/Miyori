@@ -127,7 +127,7 @@ export function MemoryView({ memories, projects, onRefresh }: MemoryViewProps) {
             type="button"
             disabled={!content.trim()}
             onClick={add}
-            className="inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-[var(--accent)] px-4 py-2 text-sm font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-45"
+            className="inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-[var(--accent)] px-4 py-2 text-sm font-medium text-[var(--on-accent)] hover:bg-[var(--accent-hover)] disabled:opacity-45"
           >
             <Plus className="h-4 w-4" />
             <span>{ru ? "Добавить" : "Add"}</span>
@@ -216,9 +216,9 @@ export function MemoryView({ memories, projects, onRefresh }: MemoryViewProps) {
                   </button>
                   <button
                     type="button"
-                    aria-label="Delete memory"
+                    aria-label={ru ? "Удалить запись памяти" : "Delete memory"}
                     onClick={() => drop(m.id)}
-                    className="cursor-pointer rounded p-1.5 text-[var(--muted)] hover:text-[var(--danger)]"
+                    className="cursor-pointer rounded p-1.5 min-h-6 min-w-6 text-[var(--muted)] hover:text-[var(--danger)]"
                   >
                     <Trash2 className="h-4 w-4" />
                   </button>
