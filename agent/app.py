@@ -198,6 +198,7 @@ class ChatIn(BaseModel):
     auto_review_trigger: str = "after_edits"
     auto_review_max_rounds: int = 2
     ephemeral: bool = False
+    cancel_on_disconnect: bool = False
     history: list[dict[str, Any]] | None = None
     about_user: str = ""
     memory_enabled: bool = True
@@ -3055,7 +3056,8 @@ async def _cleanup_turn_task(task: asyncio.Task[Any], cancel_ev: asyncio.Event) 
     """Cooperatively cancel an in-flight turn task on stream exit or client disconnect."""
     cancel_ev.set()
     if not task.done():
-        task.cancel()
+        if not getattr(task, "cancelling", lambda: 0)():
+            task.cancel()
         with anyio.CancelScope(shield=True):
             try:
                 await asyncio.wait_for(asyncio.shield(task), timeout=2.0)
@@ -3283,10 +3285,11 @@ async def api_chat(request: Request, body: ChatIn, user: str = Depends(auth)) ->
     async def events():
         nonlocal stream_open
         disconnected = False
+        completed = False
         poll_s = min(0.5, max(0.01, float(SSE_KEEPALIVE_S))) if SSE_KEEPALIVE_S > 0 else 0.5
-        yield "data: " + json.dumps({"type": "session", "id": sid}, ensure_ascii=False) + "\n\n"
-        last_emit = time.monotonic()
         try:
+            yield "data: " + json.dumps({"type": "session", "id": sid, "turn_id": tid}, ensure_ascii=False) + "\n\n"
+            last_emit = time.monotonic()
             while True:
                 try:
                     item = await asyncio.wait_for(queue.get(), timeout=poll_s)
@@ -3300,7 +3303,10 @@ async def api_chat(request: Request, body: ChatIn, user: str = Depends(auth)) ->
                         yield ": keepalive\n\n"
                     continue
                 if item is None:
+                    completed = True
                     break
+                if isinstance(item, dict) and item.get("type") in ("done", "error", "cancelled"):
+                    completed = True
                 yield "data: " + json.dumps(item, ensure_ascii=False) + "\n\n"
                 last_emit = time.monotonic()
         except asyncio.CancelledError:
@@ -3308,7 +3314,9 @@ async def api_chat(request: Request, body: ChatIn, user: str = Depends(auth)) ->
             raise
         finally:
             stream_open = False
-            if is_ephemeral:
+            if is_ephemeral or (
+                body.cancel_on_disconnect and not completed and not core.is_turn_reply_saved(tid)
+            ):
                 await _cleanup_turn_task(task, cancel_ev)
         if not disconnected:
             yield "data: " + json.dumps({"type": "eof"}) + "\n\n"

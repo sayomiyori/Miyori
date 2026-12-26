@@ -156,6 +156,9 @@ _mcp_init_errors: list[str] = []
 _mcp_ready = False
 _MCP_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = weakref.WeakKeyDictionary()
 _active_turns: dict[str, dict[str, Any]] = {}
+# A Stop acknowledgement can precede the result of a dispatched EIS write.
+# Keep turns of that chat in order, without retaining locks for idle sessions.
+_eis_chat_locks: weakref.WeakValueDictionary[tuple[asyncio.AbstractEventLoop, str], asyncio.Lock] = weakref.WeakValueDictionary()
 _active_compactions: set[str] = set()
 
 
@@ -426,6 +429,10 @@ def unregister_turn(turn_id: str) -> None:
     _active_turns.pop(turn_id, None)
 
 
+def is_turn_reply_saved(turn_id: str):
+    return bool((_active_turns.get(turn_id) or {}).get("eis_reply_saved"))
+
+
 def _cancel_active_entry(entry: dict[str, Any], *, shutdown: bool = False) -> None:
     if shutdown:
         entry["shutdown"] = True
@@ -445,6 +452,8 @@ def cancel_turn(turn_id: str, owner: str | None = None, allow_legacy: bool = Fal
     if entry is not None:
         if not _owner_matches(str(entry.get("owner") or ""), owner, allow_legacy):
             return None
+        if entry.get("eis_reply_saved"):
+            return {"ok": True, "turn_id": turn_id, "status": "completed", "was_active": False}
         _cancel_active_entry(entry, shutdown=False)
         was_active = True
 
@@ -1681,7 +1690,7 @@ def _preview_session_state(sstate: dict[str, Any] | None, extracted: dict[str, l
 
 
 async def compact_session(session_id: str, model: str | None = None, mode: str = "manual",
-                          keep_tail: int = 4) -> dict[str, Any]:
+                          keep_tail: int = 4, preserve_eis_transcript: bool | None = None) -> dict[str, Any]:
     """Explicit /compact checkpoint with snapshot archive + durable memory extraction (never silent)."""
     if has_active_turn_for_session(session_id):
         raise RuntimeError("cannot compact session while a turn is active")
@@ -1689,8 +1698,13 @@ async def compact_session(session_id: str, model: str | None = None, mode: str =
         raise RuntimeError("compaction is already in progress for this session")
     _active_compactions.add(session_id)
     try:
+        eis_chat = (
+            bool(preserve_eis_transcript)
+            if preserve_eis_transcript is not None
+            else store.is_eis_session(session_id)
+        )
         snap_max_id = store.max_message_id(session_id)
-        hist = store.history(session_id, limit=100_000)
+        hist = store.history(session_id, limit=100_000, eis_chat=eis_chat)
         older, tail = _split_preserving_tool_pairs(hist, keep_tail=keep_tail)
         if not older:
             return {"ok": True, "compacted": False, "before": len(hist), "after": len(hist), "saved_memories": []}
@@ -1719,11 +1733,16 @@ async def compact_session(session_id: str, model: str | None = None, mode: str =
         pinned_block = _format_pinned_state_block(_preview_session_state(sstate, extracted))
         summary = "[Manual /compact checkpoint]\n" + (pinned_block + "\n\n" if pinned_block else "") + (parsed_summary or "(empty summary)")
         after_tokens = estimate_tokens([{"role": "assistant", "content": summary}, *tail])
-        counts = store.replace_with_summary(
-            session_id, summary, keep_tail=len(tail),
-            extra_meta={"mode": mode, "tier": "summary", "before_tokens": before_tokens, "after_tokens": after_tokens},
-            max_id=snap_max_id,
-        )
+        if eis_chat:
+            counts = store.save_eis_compaction_checkpoint(
+                session_id, summary, keep_tail=len(tail), max_id=snap_max_id,
+            )
+        else:
+            counts = store.replace_with_summary(
+                session_id, summary, keep_tail=len(tail),
+                extra_meta={"mode": mode, "tier": "summary", "before_tokens": before_tokens, "after_tokens": after_tokens},
+                max_id=snap_max_id,
+            )
         did_compact = bool(counts.get("compacted", counts["after"] < counts["before"]))
         if not did_compact:
             return {
@@ -1780,7 +1799,10 @@ async def _auto_compress_if_needed(session_id: str, messages: list[dict], emit: 
 
     # Tier 1: Zero-cost observation masking on stale tool outputs (persisted to SQLite when stateful)
     masked_msgs, masked_count = _mask_old_tool_observations(messages, keep_tail=AUTO_COMPACT_KEEP_TAIL)
-    if masked_count > 0 and stateful:
+    # EIS uses cancellation notices for the model. Its raw audit transcript
+    # has different row boundaries and must not be rewritten from this view.
+    preserve_transcript = opts.get("preserve_eis_transcript", False)
+    if masked_count > 0 and stateful and not preserve_transcript:
         store.mask_stored_tool_outputs(session_id, keep_tail=AUTO_COMPACT_KEEP_TAIL, min_chars=MASK_TOOL_MIN_CHARS)
     after_t1 = estimate_tokens(masked_msgs)
     t1_shrank_enough = (after_t1 < trigger and (max_ctx - after_t1) >= 256) if not force else ((est_tokens - after_t1) >= 256 and after_t1 < trigger)
@@ -1824,12 +1846,19 @@ async def _auto_compress_if_needed(session_id: str, messages: list[dict], emit: 
     compacted_msgs = [messages[0], {"role": "assistant", "content": summary_block}, *tail]
     after_t2 = estimate_tokens(compacted_msgs)
     if stateful:
-        counts = store.replace_with_summary(
-            session_id, summary_block, keep_tail=len(tail),
-            extra_meta={"mode": "reactive" if force else "auto", "tier": tier_override or "summary", "before_tokens": before_tokens, "after_tokens": after_t2},
-            max_id=snap_max_id,
-        )
-        if bool(counts.get("compacted", counts["after"] < counts["before"])):
+        if not preserve_transcript:
+            counts = store.replace_with_summary(
+                session_id, summary_block, keep_tail=len(tail),
+                extra_meta={"mode": "reactive" if force else "auto", "tier": tier_override or "summary", "before_tokens": before_tokens, "after_tokens": after_t2},
+                max_id=snap_max_id,
+            )
+            did_compact = bool(counts.get("compacted", counts["after"] < counts["before"]))
+        else:
+            counts = store.save_eis_compaction_checkpoint(
+                session_id, summary_block, keep_tail=len(tail), max_id=snap_max_id,
+            )
+            did_compact = bool(counts.get("compacted"))
+        if did_compact:
             store.upsert_session_state(
                 session_id,
                 constraints=extracted["constraints"] or None,
@@ -2319,6 +2348,7 @@ async def _run_subagent_loop(
     ]
     sub_touched: set[str] = set()
     tools_used: list[str] = []
+    eis_photo_tools: list[dict[str, Any]] = []
     total_usage: dict[str, int] = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
     last_content = ""
 
@@ -2334,133 +2364,326 @@ async def _run_subagent_loop(
     })
     try:
         async with workflows.SUBAGENT_POOL.acquire(label=f"{role}:{worker_id}"):
-            for sub_step in range(1, sub_max_steps + 1):
-                if eff_cancel.is_set():
-                    raise asyncio.CancelledError()
-                sub_budget, budget_err = _context_budget(
-                    worker_id if w_ctx_max is not None else w_name,
-                    sub_msgs,
-                    desired_max_tokens=4096,
-                    api_ctx_max=w_ctx_max,
-                )
-                if budget_err:
-                    return {
-                        "ok": False,
-                        "worker": worker_id,
-                        "role": role,
-                        "steps": sub_step - 1,
-                        "touched_files": sorted(sub_touched),
-                        "tools_used": tools_used,
-                        "error": budget_err,
-                    }
-                await emit({
-                    "type": "status",
-                    "text": f"subagent [{role}] ({w_name}) step {sub_step}: working",
-                    "model": worker_id,
-                })
-                try:
-                    sub_content, _, sub_calls, sub_usage = await _chat_stream(
-                        sub_msgs, sub_schema, w_base, w_name, w_tok,
-                        max_tokens=min(sub_budget, 4096),
-                        protocol=w_proto,
-                    )
-                except (httpx.HTTPError, RuntimeError) as exc:
-                    return {
-                        "ok": False,
-                        "worker": worker_id,
-                        "role": role,
-                        "steps": sub_step,
-                        "touched_files": sorted(sub_touched),
-                        "tools_used": tools_used,
-                        "error": str(exc),
-                    }
-                if sub_content:
-                    last_content = sub_content
-                for k in ("prompt_tokens", "completion_tokens", "total_tokens"):
-                    if isinstance(sub_usage, dict) and sub_usage.get(k):
-                        total_usage[k] += int(sub_usage.get(k) or 0)
-
-                if not sub_calls:
-                    return {
-                        "ok": True,
-                        "worker": worker_id,
-                        "role": role,
-                        "steps": sub_step,
-                        "touched_files": sorted(sub_touched),
-                        "tools_used": tools_used,
-                        "content": sub_content,
-                        "usage": total_usage,
-                    }
-
-                sub_thinking = _pop_anthropic_thinking(sub_calls)
-                sub_asst_msg: dict[str, Any] = {"role": "assistant", "content": sub_content, "tool_calls": sub_calls}
-                if sub_thinking:
-                    sub_asst_msg["thinking_blocks"] = sub_thinking
-                sub_msgs.append(sub_asst_msg)
-                for sc in sub_calls:
+            try:
+                for sub_step in range(1, sub_max_steps + 1):
                     if eff_cancel.is_set():
                         raise asyncio.CancelledError()
-                    sname = (sc.get("function") or {}).get("name", "")
-                    sraw = (sc.get("function") or {}).get("arguments") or "{}"
-                    try:
-                        sargs = json.loads(sraw) if sraw.strip() else {}
-                        if not isinstance(sargs, dict):
-                            raise ValueError("arguments are not an object")
-                    except ValueError as exc:
-                        sargs = {}
-                        sres: Any = {"ok": False, "error": f"bad tool JSON: {exc}"}
-                    else:
-                        blocked = _is_tool_blocked(sname, eff_perm, disabled_set, sargs, is_member=is_member)
-                        if blocked:
-                            sres = {"ok": False, "error": blocked}
-                        else:
-                            approved = True
-                            deny_err = ""
-                            if eff_perm == "ask":
-                                srisk = classify_tool_risk(sname, sargs)
-                                if srisk in ("write", "dangerous"):
-                                    approved, deny_err = await request_tool_approval(
-                                        emit,
-                                        turn_id=turn_id,
-                                        session_id=session_id,
-                                        owner=eff_owner,
-                                        tool_name=f"{role}:{sname}",
-                                        args=sargs,
-                                        risk=srisk,
-                                        cancel_event=eff_cancel,
-                                    )
-                            if not approved:
-                                sres = {"ok": False, "error": deny_err}
-                            else:
-                                tools_used.append(sname)
-                                if sname in ("write_file", "edit_file") and sargs.get("path"):
-                                    sub_touched.add(str(sargs["path"]))
-                                sres = await asyncio.to_thread(tools.call, sname, sargs)
-                    sres_ok = bool(sres.get("ok", True)) if isinstance(sres, dict) else True
-                    sres_json = _cap_tool_json(json.dumps(json_safe(sres), ensure_ascii=False), 16000, original_ok=sres_ok)
-                    sub_msgs.append({
-                        "role": "tool",
-                        "tool_call_id": sc.get("id", ""),
-                        "name": sname,
-                        "content": sres_json,
+                    sub_budget, budget_err = _context_budget(
+                        worker_id if w_ctx_max is not None else w_name,
+                        sub_msgs,
+                        desired_max_tokens=4096,
+                        api_ctx_max=w_ctx_max,
+                    )
+                    if budget_err:
+                        out_err: dict[str, Any] = {
+                            "ok": False,
+                            "worker": worker_id,
+                            "role": role,
+                            "steps": sub_step - 1,
+                            "touched_files": sorted(sub_touched),
+                            "tools_used": tools_used,
+                            "error": budget_err,
+                        }
+                        if eis_photo_tools:
+                            out_err["completed_photo_tools"] = eis_photo_tools
+                        return out_err
+                    await emit({
+                        "type": "status",
+                        "text": f"subagent [{role}] ({w_name}) step {sub_step}: working",
+                        "model": worker_id,
                     })
+                    try:
+                        sub_content, _, sub_calls, sub_usage = await _chat_stream(
+                            sub_msgs, sub_schema, w_base, w_name, w_tok,
+                            max_tokens=min(sub_budget, 4096),
+                            protocol=w_proto,
+                        )
+                    except (httpx.HTTPError, RuntimeError) as exc:
+                        out_exc: dict[str, Any] = {
+                            "ok": False,
+                            "worker": worker_id,
+                            "role": role,
+                            "steps": sub_step,
+                            "touched_files": sorted(sub_touched),
+                            "tools_used": tools_used,
+                            "error": str(exc),
+                        }
+                        if eis_photo_tools:
+                            out_exc["completed_photo_tools"] = eis_photo_tools
+                        return out_exc
+                    if sub_content:
+                        last_content = sub_content
+                    for k in ("prompt_tokens", "completion_tokens", "total_tokens"):
+                        if isinstance(sub_usage, dict) and sub_usage.get(k):
+                            total_usage[k] += int(sub_usage.get(k) or 0)
 
-            return {
-                "ok": False,
-                "worker": worker_id,
-                "role": role,
-                "steps": sub_max_steps,
-                "touched_files": sorted(sub_touched),
-                "tools_used": tools_used,
-                "content": last_content,
-                "error": f"subagent step limit {sub_max_steps} reached",
-            }
+                    if not sub_calls:
+                        out_ok: dict[str, Any] = {
+                            "ok": True,
+                            "worker": worker_id,
+                            "role": role,
+                            "steps": sub_step,
+                            "touched_files": sorted(sub_touched),
+                            "tools_used": tools_used,
+                            "content": sub_content,
+                            "usage": total_usage,
+                        }
+                        if eis_photo_tools:
+                            out_ok["completed_photo_tools"] = eis_photo_tools
+                        return out_ok
+
+                    sub_thinking = _pop_anthropic_thinking(sub_calls)
+                    sub_asst_msg: dict[str, Any] = {"role": "assistant", "content": sub_content, "tool_calls": sub_calls}
+                    if sub_thinking:
+                        sub_asst_msg["thinking_blocks"] = sub_thinking
+                    sub_msgs.append(sub_asst_msg)
+                    for sc in sub_calls:
+                        if eff_cancel.is_set():
+                            raise asyncio.CancelledError()
+                        sname = (sc.get("function") or {}).get("name", "")
+                        sraw = (sc.get("function") or {}).get("arguments") or "{}"
+                        try:
+                            sargs = json.loads(sraw) if sraw.strip() else {}
+                            if not isinstance(sargs, dict):
+                                raise ValueError("arguments are not an object")
+                        except ValueError as exc:
+                            sargs = {}
+                            sres: Any = {"ok": False, "error": f"bad tool JSON: {exc}"}
+                        else:
+                            blocked = _is_tool_blocked(sname, eff_perm, disabled_set, sargs, is_member=is_member)
+                            if blocked:
+                                sres = {"ok": False, "error": blocked}
+                            else:
+                                approved = True
+                                deny_err = ""
+                                if eff_perm == "ask":
+                                    srisk = classify_tool_risk(sname, sargs)
+                                    if srisk in ("write", "dangerous"):
+                                        approved, deny_err = await request_tool_approval(
+                                            emit,
+                                            turn_id=turn_id,
+                                            session_id=session_id,
+                                            owner=eff_owner,
+                                            tool_name=f"{role}:{sname}",
+                                            args=sargs,
+                                            risk=srisk,
+                                            cancel_event=eff_cancel,
+                                        )
+                                if not approved:
+                                    sres = {"ok": False, "error": deny_err}
+                                else:
+                                    if eff_cancel.is_set():
+                                        raise asyncio.CancelledError()
+                                    tools_used.append(sname)
+                                    if sname in ("write_file", "edit_file") and sargs.get("path"):
+                                        sub_touched.add(str(sargs["path"]))
+                                    sres, sub_cancelled = await _call_tool_with_photo_cancel(sname, sargs)
+                                    dispatched_entry = {"name": sname, "args": sargs, "result": json_safe(sres)}
+                                    if _eis_photo_action(sname, sargs):
+                                        eis_photo_tools.append(dispatched_entry)
+                                    if sub_cancelled or eff_cancel.is_set():
+                                        eff_cancel.set()
+                                        out_cancel: dict[str, Any] = {
+                                            "ok": False,
+                                            "worker": worker_id,
+                                            "role": role,
+                                            "error": "cancelled after dispatched tool returned",
+                                            "in_flight_tool": dispatched_entry,
+                                            "touched_files": sorted(sub_touched),
+                                            "tools_used": tools_used,
+                                        }
+                                        if eis_photo_tools:
+                                            out_cancel["completed_photo_tools"] = eis_photo_tools
+                                        return out_cancel
+                        sres_ok = bool(sres.get("ok", True)) if isinstance(sres, dict) else True
+                        sres_json = _cap_tool_json(json.dumps(json_safe(sres), ensure_ascii=False), 16000, original_ok=sres_ok)
+                        sub_msgs.append({
+                            "role": "tool",
+                            "tool_call_id": sc.get("id", ""),
+                            "name": sname,
+                            "content": sres_json,
+                        })
+
+                out_limit: dict[str, Any] = {
+                    "ok": False,
+                    "worker": worker_id,
+                    "role": role,
+                    "steps": sub_max_steps,
+                    "touched_files": sorted(sub_touched),
+                    "tools_used": tools_used,
+                    "content": last_content,
+                    "error": f"subagent step limit {sub_max_steps} reached",
+                }
+                if eis_photo_tools:
+                    out_limit["completed_photo_tools"] = eis_photo_tools
+                return out_limit
+            except asyncio.CancelledError:
+                if eis_photo_tools:
+                    eff_cancel.set()
+                    return {
+                        "ok": False,
+                        "worker": worker_id,
+                        "role": role,
+                        "error": "cancelled after EIS photo tool completed",
+                        "in_flight_tool": eis_photo_tools[-1],
+                        "completed_photo_tools": eis_photo_tools,
+                        "touched_files": sorted(sub_touched),
+                        "tools_used": tools_used,
+                    }
+                raise
     finally:
         _TURN_OPTS.reset(w_tok_guard)
 
 
 _WRITE_TOOLS = frozenset({"write_file", "edit_file", "memory_graph_add", "doc_ingest", "ctx_index"})
 _HOST_SHELL_TOOLS = frozenset({"shell", "model_switch", "model_stop"})
+
+
+_EIS_PHOTO_ACTIONS = frozenset({
+    "delete_eis_media",
+    "remove_site_gallery",
+    "remove_bg_media",
+    "remove_bg_site",
+    "import_site_gallery",
+    "attach_url",
+    "attach_page_gallery",
+})
+
+
+def _eis_photo_action(name: str, args: dict[str, Any]):
+    if name != "mcp__eis__eis_manage_media" or not isinstance(args, dict):
+        return ""
+    action = str(args.get("action") or "").strip().lower()
+    return action if action in _EIS_PHOTO_ACTIONS else ""
+
+
+def _eis_photo_receipt(name: str, args: dict[str, Any], result: Any):
+    """Keep numeric references and the verified outcome, never the withdrawn tool arguments."""
+    if name == "delegate_to_local_agent" and isinstance(result, dict):
+        dispatched = result.get("in_flight_tool")
+        if not isinstance(dispatched, dict):
+            return None
+        name, args, result = dispatched.get("name"), dispatched.get("args"), dispatched.get("result")
+    action = _eis_photo_action(name, args)
+    if not action:
+        return None
+
+    def number(value: Any, minimum: int = 1):
+        if type(value) is str and re.fullmatch(r"[0-9]{1,19}", value):
+            value = int(value)
+        return value if type(value) is int and minimum <= value <= 2**63 - 1 else None
+
+    product_scoped = action in {
+        "remove_site_gallery",
+        "remove_bg_site",
+        "import_site_gallery",
+        "attach_url",
+        "attach_page_gallery",
+    }
+    key = "product_id" if product_scoped else "media_id"
+    target = number(args.get(key))
+    receipt: dict[str, Any] = {"action": action, "confirmed": False, key: target}
+    if action == "remove_bg_site":
+        receipt["site_index"] = number(args.get("site_photo_index"), minimum=0)
+    if not target or not isinstance(result, dict) or result.get("ok") is not True or result.get("error"):
+        return receipt
+    # MCP reports transport success separately from the EIS JSON response.
+    if "content" in result:
+        try:
+            result = json.loads(result["content"])
+        except (ValueError, TypeError, RecursionError):
+            return receipt
+    if not isinstance(result, dict) or result.get("ok") is not True or result.get("error"):
+        return receipt
+    media = result.get("media", result)
+    if not isinstance(media, dict) or media.get("ok") is False or media.get("error"):
+        return receipt
+    if action == "delete_eis_media":
+        receipt["confirmed"] = number(media.get("deleted_media_id")) == target
+    elif action == "remove_site_gallery":
+        urls = media.get("site_gallery_urls")
+        requested = args.get("site_gallery_url")
+        req_clean = requested.strip() if isinstance(requested, str) else ""
+        cleaned_urls = [u.strip() if isinstance(u, str) else u for u in urls] if isinstance(urls, list) else None
+        receipt["confirmed"] = (
+            number(media.get("product_id")) == target
+            and cleaned_urls is not None
+            and bool(req_clean)
+            and req_clean not in cleaned_urls
+        )
+    elif action in {"remove_bg_media", "remove_bg_site"}:
+        if media.get("bg_removed") is True and (new_id := number(media.get("id"))):
+            if action == "remove_bg_site":
+                requested = args.get("site_gallery_url")
+                req_clean = requested.strip() if isinstance(requested, str) else ""
+                rem_url = media.get("removed_site_url")
+                rem_clean = rem_url.strip() if isinstance(rem_url, str) else ""
+                matched = (
+                    number(media.get("product_id")) == target
+                    and receipt["site_index"] is not None
+                    and bool(req_clean)
+                    and rem_clean == req_clean
+                )
+            else:
+                matched = number(media.get("replaced_media_id")) == target
+            if matched:
+                receipt.update(confirmed=True, new_id=new_id)
+    elif action == "attach_url":
+        pid_in_resp = media.get("product_id")
+        pid_ok = pid_in_resp is None or number(pid_in_resp) == target
+        new_id = number(media.get("id")) or number(media.get("media_id"))
+        if pid_ok and new_id:
+            receipt.update(confirmed=True, new_id=new_id)
+    elif action in {"import_site_gallery", "attach_page_gallery"}:
+        pid_in_resp = media.get("product_id")
+        pid_ok = pid_in_resp is None or number(pid_in_resp) == target
+        cnt: int | None = None
+        for ck in ("imported_count", "attached_count", "count"):
+            if media.get(ck) is not None:
+                cnt = number(media.get(ck), minimum=0)
+                break
+        if cnt is None:
+            for lk in ("imported", "attached", "media_ids", "created_ids", "items"):
+                if isinstance(media.get(lk), list):
+                    cnt = len(media[lk])
+                    break
+        if pid_ok and (pid_in_resp is not None or cnt is not None):
+            receipt["confirmed"] = True
+            if cnt is not None:
+                receipt["count"] = cnt
+    return receipt
+
+
+def _eis_photo_receipts(name: str, args: dict[str, Any], result: Any):
+    """Extract all EIS photo receipts from a direct tool call or multi-step subagent result."""
+    if name == "delegate_to_local_agent" and isinstance(result, dict):
+        completed = result.get("completed_photo_tools")
+        if isinstance(completed, list) and completed:
+            out: list[dict[str, Any]] = []
+            for item in completed:
+                if isinstance(item, dict):
+                    r = _eis_photo_receipt(item.get("name", ""), item.get("args") or {}, item.get("result"))
+                    if r is not None:
+                        out.append(r)
+            if out:
+                return out
+    single = _eis_photo_receipt(name, args, result)
+    return [single] if single is not None else []
+
+
+async def _call_tool_with_photo_cancel(name: str, args: dict[str, Any]) -> tuple[Any, bool]:
+    """Keep the result of an already-dispatched EIS photo write on cancellation."""
+    if not _eis_photo_action(name, args):
+        return await asyncio.to_thread(tools.call, name, args), False
+    task = asyncio.create_task(asyncio.to_thread(tools.call, name, args))
+    cancelled = False
+    while True:
+        try:
+            return await asyncio.shield(task), cancelled
+        except asyncio.CancelledError:
+            if task.cancelled():
+                raise
+            cancelled = True
 
 
 def _is_tool_blocked(
@@ -2581,11 +2804,12 @@ async def run_turn(session_id: str, text: str, emit: Emit, model: str | None = N
     else:
         eff_cancel = cancel_event or active_entry["cancel_event"]
 
-    if not ephemeral:
-        await asyncio.to_thread(
-            store.create_turn, tid, session_id, eff_owner or "", active_id, eff_trace_id
-        )
-
+    held_chat_lock: asyncio.Lock | None = None
+    raw_profile = (account_profile or "auto").strip().lower()
+    stored_prefs: dict[str, Any] = {}
+    eff_account_profile = raw_profile if raw_profile not in ("", "auto") else "auto"
+    eis_chat = False
+    reply_saved_box = [False]
     steps_box = [0]
     metrics_box: dict[str, Any] = {
         "started_epoch": time.time(),
@@ -2613,9 +2837,41 @@ async def run_turn(session_id: str, text: str, emit: Emit, model: str | None = N
         )
 
     try:
+        if eff_owner and (raw_profile in ("", "auto") or not model_prompts):
+            stored_prefs = await asyncio.to_thread(store.get_user_prefs, eff_owner)
+        eff_account_profile = (
+            raw_profile
+            if raw_profile not in ("", "auto")
+            else str(stored_prefs.get("accountProfile") or "auto").strip().lower() or "auto"
+        )
+        eis_chat = (not ephemeral) and (eff_account_profile == "eis")
+        if not ephemeral:
+            # A cancelled to_thread keeps running. Wait for creation before marking
+            # the row cancelled so it cannot appear as working after cancellation.
+            create_task = asyncio.create_task(asyncio.to_thread(
+                store.create_turn, tid, session_id, eff_owner or "", active_id, eff_trace_id
+            ))
+            creation_cancelled = False
+            while True:
+                try:
+                    await asyncio.shield(create_task)
+                    break
+                except asyncio.CancelledError:
+                    if create_task.cancelled():
+                        raise
+                    creation_cancelled = True
+            if creation_cancelled:
+                raise asyncio.CancelledError()
         if eff_cancel.is_set():
             raise asyncio.CancelledError()
         await emit({"type": "turn", "id": tid, "status": "working", "trace_id": eff_trace_id})
+        if eis_chat:
+            key = (asyncio.get_running_loop(), session_id)
+            lock = _eis_chat_locks.setdefault(key, asyncio.Lock())
+            await lock.acquire()
+            held_chat_lock = lock
+            if eff_cancel.is_set():
+                raise asyncio.CancelledError()
         if mode_err:
             await emit({"type": "error", "text": mode_err})
             final_status, final_error = "failed", mode_err
@@ -2629,6 +2885,9 @@ async def run_turn(session_id: str, text: str, emit: Emit, model: str | None = N
                 auto_review_max_rounds=auto_review_max_rounds,
                 eff_owner=eff_owner, tid=tid, eff_cancel=eff_cancel, steps_box=steps_box,
                 metrics_box=metrics_box,
+                eis_chat=eis_chat,
+                stored_prefs=stored_prefs,
+                reply_saved_box=reply_saved_box,
                 history=history, user_content=user_content, user_extra=user_extra,
                 project_id=project_id, tone=tone, custom_tone=custom_tone,
                 auto_compact=auto_compact, thinking=thinking, effort=effort,
@@ -2638,11 +2897,11 @@ async def run_turn(session_id: str, text: str, emit: Emit, model: str | None = N
                 cache_prompt=cache_prompt, auto_compact_threshold=auto_compact_threshold,
                 ctx_externalize_chars=ctx_externalize_chars, permission_mode=permission_mode,
                 disabled_tools=disabled_tools, ephemeral=ephemeral,
-                account_profile=account_profile, model_prompts=model_prompts,
+                account_profile=eff_account_profile, model_prompts=model_prompts,
             )
         wall_ms_val = round((time.perf_counter() - metrics_box["started_perf"]) * 1000.0, 2)
         if not ephemeral:
-            await asyncio.to_thread(
+            update_task = asyncio.create_task(asyncio.to_thread(
                 store.update_turn,
                 tid,
                 status=final_status,
@@ -2653,16 +2912,39 @@ async def run_turn(session_id: str, text: str, emit: Emit, model: str | None = N
                 ttft_ms=metrics_box.get("ttft_ms"),
                 decode_tok_s=metrics_box.get("decode_tok_s"),
                 wall_ms=wall_ms_val,
-            )
+            ))
+            while True:
+                try:
+                    await asyncio.shield(update_task)
+                    break
+                except asyncio.CancelledError:
+                    if update_task.cancelled():
+                        store.update_turn(
+                            tid,
+                            status=final_status,
+                            steps=steps_box[0],
+                            error=final_error,
+                            finished=time.time(),
+                            trace_id=eff_trace_id,
+                            ttft_ms=metrics_box.get("ttft_ms"),
+                            decode_tok_s=metrics_box.get("decode_tok_s"),
+                            wall_ms=wall_ms_val,
+                        )
+                        break
         _finish_span(final_status, final_error, wall_ms_val)
     except asyncio.CancelledError:
         wall_ms_val = round((time.perf_counter() - metrics_box["started_perf"]) * 1000.0, 2)
+        reply_saved = reply_saved_box[0] or is_turn_reply_saved(tid)
         if not ephemeral:
-            shutting_down = bool((_active_turns.get(tid) or {}).get("shutdown"))
-            cancel_status = "interrupted" if shutting_down else "cancelled"
-            cancel_err = "agent shutting down" if shutting_down else "cancelled by client"
+            if reply_saved:
+                cancel_status = "completed"
+                cancel_err = ""
+            else:
+                shutting_down = bool((_active_turns.get(tid) or {}).get("shutdown"))
+                cancel_status = "interrupted" if shutting_down else "cancelled"
+                cancel_err = "agent shutting down" if shutting_down else "cancelled by client"
             try:
-                await asyncio.to_thread(
+                await asyncio.shield(asyncio.to_thread(
                     store.update_turn,
                     tid,
                     status=cancel_status,
@@ -2673,7 +2955,7 @@ async def run_turn(session_id: str, text: str, emit: Emit, model: str | None = N
                     ttft_ms=metrics_box.get("ttft_ms"),
                     decode_tok_s=metrics_box.get("decode_tok_s"),
                     wall_ms=wall_ms_val,
-                )
+                ))
             except asyncio.CancelledError:
                 store.update_turn(
                     tid,
@@ -2689,10 +2971,11 @@ async def run_turn(session_id: str, text: str, emit: Emit, model: str | None = N
             _finish_span(cancel_status, cancel_err, wall_ms_val)
         else:
             _finish_span("cancelled", "cancelled by client", wall_ms_val)
-        try:
-            await emit({"type": "cancelled", "turn_id": tid})
-        except Exception:
-            pass
+        if not reply_saved:
+            try:
+                await emit({"type": "cancelled", "turn_id": tid})
+            except Exception:
+                pass
         raise
     except Exception as exc:
         wall_ms_val = round((time.perf_counter() - metrics_box["started_perf"]) * 1000.0, 2)
@@ -2712,6 +2995,8 @@ async def run_turn(session_id: str, text: str, emit: Emit, model: str | None = N
         _finish_span("failed", f"{type(exc).__name__}: {exc}", wall_ms_val)
         raise
     finally:
+        if held_chat_lock is not None:
+            held_chat_lock.release()
         cancel_approvals_for_turn(tid)
         if self_registered:
             unregister_turn(tid)
@@ -2734,6 +3019,9 @@ async def _run_turn_inner(
     eff_cancel: asyncio.Event,
     steps_box: list[int],
     metrics_box: dict[str, Any] | None = None,
+    eis_chat: bool = False,
+    stored_prefs: dict[str, Any] | None = None,
+    reply_saved_box: list[bool] | None = None,
     history: list[dict] | None = None,
     user_content: str | list[dict[str, Any]] | None = None,
     user_extra: dict[str, Any] | None = None,
@@ -2809,9 +3097,14 @@ async def _run_turn_inner(
             "status": "active",
         })
 
-    prior_history = list(history) if history is not None else ([] if ephemeral else store.history(session_id, limit=100_000))
+    def remember(role: str, content: str, extra: dict | None = None):
+        if eis_chat:
+            extra = {**(extra or {}), "eis_turn_id": tid}
+        return store.append(session_id, role, content, extra)
+
+    prior_history = list(history) if history is not None else ([] if ephemeral else store.history(session_id, limit=100_000, eis_chat=eis_chat))
     if not ephemeral:
-        store.append(session_id, "user", text, user_extra)
+        remember("user", text, user_extra)
         store.touch(session_id, text.strip().splitlines()[0][:90] if text.strip() else None)
 
     eff_admin_user = (admin_user or os.environ.get("MIYORI_USER", "miyori")).strip()
@@ -2820,15 +3113,17 @@ async def _run_turn_inner(
         if eff_owner
         else {}
     )
-    stored_prefs = (
-        store.get_user_prefs(eff_owner)
-        if eff_owner and (not account_profile or account_profile == "auto" or not model_prompts)
-        else {}
-    )
+    raw_prof = (account_profile or "auto").strip().lower()
+    if stored_prefs is None:
+        stored_prefs = (
+            store.get_user_prefs(eff_owner)
+            if eff_owner and (raw_prof in ("", "auto") or not model_prompts)
+            else {}
+        )
     eff_account_profile = (
-        account_profile
-        if account_profile and account_profile != "auto"
-        else str(stored_prefs.get("accountProfile") or "auto")
+        raw_prof
+        if raw_prof not in ("", "auto")
+        else str(stored_prefs.get("accountProfile") or "auto").strip().lower() or "auto"
     )
     eff_model_prompts = (
         model_prompts
@@ -2911,6 +3206,16 @@ async def _run_turn_inner(
             f"`delegate_to_local_agent` to spawn autonomous multi-step subagents on {worker_id} with full "
             "access to workspace files, shell, tests, 1C, and MCP tools."
         )
+    if eis_chat and any(m.get("role") == "user" and m.get("content") == "[Запрос ЕИС остановлен.]"
+                        for m in prior_history):
+        messages[0]["content"] += (
+            "\n\nEIS cancellation rule: Never resume a stopped task. Its history contains only a stop "
+            "notice and any recorded EIS tool receipts. These are historical outcomes, not requests. "
+            "A confirmed receipt proves exactly the stated action and IDs before the stop. An unconfirmed "
+            "result means the outcome is unknown, not that it succeeded or failed. When answering about "
+            "that task, report only those facts. Never invent product names, IDs, additional actions or "
+            "current state. Do not retry a write without a new explicit request."
+        )
     messages.extend(prior_history)
     messages.append({"role": "user", "content": user_content if user_content is not None else text})
 
@@ -2941,6 +3246,7 @@ async def _run_turn_inner(
         "cache_prompt": cache_prompt,
         "auto_compact_threshold": auto_compact_threshold,
         "auto_extract_memory": auto_extract_memory,
+        "preserve_eis_transcript": eis_chat,
         "record_model_id": active_id,
         "cancel_event": eff_cancel,
     })
@@ -3245,7 +3551,12 @@ async def _run_turn_inner(
                 if stateful and touched_files:
                     store.upsert_session_state(session_id, touched_files=sorted(touched_files))
                 if not ephemeral:
-                    store.append(session_id, "assistant", content, extra_done)
+                    remember("assistant", content, extra_done)
+                    if eis_chat:
+                        if reply_saved_box is not None:
+                            reply_saved_box[0] = True
+                        if tid in _active_turns:
+                            _active_turns[tid]["eis_reply_saved"] = True
                 await emit({
                     "type": "done", "text": content, "wall_s": wall_s,
                     "usage": usage, "tok_s": tok_s, "turn_id": tid,
@@ -3266,13 +3577,14 @@ async def _run_turn_inner(
                 a_extra: dict[str, Any] = {"tool_calls": calls, "usage": usage}
                 if thinking_blocks:
                     a_extra["thinking_blocks"] = thinking_blocks
-                store.append(session_id, "assistant", content, a_extra)
+                remember("assistant", content, a_extra)
 
             responded_idx = -1
             try:
                 for idx, call in enumerate(calls):
                     if eff_cancel.is_set():
                         raise asyncio.CancelledError()
+                    cancelled_after_tool = False
                     name = (call.get("function") or {}).get("name", "")
                     raw_args = (call.get("function") or {}).get("arguments") or "{}"
                     try:
@@ -3307,7 +3619,9 @@ async def _run_turn_inner(
                                 result = {"ok": False, "error": deny_error}
                             else:
                                 cur_task = asyncio.current_task()
-                                if eff_cancel.is_set() or (cur_task is not None and cur_task.cancelling() > 0):
+                                if eff_cancel.is_set() or (
+                                    cur_task is not None and getattr(cur_task, "cancelling", lambda: 0)() > 0
+                                ):
                                     raise asyncio.CancelledError()
                                 call_sig = f"{name}:{json.dumps(args, sort_keys=True, ensure_ascii=False)}"
                                 prior_calls = recent_call_sigs.get(call_sig, 0)
@@ -3362,7 +3676,7 @@ async def _run_turn_inner(
                                             mutated_in_turn = True
                                         if name in ("write_file", "edit_file") and args.get("path"):
                                             touched_files.add(str(args["path"]))
-                                        result = await asyncio.to_thread(tools.call, name, args)
+                                        result, cancelled_after_tool = await _call_tool_with_photo_cancel(name, args)
                                         for out_p in _extract_tool_output_paths(result):
                                             touched_files.add(out_p)
                                         res_ok = result.get("ok") if isinstance(result, dict) else True
@@ -3392,8 +3706,44 @@ async def _run_turn_inner(
                                         if failed_call:
                                             recent_fail_sigs[call_sig] = prior_fails + 1
                     result = json_safe(result)
-                    await emit({"type": "tool_result", "name": name, "result": result})
                     full_payload = json.dumps(result, ensure_ascii=False)
+                    res_ok_flag = bool(result.get("ok", True)) if isinstance(result, dict) else True
+                    cancelled_now = cancelled_after_tool or eff_cancel.is_set()
+                    cap_limit = (
+                        eff_ext_chars
+                        if (not ephemeral and not cancelled_now and eff_ext_chars > 24000)
+                        else 24000
+                    )
+                    payload = (
+                        full_payload
+                        if len(full_payload) <= cap_limit
+                        else _cap_tool_json(full_payload, 24000, original_ok=res_ok_flag)
+                    )
+                    tool_extra: dict[str, Any] = {"tool_call_id": call.get("id", ""), "name": name}
+                    if eis_chat:
+                        receipts = _eis_photo_receipts(name, args, result)
+                        if len(receipts) == 1:
+                            tool_extra["eis_photo_result"] = receipts[0]
+                        elif len(receipts) > 1:
+                            tool_extra["eis_photo_result"] = receipts
+                    msg_entry: dict[str, Any] = {
+                        "role": "tool",
+                        "tool_call_id": call.get("id", ""),
+                        "name": name,
+                        "content": payload,
+                    }
+                    messages.append(msg_entry)
+                    persisted_row_id: int | None = None
+                    if not ephemeral:
+                        persisted_row_id = remember("tool", payload, tool_extra)
+                    responded_idx = idx
+                    if cancelled_now:
+                        try:
+                            await emit({"type": "tool_result", "name": name, "result": result})
+                        except asyncio.CancelledError:
+                            pass
+                        raise asyncio.CancelledError()
+                    await emit({"type": "tool_result", "name": name, "result": result})
                     if (not ephemeral) and len(full_payload) >= CTX_INDEX_MIN_CHARS and name not in ("ctx_search", "ctx_index", "ctx_stats"):
                         if len(full_payload) > eff_ext_chars:
                             idx_info = await asyncio.to_thread(
@@ -3404,13 +3754,16 @@ async def _run_turn_inner(
                                 owner=eff_owner or "",
                                 context_bytes=12200,
                             )
-                            payload = (
+                            ext_payload = (
                                 full_payload[:10000]
                                 + f"\n\n[Context Vault FTS5: full output ({len(full_payload)} chars, {idx_info['chunks']} chunks) "
                                 f"indexed losslessly as source_id='{idx_info['source_id']}'. "
                                 f"Call ctx_search(query='...', source_id='{idx_info['source_id']}') to inspect omitted middle.]\n\n"
                                 + full_payload[-2000:]
                             )
+                            msg_entry["content"] = ext_payload
+                            if persisted_row_id is not None:
+                                store.update_message_content(persisted_row_id, ext_payload)
                         else:
                             await asyncio.to_thread(
                                 ctx_index_mod.index_text,
@@ -3420,16 +3773,6 @@ async def _run_turn_inner(
                                 owner=eff_owner or "",
                                 context_bytes=len(full_payload.encode("utf-8", errors="replace")),
                             )
-                            payload = full_payload
-                    else:
-                        res_ok_flag = bool(result.get("ok", True)) if isinstance(result, dict) else True
-                        payload = _cap_tool_json(full_payload, 24000, original_ok=res_ok_flag)
-                    messages.append({"role": "tool", "tool_call_id": call.get("id", ""),
-                                     "name": name, "content": payload})
-                    if not ephemeral:
-                        store.append(session_id, "tool", payload,
-                                     {"tool_call_id": call.get("id", ""), "name": name})
-                    responded_idx = idx
             except asyncio.CancelledError:
                 synth_payload = json.dumps({"ok": False, "error": "cancelled before completion"}, ensure_ascii=False)
                 for rem in calls[responded_idx + 1:]:
@@ -3438,8 +3781,7 @@ async def _run_turn_inner(
                     messages.append({"role": "tool", "tool_call_id": rem_id,
                                      "name": rem_name, "content": synth_payload})
                     if not ephemeral:
-                        store.append(session_id, "tool", synth_payload,
-                                     {"tool_call_id": rem_id, "name": rem_name})
+                        remember("tool", synth_payload, {"tool_call_id": rem_id, "name": rem_name})
                 raise
 
             if doom_blocks >= 3:

@@ -163,7 +163,18 @@ def _init_schema(con: sqlite3.Connection) -> None:
         next_steps_json TEXT NOT NULL DEFAULT '[]',
         touched_files_json TEXT NOT NULL DEFAULT '[]',
         compaction_count INTEGER NOT NULL DEFAULT 0,
-        updated REAL NOT NULL)""")
+        updated REAL NOT NULL,
+        eis_checkpoint_summary TEXT NOT NULL DEFAULT '',
+        eis_checkpoint_upto_id INTEGER NOT NULL DEFAULT 0)""")
+    existing_state_cols = {
+        r[1] for r in con.execute("PRAGMA table_info(session_state)").fetchall()
+    }
+    for col, ddl in (
+        ("eis_checkpoint_summary", "TEXT NOT NULL DEFAULT ''"),
+        ("eis_checkpoint_upto_id", "INTEGER NOT NULL DEFAULT 0"),
+    ):
+        if col not in existing_state_cols:
+            con.execute(f"ALTER TABLE session_state ADD COLUMN {col} {ddl}")
     con.execute("""CREATE TABLE IF NOT EXISTS users(
         username TEXT PRIMARY KEY,
         pass_hash TEXT NOT NULL,
@@ -579,26 +590,217 @@ def touch(session_id: str, title: str | None = None) -> None:
         con.commit()
 
 
-def append(session_id: str, role: str, content: str, extra: dict | None = None) -> None:
+def _parse_extra(raw: Any):
+    if isinstance(raw, dict):
+        return raw
+    if not raw or not isinstance(raw, (str, bytes, bytearray)):
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except (ValueError, TypeError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def append(session_id: str, role: str, content: str, extra: dict | None = None):
     with closing(_con()) as con:
-        con.execute("insert into messages(session_id, role, content, extra, created) values(?,?,?,?,?)",
-                    (session_id, role, content, json.dumps(extra or {}, ensure_ascii=False), time.time()))
+        cur = con.execute(
+            "insert into messages(session_id, role, content, extra, created) values(?,?,?,?,?)",
+            (session_id, role, content, json.dumps(extra or {}, ensure_ascii=False), time.time()),
+        )
+        con.commit()
+        return int(cur.lastrowid or 0)
+
+
+def update_message_content(message_id: int, content: str):
+    if not message_id or message_id <= 0:
+        return
+    with closing(_con()) as con:
+        con.execute("update messages set content=? where id=?", (content, int(message_id)))
         con.commit()
 
 
-def history(session_id: str, limit: int | None = None) -> list[dict]:
-    eff_limit = (
-        max(1, int(limit))
-        if limit is not None
-        else max(20, int(os.environ.get("MIYORI_HISTORY_LIMIT", "200")))
-    )
+def _eis_photo_notice(receipt: Any):
+    """Render only known facts. Raw paths, names and instructions stay in messages()."""
+    if isinstance(receipt, list):
+        return "".join(_eis_photo_notice(item) for item in receipt)
+    if not isinstance(receipt, dict):
+        return ""
+    action = receipt.get("action")
+    confirmed = receipt.get("confirmed") is True
+    description = {
+        "delete_eis_media": "Удаление фото ЕИС",
+        "remove_site_gallery": "Удаление фото MODX",
+        "remove_bg_media": "Удаление фона фото ЕИС",
+        "remove_bg_site": "Удаление фона фото MODX",
+        "import_site_gallery": "Импорт галереи сайта в ЕИС",
+        "attach_url": "Добавление фото по URL в ЕИС",
+        "attach_page_gallery": "Добавление фото со страницы в ЕИС",
+    }.get(action) if isinstance(action, str) else None
+    if not description:
+        return ""
+    for key, label in (("media_id", " № "), ("product_id", " товара № "), ("site_index", ", позиция в старой галерее № ")):
+        value = receipt.get(key)
+        if type(value) is int and 0 <= value <= 2**63 - 1:
+            description += f"{label}{value + 1 if key == 'site_index' else value}"
+    if not confirmed:
+        return f" Результат операции с фото не подтверждён. {description}. Состояние неизвестно."
+    if action == "remove_site_gallery":
+        description += ". Указанного снимка нет в оставшейся галерее. Исходная позиция неизвестна"
+    new_id = receipt.get("new_id")
+    if type(new_id) is int and 0 < new_id <= 2**63 - 1:
+        description += f". Новое фото ЕИС № {new_id}"
+    count = receipt.get("count")
+    if action in {"import_site_gallery", "attach_page_gallery"} and type(count) is int and 0 <= count <= 2**63 - 1:
+        description += f". Обработано фото: {count}"
+    # Include the exact checked fields that established the historical fact.
+    # Do not let arbitrary API text, other photos or tool arguments leak into context.
+    proof: dict[str, Any] = {}
+    mid = receipt.get("media_id")
+    pid = receipt.get("product_id")
+    if action == "delete_eis_media" and type(mid) is int and 0 < mid <= 2**63 - 1:
+        proof["deleted_media_id"] = mid
+    elif action in {"remove_bg_media", "remove_bg_site"} and type(new_id) is int and 0 < new_id <= 2**63 - 1:
+        proof.update(bg_removed=True, id=new_id)
+        if action == "remove_bg_media" and type(mid) is int and 0 < mid <= 2**63 - 1:
+            proof["replaced_media_id"] = mid
+    elif action == "attach_url" and type(new_id) is int and 0 < new_id <= 2**63 - 1:
+        proof["id"] = new_id
+        if type(pid) is int and 0 < pid <= 2**63 - 1:
+            proof["product_id"] = pid
+    elif action in {"import_site_gallery", "attach_page_gallery"}:
+        if type(pid) is int and 0 < pid <= 2**63 - 1:
+            proof["product_id"] = pid
+        if type(count) is int and 0 <= count <= 2**63 - 1:
+            proof["count"] = count
+    notice = f" ЕИС подтвердила выполненную операцию с фото. {description}."
+    if proof:
+        data = json.dumps({"ok": True, **proof}, separators=(",", ":"))
+        notice += f" Результат инструмента ЕИС {data}."
+    return notice
+
+
+def _get_eis_checkpoint_on_con(con: Any, session_id: str):
+    row = con.execute(
+        "select eis_checkpoint_summary, eis_checkpoint_upto_id from session_state where session_id=?",
+        (session_id,),
+    ).fetchone()
+    if not row:
+        return "", 0
+    summary = str(row["eis_checkpoint_summary"] or "")
+    upto_id = int(row["eis_checkpoint_upto_id"] or 0)
+    if not summary or upto_id <= 0:
+        return "", 0
+    return summary, upto_id
+
+
+def get_eis_compaction_checkpoint(session_id: str):
     with closing(_con()) as con:
-        rows = con.execute("select role, content, extra from messages where session_id=? "
-                           "order by id desc limit ?", (session_id, eff_limit)).fetchall()
-    out: list[dict] = []
-    for row in reversed(rows):
-        extra = json.loads(row["extra"] or "{}")
-        msg = {"role": row["role"], "content": row["content"]}
+        summary, upto_id = _get_eis_checkpoint_on_con(con, session_id)
+    if not summary or upto_id <= 0:
+        return None
+    return {"summary": summary, "upto_message_id": upto_id}
+
+
+def is_eis_session(session_id: str):
+    """Return True if the session uses EIS transcript preservation (by checkpoint, turn tags, or owner prefs)."""
+    with closing(_con()) as con:
+        _, upto_id = _get_eis_checkpoint_on_con(con, session_id)
+        if upto_id > 0:
+            return True
+        tagged = con.execute(
+            "select extra from messages where session_id=? and extra like '%eis_turn_id%' limit 5",
+            (session_id,),
+        ).fetchall()
+        for row in tagged:
+            if isinstance(_parse_extra(row["extra"]).get("eis_turn_id"), str):
+                return True
+        srow = con.execute("select owner from sessions where id=?", (session_id,)).fetchone()
+    if srow and srow["owner"]:
+        prefs = get_user_prefs(str(srow["owner"]))
+        if str(prefs.get("accountProfile") or "").strip().lower() == "eis":
+            return True
+    return False
+
+
+def _load_history_entries(
+    con: Any,
+    session_id: str,
+    eff_limit: int,
+    *,
+    eis_chat: bool = False,
+    max_id: int | None = None,
+):
+    ckpt_summary, ckpt_upto_id = _get_eis_checkpoint_on_con(con, session_id) if eis_chat else ("", 0)
+    wheres = ["session_id=?"]
+    params: list[Any] = [session_id]
+    if ckpt_summary and ckpt_upto_id > 0:
+        wheres.append("id > ?")
+        params.append(ckpt_upto_id)
+    if max_id is not None and max_id > 0:
+        wheres.append("id <= ?")
+        params.append(int(max_id))
+    params.append(eff_limit)
+    rows = con.execute(
+        f"select id, role, content, extra, created from messages where {' and '.join(wheres)} "
+        "order by id desc limit ?",
+        params,
+    ).fetchall()
+    entries = [(r, _parse_extra(r["extra"])) for r in reversed(rows)]
+    # A cancelled request must not be interpreted as a second instruction on
+    # the next turn. Use persisted IDs for every newly recorded message.
+    ids = list({e["eis_turn_id"] for _, e in entries if isinstance(e.get("eis_turn_id"), str)})
+    withdrawn: set[str] = set()
+    for offset in range(0, len(ids), 500):
+        batch = ids[offset:offset + 500]
+        placeholders = ",".join("?" for _ in batch)
+        withdrawn.update(r["id"] for r in con.execute(
+            "select id from turns where session_id=? and status in ('cancelled', 'interrupted') "
+            f"and id in ({placeholders})", [session_id, *batch],
+        ))
+    if eis_chat and entries and any(not e.get("eis_turn_id") for _, e in entries):
+        # Old versions had no message-to-turn key. Never assign one in
+        # SQLite. Treat unlinked blocks that started during a cancelled
+        # interval as non-actionable in the model view only.
+        windows = list(con.execute(
+            "select started, finished from turns where session_id=? "
+            "and status in ('cancelled', 'interrupted') and finished >= ? and started <= ?",
+            (session_id, entries[0][0]["created"], entries[-1][0]["created"]),
+        ))
+        legacy = None
+        for index, (row, extra) in enumerate(entries):
+            if extra.get("eis_turn_id"):
+                legacy = None
+                continue
+            if index == 0 or row["role"] == "user":
+                legacy = None
+                if any(w["started"] <= row["created"] <= w["finished"] for w in windows):
+                    legacy = f"legacy:{index}"
+                    withdrawn.add(legacy)
+            if legacy is not None:
+                extra["eis_turn_id"] = legacy
+
+    raw_items: list[tuple[dict[str, Any], int | str, bool]] = []
+    notices: dict[str, dict[str, Any]] = {}
+    tid_max_id: dict[str, int] = {}
+    for row, extra in entries:
+        row_id = int(row["id"])
+        tid = extra.get("eis_turn_id")
+        if isinstance(tid, str) and tid in withdrawn:
+            # Keep tool calls and responses together, including at a history limit.
+            # Never reissue cancelled instructions or feed pending tool arguments back.
+            prev_max = tid_max_id.get(tid, 0)
+            if row_id > prev_max:
+                tid_max_id[tid] = row_id
+            if tid not in notices:
+                raw_items.append(({"role": "user", "content": "[Запрос ЕИС остановлен.]"}, tid, False))
+                notice = {"role": "assistant", "content": "Остановлено. Не продолжать это задание. Перед новым изменением проверить текущее состояние."}
+                notices[tid] = notice
+                raw_items.append((notice, tid, True))
+            if row["role"] == "tool":
+                notices[tid]["content"] += _eis_photo_notice(extra.get("eis_photo_result"))
+            continue
+        msg: dict[str, Any] = {"role": row["role"], "content": row["content"]}
         if extra.get("tool_calls"):
             msg["tool_calls"] = extra["tool_calls"]
         if extra.get("thinking_blocks"):
@@ -607,10 +809,97 @@ def history(session_id: str, limit: int | None = None) -> list[dict]:
             msg["tool_call_id"] = extra["tool_call_id"]
         if extra.get("name"):
             msg["name"] = extra["name"]
-        out.append(msg)
-    while out and out[0].get("role") == "tool":
-        out.pop(0)
-    return out
+        raw_items.append((msg, row_id, False))
+
+    resolved: list[tuple[dict[str, Any], int, bool]] = [
+        (msg, tid_max_id[ref] if isinstance(ref, str) else ref, is_w_asst)
+        for msg, ref, is_w_asst in raw_items
+    ]
+    while resolved and resolved[0][0].get("role") == "tool":
+        resolved.pop(0)
+    if ckpt_summary and ckpt_upto_id > 0:
+        resolved.insert(0, ({"role": "assistant", "content": ckpt_summary}, ckpt_upto_id, False))
+    return resolved, ckpt_upto_id
+
+
+def history(session_id: str, limit: int | None = None, *, eis_chat: bool = False) -> list[dict]:
+    """Model context. messages() retains the user's original transcript and tool receipts."""
+    eff_limit = (
+        max(1, int(limit))
+        if limit is not None
+        else max(20, int(os.environ.get("MIYORI_HISTORY_LIMIT", "200")))
+    )
+    with closing(_con()) as con:
+        resolved, _ = _load_history_entries(con, session_id, eff_limit, eis_chat=eis_chat)
+    return [msg for msg, _, _ in resolved]
+
+
+def save_eis_compaction_checkpoint(
+    session_id: str,
+    summary_text: str,
+    keep_tail: int = 4,
+    *,
+    max_id: int | None = None,
+):
+    """Non-destructive EIS compaction checkpoint: keep messages table intact and advance checkpoint cursor."""
+    with closing(_con()) as con:
+        con.execute("BEGIN IMMEDIATE")
+        try:
+            resolved, prev_upto_id = _load_history_entries(
+                con, session_id, 100_000, eis_chat=True, max_id=max_id
+            )
+            total = len(resolved)
+            if total <= keep_tail + 1:
+                con.rollback()
+                return {
+                    "before": total,
+                    "after": total,
+                    "compacted": False,
+                    "upto_message_id": prev_upto_id,
+                }
+            split = max(0, total - max(0, keep_tail))
+            while split > 0 and (resolved[split][0].get("role") == "tool" or resolved[split][2]):
+                split -= 1
+            if split <= 1:
+                con.rollback()
+                return {
+                    "before": total,
+                    "after": total,
+                    "compacted": False,
+                    "upto_message_id": prev_upto_id,
+                }
+            new_upto_id = max(mid for _, mid, _ in resolved[:split])
+            if new_upto_id <= prev_upto_id:
+                con.rollback()
+                return {
+                    "before": total,
+                    "after": total,
+                    "compacted": False,
+                    "upto_message_id": prev_upto_id,
+                }
+            now = time.time()
+            con.execute(
+                "insert into session_state(session_id, updated, eis_checkpoint_summary, eis_checkpoint_upto_id) "
+                "values(?,?,?,?) "
+                "on conflict(session_id) do update set "
+                "eis_checkpoint_summary=excluded.eis_checkpoint_summary, "
+                "eis_checkpoint_upto_id=excluded.eis_checkpoint_upto_id, "
+                "updated=excluded.updated",
+                (session_id, now, summary_text, int(new_upto_id)),
+            )
+            con.execute("update sessions set updated=? where id=?", (now, session_id))
+            con.commit()
+            after = (total - split) + 1
+        except BaseException:
+            if con.in_transaction:
+                con.rollback()
+            raise
+    return {
+        "before": total,
+        "after": after,
+        "compacted": True,
+        "upto_message_id": int(new_upto_id),
+    }
 
 
 def sessions(limit: int = 50, project_id: str | None = None,
@@ -643,7 +932,7 @@ def messages(session_id: str, limit: int = 200) -> list[dict]:
     with closing(_con()) as con:
         rows = con.execute("select role, content, extra, created from messages where session_id=? "
                            "order by id limit ?", (session_id, limit)).fetchall()
-    return [{"role": r["role"], "content": r["content"], "extra": json.loads(r["extra"] or "{}"),
+    return [{"role": r["role"], "content": r["content"], "extra": _parse_extra(r["extra"]),
              "created": r["created"]} for r in rows]
 
 
@@ -868,7 +1157,7 @@ def mask_stored_tool_outputs(session_id: str, keep_tail: int, min_chars: int) ->
             content = row["content"] or ""
             if len(content) <= min_chars or content.startswith("[Observation masked:"):
                 continue
-            extra = json.loads(row["extra"] or "{}")
+            extra = _parse_extra(row["extra"])
             tname = extra.get("name") or "tool"
             stub = f"[Observation masked: tool={tname}, original={len(content)} chars; head={content[:220]!r}...]"
             extra["masked"] = True
