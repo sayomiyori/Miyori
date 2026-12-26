@@ -208,6 +208,39 @@ def _resolve_warehouse(raw: str) -> str:
     return _WAREHOUSE_ALIASES.get(clean, (raw or "").strip())
 
 
+_MAX_EIS_RESPONSE_BYTES = 8 * 1024 * 1024
+
+
+def _parse_int(
+    value: Any,
+    name: str,
+    *,
+    minimum: int | None = None,
+    maximum: int | None = None,
+):
+    if value is None or isinstance(value, bool):
+        return None, f"{name} must be an integer"
+    if isinstance(value, int):
+        parsed = value
+    elif isinstance(value, str) and re.fullmatch(r"[+-]?[0-9]+", value.strip()):
+        parsed = int(value.strip())
+    else:
+        return None, f"{name} must be an integer"
+    if minimum is not None and parsed < minimum:
+        if minimum == 1 and maximum is None:
+            return None, f"{name} must be a positive integer"
+        if minimum == 0 and maximum is None:
+            return None, f"{name} must be non-negative"
+        if maximum is not None:
+            return None, f"{name} must be between {minimum} and {maximum}"
+        return None, f"{name} must be at least {minimum}"
+    if maximum is not None and parsed > maximum:
+        if minimum is not None:
+            return None, f"{name} must be between {minimum} and {maximum}"
+        return None, f"{name} must be at most {maximum}"
+    return parsed, None
+
+
 def _call_eis(
     method: str,
     path: str,
@@ -226,20 +259,61 @@ def _call_eis(
         "Accept": "application/json",
     }
     clean_params = {k: v for k, v in (params or {}).items() if v is not None and v != ""}
+    status_code = 0
+    raw_text = ""
+    parsed_data: Any = None
+    has_parsed = False
     try:
-        with httpx.Client(timeout=timeout or _timeout(), follow_redirects=False) as client:
-            resp = client.request(method.upper(), url, params=clean_params or None, json=payload, headers=headers)
+        with httpx.Client(timeout=timeout or _timeout(), follow_redirects=False, trust_env=False) as client:
+            if hasattr(client, "stream"):
+                with client.stream(
+                    method.upper(), url, params=clean_params or None, json=payload, headers=headers
+                ) as resp:
+                    status_code = int(resp.status_code)
+                    cl_hdr = (resp.headers.get("content-length") if getattr(resp, "headers", None) is not None else None) or ""
+                    if cl_hdr.strip().isdigit() and int(cl_hdr.strip()) > _MAX_EIS_RESPONSE_BYTES:
+                        return False, f"EIS response exceeded {_MAX_EIS_RESPONSE_BYTES} byte limit"
+                    buf = bytearray()
+                    for chunk in resp.iter_bytes():
+                        if not chunk:
+                            continue
+                        buf.extend(chunk)
+                        if len(buf) > _MAX_EIS_RESPONSE_BYTES:
+                            return False, f"EIS response exceeded {_MAX_EIS_RESPONSE_BYTES} byte limit"
+                    raw_text = bytes(buf).decode("utf-8", errors="replace")
+            else:
+                resp = client.request(
+                    method.upper(), url, params=clean_params or None, json=payload, headers=headers
+                )
+                status_code = int(resp.status_code)
+                raw_bytes = getattr(resp, "content", None)
+                if isinstance(raw_bytes, (bytes, bytearray)):
+                    if len(raw_bytes) > _MAX_EIS_RESPONSE_BYTES:
+                        return False, f"EIS response exceeded {_MAX_EIS_RESPONSE_BYTES} byte limit"
+                    raw_text = bytes(raw_bytes).decode("utf-8", errors="replace")
+                else:
+                    raw_text = str(getattr(resp, "text", "") or "")
+                    if len(raw_text.encode("utf-8", errors="replace")) > _MAX_EIS_RESPONSE_BYTES:
+                        return False, f"EIS response exceeded {_MAX_EIS_RESPONSE_BYTES} byte limit"
+                    try:
+                        parsed_data = resp.json()
+                        has_parsed = True
+                    except ValueError:
+                        pass
     except httpx.HTTPError as exc:
         return False, f"EIS connection error: {type(exc).__name__}"
 
-    try:
-        data = resp.json()
-    except ValueError:
-        data = {"raw": clip(resp.text, 4000)}
+    if has_parsed:
+        data = parsed_data
+    else:
+        try:
+            data = json.loads(raw_text)
+        except ValueError:
+            data = {"raw": clip(raw_text, 4000)}
 
-    if not 200 <= resp.status_code < 300:
+    if not 200 <= status_code < 300:
         detail = data.get("detail") if isinstance(data, dict) else None
-        return False, f"EIS HTTP {resp.status_code}: {detail or str(data)[:400]}"
+        return False, f"EIS HTTP {status_code}: {detail or str(data)[:400]}"
     return True, data
 
 
@@ -603,9 +677,9 @@ def eis_search_products(
 @mcp.tool()
 def eis_get_product(product_id: int) -> str:
     """Get full EIS product card by product_id: 1C fields, site title/description overrides, variants (barcodes, sizes, colors, retail prices, Sevastopol/Simferopol ATP stock), EIS media, MODX site gallery, publication blockers, and content conflict warning."""
-    pid = int(product_id)
-    if pid <= 0:
-        return fail("product_id must be a positive integer")
+    pid, err = _parse_int(product_id, "product_id", minimum=1)
+    if err or pid is None:
+        return fail(err or "product_id must be a positive integer")
     success, data = _call_eis("GET", f"/products/{pid}")
     if not success:
         return fail(str(data))
@@ -615,15 +689,24 @@ def eis_get_product(product_id: int) -> str:
 @mcp.tool()
 def eis_list_product_photos(product_id: int, offset: int = 0, limit: int = 20) -> str:
     """List one page of existing site and EIS photos, in gallery order. Follow next_offset until null to read both sources; cover marks the current cover. Site photos have site_index (zero-based), EIS photos have media_id. All pages should have the same gallery_version; restart if it changes. Refresh the inventory after changes."""
-    pid = int(product_id)
-    if pid <= 0:
-        return fail("product_id must be a positive integer")
-    if offset < 0 or not 1 <= limit <= 20:
-        return fail("offset must be non-negative and limit must be between 1 and 20")
-    success, data = _call_eis("GET", f"/products/{pid}/photos", params={"offset": offset, "limit": limit})
+    pid, err = _parse_int(product_id, "product_id", minimum=1)
+    if err or pid is None:
+        return fail(err or "product_id must be a positive integer")
+    off, off_err = _parse_int(offset, "offset", minimum=0)
+    if off_err or off is None:
+        return fail(off_err or "offset must be non-negative")
+    lim, lim_err = _parse_int(limit, "limit", minimum=1, maximum=20)
+    if lim_err or lim is None:
+        return fail(lim_err or "limit must be between 1 and 20")
+    success, data = _call_eis("GET", f"/products/{pid}/photos", params={"offset": off, "limit": lim})
     if not success:
         return fail(str(data))
-    return ok(**data)
+    if not isinstance(data, dict):
+        return fail("EIS returned non-object response for product photos")
+    if data.get("ok") is False:
+        return fail(str(data.get("error") or "EIS error"))
+    payload = {k: v for k, v in data.items() if k != "ok"}
+    return ok(**payload)
 
 
 @mcp.tool()
@@ -753,9 +836,9 @@ def eis_update_product(
     err = _require_write_gate()
     if err:
         return fail(err)
-    pid = int(product_id)
-    if pid <= 0:
-        return fail("product_id must be a positive integer")
+    pid, pid_err = _parse_int(product_id, "product_id", minimum=1)
+    if pid_err or pid is None:
+        return fail(pid_err or "product_id must be a positive integer")
     if site_title is None and site_description is None:
         return fail("provide site_title and/or site_description")
     payload: dict[str, Any] = {}
@@ -779,15 +862,18 @@ def eis_moderate_product(
     err = _require_write_gate()
     if err:
         return fail(err)
-    pid = int(product_id)
-    if pid <= 0:
-        return fail("product_id must be a positive integer")
+    pid, pid_err = _parse_int(product_id, "product_id", minimum=1)
+    if pid_err or pid is None:
+        return fail(pid_err or "product_id must be a positive integer")
     act = (action or "").strip().lower()
     if act not in _VALID_MOD_ACTIONS:
         return fail("action must be approve|unpublish|draft")
     payload: dict[str, Any] = {"action": act, "actor": "miyori-agent"}
     if modx_parent_id is not None:
-        payload["modx_parent_id"] = int(modx_parent_id)
+        mpid, mpid_err = _parse_int(modx_parent_id, "modx_parent_id", minimum=0)
+        if mpid_err or mpid is None:
+            return fail(mpid_err or "modx_parent_id must be a non-negative integer")
+        payload["modx_parent_id"] = mpid
     success, data = _call_eis("POST", f"/products/{pid}/moderate", payload=payload)
     if not success:
         return fail(str(data))
@@ -798,9 +884,66 @@ _NAT64_NETS = (
     ipaddress.ip_network("64:ff9b::/96"),
     ipaddress.ip_network("64:ff9b:1::/48"),
 )
+_CLOUD_METADATA_HOSTS = frozenset({
+    "metadata.google.internal",
+    "metadata.goog",
+    "metadata",
+    "instance-data",
+})
+_BLOCKED_METADATA_IPS = frozenset({"100.100.100.200", "fd00:ec2::254"})
+
+
+def _parse_noncanonical_ipv4(host: str):
+    """Parse decimal, hex, octal, or shorthand IPv4 literals rejected by ipaddress.ip_address."""
+    if not host or ":" in host:
+        return None
+    parts = host.split(".")
+    if not (1 <= len(parts) <= 4):
+        return None
+    nums: list[int] = []
+    for part in parts:
+        if not part or not part.isascii():
+            return None
+        low = part.lower()
+        try:
+            if low.startswith("0x"):
+                if len(low) <= 2 or not all(c in "0123456789abcdef" for c in low[2:]):
+                    return None
+                val = int(low, 16)
+            elif low.startswith("0") and len(low) > 1:
+                if not all(c in "01234567" for c in low):
+                    return None
+                val = int(low, 8)
+            else:
+                if not low.isdigit():
+                    return None
+                val = int(low, 10)
+        except ValueError:
+            return None
+        nums.append(val)
+    n = len(nums)
+    if n == 1:
+        if not (0 <= nums[0] <= 0xFFFFFFFF):
+            return None
+        packed = nums[0]
+    elif n == 2:
+        if not (0 <= nums[0] <= 0xFF and 0 <= nums[1] <= 0xFFFFFF):
+            return None
+        packed = (nums[0] << 24) | nums[1]
+    elif n == 3:
+        if not (0 <= nums[0] <= 0xFF and 0 <= nums[1] <= 0xFF and 0 <= nums[2] <= 0xFFFF):
+            return None
+        packed = (nums[0] << 24) | (nums[1] << 16) | nums[2]
+    else:
+        if any(not (0 <= x <= 0xFF) for x in nums):
+            return None
+        packed = (nums[0] << 24) | (nums[1] << 16) | (nums[2] << 8) | nums[3]
+    return ipaddress.IPv4Address(packed)
 
 
 def _ip_addr_is_public(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if str(addr).lower() in _BLOCKED_METADATA_IPS:
+        return False
     if isinstance(addr, ipaddress.IPv6Address):
         if any(addr in net for net in _NAT64_NETS):
             return False
@@ -835,23 +978,32 @@ def _is_public_ip(value: str) -> bool:
 
 def _validate_public_media_url(raw: str) -> tuple[str, str | None]:
     # shortcut: EIS API accepts only a URL string, so EIS backend download must also enforce IP-pinning and redirect validation.
-    clean = (raw or "").strip()
+    if not isinstance(raw, str):
+        return "", "URL is required"
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in raw):
+        return "", "invalid characters in URL"
+    clean = raw.strip(" ")
     if not clean:
         return "", "URL is required"
-    if "\\" in clean or "\r" in clean or "\n" in clean:
+    if "\\" in clean or any(ord(c) <= 0x20 or ord(c) == 0x7F for c in clean):
         return "", "invalid characters in URL"
     try:
         parts = urlsplit(clean)
-        port = parts.port or (443 if parts.scheme.lower() == "https" else 80)
+        raw_port = parts.port
     except ValueError:
         return "", "invalid URL"
     if parts.scheme.lower() not in ("http", "https"):
         return "", f"URL scheme not allowed: {parts.scheme or '(none)'}"
+    if raw_port is not None and not (1 <= raw_port <= 65535):
+        return "", f"invalid URL port: {raw_port}"
+    port = raw_port if raw_port is not None else (443 if parts.scheme.lower() == "https" else 80)
     if parts.username is not None or parts.password is not None:
         return "", "URL credentials are not allowed"
     host = (parts.hostname or "").strip().lower().rstrip(".")
     if not host:
         return "", "URL must include a hostname"
+    if host in _CLOUD_METADATA_HOSTS or host in _BLOCKED_METADATA_IPS:
+        return "", f"non-public destination blocked: {host}"
     try:
         ipaddress.ip_address(host)
         is_literal = True
@@ -861,6 +1013,8 @@ def _validate_public_media_url(raw: str) -> tuple[str, str | None]:
         if not _is_public_ip(host):
             return "", f"non-public destination blocked: {host}"
         return clean, None
+    if _parse_noncanonical_ipv4(host) is not None:
+        return "", f"non-canonical IP literal blocked: {host}"
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except socket.gaierror as exc:
@@ -871,6 +1025,31 @@ def _validate_public_media_url(raw: str) -> tuple[str, str | None]:
     for addr in addresses:
         if not _is_public_ip(addr):
             return "", f"destination resolves to non-public address: {host}"
+    return clean, None
+
+
+def _validate_site_gallery_url(raw: str, *, require_public_if_absolute: bool = False):
+    if not isinstance(raw, str):
+        return "", "site_gallery_url is required"
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in raw):
+        return "", "invalid characters in site_gallery_url"
+    clean = raw.strip(" ")
+    if not clean:
+        return "", "site_gallery_url is required"
+    if "\\" in clean or any(ord(c) <= 0x20 or ord(c) == 0x7F for c in clean):
+        return "", "invalid characters in site_gallery_url"
+    try:
+        parts = urlsplit(clean)
+    except ValueError:
+        return "", "invalid site_gallery_url"
+    if parts.scheme:
+        if parts.scheme.lower() not in ("http", "https"):
+            return "", f"URL scheme not allowed: {parts.scheme}"
+        if require_public_if_absolute:
+            return _validate_public_media_url(clean)
+        return clean, None
+    if parts.netloc:
+        return "", "protocol-relative site_gallery_url is not allowed"
     return clean, None
 
 
@@ -896,8 +1075,9 @@ def eis_manage_media(
         return fail(err)
     act = (action or "").strip().lower()
     if act == "attach_url":
-        if not product_id or int(product_id) <= 0:
-            return fail("product_id is required for attach_url")
+        pid, pid_err = _parse_int(product_id, "product_id", minimum=1)
+        if pid_err or pid is None:
+            return fail(pid_err or "product_id is required for attach_url")
         clean_url, url_err = _validate_public_media_url(image_url)
         if url_err:
             return fail(url_err)
@@ -906,63 +1086,81 @@ def eis_manage_media(
             "remove_bg": bool(remove_bg),
         }
         if variant_id is not None:
-            payload["variant_id"] = int(variant_id)
+            vid, vid_err = _parse_int(variant_id, "variant_id", minimum=1)
+            if vid_err or vid is None:
+                return fail(vid_err or "variant_id must be a positive integer")
+            payload["variant_id"] = vid
         if filename.strip():
             payload["filename"] = filename.strip()[:120]
-        success, data = _call_eis("POST", f"/products/{int(product_id)}/media-from-url", payload=payload, timeout=75.0)
+        success, data = _call_eis("POST", f"/products/{pid}/media-from-url", payload=payload, timeout=75.0)
     elif act == "attach_page_gallery":
-        if not product_id or int(product_id) <= 0:
-            return fail("product_id is required for attach_page_gallery")
+        pid, pid_err = _parse_int(product_id, "product_id", minimum=1)
+        if pid_err or pid is None:
+            return fail(pid_err or "product_id is required for attach_page_gallery")
         target_page, page_err = _validate_public_media_url(page_url or image_url)
         if page_err:
             return fail(page_err)
+        m_img, m_err = _parse_int(max_images if max_images is not None else 10, "max_images", minimum=1)
+        if m_err or m_img is None:
+            return fail(m_err or "max_images must be a positive integer")
         payload = {
             "page_url": target_page,
-            "max_images": max(1, min(int(max_images or 10), 12)),
+            "max_images": max(1, min(m_img, 12)),
             "remove_bg": bool(remove_bg),
         }
         if variant_id is not None:
-            payload["variant_id"] = int(variant_id)
-        success, data = _call_eis("POST", f"/products/{int(product_id)}/media-from-page", payload=payload, timeout=150.0)
+            vid, vid_err = _parse_int(variant_id, "variant_id", minimum=1)
+            if vid_err or vid is None:
+                return fail(vid_err or "variant_id must be a positive integer")
+            payload["variant_id"] = vid
+        success, data = _call_eis("POST", f"/products/{pid}/media-from-page", payload=payload, timeout=150.0)
     elif act == "import_site_gallery":
-        if not product_id or int(product_id) <= 0:
-            return fail("product_id is required for import_site_gallery")
+        pid, pid_err = _parse_int(product_id, "product_id", minimum=1)
+        if pid_err or pid is None:
+            return fail(pid_err or "product_id is required for import_site_gallery")
         if not isinstance(site_gallery_version, str) or not re.fullmatch(r"[0-9a-f]{64}", site_gallery_version):
             return fail("site_gallery_version must be the current 64-character lowercase hex version from the photo inventory")
         success, data = _call_eis(
             "POST",
-            f"/products/{int(product_id)}/site-gallery/import",
+            f"/products/{pid}/site-gallery/import",
             payload={"gallery_version": site_gallery_version},
             timeout=150.0,
         )
     elif act == "remove_bg_media":
-        if not media_id or int(media_id) <= 0:
-            return fail("media_id is required for remove_bg_media")
-        success, data = _call_eis("POST", f"/media/{int(media_id)}/remove-bg", timeout=75.0)
+        mid, mid_err = _parse_int(media_id, "media_id", minimum=1)
+        if mid_err or mid is None:
+            return fail(mid_err or "media_id is required for remove_bg_media")
+        success, data = _call_eis("POST", f"/media/{mid}/remove-bg", timeout=75.0)
     elif act == "remove_bg_site":
-        if not product_id or int(product_id) <= 0:
-            return fail("product_id is required for remove_bg_site")
-        if site_photo_index is None or site_photo_index < 0:
-            return fail("site_photo_index must be non-negative for remove_bg_site")
-        if not (site_gallery_url or "").strip():
-            return fail("site_gallery_url is required for remove_bg_site")
+        pid, pid_err = _parse_int(product_id, "product_id", minimum=1)
+        if pid_err or pid is None:
+            return fail(pid_err or "product_id is required for remove_bg_site")
+        sidx, sidx_err = _parse_int(site_photo_index, "site_photo_index", minimum=0)
+        if sidx_err or sidx is None:
+            return fail(sidx_err or "site_photo_index must be non-negative for remove_bg_site")
+        clean_site_url, site_err = _validate_site_gallery_url(site_gallery_url, require_public_if_absolute=True)
+        if site_err:
+            return fail(site_err)
         if not isinstance(site_gallery_version, str) or not re.fullmatch(r"[0-9a-f]{64}", site_gallery_version):
             return fail("site_gallery_version must be the current 64-character lowercase hex version from the photo inventory")
-        payload = {"index": site_photo_index, "url": site_gallery_url, "gallery_version": site_gallery_version}
-        success, data = _call_eis("POST", f"/products/{int(product_id)}/site-photo/remove-bg", payload=payload, timeout=75.0)
+        payload = {"index": sidx, "url": clean_site_url, "gallery_version": site_gallery_version}
+        success, data = _call_eis("POST", f"/products/{pid}/site-photo/remove-bg", payload=payload, timeout=75.0)
     elif act == "delete_eis_media":
-        if not media_id or int(media_id) <= 0:
-            return fail("media_id is required for delete_eis_media")
-        success, data = _call_eis("DELETE", f"/media/{int(media_id)}")
+        mid, mid_err = _parse_int(media_id, "media_id", minimum=1)
+        if mid_err or mid is None:
+            return fail(mid_err or "media_id is required for delete_eis_media")
+        success, data = _call_eis("DELETE", f"/media/{mid}")
     elif act == "remove_site_gallery":
         if clear_site_gallery:
             return fail("Clearing the site gallery is not allowed; remove one explicitly named photo at a time using site_gallery_url")
-        if not product_id or int(product_id) <= 0:
-            return fail("product_id is required for remove_site_gallery")
-        if not (site_gallery_url or "").strip():
-            return fail("site_gallery_url is required for remove_site_gallery")
-        payload = {"clear_all": False, "url": site_gallery_url.strip()}
-        success, data = _call_eis("POST", f"/products/{int(product_id)}/site-gallery/remove", payload=payload)
+        pid, pid_err = _parse_int(product_id, "product_id", minimum=1)
+        if pid_err or pid is None:
+            return fail(pid_err or "product_id is required for remove_site_gallery")
+        clean_site_url, site_err = _validate_site_gallery_url(site_gallery_url, require_public_if_absolute=False)
+        if site_err:
+            return fail(site_err)
+        payload = {"clear_all": False, "url": clean_site_url}
+        success, data = _call_eis("POST", f"/products/{pid}/site-gallery/remove", payload=payload)
     else:
         return fail("action must be attach_url|attach_page_gallery|import_site_gallery|remove_bg_media|remove_bg_site|delete_eis_media|remove_site_gallery")
     if not success:
