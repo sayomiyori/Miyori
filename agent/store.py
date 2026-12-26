@@ -586,18 +586,106 @@ def append(session_id: str, role: str, content: str, extra: dict | None = None) 
         con.commit()
 
 
-def history(session_id: str, limit: int | None = None) -> list[dict]:
+def _eis_photo_notice(receipt: Any) -> str:
+    """Render only known facts. Raw paths, names and instructions stay in messages()."""
+    if not isinstance(receipt, dict):
+        return ""
+    action = receipt.get("action")
+    confirmed = receipt.get("confirmed") is True
+    description = {
+        "delete_eis_media": "Удаление фото ЕИС",
+        "remove_site_gallery": "Удаление фото MODX",
+        "remove_bg_media": "Удаление фона фото ЕИС",
+        "remove_bg_site": "Удаление фона фото MODX",
+    }.get(action) if isinstance(action, str) else None
+    if not description:
+        return ""
+    for key, label in (("media_id", " № "), ("product_id", " товара № "), ("site_index", ", позиция в старой галерее № ")):
+        value = receipt.get(key)
+        if type(value) is int and 0 <= value <= 2**63 - 1:
+            description += f"{label}{value + 1 if key == 'site_index' else value}"
+    if not confirmed:
+        return f" Результат операции с фото не подтверждён. {description}. Состояние неизвестно."
+    if action == "remove_site_gallery":
+        description += ". Указанного снимка нет в оставшейся галерее. Исходная позиция неизвестна"
+    new_id = receipt.get("new_id")
+    if type(new_id) is int and 0 < new_id <= 2**63 - 1:
+        description += f". Новое фото ЕИС № {new_id}"
+    # Include the exact checked fields that established the historical fact.
+    # Do not let arbitrary API text, other photos or tool arguments leak into context.
+    proof: dict[str, Any] = {}
+    mid = receipt.get("media_id")
+    if action == "delete_eis_media" and type(mid) is int and 0 < mid <= 2**63 - 1:
+        proof["deleted_media_id"] = mid
+    elif action in {"remove_bg_media", "remove_bg_site"} and type(new_id) is int and 0 < new_id <= 2**63 - 1:
+        proof.update(bg_removed=True, id=new_id)
+        if action == "remove_bg_media" and type(mid) is int and 0 < mid <= 2**63 - 1:
+            proof["replaced_media_id"] = mid
+    notice = f" ЕИС подтвердила выполненную операцию с фото. {description}."
+    if proof:
+        data = json.dumps({"ok": True, **proof}, separators=(",", ":"))
+        notice += f" Результат инструмента ЕИС {data}."
+    return notice
+
+
+def history(session_id: str, limit: int | None = None, *, eis_chat: bool = False) -> list[dict]:
+    """Model context. messages() retains the user's original transcript and tool receipts."""
     eff_limit = (
         max(1, int(limit))
         if limit is not None
         else max(20, int(os.environ.get("MIYORI_HISTORY_LIMIT", "200")))
     )
     with closing(_con()) as con:
-        rows = con.execute("select role, content, extra from messages where session_id=? "
+        rows = con.execute("select role, content, extra, created from messages where session_id=? "
                            "order by id desc limit ?", (session_id, eff_limit)).fetchall()
+        entries = [(r, json.loads(r["extra"] or "{}")) for r in reversed(rows)]
+        # A cancelled request must not be interpreted as a second instruction on
+        # the next turn. Use persisted IDs for every newly recorded message.
+        ids = list({e["eis_turn_id"] for _, e in entries if isinstance(e.get("eis_turn_id"), str)})
+        withdrawn: set[str] = set()
+        for offset in range(0, len(ids), 500):
+            batch = ids[offset:offset + 500]
+            placeholders = ",".join("?" for _ in batch)
+            withdrawn.update(r["id"] for r in con.execute(
+                "select id from turns where session_id=? and status in ('cancelled', 'interrupted') "
+                f"and id in ({placeholders})", [session_id, *batch],
+            ))
+        if eis_chat and entries and any(not e.get("eis_turn_id") for _, e in entries):
+            # Old versions had no message-to-turn key. Never assign one in
+            # SQLite. Treat unlinked blocks that started during a cancelled
+            # interval as non-actionable in the model view only.
+            windows = list(con.execute(
+                "select started, finished from turns where session_id=? "
+                "and status in ('cancelled', 'interrupted') and finished >= ? and started <= ?",
+                (session_id, entries[0][0]["created"], entries[-1][0]["created"]),
+            ))
+            legacy = None
+            for index, (row, extra) in enumerate(entries):
+                if extra.get("eis_turn_id"):
+                    legacy = None
+                    continue
+                if index == 0 or row["role"] == "user":
+                    legacy = None
+                    if any(w["started"] <= row["created"] <= w["finished"] for w in windows):
+                        legacy = f"legacy:{index}"
+                        withdrawn.add(legacy)
+                if legacy is not None:
+                    extra["eis_turn_id"] = legacy
     out: list[dict] = []
-    for row in reversed(rows):
-        extra = json.loads(row["extra"] or "{}")
+    notices: dict[str, dict] = {}
+    for row, extra in entries:
+        tid = extra.get("eis_turn_id")
+        if isinstance(tid, str) and tid in withdrawn:
+            # Keep tool calls and responses together, including at a history limit.
+            # Never reissue cancelled instructions or feed pending tool arguments back.
+            if tid not in notices:
+                out.append({"role": "user", "content": "[Запрос ЕИС остановлен.]"})
+                notice = {"role": "assistant", "content": "Остановлено. Не продолжать это задание. Перед новым изменением проверить текущее состояние."}
+                notices[tid] = notice
+                out.append(notice)
+            if row["role"] == "tool":
+                notices[tid]["content"] += _eis_photo_notice(extra.get("eis_photo_result"))
+            continue
         msg = {"role": row["role"], "content": row["content"]}
         if extra.get("tool_calls"):
             msg["tool_calls"] = extra["tool_calls"]

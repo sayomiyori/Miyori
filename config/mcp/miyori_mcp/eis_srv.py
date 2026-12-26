@@ -237,7 +237,7 @@ def _call_eis(
     except ValueError:
         data = {"raw": clip(resp.text, 4000)}
 
-    if resp.status_code >= 400:
+    if not 200 <= resp.status_code < 300:
         detail = data.get("detail") if isinstance(data, dict) else None
         return False, f"EIS HTTP {resp.status_code}: {detail or str(data)[:400]}"
     return True, data
@@ -613,6 +613,20 @@ def eis_get_product(product_id: int) -> str:
 
 
 @mcp.tool()
+def eis_list_product_photos(product_id: int, offset: int = 0, limit: int = 20) -> str:
+    """List one page of existing site and EIS photos, in gallery order. Follow next_offset until null to read both sources; cover marks the current cover. Site photos have site_index (zero-based), EIS photos have media_id. All pages should have the same gallery_version; restart if it changes. Refresh the inventory after changes."""
+    pid = int(product_id)
+    if pid <= 0:
+        return fail("product_id must be a positive integer")
+    if offset < 0 or not 1 <= limit <= 20:
+        return fail("offset must be non-negative and limit must be between 1 and 20")
+    success, data = _call_eis("GET", f"/products/{pid}/photos", params={"offset": offset, "limit": limit})
+    if not success:
+        return fail(str(data))
+    return ok(**data)
+
+
+@mcp.tool()
 def eis_exchanges(limit: int = 15) -> str:
     """Inspect 1C CommerceML exchange status, last successful import, staleness, warnings, and missing barcode counts."""
     lim = max(1, min(int(limit or 15), 50))
@@ -873,8 +887,10 @@ def eis_manage_media(
     page_url: str = "",
     max_images: int = 10,
     remove_bg: bool = True,
+    site_photo_index: int | None = None,
+    site_gallery_version: str = "",
 ) -> str:
-    """Manage EIS product photos (requires EIS_ALLOW_WRITE=1): action='attach_url' downloads one public image URL; action='attach_page_gallery' extracts and attaches all product gallery photos from page_url; action='remove_bg_media' removes background on an existing EIS photo (media_id); action='delete_eis_media' deletes an EIS media asset; action='remove_site_gallery' removes an old MODX gallery photo."""
+    """Manage EIS product photos (requires EIS_ALLOW_WRITE=1): action='attach_url' downloads one public image URL; action='attach_page_gallery' extracts and attaches external page photos; action='import_site_gallery' copies the existing MODX gallery using product_id and the current site_gallery_version, without background removal; action='remove_bg_media' removes background on an existing EIS photo (media_id); action='remove_bg_site' processes a site photo using product_id, zero-based site_photo_index, exact site_gallery_url and site_gallery_version from the current inventory; action='delete_eis_media' deletes an EIS media asset; action='remove_site_gallery' removes one old MODX gallery photo by exact site_gallery_url. Clearing the whole gallery is not allowed."""
     err = _require_write_gate()
     if err:
         return fail(err)
@@ -908,23 +924,47 @@ def eis_manage_media(
         if variant_id is not None:
             payload["variant_id"] = int(variant_id)
         success, data = _call_eis("POST", f"/products/{int(product_id)}/media-from-page", payload=payload, timeout=150.0)
+    elif act == "import_site_gallery":
+        if not product_id or int(product_id) <= 0:
+            return fail("product_id is required for import_site_gallery")
+        if not isinstance(site_gallery_version, str) or not re.fullmatch(r"[0-9a-f]{64}", site_gallery_version):
+            return fail("site_gallery_version must be the current 64-character lowercase hex version from the photo inventory")
+        success, data = _call_eis(
+            "POST",
+            f"/products/{int(product_id)}/site-gallery/import",
+            payload={"gallery_version": site_gallery_version},
+            timeout=150.0,
+        )
     elif act == "remove_bg_media":
         if not media_id or int(media_id) <= 0:
             return fail("media_id is required for remove_bg_media")
         success, data = _call_eis("POST", f"/media/{int(media_id)}/remove-bg", timeout=75.0)
+    elif act == "remove_bg_site":
+        if not product_id or int(product_id) <= 0:
+            return fail("product_id is required for remove_bg_site")
+        if site_photo_index is None or site_photo_index < 0:
+            return fail("site_photo_index must be non-negative for remove_bg_site")
+        if not (site_gallery_url or "").strip():
+            return fail("site_gallery_url is required for remove_bg_site")
+        if not isinstance(site_gallery_version, str) or not re.fullmatch(r"[0-9a-f]{64}", site_gallery_version):
+            return fail("site_gallery_version must be the current 64-character lowercase hex version from the photo inventory")
+        payload = {"index": site_photo_index, "url": site_gallery_url, "gallery_version": site_gallery_version}
+        success, data = _call_eis("POST", f"/products/{int(product_id)}/site-photo/remove-bg", payload=payload, timeout=75.0)
     elif act == "delete_eis_media":
         if not media_id or int(media_id) <= 0:
             return fail("media_id is required for delete_eis_media")
         success, data = _call_eis("DELETE", f"/media/{int(media_id)}")
     elif act == "remove_site_gallery":
+        if clear_site_gallery:
+            return fail("Clearing the site gallery is not allowed; remove one explicitly named photo at a time using site_gallery_url")
         if not product_id or int(product_id) <= 0:
             return fail("product_id is required for remove_site_gallery")
-        payload = {"clear_all": bool(clear_site_gallery)}
-        if site_gallery_url.strip():
-            payload["url"] = site_gallery_url.strip()
+        if not (site_gallery_url or "").strip():
+            return fail("site_gallery_url is required for remove_site_gallery")
+        payload = {"clear_all": False, "url": site_gallery_url.strip()}
         success, data = _call_eis("POST", f"/products/{int(product_id)}/site-gallery/remove", payload=payload)
     else:
-        return fail("action must be attach_url|attach_page_gallery|remove_bg_media|delete_eis_media|remove_site_gallery")
+        return fail("action must be attach_url|attach_page_gallery|import_site_gallery|remove_bg_media|remove_bg_site|delete_eis_media|remove_site_gallery")
     if not success:
         return fail(str(data))
     return ok(media=data)
