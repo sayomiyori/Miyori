@@ -3056,7 +3056,7 @@ async def _cleanup_turn_task(task: asyncio.Task[Any], cancel_ev: asyncio.Event) 
     """Cooperatively cancel an in-flight turn task on stream exit or client disconnect."""
     cancel_ev.set()
     if not task.done():
-        if not task.cancelling():
+        if not getattr(task, "cancelling", lambda: 0)():
             task.cancel()
         with anyio.CancelScope(shield=True):
             try:
@@ -3305,6 +3305,8 @@ async def api_chat(request: Request, body: ChatIn, user: str = Depends(auth)) ->
                 if item is None:
                     completed = True
                     break
+                if isinstance(item, dict) and item.get("type") in ("done", "error", "cancelled"):
+                    completed = True
                 yield "data: " + json.dumps(item, ensure_ascii=False) + "\n\n"
                 last_emit = time.monotonic()
         except asyncio.CancelledError:
@@ -3312,7 +3314,9 @@ async def api_chat(request: Request, body: ChatIn, user: str = Depends(auth)) ->
             raise
         finally:
             stream_open = False
-            if is_ephemeral or (body.cancel_on_disconnect and not completed):
+            if is_ephemeral or (
+                body.cancel_on_disconnect and not completed and not core.is_turn_reply_saved(tid)
+            ):
                 await _cleanup_turn_task(task, cancel_ev)
         if not disconnected:
             yield "data: " + json.dumps({"type": "eof"}) + "\n\n"
