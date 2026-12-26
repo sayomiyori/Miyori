@@ -95,6 +95,13 @@ def _refresh_lock() -> asyncio.Lock:
     return lock
 
 
+async def _close_client(cli: Any) -> None:
+    if hasattr(cli, "aclose"):
+        await cli.aclose()
+    elif hasattr(cli, "__aexit__"):
+        await cli.__aexit__(None, None, None)
+
+
 def _shared_client(trust_env: bool) -> tuple[httpx.AsyncClient, bool]:
     try:
         loop = asyncio.get_running_loop()
@@ -113,8 +120,8 @@ async def _lifespan(_app: FastAPI):
     prev = _CLIENTS.pop(loop, None)
     if prev:
         for cli in prev.values():
-            if not cli.is_closed:
-                await cli.aclose()
+            if not getattr(cli, "is_closed", False):
+                await _close_client(cli)
     pool = {
         False: httpx.AsyncClient(timeout=TIMEOUT, trust_env=False),
         True: httpx.AsyncClient(timeout=TIMEOUT, trust_env=True),
@@ -130,8 +137,8 @@ async def _lifespan(_app: FastAPI):
         if _CLIENTS.get(loop) is pool:
             _CLIENTS.pop(loop, None)
         for cli in pool.values():
-            if not cli.is_closed:
-                await cli.aclose()
+            if not getattr(cli, "is_closed", False):
+                await _close_client(cli)
 
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=_lifespan)
@@ -171,7 +178,7 @@ async def refresh_registry(force: bool = False) -> dict[str, dict[str, str]]:
                 continue
             finally:
                 if owned:
-                    await cli.aclose()
+                    await _close_client(cli)
         if found:
             _registry = found
             _registry_at = time.monotonic()
@@ -245,7 +252,7 @@ async def chat(request: Request) -> Any:
             return JSONResponse({"detail": str(exc)}, status_code=502)
         finally:
             if owned:
-                await cli.aclose()
+                await _close_client(cli)
         elapsed = time.perf_counter() - started
         if resp.status_code != 200:
             try:
@@ -332,7 +339,7 @@ async def chat(request: Request) -> Any:
             yield b"data: [DONE]\n\n"
         finally:
             if owned:
-                await cli.aclose()
+                await _close_client(cli)
 
     return StreamingResponse(relay(), media_type="text/event-stream",
                              headers={"Cache-Control": "no-store"})
@@ -367,7 +374,7 @@ async def passthrough(path: str, request: Request) -> Any:
         return JSONResponse({"detail": str(exc)}, status_code=502)
     finally:
         if owned:
-            await cli.aclose()
+            await _close_client(cli)
     ctype = resp.headers.get("content-type", "")
     if ctype.startswith("application/json"):
         try:
