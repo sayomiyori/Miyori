@@ -457,8 +457,9 @@ def collect_telemetry(owner: str = "", allow_legacy: bool = False) -> dict[str, 
 
 
 def _escape_prom_label(value: Any) -> str:
+    raw = "" if value is None else str(value)
     return (
-        str(value or "")
+        raw
         .replace("\\", "\\\\")
         .replace('"', '\\"')
         .replace("\n", "\\n")
@@ -504,7 +505,7 @@ def format_prometheus(snap: dict[str, Any]) -> str:
         "# TYPE miyori_gpu_power_watts gauge",
     ]
     for g in snap.get("gpus") or []:
-        idx = g.get("index", 0)
+        idx = _escape_prom_label(g.get("index", 0))
         name = _escape_prom_label(g.get("name"))
         lbl = f'gpu="{idx}",name="{name}"'
         lines.append(f"miyori_gpu_vram_used_mib{{{lbl}}} {int(g.get('used_mib') or 0)}")

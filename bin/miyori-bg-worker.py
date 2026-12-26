@@ -10,6 +10,9 @@ import importlib.util
 from io import BytesIO
 import json
 import os
+
+os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
+
 from pathlib import Path
 import sys
 import threading
@@ -27,6 +30,29 @@ Image.MAX_IMAGE_PIXELS = _MAX_IMAGE_PIXELS
 _INPUT_SIZE = (1024, 1024)
 _IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32).reshape(1, 1, 3)
 _IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(1, 1, 3)
+
+
+class _PixelLimitError(ValueError):
+    """Raised when an input image exceeds the configured pixel safety cap."""
+
+
+def _visible_physical_gpu_ids() -> list[int] | None:
+    raw = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if raw is None:
+        return None
+    s = raw.strip()
+    if not s:
+        return []
+    ids: list[int] = []
+    for part in s.split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        try:
+            ids.append(int(tok))
+        except ValueError:
+            return None
+    return ids
 
 
 def _env(name: str, default: str = "") -> str:
@@ -90,11 +116,18 @@ class _BgEngine:
         if not torch.cuda.is_available():
             return "cpu"
         allow_gpu1 = _env("MIYORI_BG_ALLOW_GPU1", "") == "1"
+        visible_ids = _visible_physical_gpu_ids()
         min_bytes = min_free_mib * 1024 * 1024
         best_idx = -1
         best_free = 0
         for idx in range(torch.cuda.device_count()):
-            if idx == 1 and not allow_gpu1:
+            if visible_ids is not None:
+                if idx >= len(visible_ids):
+                    continue
+                phys = visible_ids[idx]
+            else:
+                phys = idx
+            if phys == 1 and not allow_gpu1:
                 continue
             try:
                 free_b, _total_b = torch.cuda.mem_get_info(idx)
@@ -349,9 +382,11 @@ def remove_background_bytes(
     try:
         with Image.open(BytesIO(raw)) as opened:
             if (opened.width * opened.height) > _MAX_IMAGE_PIXELS:
-                raise ValueError(f"Image exceeds {_MAX_IMAGE_PIXELS} pixel safety limit")
+                raise _PixelLimitError(f"Image exceeds {_MAX_IMAGE_PIXELS} pixel safety limit")
             opened.load()
             img = ImageOps.exif_transpose(opened)
+    except _PixelLimitError:
+        raise
     except Image.DecompressionBombError as exc:
         raise ValueError(f"Image exceeds {_MAX_IMAGE_PIXELS} pixel safety limit") from exc
     except (UnidentifiedImageError, OSError, ValueError) as exc:

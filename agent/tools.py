@@ -195,7 +195,7 @@ _USABLE_BASH_CHECKED = False
 
 
 def _find_usable_bash() -> str | None:
-    """Return a usable bash executable, skipping broken Windows System32 WSL stubs."""
+    """Return a usable bash executable, skipping broken Windows System32/WindowsApps stubs."""
     global _USABLE_BASH_CACHE, _USABLE_BASH_CHECKED
     if _USABLE_BASH_CHECKED:
         return _USABLE_BASH_CACHE
@@ -203,29 +203,38 @@ def _find_usable_bash() -> str | None:
 
     cand = _shutil.which("bash")
     if os.name == "nt":
-        if cand and "system32" in cand.lower():
-            # Check Git Bash locations first; only accept System32\bash.exe if a WSL distro works.
+        low_cand = (cand or "").lower()
+        needs_git_bash = (
+            not cand
+            or "system32" in low_cand
+            or "sysnative" in low_cand
+            or "windowsapps" in low_cand
+        )
+        if needs_git_bash:
+            # Check Git Bash locations first; only accept System32/WindowsApps stub if a WSL distro works.
             for git_bash in (
                 r"C:\Program Files\Git\bin\bash.exe",
                 r"C:\Program Files\Git\usr\bin\bash.exe",
                 r"C:\Program Files (x86)\Git\bin\bash.exe",
+                r"C:\Program Files (x86)\Git\usr\bin\bash.exe",
             ):
                 if Path(git_bash).is_file():
                     cand = git_bash
                     break
             else:
-                try:
-                    probe = subprocess.run(
-                        [cand, "-c", "true"],
-                        capture_output=True,
-                        text=True,
-                        timeout=3,
-                        check=False,
-                    )
-                    if probe.returncode != 0:
+                if cand:
+                    try:
+                        probe = subprocess.run(
+                            [cand, "-c", "true"],
+                            capture_output=True,
+                            text=True,
+                            timeout=3,
+                            check=False,
+                        )
+                        if probe.returncode != 0:
+                            cand = None
+                    except (OSError, subprocess.SubprocessError):
                         cand = None
-                except (OSError, subprocess.SubprocessError):
-                    cand = None
     _USABLE_BASH_CACHE = cand
     _USABLE_BASH_CHECKED = True
     return cand
@@ -259,9 +268,13 @@ def shell(cmd: str, cwd: str | None = None, timeout: int | None = None) -> dict:
     bash_bin = _find_usable_bash() if os.name == "nt" else "bash"
     try:
         if bash_bin:
+            run_env = None
+            if os.name == "nt":
+                run_env = os.environ.copy()
+                run_env["CHERE_INVOKING"] = "1"
             proc = subprocess.run(
                 [bash_bin, "-lc", cmd], cwd=str(workdir), capture_output=True,
-                text=True, timeout=eff_timeout, errors="replace",
+                text=True, timeout=eff_timeout, errors="replace", env=run_env,
             )
         elif os.name == "nt":
             proc = subprocess.run(
@@ -441,6 +454,9 @@ def list_dir(path: str = ".", depth: int = 1) -> dict:
     return {"ok": True, "root": str(base), "entries": _clip("\n".join(out))}
 
 
+_MAX_GREP_FILE_BYTES = 8 * 1024 * 1024
+
+
 def _python_grep_fallback(pattern: str, base: Path, glob: str, limit: int) -> list[str]:
     import fnmatch
 
@@ -450,22 +466,48 @@ def _python_grep_fallback(pattern: str, base: Path, glob: str, limit: int) -> li
         rx = re.compile(re.escape(pattern))
     hits: list[str] = []
     cap = max(1, int(limit or 120))
-    targets: list[Path] = []
-    if base.is_file():
-        targets = [base]
-    elif base.is_dir():
-        for cur, dirs, files in os.walk(base):
-            dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
-            for fname in sorted(files):
-                if glob and glob != "*" and not fnmatch.fnmatch(fname, glob):
-                    continue
-                targets.append(Path(cur) / fname)
-    for fp in targets:
+    try:
+        base_res = base.resolve()
+    except OSError:
+        return hits
+    allowed_roots = _allowed_local_roots()
+
+    def _iter_files():
+        if base.is_file():
+            yield base
+        elif base.is_dir():
+            for cur, dirs, files in os.walk(base, followlinks=False):
+                cur_path = Path(cur)
+                dirs[:] = sorted(
+                    d for d in dirs if d not in SKIP_DIRS and not (cur_path / d).is_symlink()
+                )
+                for fname in sorted(files):
+                    if glob and glob != "*" and not fnmatch.fnmatch(fname, glob):
+                        continue
+                    yield cur_path / fname
+
+    for fp in _iter_files():
         try:
-            raw = fp.read_bytes()
+            fp_res = fp.resolve()
         except OSError:
             continue
-        if b"\x00" in raw[:4096]:
+        if fp_res != base_res and not fp_res.is_relative_to(base_res):
+            continue
+        if allowed_roots is not None and not any(
+            fp_res == r or fp_res.is_relative_to(r) for r in allowed_roots
+        ):
+            continue
+        try:
+            st = fp_res.stat()
+            if not fp_res.is_file() or st.st_size > _MAX_GREP_FILE_BYTES:
+                continue
+            with fp_res.open("rb") as fh:
+                head = fh.read(4096)
+                if b"\x00" in head:
+                    continue
+                rem = _MAX_GREP_FILE_BYTES - len(head)
+                raw = head + (fh.read(rem) if rem > 0 else b"")
+        except OSError:
             continue
         for lineno, line in enumerate(raw.decode("utf-8", errors="replace").splitlines(), 1):
             if rx.search(line):

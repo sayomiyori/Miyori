@@ -347,15 +347,19 @@ def test_runs(model: str, limit: int = 200) -> dict:
     lim = max(1, min(1000, int(limit or 200)))
     with closing(db()) as con:
         rows = con.execute(
-            "select ts, test, ok, wall_s, ttft_ms, gen_tps, detail, answer from tests "
-            "where model=? order by ts desc limit ?", (model, lim)
+            "select ts, test, ok, wall_s, ttft_ms, gen_tps, detail, answer from ("
+            "  select ts, test, ok, wall_s, ttft_ms, gen_tps, detail, answer, "
+            "         row_number() over (partition by test order by ts desc, rowid desc) as rn "
+            "  from tests where model=?"
+            ") where rn = 1 order by ts desc limit ?",
+            (model, lim),
         ).fetchall()
-    last: dict[str, dict] = {}
-    for ts, name, ok, wall, ttft, gts, detail, answer in rows:
-        last.setdefault(name, {"ts": ts, "ok": bool(ok), "wall_s": wall,
-                               "ttft_ms": ttft, "gen_tps": gts,
-                               "detail": detail, "answer": answer})
-    return last
+    return {
+        name: {"ts": ts, "ok": bool(ok), "wall_s": wall,
+               "ttft_ms": ttft, "gen_tps": gts,
+               "detail": detail, "answer": answer}
+        for ts, name, ok, wall, ttft, gts, detail, answer in rows
+    }
 
 
 def store_tests(model: str, results: list[dict]) -> None:

@@ -125,17 +125,9 @@ def _write_json(path: Path, data: dict) -> None:
 
 _THREAD_LOCK = threading.RLock()
 _LOCK_DEPTH = threading.local()
-_LAUNCH_LOCKS_GUARD = threading.Lock()
-_LAUNCH_LOCKS: dict[str, threading.Lock] = {}
-
-
-def _launch_lock(model: str) -> threading.Lock:
-    with _LAUNCH_LOCKS_GUARD:
-        lock = _LAUNCH_LOCKS.get(model)
-        if lock is None:
-            lock = threading.Lock()
-            _LAUNCH_LOCKS[model] = lock
-        return lock
+_SWITCH_LOCK = threading.RLock()
+_BOOT_PIDS_LOCK = threading.Lock()
+_MANAGED_BOOT_PIDS: set[int] = set()
 
 
 @contextlib.contextmanager
@@ -225,8 +217,8 @@ def excluded_gpus(cat: dict | None = None) -> set[int]:
                 continue
             try:
                 out.add(int(s))
-            except ValueError:
-                continue
+            except ValueError as exc:
+                raise RegistryError(f"invalid MIYORI_EXCLUDED_GPUS token: {s!r}") from exc
         return out
     policy = (cat if isinstance(cat, dict) else catalog()).get("policy") or {}
     raw = policy.get("excluded_gpus")
@@ -241,6 +233,24 @@ def excluded_gpus(cat: dict | None = None) -> set[int]:
                 continue
         return out
     return {1}
+
+
+def _env_cuda_gpu_ids(prof_env: Any) -> list[int]:
+    if not isinstance(prof_env, dict):
+        return []
+    out: list[int] = []
+    for k, v in prof_env.items():
+        if str(k).upper() != "CUDA_VISIBLE_DEVICES":
+            continue
+        for part in str(v or "").split(","):
+            s = part.strip()
+            if not s:
+                continue
+            try:
+                out.append(int(s))
+            except ValueError:
+                continue
+    return out
 
 
 def _check_excluded_gpus(model: str, gpu_ids: list[Any], cat: dict | None = None) -> None:
@@ -330,8 +340,12 @@ def upsert_profile(model: str, spec: dict, *, from_http: bool = False) -> dict:
         clean["gpus"] = [_as_int_field("gpus", g, allow_none=False) for g in raw_gpus]
     with _lock():
         cat = catalog()
-        if "gpus" in clean:
-            _check_excluded_gpus(model, clean["gpus"], cat)
+        if "gpus" in clean or "env" in clean:
+            _check_excluded_gpus(
+                model,
+                list(clean.get("gpus") or []) + _env_cuda_gpu_ids(clean.get("env")),
+                cat,
+            )
         current = cat["profiles"].get(model) or {}
         if from_http:
             for key in _HTTP_LOCKED_PROFILE_KEYS:
@@ -535,8 +549,11 @@ def _same_process(pid: int, identity: dict | None) -> bool:
 
 
 def _alive_posix(pid: int) -> bool:
-    if _proc_state(pid) == "Z":  # zombie: dead already, reap if our child
-        _reap(pid)
+    if _proc_state(pid) == "Z":  # zombie: dead already, reap if not owned by active boot wait
+        with _BOOT_PIDS_LOCK:
+            managed = int(pid) in _MANAGED_BOOT_PIDS
+        if not managed:
+            _reap(pid)
         return False
     try:
         os.kill(pid, 0)
@@ -933,7 +950,11 @@ def launch(model: str, evict: bool | None = None, wait: bool = True) -> dict:
     if prof["backend"] == "external":
         return {"ok": online(model), "model": model, "external": True,
                 "base": base_for(model), "error": "" if online(model) else "external backend is silent"}
-    _check_excluded_gpus(model, prof.get("gpus") or [], cat)
+    _check_excluded_gpus(
+        model,
+        list(prof.get("gpus") or []) + _env_cuda_gpu_ids(prof.get("env")),
+        cat,
+    )
 
     if evict is None:
         evict = bool(cat["policy"].get("evict", True))
@@ -944,12 +965,13 @@ def launch(model: str, evict: bool | None = None, wait: bool = True) -> dict:
     sys_start = _systemd_cmd(prof, "start")
 
     existing_boot: tuple[int, Path] | None = None
+    started_systemd = False
     proc: subprocess.Popen[Any] | None = None
     evicted: list[str] = []
     gpu_ids = prof["gpus"]
     log = _logfile(model)
 
-    with _launch_lock(model):
+    with _SWITCH_LOCK:
         rec = running().get(model)
         if (rec or sys_start) and _health(port):
             if rec and rec.get("pid"):
@@ -1024,44 +1046,56 @@ def launch(model: str, evict: bool | None = None, wait: bool = True) -> dict:
                 if not wait:
                     return {"ok": True, "model": model, "base": base_for(model), "port": port,
                             "gpus": prof["gpus"], "evicted": evicted, "loading": True}
-                deadline = time.time() + budget
-                while time.time() < deadline:
-                    if _health(port):
-                        return {"ok": True, "model": model, "base": base_for(model), "port": port,
-                                "gpus": prof["gpus"], "evicted": evicted}
-                    time.sleep(1.5)
-                raise RegistryError(f"{model}: systemd unit did not become healthy after {budget:g}s")
+                started_systemd = True
+            else:
+                cmd = _cmd(prof)
+                env = os.environ.copy()
+                if isinstance(prof.get("env"), dict):
+                    for k, v in prof["env"].items():
+                        env[str(k)] = str(_expand(str(v)) or v)
+                for k in list(env):
+                    if k != "CUDA_VISIBLE_DEVICES" and k.upper() == "CUDA_VISIBLE_DEVICES":
+                        env.pop(k, None)
+                if gpu_ids:
+                    env["CUDA_VISIBLE_DEVICES"] = ",".join(str(int(g)) for g in gpu_ids)
+                else:
+                    env["CUDA_VISIBLE_DEVICES"] = ""
+                env.setdefault("LLAMA_ARG_NO_WEBUI", "1")
+                cwd = str(_expand(prof.get("cwd")) or ROOT)
+                if not Path(cwd).is_dir():
+                    raise RegistryError(f"{prof['id']}: working directory missing: {cwd}")
+                with open(log, "ab") as fh:
+                    fh.write(f"\n=== {time.strftime('%Y-%m-%d %H:%M:%S')} {model} gpus={gpu_ids} "
+                             f"port={port}\n{chr(10).join(cmd)}\n".encode())
+                    fh.flush()
+                    try:
+                        proc = subprocess.Popen(cmd, stdout=fh, stderr=subprocess.STDOUT,
+                                                stdin=subprocess.DEVNULL, env=env,
+                                                cwd=cwd, **_spawn_kwargs())
+                    except OSError as exc:
+                        raise RegistryError(f"{binary} did not start: {exc}") from exc
 
-            cmd = _cmd(prof)
-            env = os.environ.copy()
-            if isinstance(prof.get("env"), dict):
-                for k, v in prof["env"].items():
-                    env[str(k)] = str(_expand(str(v)) or v)
-            if gpu_ids:
-                env["CUDA_VISIBLE_DEVICES"] = ",".join(str(int(g)) for g in gpu_ids)
-            env.setdefault("LLAMA_ARG_NO_WEBUI", "1")
-            cwd = str(_expand(prof.get("cwd")) or ROOT)
-            if not Path(cwd).is_dir():
-                raise RegistryError(f"{prof['id']}: working directory missing: {cwd}")
-            with open(log, "ab") as fh:
-                fh.write(f"\n=== {time.strftime('%Y-%m-%d %H:%M:%S')} {model} gpus={gpu_ids} "
-                         f"port={port}\n{chr(10).join(cmd)}\n".encode())
-                fh.flush()
-                try:
-                    proc = subprocess.Popen(cmd, stdout=fh, stderr=subprocess.STDOUT,
-                                            stdin=subprocess.DEVNULL, env=env,
-                                            cwd=cwd, **_spawn_kwargs())
-                except OSError as exc:
-                    raise RegistryError(f"{binary} did not start: {exc}") from exc
+                if wait:
+                    with _BOOT_PIDS_LOCK:
+                        _MANAGED_BOOT_PIDS.add(int(proc.pid))
 
-            with _lock():
-                data = _prune(_state())
-                data["running"][model] = {"pid": proc.pid, "port": port,
-                                          "gpus": [int(g) for g in gpu_ids],
-                                          "started": time.time(), "log": str(log),
-                                          "state": "booting",
-                                          "identity": _identity(proc.pid)}
-                _write_json(STATE, data)
+                with _lock():
+                    data = _prune(_state())
+                    data["running"][model] = {"pid": proc.pid, "port": port,
+                                              "gpus": [int(g) for g in gpu_ids],
+                                              "started": time.time(), "log": str(log),
+                                              "state": "booting",
+                                              "identity": _identity(proc.pid)}
+                    _write_json(STATE, data)
+
+    if started_systemd:
+        deadline = time.time() + budget
+        while time.time() < deadline:
+            if _health(port):
+                return {"ok": True, "model": model, "base": base_for(model), "port": port,
+                        "gpus": gpu_ids, "evicted": evicted}
+            time.sleep(1.5)
+        raise RegistryError(f"{model}: systemd unit did not become healthy after {budget:g}s")
 
     if existing_boot is not None:
         ex_pid, ex_log = existing_boot
@@ -1074,21 +1108,25 @@ def launch(model: str, evict: bool | None = None, wait: bool = True) -> dict:
         return {"ok": True, "model": model, "base": base_for(model), "port": port,
                 "gpus": gpu_ids, "pid": proc.pid, "evicted": evicted, "loading": True}
 
-    deadline = time.time() + budget
-    while time.time() < deadline:
-        if proc.poll() is not None:
-            tail = _tail(log)
-            _forget_pid(model, proc.pid)
-            raise RegistryError(f"{model} died while loading (code {proc.returncode}). "
-                                f"Log {log}:\n{tail}")
-        if _health(port):
-            _mark_running_state(model, proc.pid, "running")
-            return {"ok": True, "model": model, "base": base_for(model), "port": port,
-                    "gpus": gpu_ids, "pid": proc.pid, "evicted": evicted}
-        time.sleep(1.5)
-    _terminate(proc.pid)
-    _forget_pid(model, proc.pid)
-    raise RegistryError(f"{model}: not up after {budget:g}s, log {log}:\n{_tail(log)}")
+    try:
+        deadline = time.time() + budget
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                tail = _tail(log)
+                _forget_pid(model, proc.pid)
+                raise RegistryError(f"{model} died while loading (code {proc.returncode}). "
+                                    f"Log {log}:\n{tail}")
+            if _health(port):
+                _mark_running_state(model, proc.pid, "running")
+                return {"ok": True, "model": model, "base": base_for(model), "port": port,
+                        "gpus": gpu_ids, "pid": proc.pid, "evicted": evicted}
+            time.sleep(1.5)
+        _terminate(proc.pid)
+        _forget_pid(model, proc.pid)
+        raise RegistryError(f"{model}: not up after {budget:g}s, log {log}:\n{_tail(log)}")
+    finally:
+        with _BOOT_PIDS_LOCK:
+            _MANAGED_BOOT_PIDS.discard(int(proc.pid))
 
 
 def _forget(model: str, expected_pid: int | None = None) -> None:
@@ -1168,46 +1206,47 @@ def stop(model: str) -> dict:
     for a process-group signal, so this narrows the race instead of eliminating
     it; when identity cannot be read, the call refuses rather than guessing.
     """
-    try:
-        prof = _merged(catalog(), model)
-    except RegistryError:
-        prof = {}
-    sys_stop = _systemd_cmd(prof, "stop") if prof else None
-    if sys_stop:
-        port = int(prof.get("port") or 0)
-        was_up = _health(port) if port else False
+    with _SWITCH_LOCK:
         try:
-            res = subprocess.run(sys_stop, capture_output=True, text=True, timeout=20,
-                                 env=_systemd_env(prof), check=False)
-        except OSError as exc:
-            return {"ok": False, "model": model, "stopped": False, "error": str(exc)}
-        if res.returncode != 0:
-            detail = (res.stderr or res.stdout or "").strip()
-            return {"ok": False, "model": model, "stopped": False, "error": detail or f"exit {res.returncode}"}
-        if port:
-            deadline = time.time() + 10.0
-            while time.time() < deadline and _health(port):
-                time.sleep(0.25)
-        _forget(model)
-        return {"ok": True, "model": model, "stopped": was_up, "systemd_unit": prof.get("systemd_unit", "")}
+            prof = _merged(catalog(), model)
+        except RegistryError:
+            prof = {}
+        sys_stop = _systemd_cmd(prof, "stop") if prof else None
+        if sys_stop:
+            port = int(prof.get("port") or 0)
+            was_up = _health(port) if port else False
+            try:
+                res = subprocess.run(sys_stop, capture_output=True, text=True, timeout=20,
+                                     env=_systemd_env(prof), check=False)
+            except OSError as exc:
+                return {"ok": False, "model": model, "stopped": False, "error": str(exc)}
+            if res.returncode != 0:
+                detail = (res.stderr or res.stdout or "").strip()
+                return {"ok": False, "model": model, "stopped": False, "error": detail or f"exit {res.returncode}"}
+            if port:
+                deadline = time.time() + 10.0
+                while time.time() < deadline and _health(port):
+                    time.sleep(0.25)
+            _forget(model)
+            return {"ok": True, "model": model, "stopped": was_up, "systemd_unit": prof.get("systemd_unit", "")}
 
-    rec = running().get(model)
-    if not rec:
-        _forget(model)
-        return {"ok": True, "model": model, "stopped": False}
-    pid = int(rec.get("pid") or 0)
-    if not _alive(pid):
+        rec = running().get(model)
+        if not rec:
+            _forget(model)
+            return {"ok": True, "model": model, "stopped": False}
+        pid = int(rec.get("pid") or 0)
+        if not _alive(pid):
+            _forget_pid(model, pid)
+            return {"ok": True, "model": model, "stopped": False}
+        if not _same_process(pid, rec.get("identity")):
+            _forget_pid(model, pid)
+            return {"ok": False, "model": model, "stopped": False,
+                    "error": "refusing to stop: the recorded pid no longer belongs to this model"}
+        if not _terminate(pid):
+            return {"ok": False, "model": model, "stopped": False, "pid": pid,
+                    "error": f"process {pid} did not exit within timeout"}
         _forget_pid(model, pid)
-        return {"ok": True, "model": model, "stopped": False}
-    if not _same_process(pid, rec.get("identity")):
-        _forget_pid(model, pid)
-        return {"ok": False, "model": model, "stopped": False,
-                "error": "refusing to stop: the recorded pid no longer belongs to this model"}
-    if not _terminate(pid):
-        return {"ok": False, "model": model, "stopped": False, "pid": pid,
-                "error": f"process {pid} did not exit within timeout"}
-    _forget_pid(model, pid)
-    return {"ok": True, "model": model, "stopped": True, "pid": pid}
+        return {"ok": True, "model": model, "stopped": True, "pid": pid}
 
 
 def restart(model: str) -> dict:
@@ -1318,6 +1357,7 @@ def _loopback_port_for_profile(prof: dict) -> int | None:
                     return 443 if parsed.scheme.lower() == "https" else 80
             except ValueError:
                 pass
+            return None
         raw_p = prof.get("port")
         return int(raw_p) if raw_p else None
     raw_p = prof.get("port")
@@ -1334,9 +1374,10 @@ def switch_check() -> dict:
     seen_gpu: dict[int, str] = {}
     for mid in cat["profiles"]:
         prof = _merged(cat, mid)
-        for g in prof.get("gpus") or []:
-            if int(g) in blocked_gpus:
-                problems.append(f"{mid}: GPU {int(g)} is excluded by policy (ADR-0009)")
+        check_gpus = sorted({int(g) for g in (prof.get("gpus") or [])} | set(_env_cuda_gpu_ids(prof.get("env"))))
+        for g in check_gpus:
+            if g in blocked_gpus:
+                problems.append(f"{mid}: GPU {g} is excluded by policy (ADR-0009)")
         lb_port = _loopback_port_for_profile(prof)
         if lb_port is not None:
             if lb_port in seen_ports:

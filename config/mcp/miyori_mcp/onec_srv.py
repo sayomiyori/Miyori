@@ -181,6 +181,7 @@ class OnecReaderBridge:
         out = bytearray()
         pos = 0
         n = len(body)
+        saw_eof = False
         while pos < n:
             crlf = body.find(b"\r\n", pos)
             if crlf < 0:
@@ -194,6 +195,7 @@ class OnecReaderBridge:
                 raise RuntimeError("1C reader returned negative chunk size")
             pos = crlf + 2
             if chunk_size == 0:
+                saw_eof = True
                 break
             if pos + chunk_size > n:
                 raise RuntimeError("1C reader returned truncated chunked body")
@@ -201,13 +203,18 @@ class OnecReaderBridge:
                 raise RuntimeError("1C reader response exceeded 2 MiB limit")
             out.extend(body[pos : pos + chunk_size])
             pos += chunk_size
-            if body[pos : pos + 2] == b"\r\n":
-                pos += 2
+            if body[pos : pos + 2] != b"\r\n":
+                raise RuntimeError("1C reader returned malformed chunk terminator")
+            pos += 2
+        if not saw_eof:
+            raise RuntimeError("1C reader returned truncated chunked response")
         return bytes(out)
 
     def _request_raw_once(self, route: str, params: dict[str, Any] | None = None, timeout: float = 20.0) -> tuple[int, str]:
         cfg = self._load_config()
-        assert self._ssl_ctx is not None
+        with self._lock:
+            ssl_ctx = self._ssl_ctx
+        assert ssl_ctx is not None
         connect_host = "127.0.0.1" if cfg.get("ssh_relay") else str(cfg["host"])
         port = int(cfg["port"])
         server_name = str(cfg.get("server_name") or cfg["host"])
@@ -221,7 +228,7 @@ class OnecReaderBridge:
         ).encode("utf-8")
         try:
             with socket.create_connection((connect_host, port), timeout=timeout) as sock:
-                with self._ssl_ctx.wrap_socket(sock, server_hostname=server_name) as tls:
+                with ssl_ctx.wrap_socket(sock, server_hostname=server_name) as tls:
                     tls.settimeout(timeout)
                     tls.sendall(req)
                     chunks: list[bytes] = []
@@ -799,9 +806,12 @@ def onec_offers(products: str, variant: str = "", allow_snapshot: bool = False) 
             offers_info = READER.fetch_snapshot_offers(pids[:24])
             source = "offline_snapshot"
 
+        with READER._lock:
+            by_product, rows = READER._by_product, READER._rows
+
         out_items: list[dict[str, Any]] = []
         for pid in pids[:24]:
-            indices = READER._by_product.get(pid) or []
+            indices = by_product.get(pid) or []
             if not indices:
                 for (p, v), wh in offers_info["stocks"].items():
                     if p == pid:
@@ -814,7 +824,7 @@ def onec_offers(products: str, variant: str = "", allow_snapshot: bool = False) 
                         })
                 continue
             for idx in indices:
-                row = READER._rows[idx]
+                row = rows[idx]
                 key = (pid, row["id"])
                 pr = offers_info["prices"].get(key)
                 out_items.append({

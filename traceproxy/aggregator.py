@@ -81,7 +81,7 @@ _registry_at = 0.0
 _last_refresh_attempt_at = 0.0
 _REFRESH_COOLDOWN_S = float(os.environ.get("MIYORI_TA_REFRESH_COOLDOWN", "2.0"))
 _REFRESH_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = weakref.WeakKeyDictionary()
-_CLIENTS: dict[bool, httpx.AsyncClient] = {}
+_CLIENTS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[bool, httpx.AsyncClient]] = weakref.WeakKeyDictionary()
 _skip_tail = os.environ.get("MIYORI_TA_SKIP_TAIL", "miyori-agent").split(",")
 _skip_tail = {s.strip() for s in _skip_tail if s.strip()}
 
@@ -96,7 +96,12 @@ def _refresh_lock() -> asyncio.Lock:
 
 
 def _shared_client(trust_env: bool) -> tuple[httpx.AsyncClient, bool]:
-    cli = _CLIENTS.get(trust_env)
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return httpx.AsyncClient(timeout=TIMEOUT, trust_env=trust_env), True
+    pool = _CLIENTS.get(loop)
+    cli = pool.get(trust_env) if pool is not None else None
     if cli is not None and not cli.is_closed:
         return cli, False
     return httpx.AsyncClient(timeout=TIMEOUT, trust_env=trust_env), True
@@ -104,8 +109,17 @@ def _shared_client(trust_env: bool) -> tuple[httpx.AsyncClient, bool]:
 
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
-    _CLIENTS[False] = httpx.AsyncClient(timeout=TIMEOUT, trust_env=False)
-    _CLIENTS[True] = httpx.AsyncClient(timeout=TIMEOUT, trust_env=True)
+    loop = asyncio.get_running_loop()
+    prev = _CLIENTS.pop(loop, None)
+    if prev:
+        for cli in prev.values():
+            if not cli.is_closed:
+                await cli.aclose()
+    pool = {
+        False: httpx.AsyncClient(timeout=TIMEOUT, trust_env=False),
+        True: httpx.AsyncClient(timeout=TIMEOUT, trust_env=True),
+    }
+    _CLIENTS[loop] = pool
     task = asyncio.create_task(_loop())
     try:
         yield
@@ -113,9 +127,10 @@ async def _lifespan(_app: FastAPI):
         task.cancel()
         with suppress(asyncio.CancelledError):
             await task
-        for key in list(_CLIENTS):
-            cli = _CLIENTS.pop(key, None)
-            if cli is not None:
+        if _CLIENTS.get(loop) is pool:
+            _CLIENTS.pop(loop, None)
+        for cli in pool.values():
+            if not cli.is_closed:
                 await cli.aclose()
 
 
@@ -288,6 +303,9 @@ async def chat(request: Request) -> Any:
                     try:
                         obj = json.loads(data)
                     except ValueError:
+                        yield ("data: " + data + "\n\n").encode()
+                        continue
+                    if not isinstance(obj, dict):
                         yield ("data: " + data + "\n\n").encode()
                         continue
                     if obj.get("usage"):

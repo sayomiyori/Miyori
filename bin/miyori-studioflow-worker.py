@@ -18,6 +18,9 @@ from io import BytesIO
 import json
 import math
 import os
+
+os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
+
 from pathlib import Path
 import sys
 import threading
@@ -29,7 +32,30 @@ VALID_TRACKS = ("realplksr", "dat2_bf16", "dat2_iclight_studio", "kandinsky_hybr
 VALID_MATTINGS = ("birefnet", "floodfill")
 _MAX_IMAGE_BYTES = 15 * 1024 * 1024
 _MAX_BODY_BYTES = 24 * 1024 * 1024
-_MAX_IMAGE_PIXELS = 36_000_000
+_MAX_IMAGE_PIXELS = 50_000_000
+
+
+class _PixelLimitError(ValueError):
+    """Raised when an input image exceeds the configured pixel safety cap."""
+
+
+def _visible_physical_gpu_ids() -> list[int] | None:
+    raw = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if raw is None:
+        return None
+    s = raw.strip()
+    if not s:
+        return []
+    ids: list[int] = []
+    for part in s.split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        try:
+            ids.append(int(tok))
+        except ValueError:
+            return None
+    return ids
 
 
 def _downscale_for_sr(fg_rgba: Any, target_size: int) -> Any:
@@ -132,22 +158,35 @@ def _pick_device(
     if count <= 0:
         return "cpu"
 
+    visible_ids = _visible_physical_gpu_ids()
+
     if pref != "auto":
         try:
-            idx = int(pref)
+            want_phys = int(pref)
         except ValueError as exc:
             raise ValueError(f"Invalid GPU selector: {preferred_gpu!r}") from exc
-        if idx == 1 and not allow_gpu1:
+        if want_phys == 1 and not allow_gpu1:
             raise ValueError("GPU 1 is excluded by ADR-0009; set MIYORI_STUDIOFLOW_ALLOW_GPU1=1 to override")
-        if 0 <= idx < count:
-            return f"cuda:{idx}"
+        if visible_ids is not None:
+            if want_phys not in visible_ids:
+                return "cpu"
+            logical_idx = visible_ids.index(want_phys)
+            return f"cuda:{logical_idx}" if 0 <= logical_idx < count else "cpu"
+        if 0 <= want_phys < count:
+            return f"cuda:{want_phys}"
         return "cpu"
 
     min_bytes = max(512, int(min_free_mib)) * 1024 * 1024
     best_idx = -1
     best_free = 0
     for idx in range(count):
-        if idx == 1 and not allow_gpu1:
+        if visible_ids is not None:
+            if idx >= len(visible_ids):
+                continue
+            phys = visible_ids[idx]
+        else:
+            phys = idx
+        if phys == 1 and not allow_gpu1:
             continue
         try:
             free_b, _total_b = torch_mod.cuda.mem_get_info(idx)
@@ -571,9 +610,11 @@ class _StudioFlowEngine:
             Image.MAX_IMAGE_PIXELS = _MAX_IMAGE_PIXELS
             with Image.open(BytesIO(raw_bytes)) as opened:
                 if (opened.width * opened.height) > _MAX_IMAGE_PIXELS:
-                    raise ValueError(f"Image exceeds {_MAX_IMAGE_PIXELS} pixel safety limit")
+                    raise _PixelLimitError(f"Image exceeds {_MAX_IMAGE_PIXELS} pixel safety limit")
                 opened.load()
                 raw_img = ImageOps.exif_transpose(opened).convert("RGB")
+        except _PixelLimitError:
+            raise
         except Image.DecompressionBombError as exc:
             raise ValueError(f"Image exceeds {_MAX_IMAGE_PIXELS} pixel safety limit") from exc
         except (UnidentifiedImageError, OSError, ValueError) as exc:

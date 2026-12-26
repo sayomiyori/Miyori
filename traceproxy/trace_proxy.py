@@ -8,13 +8,15 @@ One process = one port = one upstream:
 """
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
 import ipaddress
 import json
 import os
 import time
 from typing import Any, AsyncIterator
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
+import weakref
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
@@ -41,25 +43,41 @@ _STRIPPED_HEADERS = frozenset({
     "host",
     "content-length",
     "connection",
+    "transfer-encoding",
+    "keep-alive",
+    "proxy-connection",
+    "te",
+    "trailer",
+    "upgrade",
     "x-forwarded-for",
     "x-real-ip",
     "x-forwarded-host",
     "x-forwarded-proto",
 })
 
-_CLIENTS: dict[bool, httpx.AsyncClient] = {}
+_CLIENTS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[bool, httpx.AsyncClient]] = weakref.WeakKeyDictionary()
 
 
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
-    _CLIENTS[False] = httpx.AsyncClient(timeout=TIMEOUT, trust_env=False)
-    _CLIENTS[True] = httpx.AsyncClient(timeout=TIMEOUT, trust_env=True)
+    loop = asyncio.get_running_loop()
+    prev = _CLIENTS.pop(loop, None)
+    if prev:
+        for cli in prev.values():
+            if not cli.is_closed:
+                await cli.aclose()
+    pool = {
+        False: httpx.AsyncClient(timeout=TIMEOUT, trust_env=False),
+        True: httpx.AsyncClient(timeout=TIMEOUT, trust_env=True),
+    }
+    _CLIENTS[loop] = pool
     try:
         yield
     finally:
-        for key in list(_CLIENTS):
-            cli = _CLIENTS.pop(key, None)
-            if cli is not None:
+        if _CLIENTS.get(loop) is pool:
+            _CLIENTS.pop(loop, None)
+        for cli in pool.values():
+            if not cli.is_closed:
                 await cli.aclose()
 
 
@@ -67,7 +85,12 @@ app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=_lifespa
 
 
 def _shared_client(trust_env: bool) -> tuple[httpx.AsyncClient, bool]:
-    cli = _CLIENTS.get(trust_env)
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return httpx.AsyncClient(timeout=TIMEOUT, trust_env=trust_env), True
+    pool = _CLIENTS.get(loop)
+    cli = pool.get(trust_env) if pool is not None else None
     if cli is not None and not cli.is_closed:
         return cli, False
     return httpx.AsyncClient(timeout=TIMEOUT, trust_env=trust_env), True
@@ -105,14 +128,35 @@ def _should_skip_tail(body: dict[str, Any], *, has_tool_calls: bool = False, fin
     return False
 
 
+def _has_forbidden_path_chars(s: str) -> bool:
+    if any(ord(c) < 32 or ord(c) == 127 for c in s):
+        return True
+    if any(ch in s for ch in ("#", "?", "\\")):
+        return True
+    return ".." in s.split("/")
+
+
 def _validate_passthrough_path(path: str) -> str:
-    clean = (path or "").lstrip("/")
-    if not clean or ".." in clean.split("/") or "\\" in clean:
+    raw = path or ""
+    if _has_forbidden_path_chars(raw):
+        raise HTTPException(404, "path not allowed")
+    cur = raw
+    for _ in range(3):
+        dec = unquote(cur)
+        if _has_forbidden_path_chars(dec):
+            raise HTTPException(404, "path not allowed")
+        if dec == cur:
+            break
+        cur = dec
+    clean = raw.lstrip("/")
+    if not clean:
         raise HTTPException(404, "path not allowed")
     low = clean.lower()
-    if not any(low == p or low.startswith(p) for p in _ALLOWED_PASSTHROUGH_PREFIXES):
-        raise HTTPException(404, "path not allowed")
-    return clean
+    for p in _ALLOWED_PASSTHROUGH_PREFIXES:
+        clean_p = p.rstrip("/")
+        if low == clean_p or low.startswith(clean_p + "/"):
+            return clean
+    raise HTTPException(404, "path not allowed")
 
 
 def _is_local_url(url: str) -> bool:
@@ -244,14 +288,15 @@ async def chat(request: Request) -> Any:
             usage = data.get("usage") or {}
             timings = data.get("timings") or {}
             tokens = int(usage.get("completion_tokens") or 0)
-            finish = None
             for ch in data.get("choices", []):
-                finish = ch.get("finish_reason") or finish
+                if not isinstance(ch, dict):
+                    continue
+                ch_finish = ch.get("finish_reason")
                 msg = ch.get("message") or {}
-                if _should_skip_tail(body, has_tool_calls=bool(msg.get("tool_calls")), finish=finish):
+                if _should_skip_tail(body, has_tool_calls=bool(msg.get("tool_calls")), finish=ch_finish):
                     continue
                 msg["content"] = (msg.get("content") or "") + _tail(
-                    model, elapsed, None, tokens, usage, timings, finish)
+                    model, elapsed, None, tokens, usage, timings, ch_finish)
         return JSONResponse(data)
 
     async def relay() -> AsyncIterator[bytes]:
@@ -291,6 +336,9 @@ async def chat(request: Request) -> Any:
                     try:
                         obj = json.loads(data)
                     except ValueError:
+                        yield ("data: " + data + "\n\n").encode()
+                        continue
+                    if not isinstance(obj, dict):
                         yield ("data: " + data + "\n\n").encode()
                         continue
                     if obj.get("usage"):

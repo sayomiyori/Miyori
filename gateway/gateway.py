@@ -27,7 +27,7 @@ AGENT = ("127.0.0.1", int(os.environ.get("MIYORI_GW_AGENT_PORT", "9444")))
 FRONTEND = ("127.0.0.1", int(os.environ.get("MIYORI_GW_FRONTEND_PORT", "8080")))
 GRAFANA = ("127.0.0.1", int(os.environ.get("MIYORI_GW_GRAFANA_PORT", "3001")))
 HEADER_TIMEOUT = float(os.environ.get("MIYORI_GW_HEADER_TIMEOUT", "30"))
-IDLE_TIMEOUT = float(os.environ.get("MIYORI_GW_IDLE_TIMEOUT", "300"))
+IDLE_TIMEOUT = float(os.environ.get("MIYORI_GW_IDLE_TIMEOUT", "600"))
 MAX_CONNS = max(1, int(os.environ.get("MIYORI_GW_MAX_CONNS", "256")))
 WS_CLOSE_DRAIN_S = float(os.environ.get("MIYORI_GW_WS_CLOSE_DRAIN", "2.0"))
 TRUST_PROXY = os.environ.get("MIYORI_GW_TRUST_PROXY", "0").strip().lower() in {"1", "true", "yes", "on"}
@@ -222,11 +222,29 @@ async def _close_writer(w: asyncio.StreamWriter) -> None:
         await w.wait_closed()
 
 
-async def pump(src: asyncio.StreamReader, dst: asyncio.StreamWriter, *, idle_timeout: float | None = None) -> None:
+async def pump(
+    src: asyncio.StreamReader,
+    dst: asyncio.StreamWriter,
+    *,
+    idle_timeout: float | None = None,
+    last_active: list[float] | None = None,
+) -> None:
     eff_idle = IDLE_TIMEOUT if idle_timeout is None else idle_timeout
+    loop = asyncio.get_running_loop()
     try:
         while True:
-            if eff_idle > 0:
+            if eff_idle > 0 and last_active is not None:
+                remaining = eff_idle - (loop.time() - last_active[0])
+                if remaining <= 0:
+                    break
+                quantum = min(remaining, 5.0)
+                try:
+                    chunk = await asyncio.wait_for(src.read(65536), timeout=quantum)
+                except asyncio.TimeoutError:
+                    if (loop.time() - last_active[0]) >= eff_idle:
+                        break
+                    continue
+            elif eff_idle > 0:
                 chunk = await asyncio.wait_for(src.read(65536), timeout=eff_idle)
             else:
                 chunk = await src.read(65536)
@@ -235,8 +253,12 @@ async def pump(src: asyncio.StreamReader, dst: asyncio.StreamWriter, *, idle_tim
                     with contextlib.suppress(OSError, RuntimeError):
                         dst.write_eof()
                 break
+            if last_active is not None:
+                last_active[0] = loop.time()
             dst.write(chunk)
             await dst.drain()
+            if last_active is not None:
+                last_active[0] = loop.time()
     except (ConnectionError, asyncio.CancelledError, asyncio.TimeoutError, OSError):
         pass
 
@@ -317,8 +339,9 @@ async def _handle_acquired(reader: asyncio.StreamReader, writer: asyncio.StreamW
             if resp_first.startswith((b"HTTP/1.1 101 ", b"HTTP/1.1 101\r", b"HTTP/1.0 101 ")):
                 writer.write(resp_header)
                 await writer.drain()
-                t_req = asyncio.create_task(pump(reader, up_writer))
-                t_res = asyncio.create_task(pump(up_reader, writer))
+                last_active = [asyncio.get_running_loop().time()]
+                t_req = asyncio.create_task(pump(reader, up_writer, last_active=last_active))
+                t_res = asyncio.create_task(pump(up_reader, writer, last_active=last_active))
                 _, pending = await asyncio.wait({t_req, t_res}, return_when=asyncio.FIRST_COMPLETED)
                 if pending and WS_CLOSE_DRAIN_S > 0:
                     _, pending = await asyncio.wait(pending, timeout=WS_CLOSE_DRAIN_S)

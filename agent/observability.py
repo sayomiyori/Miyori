@@ -6,6 +6,7 @@ the direct engine path stays overhead-free unless `MIYORI_TURN_LOG` or
 """
 from __future__ import annotations
 
+import atexit
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 import contextvars
@@ -64,6 +65,8 @@ def _submit_export(fn, *args) -> bool:
             return False
         if _EXPORT_POOL is None:
             _EXPORT_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="miyori-obs")
+            atexit.register(_EXPORT_POOL.shutdown, wait=False, cancel_futures=True)
+        pool = _EXPORT_POOL
         _EXPORT_INFLIGHT += 1
 
     def _run() -> None:
@@ -75,7 +78,7 @@ def _submit_export(fn, *args) -> bool:
                 _EXPORT_INFLIGHT = max(0, _EXPORT_INFLIGHT - 1)
 
     try:
-        _EXPORT_POOL.submit(_run)
+        pool.submit(_run)
         return True
     except RuntimeError:
         with _EXPORT_LOCK:
@@ -95,6 +98,9 @@ def _append_turn_log_line(path: Path, line: str) -> None:
         if os.name != "nt":
             flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
             fd = os.open(path, flags, 0o600)
+            if hasattr(os, "fchmod"):
+                with suppress(OSError):
+                    os.fchmod(fd, 0o600)
             with os.fdopen(fd, "a", encoding="utf-8") as fh:
                 fh.write(line + "\n")
         else:

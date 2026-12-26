@@ -21,18 +21,61 @@ MAX_READ_BYTES = 256_000
 MAX_WRITE_BYTES = 4 * 1024 * 1024
 
 
+def _split_windows_argv(command: str) -> list[str]:
+    """Parse a Windows command line following CommandLineToArgvW quoting rules."""
+    argv: list[str] = []
+    buf: list[str] = []
+    in_token = False
+    in_quote = False
+    i = 0
+    n = len(command)
+    while i < n:
+        ch = command[i]
+        if ch in (" ", "\t") and not in_quote:
+            if in_token:
+                argv.append("".join(buf))
+                buf.clear()
+                in_token = False
+            i += 1
+            continue
+        in_token = True
+        if ch == "\\":
+            bs = 0
+            while i < n and command[i] == "\\":
+                bs += 1
+                i += 1
+            if i < n and command[i] == '"':
+                buf.append("\\" * (bs // 2))
+                if bs % 2 == 1:
+                    buf.append('"')
+                else:
+                    in_quote = not in_quote
+                i += 1
+            else:
+                buf.append("\\" * bs)
+            continue
+        if ch == '"':
+            if in_quote and i + 1 < n and command[i + 1] == '"':
+                buf.append('"')
+                i += 2
+            else:
+                in_quote = not in_quote
+                i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    if in_quote:
+        raise ValueError("unterminated quote in command")
+    if in_token:
+        argv.append("".join(buf))
+    return argv
+
+
 def _split_command_argv(command: str, *, is_windows: bool | None = None) -> list[str]:
     win = (os.name == "nt") if is_windows is None else bool(is_windows)
-    raw_argv = shlex.split(command, posix=not win)
-    if not win:
-        return raw_argv
-    cleaned: list[str] = []
-    for tok in raw_argv:
-        if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'"):
-            cleaned.append(tok[1:-1])
-        else:
-            cleaned.append(tok)
-    return cleaned
+    if win:
+        return _split_windows_argv(command)
+    return shlex.split(command, posix=True)
 
 
 def resolve_sandbox_path(root: Path, rel_path: str = ".") -> Path:
