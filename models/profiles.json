@@ -9,7 +9,8 @@
   "policy": {
     "evict": true,
     "reserve_mib": 1024,
-    "boot_timeout": 420
+    "boot_timeout": 420,
+    "excluded_gpus": [1]
   },
   "defaults": {
     "backend": "seppia",

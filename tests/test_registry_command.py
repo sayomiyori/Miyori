@@ -52,7 +52,7 @@ def test_command_backend_cmd_status_and_check(monkeypatch: pytest.MonkeyPatch, t
                 "backend": "command",
                 "bin": sys.executable,
                 "model_path": str(model_dir),
-                "gpus": [0, 1],
+                "gpus": [0, 2],
                 "port": 18056,
                 "n_ctx": 131072,
                 "context": {"default": 131072, "max": 131072},

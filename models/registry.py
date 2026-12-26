@@ -164,6 +164,47 @@ def catalog() -> dict:
     return data
 
 
+def excluded_gpus(cat: dict | None = None) -> set[int]:
+    """Return GPU indices forbidden by policy (ADR-0009 defaults fail-closed to {1})."""
+    env_raw = os.environ.get("MIYORI_EXCLUDED_GPUS")
+    if env_raw is not None:
+        out: set[int] = set()
+        for part in env_raw.split(","):
+            s = part.strip()
+            if not s:
+                continue
+            try:
+                out.add(int(s))
+            except ValueError:
+                continue
+        return out
+    policy = (cat if isinstance(cat, dict) else catalog()).get("policy") or {}
+    raw = policy.get("excluded_gpus")
+    if isinstance(raw, list):
+        out = set()
+        for item in raw:
+            if isinstance(item, bool):
+                continue
+            try:
+                out.add(int(item))
+            except (TypeError, ValueError):
+                continue
+        return out
+    return {1}
+
+
+def _check_excluded_gpus(model: str, gpu_ids: list[Any], cat: dict | None = None) -> None:
+    blocked = excluded_gpus(cat)
+    if not blocked:
+        return
+    hits = sorted({int(g) for g in (gpu_ids or [])} & blocked)
+    if hits:
+        joined = ", ".join(str(g) for g in hits)
+        raise RegistryError(
+            f"{model}: GPU {joined} is excluded by policy (ADR-0009); refusing to assign or launch"
+        )
+
+
 def _profile(cat: dict, model: str) -> dict[str, Any]:
     prof = cat["profiles"].get(model)
     if not isinstance(prof, dict):
@@ -239,6 +280,8 @@ def upsert_profile(model: str, spec: dict, *, from_http: bool = False) -> dict:
         clean["gpus"] = [_as_int_field("gpus", g, allow_none=False) for g in raw_gpus]
     with _lock():
         cat = catalog()
+        if "gpus" in clean:
+            _check_excluded_gpus(model, clean["gpus"], cat)
         current = cat["profiles"].get(model) or {}
         if from_http:
             for key in _HTTP_LOCKED_PROFILE_KEYS:
@@ -442,7 +485,8 @@ def _same_process(pid: int, identity: dict | None) -> bool:
 
 
 def _alive_posix(pid: int) -> bool:
-    if _proc_state(pid) == "Z":  # zombie: dead already, only waiting to be reaped
+    if _proc_state(pid) == "Z":  # zombie: dead already, reap if our child
+        _reap(pid)
         return False
     try:
         os.kill(pid, 0)
@@ -817,6 +861,7 @@ def launch(model: str, evict: bool | None = None, wait: bool = True) -> dict:
     if prof["backend"] == "external":
         return {"ok": online(model), "model": model, "external": True,
                 "base": base_for(model), "error": "" if online(model) else "external backend is silent"}
+    _check_excluded_gpus(model, prof.get("gpus") or [], cat)
 
     if evict is None:
         evict = bool(cat["policy"].get("evict", True))
@@ -1149,6 +1194,7 @@ def status() -> dict:
         }
         cards.append(card)
     return {"roles": cat["roles"], "models": cards, "gpu": gpus(),
+            "excluded_gpus": sorted(excluded_gpus(cat)),
             "policy": cat["policy"], "llama": LLAMA,
             "platform_context": PLATFORM_CONTEXT_DEFAULT,
             "llama_found": bool(Path(LLAMA).is_file() or shutil.which(LLAMA))}
@@ -1159,10 +1205,14 @@ def switch_check() -> dict:
     cat = catalog()
     problems: list[str] = []
     notes: list[str] = []
+    blocked_gpus = excluded_gpus(cat)
     seen_ports: dict[int, str] = {}
     seen_gpu: dict[int, str] = {}
     for mid in cat["profiles"]:
         prof = _merged(cat, mid)
+        for g in prof.get("gpus") or []:
+            if int(g) in blocked_gpus:
+                problems.append(f"{mid}: GPU {int(g)} is excluded by policy (ADR-0009)")
         if prof["backend"] == "external":
             continue
         port = int(prof.get("port") or 0)

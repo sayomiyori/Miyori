@@ -4,6 +4,7 @@ Runs behind a LAN bind or a reverse proxy with HTTP Basic auth.
 """
 from __future__ import annotations
 
+import asyncio
 from contextlib import closing
 import hmac
 import ipaddress
@@ -319,7 +320,8 @@ async def healthz() -> dict:
 @app.get("/api/state")
 async def api_state(_: str = Depends(auth)) -> JSONResponse:
     cards = [await probe(t) for t in TARGETS]
-    return JSONResponse({"cards": cards, "gpu": gpu(), "links": LINKS,
+    gpu_rows = await asyncio.to_thread(gpu)
+    return JSONResponse({"cards": cards, "gpu": gpu_rows, "links": LINKS,
                          "workspace": {}, "ts": time.time()})
 
 
@@ -340,12 +342,13 @@ async def api_bench_all(_: str = Depends(auth)) -> JSONResponse:
     return JSONResponse({"runs": out})
 
 
-def test_runs(model: str) -> dict:
+def test_runs(model: str, limit: int = 200) -> dict:
     """Last result per test, so the panel survives a reload."""
+    lim = max(1, min(1000, int(limit or 200)))
     with closing(db()) as con:
         rows = con.execute(
             "select ts, test, ok, wall_s, ttft_ms, gen_tps, detail, answer from tests "
-            "where model=? order by ts desc", (model,)
+            "where model=? order by ts desc limit ?", (model, lim)
         ).fetchall()
     last: dict[str, dict] = {}
     for ts, name, ok, wall, ttft, gts, detail, answer in rows:
@@ -388,18 +391,21 @@ def _test_target(model: str) -> tuple[str, str, bool, str]:
 async def api_tests(model: str = "", _: str = Depends(auth)) -> JSONResponse:
     if registry is None:
         raise HTTPException(503, "model catalog is not installed")
-    profs = registry.profiles()
+    profs = await asyncio.to_thread(registry.profiles)
     name = model or next(iter(profs), "")
     if name not in profs:
         raise HTTPException(404, f"no such profile: {name}")
-    return JSONResponse({"model": name, "base": registry.base_for(name),
-                         "online": registry.online(name),
-                         "catalog": model_tests.catalog(), "last": test_runs(name)})
+    base, is_on, last_runs = await asyncio.to_thread(
+        lambda: (registry.base_for(name), registry.online(name), test_runs(name))
+    )
+    return JSONResponse({"model": name, "base": base,
+                         "online": is_on,
+                         "catalog": model_tests.catalog(), "last": last_runs})
 
 
 @app.post("/api/tests/run")
 async def api_tests_run(body: TestsIn, _: str = Depends(auth)) -> JSONResponse:
-    api_model, base, online, token = _test_target(body.model)
+    api_model, base, online, token = await asyncio.to_thread(_test_target, body.model)
     known = {t["id"] for t in model_tests.catalog()}
     bad = [t for t in body.tests if t not in known]
     if bad:
@@ -408,7 +414,7 @@ async def api_tests_run(body: TestsIn, _: str = Depends(auth)) -> JSONResponse:
         raise HTTPException(409, f"{body.model} is not running - miyori-model start {body.model}")
     out = await model_tests.run(base, api_model, body.tests or None, token=token)
     out["model"] = body.model
-    store_tests(body.model, out["results"])
+    await asyncio.to_thread(store_tests, body.model, out["results"])
     return JSONResponse(out)
 
 
@@ -428,8 +434,10 @@ def embed_state(payload: str) -> str:
 
 @app.get("/")
 async def index(_: str = Depends(auth)) -> HTMLResponse:
-    hist = {t["id"]: history(t["id"]) for t in TARGETS}
-    payload = json.dumps({"cards": [], "gpu": gpu(), "links": LINKS,
+    hist, gpu_rows = await asyncio.to_thread(
+        lambda: ({t["id"]: history(t["id"]) for t in TARGETS}, gpu())
+    )
+    payload = json.dumps({"cards": [], "gpu": gpu_rows, "links": LINKS,
                           "workspace": {}, "hist": hist}, ensure_ascii=False)
     return HTMLResponse(PAGE.replace("__STATE__", embed_state(payload)))
 
@@ -617,8 +625,12 @@ function renderProfiles(){
       : (m.running ? '<span class="chip warn">alive</span>' : '<span class="chip off">stopped</span>');
     const rolesChips = (m.roles||[]).map(r => `<span class="pin on">${esc(r)}</span>`).join('')
       || '<span class="dim">no role bound</span>';
-    const gpuBoxes = (M.gpu||[]).map(g =>
-      `<label class="gbox"><input type="checkbox" data-gpu="${esc(g.index)}" ${(m.gpus||[]).includes(g.index)?'checked':''}> GPU ${esc(g.index)}</label>`).join('')
+    const excludedGpus = new Set((M.excluded_gpus || (M.policy && M.policy.excluded_gpus) || [1]).map(Number));
+    const gpuBoxes = (M.gpu||[]).map(g => {
+      const idx = Number(g.index);
+      const locked = excludedGpus.has(idx);
+      return `<label class="gbox"${locked?' title="Excluded by policy (ADR-0009)"':''}><input type="checkbox" data-gpu="${esc(g.index)}" ${!locked && (m.gpus||[]).includes(g.index)?'checked':''}${locked?' disabled':''}> GPU ${esc(g.index)}${locked?' (locked)':''}</label>`;
+    }).join('')
       || '<span class="dim">no GPUs declared</span>';
     const isExternal = m.backend === 'external';
     const isLlama = m.backend === 'llamacpp';

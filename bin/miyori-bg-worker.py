@@ -22,6 +22,8 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 
 _MAX_BODY_BYTES = 15 * 1024 * 1024
 _MAX_IMAGE_EDGE = 2048
+_MAX_IMAGE_PIXELS = 36_000_000
+Image.MAX_IMAGE_PIXELS = _MAX_IMAGE_PIXELS
 _INPUT_SIZE = (1024, 1024)
 _IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32).reshape(1, 1, 3)
 _IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(1, 1, 3)
@@ -79,10 +81,13 @@ class _BgEngine:
     def _pick_device(torch: Any, min_free_mib: int) -> str:
         if not torch.cuda.is_available():
             return "cpu"
+        allow_gpu1 = _env("MIYORI_BG_ALLOW_GPU1", "") == "1"
         min_bytes = min_free_mib * 1024 * 1024
         best_idx = -1
         best_free = 0
         for idx in range(torch.cuda.device_count()):
+            if idx == 1 and not allow_gpu1:
+                continue
             try:
                 free_b, _total_b = torch.cuda.mem_get_info(idx)
             except Exception:
@@ -332,10 +337,15 @@ def remove_background_bytes(
     pad: bool = True,
     pad_ratio: float = 0.07,
 ) -> tuple[bytes, bool, str]:
+    Image.MAX_IMAGE_PIXELS = _MAX_IMAGE_PIXELS
     try:
         with Image.open(BytesIO(raw)) as opened:
+            if (opened.width * opened.height) > _MAX_IMAGE_PIXELS:
+                raise ValueError(f"Image exceeds {_MAX_IMAGE_PIXELS} pixel safety limit")
             opened.load()
             img = ImageOps.exif_transpose(opened)
+    except Image.DecompressionBombError as exc:
+        raise ValueError(f"Image exceeds {_MAX_IMAGE_PIXELS} pixel safety limit") from exc
     except (UnidentifiedImageError, OSError, ValueError) as exc:
         raise ValueError("Invalid raster image") from exc
 
@@ -368,6 +378,7 @@ def remove_background_bytes(
 def _make_handler(engine: _BgEngine) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        timeout = 30
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
