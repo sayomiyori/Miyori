@@ -942,6 +942,3 @@ def test_secret_redaction_approvals_and_library_bundle_limits(tmp_path, monkeypa
             tar.addfile(ti, io.BytesIO(chunk))
     with pytest.raises(ValueError, match="total extracted size limit"):
         imp_mod.apply_bundle(total_bundle, tmp_path / "ws_tot", git_commit=False)
-
-
-
