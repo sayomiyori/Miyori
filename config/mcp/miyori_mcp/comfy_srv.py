@@ -198,6 +198,7 @@ def _save_output(filename: str, blob: bytes) -> Path:
 
 
 _USER_MEDIA_SUBDIR_RE = re.compile(r"^users/[A-Za-z0-9._-]+/media$")
+_VIDEO_CONTENT_PATH_RE = re.compile(r"^/v1/videos/[A-Za-z0-9._-]+/content$")
 
 
 def _mirror_workspace_media(filename: str, blob: bytes, output_subdir: str = "") -> str:
@@ -584,12 +585,8 @@ def gen_video(
                     return fail(f"router returned no video location: {json.dumps(body)[:400]}", model=chosen)
                 if (
                     not isinstance(content_path, str)
-                    or not content_path.startswith("/")
-                    or content_path.startswith("//")
-                    or "://" in content_path
-                    or "\r" in content_path
-                    or "\n" in content_path
-                    or ".." in content_path.split("/")
+                    or not _VIDEO_CONTENT_PATH_RE.fullmatch(content_path)
+                    or content_path.split("/")[3] in (".", "..")
                 ):
                     return fail(f"router returned invalid video content_path: {content_path!r}", model=chosen)
                 vid_resp = client.get(f"{COMFY_URL}{content_path}", timeout=120)

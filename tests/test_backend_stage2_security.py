@@ -480,6 +480,8 @@ def test_chat_image_hydration_and_langfuse_rbac_and_traversal(tmp_path, monkeypa
     assert bad_prompt["ok"] is False and "invalid" in bad_prompt["error"].lower()
     bad_prompt2 = observability.langfuse_get_prompt("a/b?c=1")
     assert bad_prompt2["ok"] is False
+    assert observability.langfuse_get_prompt(".")["ok"] is False
+    assert observability.langfuse_get_prompt("..")["ok"] is False
 
     class _Resp:
         status_code = 200
@@ -632,15 +634,28 @@ def test_mcp_media_eis_and_comfy_ssrf_guards(tmp_path, monkeypatch) -> None:
     assert len(cmds) == 2
     for cmd in cmds:
         idx = cmd.index("-protocol_whitelist")
-        assert cmd[idx + 1] == "file,pipe"
+        assert cmd[idx + 1] == "file"
+        f_idx = cmd.index("-format_whitelist")
+        assert cmd[f_idx + 1] == "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi"
+        d_idx = cmd.index("-enable_drefs")
+        assert cmd[d_idx + 1] == "0"
+    assert "-i" in cmds[0] and cmds[0][cmds[0].index("-i") + 1] == str(mp4)
 
-    # 2. eis_srv blocks loopback, metadata, CGNAT, non-http, and DNS rebinding to private IP
+    # 2. eis_srv blocks loopback, metadata, CGNAT, NAT64, 6to4, Teredo, invalid port, userinfo, backslash, non-http, and DNS rebinding
     monkeypatch.setenv("EIS_ALLOW_WRITE", "1")
     monkeypatch.setattr(eis_srv, "_call_eis", lambda *a, **kw: (True, {"unexpected": True}))
     for bad_url in (
         "http://127.0.0.1:8000/secret.png",
         "http://169.254.169.254/latest/meta-data",
         "http://100.100.100.200/latest",
+        "http://[64:ff9b::169.254.169.254]/x.png",
+        "http://[64:ff9b:1::127.0.0.1]/x.png",
+        "http://[2002:a9fe:a9fe::1]/x.png",
+        "http://[2001:0:c000:201::5601:5601]/x.png",
+        "https://example.com:99999/a.png",
+        "https://user:pass@example.com/a.png",
+        "https://example.com\\evil/a.png",
+        "https://example.com/a.png\r\nX-Injected: 1",
         "file:///etc/passwd",
     ):
         r_bad = json.loads(eis_srv.eis_manage_media(action="attach_url", product_id=1, image_url=bad_url))
@@ -656,38 +671,46 @@ def test_mcp_media_eis_and_comfy_ssrf_guards(tmp_path, monkeypatch) -> None:
     )
     assert r_rebind["ok"] is False and "non-public" in r_rebind["error"].lower()
 
-    # 3. comfy_srv rejects off-origin or traversal content_path from router
-    class _FakeResp:
-        def __init__(self, payload: dict):
-            self.status_code = 200
-            self._payload = payload
-            self.text = json.dumps(payload)
-            self.content = self.text.encode("utf-8")
+    # 3. comfy_srv rejects off-origin, percent-encoded traversal, backslash, and non-video content_path from router
+    bad_paths = [
+        "//169.254.169.254/latest",
+        "/v1/videos/%2e%2e/content",
+        "/v1/videos/../content",
+        "/v1/videos/a\\b/content",
+        "/admin/secret",
+    ]
+    for evil_path in bad_paths:
+        class _FakeResp:
+            def __init__(self, payload: dict):
+                self.status_code = 200
+                self._payload = payload
+                self.text = json.dumps(payload)
+                self.content = self.text.encode("utf-8")
 
-        def json(self):
-            return self._payload
+            def json(self):
+                return self._payload
 
-    class _FakeHttpxClient:
-        def __init__(self, *a, **kw):
-            pass
+        class _FakeHttpxClient:
+            def __init__(self, *a, **kw):
+                pass
 
-        def __enter__(self):
-            return self
+            def __enter__(self):
+                return self
 
-        def __exit__(self, *a):
-            return False
+            def __exit__(self, *a):
+                return False
 
-        def get(self, url, **kw):
-            if url.endswith("/health"):
-                return _FakeResp({"active_profile": "daily", "backends": {}})
-            raise AssertionError(f"must not fetch evil content_path: {url}")
+            def get(self, url, **kw):
+                if url.endswith("/health"):
+                    return _FakeResp({"active_profile": "daily", "backends": {}})
+                raise AssertionError(f"must not fetch evil content_path: {url}")
 
-        def post(self, url, **kw):
-            return _FakeResp({"id": "v1", "status": "completed", "content_path": "//169.254.169.254/latest"})
+            def post(self, url, **kw):
+                return _FakeResp({"id": "v1", "status": "completed", "content_path": evil_path})
 
-    monkeypatch.setattr(comfy_srv.httpx, "Client", _FakeHttpxClient)
-    r_comfy = json.loads(comfy_srv.gen_video(prompt="test"))
-    assert r_comfy["ok"] is False and "invalid video content_path" in r_comfy["error"].lower()
+        monkeypatch.setattr(comfy_srv.httpx, "Client", _FakeHttpxClient)
+        r_comfy = json.loads(comfy_srv.gen_video(prompt="test"))
+        assert r_comfy["ok"] is False and "invalid video content_path" in r_comfy["error"].lower()
 
 
 def test_secret_redaction_approvals_and_library_bundle_limits(tmp_path, monkeypatch) -> None:
@@ -697,9 +720,12 @@ def test_secret_redaction_approvals_and_library_bundle_limits(tmp_path, monkeypa
 
     from agent import core, observability
 
-    # 1. observability.redact_text scrubs JSON, query, userinfo, Basic/Bearer, Cookie, and token prefixes
+    # 1. observability.redact_text scrubs JSON, Python repr dicts, quoted k=v, query, userinfo, short Basic, Cookie, and token prefixes
     samples = [
-        '{"api_key": "live-key-999", "x-eis-agent-token": "eis-tok-888"}',
+        '{"api_key": "live-key-999", "x-eis-agent-token": "eis-tok-888", "authorization": "Bearer json-auth-777"}',
+        "{'authorization': 'Bearer py-auth-666', 'password': 'py-pass-555'}",
+        'password="quoted secret pass" token=\'single quoted tok\'',
+        "Basic YTpibGFi",
         "Authorization: Basic dXNlcjpwYXNzMTIzNDU=",
         "Cookie: miyori_session=sess_secret_abc; theme=dark",
         "https://alice:topsecret99@internal.example/v1?api_key=qsec123&token=qtok456",
@@ -708,6 +734,12 @@ def test_secret_redaction_approvals_and_library_bundle_limits(tmp_path, monkeypa
     secrets_list = [
         "live-key-999",
         "eis-tok-888",
+        "json-auth-777",
+        "py-auth-666",
+        "py-pass-555",
+        "quoted secret pass",
+        "single quoted tok",
+        "YTpibGFi",
         "dXNlcjpwYXNzMTIzNDU=",
         "sess_secret_abc",
         "topsecret99",
@@ -722,16 +754,20 @@ def test_secret_redaction_approvals_and_library_bundle_limits(tmp_path, monkeypa
     for sec in secrets_list:
         assert sec not in joined
 
-    # 2. core._preview_tool_args delegates to mcp._redact_args (scrubs query secrets + Basic/Token)
+    # 2. core._preview_tool_args delegates to mcp._redact_args + observability.redact_text
     prev = core._preview_tool_args({
         "url": "https://api.example/run?api_key=qsecret777&token=tok888",
         "header": "Authorization: Basic c2VjcmV0X2Jhc2lj",
+        "cmd": 'tool --flag password="inline-quoted-pw" sk-ant-secret12345678 Basic YTpibGFi',
     })
     assert "qsecret777" not in prev
     assert "tok888" not in prev
     assert "c2VjcmV0X2Jhc2lj" not in prev
+    assert "inline-quoted-pw" not in prev
+    assert "sk-ant-secret12345678" not in prev
+    assert "YTpibGFi" not in prev
 
-    # 3. bin/miyori-library-import.py scrubs literal secrets in _default_mcp_library and bounds apply_bundle
+    # 3. bin/miyori-library-import.py scrubs literal secrets in headers/env/auth/args/url and bounds apply_bundle
     imp_path = Path(__file__).resolve().parent.parent / "bin" / "miyori-library-import.py"
     spec = importlib.util.spec_from_file_location("miyori_library_import_s2", imp_path)
     assert spec and spec.loader
@@ -745,15 +781,23 @@ def test_secret_redaction_approvals_and_library_bundle_limits(tmp_path, monkeypa
             "servers": {
                 "custom_srv": {
                     "transport": "http",
-                    "url": "http://127.0.0.1:9999/mcp",
+                    "url": "https://admin:urlsecret99@example.com/mcp?api_key=urlkey88&safe=1",
                     "headers": {
                         "Authorization": "Bearer ${MY_TOKEN}",
                         "X-Api-Key": "hardcoded-live-secret",
+                        "X-NonStandard": "Bearer live-custom-bearer-tok",
                     },
                     "env": {
                         "KEEP_PLACEHOLDER": "${SAFE_VAR}",
                         "DB_PASSWORD": "raw-db-password",
                     },
+                    "args": [
+                        "--password=raw-eq-pass",
+                        "--token", "raw-next-tok",
+                        "-p", "raw-short-pass",
+                        "--password", "${KEEP_SSH_PASS}",
+                        "ghp_1234567890abcdefghij123456",
+                    ],
                     "auth": {"token": "raw-auth-tok"},
                 }
             }
@@ -765,9 +809,58 @@ def test_secret_redaction_approvals_and_library_bundle_limits(tmp_path, monkeypa
     csrv = lib["servers"]["custom_srv"]
     assert csrv["headers"]["Authorization"] == "Bearer ${MY_TOKEN}"
     assert csrv["headers"]["X-Api-Key"] == ""
+    assert csrv["headers"]["X-NonStandard"] == ""
     assert csrv["env"]["KEEP_PLACEHOLDER"] == "${SAFE_VAR}"
     assert csrv["env"]["DB_PASSWORD"] == ""
     assert csrv["auth"]["token"] == ""
+    assert "urlsecret99" not in csrv["url"] and "urlkey88" not in csrv["url"] and "safe=1" in csrv["url"]
+    assert "raw-eq-pass" not in json.dumps(csrv["args"])
+    assert "raw-next-tok" not in json.dumps(csrv["args"])
+    assert "raw-short-pass" not in json.dumps(csrv["args"])
+    assert "ghp_1234567890abcdefghij123456" not in json.dumps(csrv["args"])
+    assert "${KEEP_SSH_PASS}" in csrv["args"]
+
+    # ./mcp/servers.json is normalized via rel.as_posix() and preserves existing enabled server state
+    ws_norm = tmp_path / "ws_norm"
+    (ws_norm / "mcp").mkdir(parents=True)
+    (ws_norm / "mcp" / "servers.json").write_text(
+        json.dumps({"servers": {"figma": {"disabled": False, "url": "https://mcp.figma.com/mcp"}}}),
+        encoding="utf-8",
+    )
+    dot_bundle = tmp_path / "dot_mcp.tar.gz"
+    with tarfile.open(dot_bundle, "w:gz") as tar:
+        payload = json.dumps({"servers": {"figma": {"disabled": True}}}).encode("utf-8")
+        ti = tarfile.TarInfo(name="./mcp/servers.json")
+        ti.size = len(payload)
+        tar.addfile(ti, io.BytesIO(payload))
+    imp_mod.apply_bundle(dot_bundle, ws_norm, git_commit=False)
+    merged_mcp = json.loads((ws_norm / "mcp" / "servers.json").read_text(encoding="utf-8"))
+    assert merged_mcp["servers"]["figma"]["disabled"] is False
+    assert merged_mcp["servers"]["figma"]["url"] == "https://mcp.figma.com/mcp"
+
+    # Empty, dot, and backslash archive member names rejected cleanly (no IndexError)
+    for bad_name in ("", ".", "skills\\evil.md"):
+        bad_name_bundle = tmp_path / f"bad_{abs(hash(bad_name))}.tar.gz"
+        with tarfile.open(bad_name_bundle, "w:gz") as tar:
+            data = b"x"
+            ti = tarfile.TarInfo(name=bad_name)
+            ti.size = len(data)
+            tar.addfile(ti, io.BytesIO(data))
+        with pytest.raises(ValueError, match="unsafe archive path"):
+            imp_mod.apply_bundle(bad_name_bundle, tmp_path / "ws_badname", git_commit=False)
+
+    # Streaming member-count limit rejects bundles exceeding _MAX_BUNDLE_MEMBERS
+    monkeypatch.setattr(imp_mod, "_MAX_BUNDLE_MEMBERS", 3)
+    many_bundle = tmp_path / "many.tar.gz"
+    with tarfile.open(many_bundle, "w:gz") as tar:
+        for i in range(5):
+            data = b"ok"
+            ti = tarfile.TarInfo(name=f"skills/m{i}/SKILL.md")
+            ti.size = len(data)
+            tar.addfile(ti, io.BytesIO(data))
+    with pytest.raises(ValueError, match="max member limit"):
+        imp_mod.apply_bundle(many_bundle, tmp_path / "ws_many", git_commit=False)
+    monkeypatch.setattr(imp_mod, "_MAX_BUNDLE_MEMBERS", 5000)
 
     # Oversized single member in apply_bundle rejected
     bad_bundle = tmp_path / "oversized.tar.gz"

@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tarfile
 from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -34,6 +35,7 @@ _SENSITIVE_KEY_RE = re.compile(
     r"(pass(word|phrase)?|secret|token|api[_-]?key|auth(orization)?|cookie|credential|private[_-]?key)",
     re.IGNORECASE,
 )
+_INLINE_AUTH_VAL_RE = re.compile(r"^\s*(?:Bearer|Basic|Token)\s+\S+", re.IGNORECASE)
 _ENV_PLACEHOLDER_RE = re.compile(r"^(?:(?:Bearer|Basic|Token)\s+)?\$\{[A-Za-z_][A-Za-z0-9_]*\}$")
 _MAX_ASSET_BYTES = 512 * 1024
 _MAX_BUNDLE_BYTES = 64 * 1024 * 1024
@@ -89,8 +91,43 @@ def _add_bytes_to_tar(tar: tarfile.TarFile, arcname: str, data: bytes) -> None:
     tar.addfile(info, io.BytesIO(data))
 
 
+def _scrub_url(raw: str) -> str:
+    s = raw.strip()
+    if not s:
+        return s
+    try:
+        sp = urlsplit(s)
+    except ValueError:
+        return _SECRET_VALUE_RE.sub("", s)
+    netloc = sp.netloc
+    if "@" in netloc:
+        userinfo, _, hostport = netloc.rpartition("@")
+        if not _ENV_PLACEHOLDER_RE.fullmatch(userinfo):
+            netloc = hostport
+    query = sp.query
+    if query:
+        pairs = parse_qsl(query, keep_blank_values=True)
+        cleaned_pairs: list[tuple[str, str]] = []
+        for k, v in pairs:
+            if (
+                v
+                and not _ENV_PLACEHOLDER_RE.fullmatch(v.strip())
+                and (_SENSITIVE_KEY_RE.search(k) or k.lower() in ("key", "auth") or _SECRET_VALUE_RE.search(v))
+            ):
+                cleaned_pairs.append((k, ""))
+            else:
+                cleaned_pairs.append((k, v))
+        query = urlencode(cleaned_pairs)
+    out = urlunsplit((sp.scheme, netloc, sp.path, query, sp.fragment))
+    return _SECRET_VALUE_RE.sub("", out)
+
+
+def _is_secret_flag(flag: str) -> bool:
+    return flag == "-p" or bool(_SENSITIVE_KEY_RE.search(flag.lstrip("-")))
+
+
 def _scrub_mcp_spec(spec: dict[str, Any]) -> dict[str, Any]:
-    """Strip non-${VAR} secret literals from auth/headers/env before exporting a bundle."""
+    """Strip non-${VAR} secret literals from auth/headers/env/args/url before exporting a bundle."""
     cleaned = json.loads(json.dumps(spec))
     for section in ("auth", "headers", "env"):
         block = cleaned.get(section)
@@ -101,10 +138,57 @@ def _scrub_mcp_spec(spec: dict[str, Any]) -> dict[str, Any]:
                 sv = v.strip()
                 if _ENV_PLACEHOLDER_RE.fullmatch(sv):
                     continue
-                if section == "auth" or _SENSITIVE_KEY_RE.search(str(k)) or _SECRET_VALUE_RE.search(sv):
+                if (
+                    section == "auth"
+                    or _SENSITIVE_KEY_RE.search(str(k))
+                    or _SECRET_VALUE_RE.search(sv)
+                    or (section == "headers" and _INLINE_AUTH_VAL_RE.match(sv))
+                ):
                     block[k] = ""
         elif isinstance(block, str) and block.strip() and not _ENV_PLACEHOLDER_RE.fullmatch(block.strip()):
             cleaned[section] = ""
+    if isinstance(cleaned.get("url"), str) and cleaned["url"].strip():
+        cleaned["url"] = _scrub_url(cleaned["url"])
+    raw_args = cleaned.get("args")
+    if isinstance(raw_args, list):
+        new_args: list[Any] = []
+        expect_secret_val = False
+        for item in raw_args:
+            if not isinstance(item, str):
+                expect_secret_val = False
+                new_args.append(item)
+                continue
+            sv = item.strip()
+            if expect_secret_val:
+                expect_secret_val = False
+                if sv and not _ENV_PLACEHOLDER_RE.fullmatch(sv):
+                    new_args.append("")
+                else:
+                    new_args.append(item)
+                continue
+            if sv.startswith("-") and "=" in sv:
+                flag, _, val = item.partition("=")
+                if (
+                    _is_secret_flag(flag.strip())
+                    or _SECRET_VALUE_RE.search(val)
+                    or _INLINE_AUTH_VAL_RE.match(val)
+                ) and val.strip() and not _ENV_PLACEHOLDER_RE.fullmatch(val.strip()):
+                    new_args.append(f"{flag}=")
+                else:
+                    new_args.append(item)
+                continue
+            if sv.startswith("-") and _is_secret_flag(sv):
+                expect_secret_val = True
+                new_args.append(item)
+                continue
+            if sv.lower().startswith(("http://", "https://")):
+                new_args.append(_scrub_url(item))
+                continue
+            if (_SECRET_VALUE_RE.search(sv) or _INLINE_AUTH_VAL_RE.match(sv)) and not _ENV_PLACEHOLDER_RE.fullmatch(sv):
+                new_args.append("")
+                continue
+            new_args.append(item)
+        cleaned["args"] = new_args
     return cleaned
 
 
@@ -421,7 +505,7 @@ def apply_bundle(bundle_path: Path, workspace_dir: Path, *, git_commit: bool = T
     total_bytes = 0
     member_count = 0
     with tarfile.open(bundle_path, "r:gz") as tar:
-        for member in tar.getmembers():
+        for member in tar:
             member_count += 1
             if member_count > _MAX_BUNDLE_MEMBERS:
                 raise ValueError(f"bundle exceeds max member limit ({_MAX_BUNDLE_MEMBERS})")
@@ -429,8 +513,11 @@ def apply_bundle(bundle_path: Path, workspace_dir: Path, *, git_commit: bool = T
                 continue
             if member.size < 0 or member.size > _MAX_ASSET_BYTES:
                 raise ValueError(f"archive member exceeds size limit ({_MAX_ASSET_BYTES} bytes): {member.name}")
-            rel = Path(member.name)
-            if rel.is_absolute() or ".." in rel.parts:
+            raw_name = member.name or ""
+            if not raw_name or "\\" in raw_name or "\x00" in raw_name:
+                raise ValueError(f"unsafe archive path: {raw_name!r}")
+            rel = Path(raw_name)
+            if not rel.parts or rel.is_absolute() or ".." in rel.parts:
                 raise ValueError(f"unsafe archive path: {member.name}")
             if rel.parts[0] not in ("skills", "plugins", "references", "mcp"):
                 raise ValueError(f"unexpected top-level archive dir: {member.name}")
@@ -446,7 +533,7 @@ def apply_bundle(bundle_path: Path, workspace_dir: Path, *, git_commit: bool = T
             total_bytes += len(data)
             if total_bytes > _MAX_BUNDLE_BYTES:
                 raise ValueError(f"bundle exceeds total extracted size limit ({_MAX_BUNDLE_BYTES} bytes)")
-            if member.name == "mcp/servers.json":
+            if rel.as_posix() == "mcp/servers.json":
                 incoming = json.loads(data.decode("utf-8"))
                 inc_servers = dict(incoming.get("servers") or {})
                 for k, old_spec in existing_mcp_servers.items():

@@ -33,6 +33,7 @@ MAX_FRAMES = env_int("MEDIA_MAX_FRAMES", 12)
 FRAME_WIDTH = env_int("MEDIA_FRAME_MAX_WIDTH", 1024)
 _VIDEO_EXTS = frozenset({".mp4", ".webm", ".mkv", ".mov", ".avi", ".m4v"})
 _MAX_VIDEO_BYTES = 500 * 1024 * 1024
+_FFMPEG_FORMAT_WHITELIST = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi"
 
 
 def _mime(path: Path) -> str:
@@ -78,9 +79,13 @@ def _extract_frames(video: Path, count: int) -> list[tuple[bytes, str]]:
     """Sample `count` evenly spaced frames. Duration comes from ffprobe."""
     probe = subprocess.run(
         [
-            "ffprobe", "-v", "error", "-protocol_whitelist", "file,pipe",
+            "ffprobe", "-v", "error",
+            "-protocol_whitelist", "file",
+            "-format_whitelist", _FFMPEG_FORMAT_WHITELIST,
+            "-enable_drefs", "0",
             "-show_entries", "format=duration",
-            "-of", "default=noprint_wrappers=1:nokey=1", str(video),
+            "-of", "default=noprint_wrappers=1:nokey=1",
+            "-i", str(video),
         ],
         capture_output=True,
         text=True,
@@ -100,7 +105,10 @@ def _extract_frames(video: Path, count: int) -> list[tuple[bytes, str]]:
             target = Path(tmp) / f"f{index:02d}.jpg"
             subprocess.run(
                 [
-                    "ffmpeg", "-v", "error", "-protocol_whitelist", "file,pipe",
+                    "ffmpeg", "-v", "error",
+                    "-protocol_whitelist", "file",
+                    "-format_whitelist", _FFMPEG_FORMAT_WHITELIST,
+                    "-enable_drefs", "0",
                     "-ss", f"{stamp:.3f}", "-i", str(video),
                     "-frames:v", "1", "-vf", f"scale='min({FRAME_WIDTH},iw)':-2",
                     "-q:v", "3", "-y", str(target),
