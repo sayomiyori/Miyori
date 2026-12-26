@@ -1490,23 +1490,63 @@ async def _summarize_older(older: list[dict], base: str, model_name: str,
     return _parse_compaction_output(content or "")
 
 
+def has_active_turn_for_session(session_id: str) -> bool:
+    sid = (session_id or "").strip()
+    if not sid:
+        return False
+    return any(str(entry.get("session_id") or "") == sid for entry in list(_active_turns.values()))
+
+
+def _cap_tool_json(raw_json: str, limit: int, *, original_ok: bool = True) -> str:
+    """Bound oversized tool JSON cleanly without breaking JSON syntax or hiding truncation."""
+    if len(raw_json) <= limit:
+        return raw_json
+    head_len = max(512, limit - 1200)
+    tail_len = min(600, max(128, limit // 8))
+    return json.dumps(
+        {
+            "ok": bool(original_ok),
+            "truncated": True,
+            "original_chars": len(raw_json),
+            "notice": f"Tool output exceeded {limit} chars; explicit head and tail preview returned.",
+            "head": raw_json[:head_len],
+            "tail": raw_json[-tail_len:],
+        },
+        ensure_ascii=False,
+    )
+
+
 async def compact_session(session_id: str, model: str | None = None, mode: str = "manual",
                           keep_tail: int = 4) -> dict[str, Any]:
     """Explicit /compact checkpoint with snapshot archive + durable memory extraction (never silent)."""
-    hist = store.history(session_id, limit=200)
+    if has_active_turn_for_session(session_id):
+        raise RuntimeError("cannot compact session while a turn is active")
+    snap_max_id = store.max_message_id(session_id)
+    hist = store.history(session_id, limit=100_000)
     older, tail = _split_preserving_tool_pairs(hist, keep_tail=keep_tail)
     if not older:
         return {"ok": True, "compacted": False, "before": len(hist), "after": len(hist), "saved_memories": []}
-    base, model_name, token = endpoint(model)
-    max_ctx = 524288
-    if model_registry is not None:
+    eff_model_id = (model or "").strip() or default_model()
+    base, model_name, token, protocol, api_ctx_max = endpoint_info(eff_model_id)
+    max_ctx = int(api_ctx_max) if api_ctx_max is not None else 524288
+    if api_ctx_max is None and model_registry is not None:
         try:
             max_ctx = int(model_registry.context_limits(model_name)["max"])
         except model_registry.RegistryError:
             pass
     before_tokens = estimate_tokens(hist)
     sstate = store.get_session_state(session_id)
-    parsed_summary, candidates = await _summarize_older(older, base, model_name, token, max_ctx, session_state=sstate)
+    opts_tok = _TURN_OPTS.set({
+        "session_id": session_id,
+        "protocol": protocol,
+        "api_ctx_max": api_ctx_max,
+        "thinking": False,
+        "record_model_id": eff_model_id,
+    })
+    try:
+        parsed_summary, candidates = await _summarize_older(older, base, model_name, token, max_ctx, session_state=sstate)
+    finally:
+        _TURN_OPTS.reset(opts_tok)
     extracted = _extract_state_from_summary(parsed_summary)
     updated_state = store.upsert_session_state(
         session_id,
@@ -1529,6 +1569,7 @@ async def compact_session(session_id: str, model: str | None = None, mode: str =
     counts = store.replace_with_summary(
         session_id, summary, keep_tail=len(tail),
         extra_meta={"mode": mode, "tier": "summary", "before_tokens": before_tokens, "after_tokens": after_tokens},
+        max_id=snap_max_id,
     )
     return {
         "ok": True, "compacted": True, "mode": mode, "tier": "summary",
@@ -1582,6 +1623,7 @@ async def _auto_compress_if_needed(session_id: str, messages: list[dict], emit: 
     older, tail = _split_preserving_tool_pairs(masked_msgs[1:], keep_tail=AUTO_COMPACT_KEEP_TAIL)
     if len(older) < 2:
         return masked_msgs
+    snap_max_id = store.max_message_id(session_id) if stateful else None
     sstate = store.get_session_state(session_id) if stateful else None
     try:
         parsed_summary, candidates = await _summarize_older(
@@ -1626,6 +1668,7 @@ async def _auto_compress_if_needed(session_id: str, messages: list[dict], emit: 
         store.replace_with_summary(
             session_id, summary_block, keep_tail=len(tail),
             extra_meta={"mode": "reactive" if force else "auto", "tier": tier_override or "summary", "before_tokens": before_tokens, "after_tokens": after_t2},
+            max_id=snap_max_id,
         )
     await emit({
         "type": "compacted",
@@ -2210,7 +2253,8 @@ async def _run_subagent_loop(
                                 if sname in ("write_file", "edit_file") and sargs.get("path"):
                                     sub_touched.add(str(sargs["path"]))
                                 sres = await asyncio.to_thread(tools.call, sname, sargs)
-                    sres_json = json.dumps(json_safe(sres), ensure_ascii=False)[:16000]
+                    sres_ok = bool(sres.get("ok", True)) if isinstance(sres, dict) else True
+                    sres_json = _cap_tool_json(json.dumps(json_safe(sres), ensure_ascii=False), 16000, original_ok=sres_ok)
                     sub_msgs.append({
                         "role": "tool",
                         "tool_call_id": sc.get("id", ""),
@@ -2582,7 +2626,7 @@ async def _run_turn_inner(
             "status": "active",
         })
 
-    prior_history = list(history) if history is not None else ([] if ephemeral else store.history(session_id))
+    prior_history = list(history) if history is not None else ([] if ephemeral else store.history(session_id, limit=100_000))
     if not ephemeral:
         store.append(session_id, "user", text, user_extra)
         store.touch(session_id, text.strip().splitlines()[0][:90] if text.strip() else None)
@@ -3181,7 +3225,8 @@ async def _run_turn_inner(
                             )
                             payload = full_payload
                     else:
-                        payload = full_payload[:24000]
+                        res_ok_flag = bool(result.get("ok", True)) if isinstance(result, dict) else True
+                        payload = _cap_tool_json(full_payload, 24000, original_ok=res_ok_flag)
                     messages.append({"role": "tool", "tool_call_id": call.get("id", ""),
                                      "name": name, "content": payload})
                     if not ephemeral:

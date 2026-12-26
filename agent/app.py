@@ -1675,8 +1675,14 @@ async def api_patch_session(sid: str, body: SessionPatch, user: str = Depends(au
 async def api_compact_session(sid: str, model: str | None = None, user: str = Depends(auth)) -> JSONResponse:
     if not store.get_session(sid, owner=user, allow_legacy=_allow_legacy(user)):
         raise HTTPException(404, "session not found")
+    if core.has_active_turn_for_session(sid):
+        raise HTTPException(409, "cannot compact session while a turn is active")
     try:
         res = await core.compact_session(sid, model=model)
+    except RuntimeError as exc:
+        if "turn is active" in str(exc).lower():
+            raise HTTPException(409, str(exc)) from exc
+        raise HTTPException(502, f"compact failed: {exc}") from exc
     except Exception as exc:
         raise HTTPException(502, f"compact failed: {exc}") from exc
     return JSONResponse(res)

@@ -150,3 +150,80 @@ def test_remote_ssh_helpers_import_json_and_preserve_dotfiles(
     finally:
         tools.reset_project_context(tok)
 
+
+def test_compaction_preserves_over_200_msgs_concurrent_appends_active_409_and_api_protocol(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent import app as agent_app
+    from agent import core, providers, store
+
+    monkeypatch.setattr(store, "DB", tmp_path / "cmp_s3.db")
+    monkeypatch.setattr(store, "_INITIALIZED_DBS", set())
+    monkeypatch.setenv("MIYORI_PROVIDERS_FILE", str(tmp_path / "providers.json"))
+
+    # 1. >220 messages must ALL be summarized/archived (not truncated at 200) AND concurrent append preserved
+    sid = store.new_session("api:anth/claude-sonnet-4-6", owner="alice")
+    for i in range(115):
+        store.append(sid, "user", f"u-msg-{i}")
+        store.append(sid, "assistant", f"a-msg-{i}")
+
+    providers.upsert_provider({
+        "id": "anth",
+        "kind": "anthropic",
+        "base": "https://api.anthropic.com/v1",
+        "protocol": "anthropic",
+        "api_key": "sk-ant-test-key",
+        "models": ["claude-sonnet-4-6"],
+        "context_max": 200000,
+    })
+
+    seen_protocols: list[str] = []
+
+    async def _fake_chat_stream(messages, schema, base, name, token="", max_tokens=None, **kwargs):
+        opts = core._TURN_OPTS.get() or {}
+        seen_protocols.append(str(opts.get("protocol") or ""))
+        # Simulate a concurrent user message arriving while LLM summary is in flight
+        store.append(sid, "user", "concurrent-message-during-compact")
+        return (
+            "## Goal & Constraints\nKeep all history.\n## Verified Decisions & Why\nOK\n"
+            "## Files, Commands & IDs\n-\n## Errors & Fixes\n-\n## Active Work & Next Steps\nDone",
+            "",
+            [],
+            {},
+        )
+
+    monkeypatch.setattr(core, "_chat_stream", _fake_chat_stream)
+    res = asyncio.run(core.compact_session(sid, model="api:anth/claude-sonnet-4-6", keep_tail=4))
+    assert res["compacted"] is True
+    assert seen_protocols == ["anthropic"]
+    # Snapshot archived all 226 older messages (230 - 4 tail), not capped at 196
+    snaps = store.list_compactions(sid)
+    assert len(snaps) == 1
+    with store.closing(store._con()) as con:
+        archived = json.loads(
+            con.execute("select archived_json from compaction_snapshots where id=?", (snaps[0]["id"],)).fetchone()[0]
+        )
+    assert len(archived) == 226
+    assert archived[0]["content"] == "u-msg-0"
+    # Concurrent message appended mid-compaction survived intact
+    after_msgs = store.messages(sid, limit=100)
+    assert after_msgs[-1]["content"] == "concurrent-message-during-compact"
+
+    # 2. Active turn blocks POST /api/sessions/{sid}/compact with 409 Conflict
+    core._active_turns["turn_busy_1"] = {"session_id": sid, "owner": "alice"}
+    agent_app.app.dependency_overrides[agent_app.auth] = lambda: "alice"
+    try:
+        cli = TestClient(agent_app.app)
+        r_409 = cli.post(f"/api/sessions/{sid}/compact", headers={"X-Miyori-Request": "1"})
+        assert r_409.status_code == 409
+    finally:
+        core._active_turns.pop("turn_busy_1", None)
+        agent_app.app.dependency_overrides.pop(agent_app.auth, None)
+
+    # 3. _cap_tool_json returns valid JSON with explicit truncated marker instead of broken half-JSON
+    huge = json.dumps({"ok": True, "data": "X" * 25000})
+    capped = core._cap_tool_json(huge, 16000, original_ok=True)
+    parsed = json.loads(capped)
+    assert parsed["ok"] is True and parsed["truncated"] is True and parsed["original_chars"] == len(huge)
+
+
