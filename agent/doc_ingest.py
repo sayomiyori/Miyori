@@ -448,9 +448,7 @@ def _extract_docx_pages(raw: bytes) -> list[tuple[int, str]]:
 
     with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
         xml_bytes = office_preview._read_zip_member(zf, "word/document.xml")
-    if office_preview._XML_ENTITY_RE.search(xml_bytes):
-        raise ValueError("XML entity declarations are not allowed in word/document.xml")
-    root = ET.fromstring(xml_bytes)
+    root = office_preview.parse_xml_bytes(xml_bytes, name="word/document.xml")
     body = root.find("w:body", _DOCX_NS)
     if body is None:
         return [(1, "")]

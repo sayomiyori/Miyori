@@ -53,65 +53,82 @@ _INITIALIZED_DBS: set[str] = set()
 _CTX_TLS = threading.local()
 
 
-def _con() -> sqlite3.Connection | store._PooledConn:
+def _evict_ctx_conn(raw: sqlite3.Connection):
+    if getattr(_CTX_TLS, "con", None) is raw:
+        _CTX_TLS.con = None
+        _CTX_TLS.db_key = None
+
+
+def close_thread_connections():
+    """Close any thread-local pooled SQLite connection held by ctx_index on this thread."""
+    prev = getattr(_CTX_TLS, "con", None)
+    if prev is not None:
+        try:
+            prev.close()
+        except Exception:
+            pass
+        _CTX_TLS.con = None
+        _CTX_TLS.db_key = None
+
+
+def _con():
     db_path = Path(store.DB)
     db_path.parent.mkdir(parents=True, exist_ok=True)
     resolved = str(db_path.resolve())
     if store._SQLITE_POOL_ENABLED:
         pooled = getattr(_CTX_TLS, "con", None)
         if pooled is not None and getattr(_CTX_TLS, "db_key", None) == resolved and db_path.exists() and resolved in _INITIALIZED_DBS:
-            return store._PooledConn(pooled)
+            return store._PooledConn(pooled, on_evict=_evict_ctx_conn)
         if pooled is not None:
-            try:
-                pooled.close()
-            except Exception:
-                pass
-            _CTX_TLS.con = None
-            _CTX_TLS.db_key = None
+            close_thread_connections()
 
     con = sqlite3.connect(db_path, timeout=15)
-    con.row_factory = sqlite3.Row
-    store._apply_fast_pragmas(con)
-    if resolved not in _INITIALIZED_DBS:
-        with _INIT_LOCK:
-            if resolved not in _INITIALIZED_DBS:
-                con.execute("PRAGMA journal_mode=WAL")
-                con.execute("""CREATE TABLE IF NOT EXISTS ctx_sources(
-                    id TEXT PRIMARY KEY,
-                    session_id TEXT NOT NULL DEFAULT '',
-                    owner TEXT NOT NULL DEFAULT '',
-                    label TEXT NOT NULL DEFAULT '',
-                    raw_bytes INTEGER NOT NULL DEFAULT 0,
-                    context_bytes INTEGER NOT NULL DEFAULT 0,
-                    chunk_count INTEGER NOT NULL DEFAULT 0,
-                    created REAL NOT NULL)""")
-                con.execute("CREATE INDEX IF NOT EXISTS ctx_src_sess ON ctx_sources(session_id, owner)")
-                con.execute(
-                    "CREATE VIRTUAL TABLE IF NOT EXISTS ctx_fts USING fts5("
-                    "source_id UNINDEXED, chunk_idx UNINDEXED, session_id UNINDEXED, owner UNINDEXED, "
-                    "label, body, tokenize='unicode61')"
-                )
-                con.execute("""CREATE TABLE IF NOT EXISTS ctx_chunk_meta(
-                    source_id TEXT NOT NULL,
-                    chunk_idx INTEGER NOT NULL,
-                    line_start INTEGER NOT NULL DEFAULT 1,
-                    line_end INTEGER NOT NULL DEFAULT 1,
-                    page INTEGER,
-                    PRIMARY KEY(source_id, chunk_idx))""")
-                con.execute("""CREATE TABLE IF NOT EXISTS ctx_chunk_vec(
-                    source_id TEXT NOT NULL,
-                    chunk_idx INTEGER NOT NULL,
-                    model TEXT NOT NULL DEFAULT '',
-                    dim INTEGER NOT NULL DEFAULT 0,
-                    vec_json TEXT NOT NULL,
-                    PRIMARY KEY(source_id, chunk_idx))""")
-                con.commit()
-                _INITIALIZED_DBS.add(resolved)
-    if store._SQLITE_POOL_ENABLED:
-        _CTX_TLS.con = con
-        _CTX_TLS.db_key = resolved
-        return store._PooledConn(con)
-    return con
+    try:
+        con.row_factory = sqlite3.Row
+        store._apply_fast_pragmas(con)
+        if resolved not in _INITIALIZED_DBS:
+            with _INIT_LOCK:
+                if resolved not in _INITIALIZED_DBS:
+                    con.execute("PRAGMA journal_mode=WAL")
+                    con.execute("""CREATE TABLE IF NOT EXISTS ctx_sources(
+                        id TEXT PRIMARY KEY,
+                        session_id TEXT NOT NULL DEFAULT '',
+                        owner TEXT NOT NULL DEFAULT '',
+                        label TEXT NOT NULL DEFAULT '',
+                        raw_bytes INTEGER NOT NULL DEFAULT 0,
+                        context_bytes INTEGER NOT NULL DEFAULT 0,
+                        chunk_count INTEGER NOT NULL DEFAULT 0,
+                        created REAL NOT NULL)""")
+                    con.execute("CREATE INDEX IF NOT EXISTS ctx_src_sess ON ctx_sources(session_id, owner)")
+                    con.execute(
+                        "CREATE VIRTUAL TABLE IF NOT EXISTS ctx_fts USING fts5("
+                        "source_id UNINDEXED, chunk_idx UNINDEXED, session_id UNINDEXED, owner UNINDEXED, "
+                        "label, body, tokenize='unicode61')"
+                    )
+                    con.execute("""CREATE TABLE IF NOT EXISTS ctx_chunk_meta(
+                        source_id TEXT NOT NULL,
+                        chunk_idx INTEGER NOT NULL,
+                        line_start INTEGER NOT NULL DEFAULT 1,
+                        line_end INTEGER NOT NULL DEFAULT 1,
+                        page INTEGER,
+                        PRIMARY KEY(source_id, chunk_idx))""")
+                    con.execute("""CREATE TABLE IF NOT EXISTS ctx_chunk_vec(
+                        source_id TEXT NOT NULL,
+                        chunk_idx INTEGER NOT NULL,
+                        model TEXT NOT NULL DEFAULT '',
+                        dim INTEGER NOT NULL DEFAULT 0,
+                        vec_json TEXT NOT NULL,
+                        PRIMARY KEY(source_id, chunk_idx))""")
+                    con.commit()
+                    _INITIALIZED_DBS.add(resolved)
+        if store._SQLITE_POOL_ENABLED:
+            _CTX_TLS.con = con
+            _CTX_TLS.db_key = resolved
+            return store._PooledConn(con, on_evict=_evict_ctx_conn)
+        return con
+    except Exception:
+        con.close()
+        raise
 
 
 _PAGE_MARKER_RE = re.compile(r"^\s*(?:---|===)\s*Page\s+(\d+)\s*(?:---|===)\s*$", re.IGNORECASE)
@@ -573,7 +590,20 @@ def index_text(
             raise
     qdrant_upserted = False
     if emb_res is not None and _qdrant_url():
-        qdrant_upserted = _qdrant_upsert(sid, session_id or "", owner or "", clean_label, chunks, emb_res[1])
+        try:
+            qdrant_upserted = _qdrant_upsert(sid, session_id or "", owner or "", clean_label, chunks, emb_res[1])
+        except BaseException:
+            with closing(_con()) as cleanup_con:
+                try:
+                    cleanup_con.execute("DELETE FROM ctx_chunk_vec WHERE source_id=?", (sid,))
+                    cleanup_con.execute("DELETE FROM ctx_chunk_meta WHERE source_id=?", (sid,))
+                    cleanup_con.execute("DELETE FROM ctx_fts WHERE source_id=?", (sid,))
+                    cleanup_con.execute("DELETE FROM ctx_sources WHERE id=?", (sid,))
+                    cleanup_con.commit()
+                except BaseException:
+                    if cleanup_con.in_transaction:
+                        cleanup_con.rollback()
+            raise
     return {
         "ok": True,
         "source_id": sid,
@@ -724,9 +754,10 @@ def search(
                     cand_sids = sorted({str(pl.get("source_id") or "") for _, pl in q_hits if pl.get("source_id")})
                     if cand_sids:
                         ph = ",".join("?" for _ in cand_sids)
+                        src_filter = filter_sql.replace("source_id=?", "id=?")
                         live_rows = con.execute(
-                            f"SELECT id FROM ctx_sources WHERE id IN ({ph})",
-                            cand_sids,
+                            f"SELECT id FROM ctx_sources WHERE id IN ({ph}) AND ({src_filter})",
+                            [*cand_sids, *fargs],
                         ).fetchall()
                         live_sids = {str(r["id"]) for r in live_rows}
                         q_hits = [(sc, pl) for sc, pl in q_hits if str(pl.get("source_id") or "") in live_sids]

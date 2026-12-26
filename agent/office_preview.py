@@ -11,9 +11,11 @@ import posixpath
 import re
 import zipfile
 import xml.etree.ElementTree as ET
+from xml.parsers import expat
 from typing import Any
 
 MAX_XML_BYTES = 8 * 1024 * 1024
+MAX_TOTAL_XML_BYTES = 24 * 1024 * 1024
 MAX_IMG_BYTES = 2 * 1024 * 1024
 MAX_IMAGES = 20
 MAX_SPREADSHEET_ROWS = 500
@@ -22,7 +24,6 @@ MAX_SLIDES = 200
 MAX_SHEETS = 50
 MAX_ARCHIVE_ENTRIES = 500
 EMU_PER_PT = 12700.0
-_XML_ENTITY_RE = re.compile(rb"<!\s*ENTITY\b", re.IGNORECASE)
 
 _NS = {
     "a": "http://schemas.openxmlformats.org/drawingml/2006/main",
@@ -38,28 +39,65 @@ def _local(tag: str) -> str:
     return tag.rsplit("}", 1)[-1] if "}" in tag else tag
 
 
-def _read_zip_member(zf: zipfile.ZipFile, name: str, limit: int = MAX_XML_BYTES) -> bytes:
+def _read_zip_member(
+    zf: zipfile.ZipFile,
+    name: str,
+    limit: int = MAX_XML_BYTES,
+    budget: list[int] | None = None,
+):
+    eff_limit = limit
+    if budget is not None:
+        if budget[0] <= 0:
+            raise ValueError("archive XML total size budget exceeded")
+        eff_limit = min(limit, budget[0])
     info = zf.getinfo(name)
-    if info.file_size > limit:
-        raise ValueError(f"member {name} exceeds size limit ({info.file_size} > {limit})")
+    if info.file_size > eff_limit:
+        raise ValueError(f"member {name} exceeds size limit ({info.file_size} > {eff_limit})")
     with zf.open(info, "r") as fh:
-        data = fh.read(limit + 1)
-    if len(data) > limit:
+        data = fh.read(eff_limit + 1)
+    if len(data) > eff_limit:
         raise ValueError(f"member {name} exceeds size limit")
+    if budget is not None:
+        budget[0] -= len(data)
     return data
 
 
-def _parse_xml(zf: zipfile.ZipFile, name: str) -> ET.Element | None:
-    if name not in zf.namelist():
-        return None
-    raw = _read_zip_member(zf, name, MAX_XML_BYTES)
-    if _XML_ENTITY_RE.search(raw):
-        raise ValueError(f"XML entity declarations are not allowed in {name}")
+def parse_xml_bytes(raw: bytes, name: str = "xml"):
+    """Parse XML bytes while rejecting DTD and entity declarations in any encoding."""
+    check = expat.ParserCreate()
+
+    def _reject_dtd(*_args: Any, **_kwargs: Any):
+        raise ValueError(f"XML DTD/entity declarations are not allowed in {name}")
+
+    check.StartDoctypeDeclHandler = _reject_dtd
+    check.EntityDeclHandler = _reject_dtd
+    check.UnparsedEntityDeclHandler = _reject_dtd
+    check.ExternalEntityRefHandler = _reject_dtd
+    try:
+        check.Parse(raw, True)
+    except expat.ExpatError as exc:
+        raise ET.ParseError(str(exc)) from exc
     return ET.fromstring(raw)
 
 
-def _parse_rels(zf: zipfile.ZipFile, rels_path: str, base_dir: str) -> dict[str, str]:
-    root = _parse_xml(zf, rels_path)
+def _parse_xml(
+    zf: zipfile.ZipFile,
+    name: str,
+    xml_budget: list[int] | None = None,
+):
+    if name not in zf.namelist():
+        return None
+    raw = _read_zip_member(zf, name, MAX_XML_BYTES, budget=xml_budget)
+    return parse_xml_bytes(raw, name=name)
+
+
+def _parse_rels(
+    zf: zipfile.ZipFile,
+    rels_path: str,
+    base_dir: str,
+    xml_budget: list[int] | None = None,
+):
+    root = _parse_xml(zf, rels_path, xml_budget=xml_budget)
     if root is None:
         return {}
     out: dict[str, str] = {}
@@ -273,7 +311,8 @@ def _collect_pptx_elements(
 
 def _parse_pptx(raw: bytes) -> dict[str, Any]:
     with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
-        pres = _parse_xml(zf, "ppt/presentation.xml")
+        xml_budget = [MAX_TOTAL_XML_BYTES]
+        pres = _parse_xml(zf, "ppt/presentation.xml", xml_budget=xml_budget)
         if pres is None:
             return {"ok": False, "error": "ppt/presentation.xml not found"}
 
@@ -281,7 +320,7 @@ def _parse_pptx(raw: bytes) -> dict[str, Any]:
         slide_w_emu = float(sld_sz.attrib.get("cx", 12192000)) if sld_sz is not None else 12192000.0
         slide_h_emu = float(sld_sz.attrib.get("cy", 6858000)) if sld_sz is not None else 6858000.0
 
-        pres_rels = _parse_rels(zf, "ppt/_rels/presentation.xml.rels", "ppt")
+        pres_rels = _parse_rels(zf, "ppt/_rels/presentation.xml.rels", "ppt", xml_budget=xml_budget)
         slide_paths: list[str] = []
         sld_id_lst = pres.find("p:sldIdLst", _NS)
         if sld_id_lst is not None:
@@ -298,11 +337,11 @@ def _parse_pptx(raw: bytes) -> dict[str, Any]:
         img_count = [0]
         slides: list[dict[str, Any]] = []
         for idx, spath in enumerate(slide_paths[:MAX_SLIDES], start=1):
-            sroot = _parse_xml(zf, spath)
+            sroot = _parse_xml(zf, spath, xml_budget=xml_budget)
             if sroot is None:
                 continue
             rels_path, base_dir = _rels_path_for(spath)
-            srels = _parse_rels(zf, rels_path, base_dir)
+            srels = _parse_rels(zf, rels_path, base_dir, xml_budget=xml_budget)
 
             bg = None
             bg_srgb = sroot.find("p:cSld/p:bg/p:bgPr/a:solidFill/a:srgbClr", _NS)
@@ -314,7 +353,7 @@ def _parse_pptx(raw: bytes) -> dict[str, Any]:
             notes = ""
             for target in srels.values():
                 if "notesSlide" in target and target.endswith(".xml"):
-                    nroot = _parse_xml(zf, target)
+                    nroot = _parse_xml(zf, target, xml_budget=xml_budget)
                     if nroot is not None:
                         parts = [t.text for t in nroot.findall(".//a:t", _NS) if t.text]
                         notes = " ".join(parts).strip()
@@ -344,10 +383,11 @@ def _parse_pptx(raw: bytes) -> dict[str, Any]:
 
 def _parse_docx(raw: bytes) -> dict[str, Any]:
     with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
-        doc = _parse_xml(zf, "word/document.xml")
+        xml_budget = [MAX_TOTAL_XML_BYTES]
+        doc = _parse_xml(zf, "word/document.xml", xml_budget=xml_budget)
         if doc is None:
             return {"ok": False, "error": "word/document.xml not found"}
-        rels = _parse_rels(zf, "word/_rels/document.xml.rels", "word")
+        rels = _parse_rels(zf, "word/_rels/document.xml.rels", "word", xml_budget=xml_budget)
         body = doc.find("w:body", _NS)
         if body is None:
             return {"ok": True, "kind": "docx", "blocks": []}
@@ -419,8 +459,13 @@ def _parse_docx(raw: bytes) -> dict[str, Any]:
         return {"ok": True, "kind": "docx", "blocks": blocks}
 
 
-def _col_ref_to_idx(ref: str) -> int:
-    letters = "".join(ch for ch in ref if ch.isalpha()).upper()
+def _col_ref_to_idx(ref: str):
+    m = re.match(r"^\s*([A-Za-z]{1,4})", ref)
+    if not m:
+        return None
+    letters = m.group(1).upper()
+    if len(letters) > 3:
+        return MAX_SPREADSHEET_COLS
     idx = 0
     for ch in letters:
         idx = idx * 26 + (ord(ch) - ord("A") + 1)
@@ -429,15 +474,16 @@ def _col_ref_to_idx(ref: str) -> int:
 
 def _parse_xlsx(raw: bytes) -> dict[str, Any]:
     with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
+        xml_budget = [MAX_TOTAL_XML_BYTES]
         shared_strings: list[str] = []
-        sst = _parse_xml(zf, "xl/sharedStrings.xml")
+        sst = _parse_xml(zf, "xl/sharedStrings.xml", xml_budget=xml_budget)
         if sst is not None:
             for si in sst.findall("s:si", _NS):
                 parts = [t.text for t in si.findall(".//s:t", _NS) if t.text]
                 shared_strings.append("".join(parts))
 
-        wb = _parse_xml(zf, "xl/workbook.xml")
-        wb_rels = _parse_rels(zf, "xl/_rels/workbook.xml.rels", "xl")
+        wb = _parse_xml(zf, "xl/workbook.xml", xml_budget=xml_budget)
+        wb_rels = _parse_rels(zf, "xl/_rels/workbook.xml.rels", "xl", xml_budget=xml_budget)
         sheet_entries: list[tuple[str, str]] = []
         if wb is not None:
             for sh in wb.findall(".//s:sheet", _NS):
@@ -452,7 +498,7 @@ def _parse_xlsx(raw: bytes) -> dict[str, Any]:
 
         sheets: list[dict[str, Any]] = []
         for name, path in sheet_entries[:MAX_SHEETS]:
-            sroot = _parse_xml(zf, path)
+            sroot = _parse_xml(zf, path, xml_budget=xml_budget)
             if sroot is None:
                 continue
             rows: list[list[str]] = []
@@ -469,7 +515,8 @@ def _parse_xlsx(raw: bytes) -> dict[str, Any]:
                     row_vals: list[str] = []
                     for c_el in r_el.findall("s:c", _NS):
                         ref = c_el.attrib.get("r", "")
-                        col_idx = _col_ref_to_idx(ref) if ref else len(row_vals)
+                        parsed_idx = _col_ref_to_idx(ref) if ref else None
+                        col_idx = len(row_vals) if parsed_idx is None else parsed_idx
                         if col_idx >= MAX_SPREADSHEET_COLS:
                             truncated = True
                             continue

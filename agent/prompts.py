@@ -10,7 +10,7 @@ import threading
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
-_PROMPTS_LOCK = threading.Lock()
+_PROMPTS_LOCK = threading.RLock()
 
 _TEAM_PREFIXES = ("team_", "team-", "staff", "manager", "sales", "content", "guest", "client", "member")
 _MAX_PROMPT_OVERRIDE_CHARS = 2500
@@ -183,31 +183,32 @@ def _prompts_file() -> Path:
     return root / "config" / "miyori" / "prompts.json"
 
 
-def load_server_prompts() -> dict[str, dict[str, str]]:
+def load_server_prompts():
     """Read optional server-wide prompt overrides from config/miyori/prompts.json."""
-    path = _prompts_file()
-    if not path.is_file():
-        return {"account_prompts": {}, "model_prompts": {}}
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {"account_prompts": {}, "model_prompts": {}}
-    if not isinstance(raw, dict):
-        return {"account_prompts": {}, "model_prompts": {}}
-    acc_raw = raw.get("account_prompts") if isinstance(raw.get("account_prompts"), dict) else {}
-    mod_raw = raw.get("model_prompts") if isinstance(raw.get("model_prompts"), dict) else {}
-    return {
-        "account_prompts": {
-            str(k).strip().lower(): str(v).strip()[:_MAX_PROMPT_OVERRIDE_CHARS]
-            for k, v in acc_raw.items()
-            if str(k).strip().lower() in ACCOUNT_PROFILES and str(v).strip()
-        },
-        "model_prompts": {
-            str(k).strip(): str(v).strip()[:_MAX_PROMPT_OVERRIDE_CHARS]
-            for k, v in mod_raw.items()
-            if str(k).strip() and str(v).strip()
-        },
-    }
+    with _PROMPTS_LOCK:
+        path = _prompts_file()
+        if not path.is_file():
+            return {"account_prompts": {}, "model_prompts": {}}
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {"account_prompts": {}, "model_prompts": {}}
+        if not isinstance(raw, dict):
+            return {"account_prompts": {}, "model_prompts": {}}
+        acc_raw = raw.get("account_prompts") if isinstance(raw.get("account_prompts"), dict) else {}
+        mod_raw = raw.get("model_prompts") if isinstance(raw.get("model_prompts"), dict) else {}
+        return {
+            "account_prompts": {
+                str(k).strip().lower(): str(v).strip()[:_MAX_PROMPT_OVERRIDE_CHARS]
+                for k, v in acc_raw.items()
+                if str(k).strip().lower() in ACCOUNT_PROFILES and str(v).strip()
+            },
+            "model_prompts": {
+                str(k).strip(): str(v).strip()[:_MAX_PROMPT_OVERRIDE_CHARS]
+                for k, v in mod_raw.items()
+                if str(k).strip() and str(v).strip()
+            },
+        }
 
 
 def save_server_prompts(

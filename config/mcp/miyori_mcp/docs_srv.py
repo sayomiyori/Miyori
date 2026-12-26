@@ -113,6 +113,13 @@ def _converter():
     return MarkItDown()
 
 
+def _format_size_limit(size_limit: int):
+    if size_limit < 1024 * 1024:
+        return f"{size_limit} bytes"
+    mb = size_limit / (1024 * 1024)
+    return f"{int(mb)} MB" if size_limit % (1024 * 1024) == 0 else f"{mb:.2f} MB"
+
+
 @mcp.tool()
 def doc_read(path: str, max_chars: int = 0) -> str:
     """Read a document and return its text.
@@ -242,23 +249,23 @@ def doc_list(path: str = ".", recursive: bool = False, limit: int = 200) -> str:
         root = resolve_path(path, must_exist=True)
         if not root.is_dir():
             return fail("not a directory", path=str(root))
+        eff_limit = max(1, min(int(limit or 200), 1000))
         walker = root.rglob("*") if recursive else root.iterdir()
         entries = []
         root_resolved = root.resolve()
         for item in walker:
-            if len(entries) >= limit:
+            if len(entries) >= eff_limit:
                 break
             try:
-                if item.is_symlink():
-                    resolved_item = item.resolve()
-                    if resolved_item != root_resolved and root_resolved not in resolved_item.parents:
-                        continue
-                if item.is_dir():
+                resolved_item = item.resolve()
+                if not resolved_item.is_relative_to(root_resolved):
+                    continue
+                if resolved_item.is_dir():
                     continue
                 entries.append(
                     {
                         "path": str(item.relative_to(root)),
-                        "bytes": item.stat().st_size,
+                        "bytes": resolved_item.stat().st_size,
                         "ext": item.suffix.lower(),
                     }
                 )
@@ -281,9 +288,11 @@ def doc_convert(source: str, destination: str, overwrite: bool = False) -> str:
     """
     try:
         src = resolve_path(source, must_exist=True)
+        if src.is_dir():
+            return fail("source path is a directory", source=str(src))
         size_limit = env_int("DOCS_MAX_INPUT_BYTES", 50 * 1024 * 1024)
         if src.stat().st_size > size_limit:
-            return fail(f"file exceeds {size_limit // (1024 * 1024)} MB limit", source=str(src))
+            return fail(f"file exceeds {_format_size_limit(size_limit)} limit", source=str(src))
         dst = resolve_path(destination)
         if dst.exists() and not overwrite:
             return fail("destination exists; pass overwrite=true", path=str(dst))
@@ -320,7 +329,7 @@ def doc_parse(
             return fail("path is a directory, use doc_list", path=str(target))
         size_limit = env_int("DOCS_MAX_INPUT_BYTES", 50 * 1024 * 1024)
         if target.stat().st_size > size_limit:
-            return fail(f"file exceeds {size_limit // (1024 * 1024)} MB limit", path=str(target))
+            return fail(f"file exceeds {_format_size_limit(size_limit)} limit", path=str(target))
         ext = target.suffix.lower()
         if ext not in (_READABLE | _IMAGE_EXTS):
             return fail(f"unsupported extension {ext!r}", path=str(target))

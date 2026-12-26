@@ -9,6 +9,7 @@ import os
 import re
 import secrets
 import sqlite3
+import sys
 import threading
 import time
 import uuid
@@ -28,39 +29,57 @@ _TLS = threading.local()
 class _PooledConn:
     """Delegate sqlite3.Connection wrapper whose .close() is a no-op for thread-local reuse."""
 
-    __slots__ = ("_raw",)
+    __slots__ = ("_raw", "_on_evict")
 
-    def __init__(self, raw: sqlite3.Connection) -> None:
+    def __init__(self, raw: sqlite3.Connection, on_evict: Any = None):
         self._raw = raw
+        self._on_evict = on_evict
 
-    def close(self) -> None:
-        if self._raw.in_transaction:
-            with suppress(sqlite3.Error):
+    def _evict(self):
+        with suppress(Exception):
+            self._raw.close()
+        if self._on_evict is not None:
+            with suppress(Exception):
+                self._on_evict(self._raw)
+
+    def close(self):
+        try:
+            if self._raw.in_transaction:
                 self._raw.rollback()
+        except sqlite3.Error:
+            self._evict()
 
-    def real_close(self) -> None:
-        self._raw.close()
+    def real_close(self):
+        self._evict()
 
-    def __enter__(self) -> sqlite3.Connection:
+    def __enter__(self):
         return self._raw.__enter__()
 
-    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> Any:
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any):
         return self._raw.__exit__(exc_type, exc_val, exc_tb)
 
-    def __getattr__(self, name: str) -> Any:
+    def __getattr__(self, name: str):
         return getattr(self._raw, name)
 
 
-def close_thread_connections() -> None:
+def _evict_tls_conn(raw: sqlite3.Connection):
+    if getattr(_TLS, "con", None) is raw:
+        _TLS.con = None
+        _TLS.db_key = None
+
+
+def close_thread_connections():
     """Close any thread-local pooled SQLite connection held by the current thread."""
     prev = getattr(_TLS, "con", None)
     if prev is not None:
-        try:
+        with suppress(Exception):
             prev.close()
-        except Exception:
-            pass
         _TLS.con = None
         _TLS.db_key = None
+    ctx_mod = sys.modules.get(f"{__package__}.ctx_index")
+    if ctx_mod is not None and hasattr(ctx_mod, "close_thread_connections"):
+        with suppress(Exception):
+            ctx_mod.close_thread_connections()
 
 
 def _apply_fast_pragmas(con: sqlite3.Connection) -> None:
@@ -195,7 +214,7 @@ def _con() -> sqlite3.Connection | _PooledConn:
     if _SQLITE_POOL_ENABLED:
         pooled = getattr(_TLS, "con", None)
         if pooled is not None and getattr(_TLS, "db_key", None) == db_key and DB.exists() and db_key in _INITIALIZED_DBS:
-            return _PooledConn(pooled)
+            return _PooledConn(pooled, on_evict=_evict_tls_conn)
         if pooled is not None:
             close_thread_connections()
 
@@ -218,7 +237,7 @@ def _con() -> sqlite3.Connection | _PooledConn:
         if _SQLITE_POOL_ENABLED:
             _TLS.con = con
             _TLS.db_key = db_key
-            return _PooledConn(con)
+            return _PooledConn(con, on_evict=_evict_tls_conn)
         return con
     except Exception:
         con.close()

@@ -232,9 +232,10 @@ def revoke_owner_devices(owner: str) -> int:
                 if entry.get("device_id") == did:
                     fut = entry.get("future")
                     if fut is not None and not fut.done():
-                        loop = entry.get("loop")
-                        if loop is not None:
-                            loop.call_soon_threadsafe(fut.set_result, {"ok": False, "error": "device revoked"})
+                        try:
+                            fut.set_result({"ok": False, "error": "device revoked"})
+                        except concurrent.futures.InvalidStateError:
+                            pass
                     _INFLIGHT.pop(rid, None)
     return len(dev_ids)
 
@@ -257,7 +258,10 @@ def revoke_device(device_id: str, owner: str | None = None, allow_legacy: bool =
                 if entry.get("device_id") == device_id:
                     fut = entry.get("future")
                     if fut is not None and not fut.done():
-                        fut.set_result({"ok": False, "error": f"device {device_id} revoked"})
+                        try:
+                            fut.set_result({"ok": False, "error": f"device {device_id} revoked"})
+                        except concurrent.futures.InvalidStateError:
+                            pass
                     _INFLIGHT.pop(rid, None)
     return changed
 

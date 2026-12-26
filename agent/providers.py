@@ -155,39 +155,47 @@ def _providers_file() -> Path:
     return root / "config" / "miyori" / "providers.json"
 
 
-def _read_state() -> dict[str, Any]:
-    path = _providers_file()
-    empty = {"providers": {}, "orchestrator_model": "", "orchestrator_enabled": False, "review_model": ""}
-    if not path.is_file():
-        return empty
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return empty
-    if not isinstance(raw, dict):
-        return empty
-    provs = raw.get("providers")
-    return {
-        "providers": provs if isinstance(provs, dict) else {},
-        "orchestrator_model": str(raw.get("orchestrator_model") or ""),
-        "orchestrator_enabled": bool(raw.get("orchestrator_enabled")),
-        "review_model": str(raw.get("review_model") or ""),
-    }
+def _read_state():
+    with _STATE_LOCK:
+        path = _providers_file()
+        empty = {"providers": {}, "orchestrator_model": "", "orchestrator_enabled": False, "review_model": ""}
+        if not path.is_file():
+            return empty
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return empty
+        if not isinstance(raw, dict):
+            return empty
+        provs = raw.get("providers")
+        return {
+            "providers": provs if isinstance(provs, dict) else {},
+            "orchestrator_model": str(raw.get("orchestrator_model") or ""),
+            "orchestrator_enabled": bool(raw.get("orchestrator_enabled")),
+            "review_model": str(raw.get("review_model") or ""),
+        }
 
 
-def _write_state(data: dict[str, Any]) -> None:
+def _write_state(data: dict[str, Any]):
     with _STATE_LOCK:
         path = _providers_file()
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        payload = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
         try:
-            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            if os.name != "nt":
+                flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+                fd = os.open(tmp, flags, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(payload)
+                with contextlib.suppress(OSError):
+                    os.chmod(tmp, 0o600)
+            else:
+                tmp.write_text(payload, encoding="utf-8")
             os.replace(tmp, path)
         finally:
             with contextlib.suppress(OSError):
                 tmp.unlink()
-        with contextlib.suppress(OSError):
-            os.chmod(path, 0o600)
 
 
 def mask_key(raw: str) -> str:
