@@ -41,6 +41,7 @@ def _env_int(name: str, default: int) -> int:
 
 
 DEFAULT_MODEL_ID = _env("MIYORI_BG_MODEL", "ZhengPeng7/BiRefNet")
+DEFAULT_MODEL_REVISION = _env("MIYORI_BG_REVISION", _env("HF_HUB_REVISION", "main"))
 DEFAULT_IDLE_SECONDS = max(30, _env_int("MIYORI_BG_IDLE_SECONDS", 300))
 DEFAULT_MIN_FREE_MIB = max(512, _env_int("MIYORI_BG_MIN_FREE_MIB", 2500))
 
@@ -48,8 +49,15 @@ DEFAULT_MIN_FREE_MIB = max(512, _env_int("MIYORI_BG_MIN_FREE_MIB", 2500))
 class _BgEngine:
     """Lazy-loading BiRefNet engine with dynamic GPU selection and idle VRAM unload."""
 
-    def __init__(self, model_id: str, idle_seconds: int, min_free_mib: int) -> None:
+    def __init__(
+        self,
+        model_id: str,
+        idle_seconds: int,
+        min_free_mib: int,
+        revision: str = DEFAULT_MODEL_REVISION,
+    ) -> None:
         self.model_id = model_id
+        self.revision = (revision or DEFAULT_MODEL_REVISION).strip() or "main"
         self.idle_seconds = idle_seconds
         self.min_free_mib = min_free_mib
         self._lock = threading.Lock()
@@ -73,7 +81,7 @@ class _BgEngine:
             return self._local_dir
         from huggingface_hub import snapshot_download
 
-        local = snapshot_download(repo_id=self.model_id)
+        local = snapshot_download(repo_id=self.model_id, revision=self.revision)
         self._local_dir = Path(local)
         return self._local_dir
 

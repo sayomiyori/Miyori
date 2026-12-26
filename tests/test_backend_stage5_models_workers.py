@@ -239,3 +239,99 @@ def test_registry_lock_reentrancy_concurrent_launch_single_spawn_and_expected_pi
     finally:
         registry.stop("slow-cmd")
         time.sleep(0.1)
+
+
+def test_studioflow_sr_downscale_numeric_validation_and_external_port_collision(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import base64
+    from http.server import ThreadingHTTPServer
+    import threading
+    import urllib.error
+    import urllib.request
+
+    # 1. Production profiles.json moves inactive qwen3-asr off 8190 to 8193
+    repo_profiles = json.loads(
+        (Path(__file__).resolve().parents[1] / "config" / "miyori" / "profiles.json").read_text(encoding="utf-8")
+    )
+    assert repo_profiles["profiles"]["qwen3-asr"]["port"] == 8193
+    assert repo_profiles["profiles"]["qwen3-asr"]["base"] == "http://127.0.0.1:8193"
+
+    # 2. registry.switch_check() detects loopback port collision between external and local profiles
+    models_dir = tmp_path / "models"
+    models_dir.mkdir()
+    cat_file = models_dir / "profiles.json"
+    cat_file.write_text(
+        json.dumps({
+            "policy": {"excluded_gpus": [1]},
+            "defaults": {},
+            "roles": {},
+            "profiles": {
+                "ext-svc": {
+                    "backend": "external",
+                    "base": "http://127.0.0.1:19222",
+                    "gpus": [2],
+                    "context": {"default": 0, "max": 0},
+                },
+                "local-svc": {
+                    "backend": "command",
+                    "bin": sys.executable,
+                    "gpus": [0],
+                    "port": 19222,
+                    "args": ["-c", "pass"],
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(registry, "CATALOG", cat_file)
+    chk = registry.switch_check()
+    assert chk["ok"] is False
+    assert any("port 19222" in p for p in chk["problems"])
+
+    # 3. StudioFlow worker: timeout, revision env, invalid numeric casts return 400, and pre-SR downscale
+    monkeypatch.setenv("MIYORI_BG_REVISION", "rev-pinned-test")
+    sf = _load_script("bin/miyori-studioflow-worker.py", "_test_studioflow_s5")
+    eng = sf._StudioFlowEngine(preferred_gpu="cpu")
+    assert eng.birefnet_revision == "rev-pinned-test"
+    handler_cls = sf._make_handler(eng)
+    assert handler_cls.timeout == 30
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        bad_payload = json.dumps({
+            "track": "realplksr",
+            "matting": "birefnet",
+            "image_b64": base64.b64encode(b"not-used").decode("ascii"),
+            "target_size": "not-an-int",
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{srv.server_address[1]}/process",
+            data=bad_payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(req, timeout=3.0)
+        assert exc_info.value.code == 400
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    if importlib.util.find_spec("PIL") is not None:
+        from PIL import Image
+
+        big = Image.new("RGBA", (4000, 3000), (120, 120, 120, 255))
+        capped = sf._downscale_for_sr(big, 2048)
+        assert max(capped.size) <= 1024
+        # Pixel bomb check
+        monkeypatch.setattr(sf, "_MAX_IMAGE_PIXELS", 100)
+        eng.studioflow_root = tmp_path
+        from io import BytesIO
+
+        buf = BytesIO()
+        Image.new("RGB", (20, 20), (1, 2, 3)).save(buf, format="PNG")
+        with pytest.raises(ValueError, match="pixel safety limit|Invalid raster image"):
+            eng.process_image(buf.getvalue(), track="realplksr")

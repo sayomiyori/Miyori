@@ -1305,6 +1305,25 @@ def status() -> dict:
             "llama_found": bool(Path(LLAMA).is_file() or shutil.which(LLAMA))}
 
 
+def _loopback_port_for_profile(prof: dict) -> int | None:
+    if prof["backend"] == "external":
+        base = str(prof.get("base") or "").strip()
+        if base:
+            try:
+                parsed = urlsplit(base)
+                host = (parsed.hostname or "").strip().lower()
+                if host in ("127.0.0.1", "localhost", "::1"):
+                    if parsed.port:
+                        return int(parsed.port)
+                    return 443 if parsed.scheme.lower() == "https" else 80
+            except ValueError:
+                pass
+        raw_p = prof.get("port")
+        return int(raw_p) if raw_p else None
+    raw_p = prof.get("port")
+    return int(raw_p) if raw_p else None
+
+
 def switch_check() -> dict:
     """Catalog sanity check for the CLI and diagnostics: files, ports, cards."""
     cat = catalog()
@@ -1318,12 +1337,14 @@ def switch_check() -> dict:
         for g in prof.get("gpus") or []:
             if int(g) in blocked_gpus:
                 problems.append(f"{mid}: GPU {int(g)} is excluded by policy (ADR-0009)")
+        lb_port = _loopback_port_for_profile(prof)
+        if lb_port is not None:
+            if lb_port in seen_ports:
+                problems.append(f"port {lb_port}: {mid} and {seen_ports[lb_port]}")
+            else:
+                seen_ports[lb_port] = mid
         if prof["backend"] == "external":
             continue
-        port = int(prof.get("port") or 0)
-        if port in seen_ports:
-            problems.append(f"port {port}: {mid} and {seen_ports[port]}")
-        seen_ports[port] = mid
         for g in prof["gpus"]:
             if int(g) in seen_gpu:
                 notes.append(f"GPU {g} shared by {mid} and {seen_gpu[int(g)]} - they will evict each other")
