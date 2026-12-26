@@ -972,7 +972,7 @@ async def api_skills_rollback(
 
 # ---------------------------------------------------------------- device agents (T-5.1)
 
-def _auth_device(request: Request) -> dict[str, Any]:
+async def _auth_device(request: Request) -> dict[str, Any]:
     header = request.headers.get("authorization", "")
     if not header.lower().startswith("bearer "):
         rate_key = _token_rate_key("dev", "")
@@ -982,7 +982,7 @@ def _auth_device(request: Request) -> dict[str, Any]:
     tok = header[7:].strip()
     rate_key = _token_rate_key("dev", tok)
     auth_limiter.check(request, rate_key)
-    dev = devices_mod.authenticate_token(tok)
+    dev = await asyncio.to_thread(devices_mod.authenticate_token, tok)
     if not dev:
         auth_limiter.record_failure(request, rate_key)
         raise HTTPException(401, "invalid or revoked device token")
@@ -1030,14 +1030,14 @@ async def api_devices_revoke(device_id: str, user: str = Depends(auth)) -> JSONR
 
 @app.get("/api/devices/poll")
 async def api_devices_poll(request: Request, timeout: float = 25.0) -> JSONResponse:
-    dev = _auth_device(request)
+    dev = await _auth_device(request)
     cmd = await devices_mod.poll_command(dev["id"], timeout=timeout)
     return JSONResponse({"command": cmd})
 
 
 @app.post("/api/devices/reply/{req_id}")
 async def api_devices_reply(request: Request, req_id: str, body: DeviceReplyIn) -> JSONResponse:
-    dev = _auth_device(request)
+    dev = await _auth_device(request)
     if not devices_mod.deliver_reply(dev["id"], req_id, body.model_dump()):
         raise HTTPException(404, "pending request not found")
     return JSONResponse({"ok": True})
@@ -1375,12 +1375,13 @@ async def api_langfuse_prompt(name: str, label: str = "production", info: dict[s
 
 @app.get("/api/ctx-stats")
 async def api_ctx_stats_account(user: str = Depends(auth)) -> JSONResponse:
-    return JSONResponse(ctx_index_mod.stats(owner=user, allow_legacy=_allow_legacy(user)))
+    res = await asyncio.to_thread(ctx_index_mod.stats, owner=user, allow_legacy=_allow_legacy(user))
+    return JSONResponse(res)
 
 
 @app.delete("/api/ctx-index")
 async def api_ctx_purge(user: str = Depends(auth)) -> JSONResponse:
-    purged = ctx_index_mod.purge(owner=user, allow_legacy=_allow_legacy(user))
+    purged = await asyncio.to_thread(ctx_index_mod.purge, owner=user, allow_legacy=_allow_legacy(user))
     return JSONResponse({"ok": True, "purged": purged})
 
 
@@ -1716,7 +1717,8 @@ async def api_session_state(sid: str, user: str = Depends(auth)) -> JSONResponse
 async def api_session_ctx_stats(sid: str, user: str = Depends(auth)) -> JSONResponse:
     if not store.get_session(sid, owner=user, allow_legacy=_allow_legacy(user)):
         raise HTTPException(404, "session not found")
-    return JSONResponse(ctx_index_mod.stats(session_id=sid, owner=user, allow_legacy=_allow_legacy(user)))
+    res = await asyncio.to_thread(ctx_index_mod.stats, session_id=sid, owner=user, allow_legacy=_allow_legacy(user))
+    return JSONResponse(res)
 
 
 @app.delete("/api/sessions/{sid}")

@@ -3375,7 +3375,8 @@ async def _run_turn_inner(
                     full_payload = json.dumps(result, ensure_ascii=False)
                     if (not ephemeral) and len(full_payload) >= CTX_INDEX_MIN_CHARS and name not in ("ctx_search", "ctx_index", "ctx_stats"):
                         if len(full_payload) > eff_ext_chars:
-                            idx_info = ctx_index_mod.index_text(
+                            idx_info = await asyncio.to_thread(
+                                ctx_index_mod.index_text,
                                 full_payload,
                                 label=f"tool:{name}",
                                 session_id=session_id,
@@ -3390,7 +3391,8 @@ async def _run_turn_inner(
                                 + full_payload[-2000:]
                             )
                         else:
-                            ctx_index_mod.index_text(
+                            await asyncio.to_thread(
+                                ctx_index_mod.index_text,
                                 full_payload,
                                 label=f"tool:{name}",
                                 session_id=session_id,

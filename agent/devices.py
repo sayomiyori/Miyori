@@ -31,37 +31,47 @@ _WAITERS: dict[str, list[tuple[asyncio.AbstractEventLoop, asyncio.Event]]] = {}
 _INFLIGHT: dict[str, dict[str, Any]] = {}
 
 VALID_ACTIONS = frozenset({"list_dir", "read_file", "write_file", "run_shell"})
+_INITIALIZED_DBS: set[str] = set()
+ONLINE_TTL_S = 90.0
 
 
 def _con() -> sqlite3.Connection:
     db_path = Path(store.DB)
     db_path.parent.mkdir(parents=True, exist_ok=True)
+    resolved = str(db_path.resolve())
     con = sqlite3.connect(db_path, timeout=15)
-    con.row_factory = sqlite3.Row
-    con.execute("PRAGMA journal_mode=WAL")
-    con.execute("PRAGMA busy_timeout=15000")
-    with _INIT_LOCK:
-        con.execute("""CREATE TABLE IF NOT EXISTS devices(
-            id TEXT PRIMARY KEY,
-            name TEXT NOT NULL,
-            owner TEXT NOT NULL DEFAULT '',
-            token_hash TEXT NOT NULL UNIQUE,
-            capabilities_json TEXT NOT NULL DEFAULT '[]',
-            platform TEXT NOT NULL DEFAULT '',
-            root_path TEXT NOT NULL DEFAULT '',
-            status TEXT NOT NULL DEFAULT 'offline',
-            created REAL NOT NULL,
-            last_seen REAL,
-            revoked INTEGER NOT NULL DEFAULT 0)""")
-        con.execute("CREATE INDEX IF NOT EXISTS dev_owner ON devices(owner, revoked)")
-        con.execute("""CREATE TABLE IF NOT EXISTS device_pairings(
-            code TEXT PRIMARY KEY,
-            owner TEXT NOT NULL DEFAULT '',
-            name_hint TEXT NOT NULL DEFAULT '',
-            created REAL NOT NULL,
-            expires REAL NOT NULL,
-            used INTEGER NOT NULL DEFAULT 0)""")
-        con.commit()
+    try:
+        con.row_factory = sqlite3.Row
+        con.execute("PRAGMA journal_mode=WAL")
+        con.execute("PRAGMA busy_timeout=15000")
+        if resolved not in _INITIALIZED_DBS:
+            with _INIT_LOCK:
+                if resolved not in _INITIALIZED_DBS:
+                    con.execute("""CREATE TABLE IF NOT EXISTS devices(
+                        id TEXT PRIMARY KEY,
+                        name TEXT NOT NULL,
+                        owner TEXT NOT NULL DEFAULT '',
+                        token_hash TEXT NOT NULL UNIQUE,
+                        capabilities_json TEXT NOT NULL DEFAULT '[]',
+                        platform TEXT NOT NULL DEFAULT '',
+                        root_path TEXT NOT NULL DEFAULT '',
+                        status TEXT NOT NULL DEFAULT 'offline',
+                        created REAL NOT NULL,
+                        last_seen REAL,
+                        revoked INTEGER NOT NULL DEFAULT 0)""")
+                    con.execute("CREATE INDEX IF NOT EXISTS dev_owner ON devices(owner, revoked)")
+                    con.execute("""CREATE TABLE IF NOT EXISTS device_pairings(
+                        code TEXT PRIMARY KEY,
+                        owner TEXT NOT NULL DEFAULT '',
+                        name_hint TEXT NOT NULL DEFAULT '',
+                        created REAL NOT NULL,
+                        expires REAL NOT NULL,
+                        used INTEGER NOT NULL DEFAULT 0)""")
+                    con.commit()
+                    _INITIALIZED_DBS.add(resolved)
+    except Exception:
+        con.close()
+        raise
     return con
 
 
@@ -76,6 +86,13 @@ def _public_device(row: sqlite3.Row) -> dict[str, Any]:
             caps = []
     except ValueError:
         caps = []
+    last_seen = row["last_seen"]
+    if row["revoked"]:
+        eff_status = "revoked"
+    elif last_seen is not None and (time.time() - float(last_seen)) <= ONLINE_TTL_S:
+        eff_status = "online"
+    else:
+        eff_status = "offline"
     return {
         "id": row["id"],
         "name": row["name"],
@@ -83,9 +100,9 @@ def _public_device(row: sqlite3.Row) -> dict[str, Any]:
         "capabilities": [str(c) for c in caps],
         "platform": row["platform"],
         "root_path": row["root_path"],
-        "status": "revoked" if row["revoked"] else row["status"],
+        "status": eff_status,
         "created": row["created"],
-        "last_seen": row["last_seen"],
+        "last_seen": last_seen,
         "revoked": bool(row["revoked"]),
     }
 

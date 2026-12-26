@@ -85,3 +85,38 @@ def test_pooled_sqlite_conn_rolls_back_on_error_and_exact_ctx_purge(
     found_sids = {h["source_id"] for h in res_q["hits"]}
     assert sess_doc["source_id"] not in found_sids
     assert global_doc["source_id"] in found_sids
+
+
+def test_devices_schema_init_cache_dynamic_offline_and_async_offload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent import app as agent_app
+    from agent import devices, store
+
+    monkeypatch.setattr(store, "DB", tmp_path / "dev_s4.db")
+    monkeypatch.setattr(store, "_INITIALIZED_DBS", set())
+    monkeypatch.setattr(devices, "_INITIALIZED_DBS", set())
+
+    pair = devices.create_pairing("alice", name_hint="MacBook")
+    dev = devices.complete_pairing(pair["code"], name="MacBook", platform="darwin")
+    assert dev["status"] == "online"
+    assert str((tmp_path / "dev_s4.db").resolve()) in devices._INITIALIZED_DBS
+
+    # Stale last_seen older than ONLINE_TTL_S transitions dynamically to offline
+    old_ts = time.time() - (devices.ONLINE_TTL_S + 30.0)
+    with closing(devices._con()) as con:
+        con.execute("update devices set last_seen=? where id=?", (old_ts, dev["id"]))
+        con.commit()
+    listed = devices.list_devices(owner="alice")
+    assert len(listed) == 1 and listed[0]["status"] == "offline"
+
+    # Polling via HTTP authenticates asynchronously and refreshes device back to online
+    with TestClient(agent_app.app) as cli:
+        r_poll = cli.get(
+            "/api/devices/poll?timeout=0.05",
+            headers={"Authorization": f"Bearer {dev['token']}"},
+        )
+        assert r_poll.status_code == 200
+    listed2 = devices.list_devices(owner="alice")
+    assert listed2[0]["status"] == "online"
+
