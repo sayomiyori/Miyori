@@ -1370,14 +1370,25 @@ def switch_check() -> dict:
     problems: list[str] = []
     notes: list[str] = []
     blocked_gpus = excluded_gpus(cat)
+    active_role_models = set(cat["roles"].values())
     seen_ports: dict[int, str] = {}
     seen_gpu: dict[int, str] = {}
     for mid in cat["profiles"]:
         prof = _merged(cat, mid)
-        check_gpus = sorted({int(g) for g in (prof.get("gpus") or [])} | set(_env_cuda_gpu_ids(prof.get("env"))))
-        for g in check_gpus:
+        env_gpus = set(_env_cuda_gpu_ids(prof.get("env")))
+        decl_gpus = {int(g) for g in (prof.get("gpus") or [])}
+        is_active_or_auto = bool(prof.get("autostart")) or mid in active_role_models
+        for g in sorted(env_gpus):
             if g in blocked_gpus:
-                problems.append(f"{mid}: GPU {g} is excluded by policy (ADR-0009)")
+                problems.append(f"{mid}: env CUDA_VISIBLE_DEVICES targets excluded GPU {g} (ADR-0009)")
+        for g in sorted(decl_gpus - env_gpus):
+            if g in blocked_gpus:
+                if is_active_or_auto:
+                    problems.append(f"{mid}: GPU {g} is excluded by policy (ADR-0009)")
+                else:
+                    notes.append(
+                        f"{mid}: GPU {g} is excluded by policy (ADR-0009) - launch blocked unless MIYORI_EXCLUDED_GPUS allows it"
+                    )
         lb_port = _loopback_port_for_profile(prof)
         if lb_port is not None:
             if lb_port in seen_ports:

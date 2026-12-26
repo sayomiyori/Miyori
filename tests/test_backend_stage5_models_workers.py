@@ -43,6 +43,15 @@ def test_gpu1_exclusion_policy_and_zombie_reap(monkeypatch: pytest.MonkeyPatch, 
                     "bin": sys.executable,
                     "gpus": [1],
                     "port": 19102,
+                    "autostart": True,
+                    "args": ["-c", "pass"],
+                },
+                "optin-gpu1": {
+                    "backend": "command",
+                    "bin": sys.executable,
+                    "gpus": [0, 1],
+                    "port": 19104,
+                    "autostart": False,
                     "args": ["-c", "pass"],
                 },
             },
@@ -62,14 +71,18 @@ def test_gpu1_exclusion_policy_and_zombie_reap(monkeypatch: pytest.MonkeyPatch, 
     with pytest.raises(registry.RegistryError, match="GPU 1 is excluded"):
         registry.upsert_profile("bad-edit", {"backend": "llamacpp", "gpus": [0, 1], "port": 19103})
 
-    # launch refuses GPU 1 even if hand-edited in profiles.json
+    # launch refuses GPU 1 even if hand-edited in profiles.json (both autostart and inactive opt-in)
     with pytest.raises(registry.RegistryError, match="GPU 1 is excluded"):
         registry.launch("rogue-gpu1", wait=False)
+    with pytest.raises(registry.RegistryError, match="GPU 1 is excluded"):
+        registry.launch("optin-gpu1", wait=False)
 
-    # switch_check flags GPU 1 violation
+    # switch_check flags autostart GPU 1 in problems and inactive unbound opt-in GPU 1 in notes
     chk = registry.switch_check()
     assert chk["ok"] is False
     assert any("rogue-gpu1" in p and "GPU 1" in p for p in chk["problems"])
+    assert any("optin-gpu1" in n and "GPU 1" in n for n in chk["notes"])
+    assert not any("optin-gpu1" in p for p in chk["problems"])
 
     # status exposes excluded_gpus for Hub UI lock
     st = registry.status()
