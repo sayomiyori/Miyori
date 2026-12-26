@@ -484,3 +484,106 @@ def test_mcp_media_eis_and_comfy_ssrf_guards(tmp_path, monkeypatch) -> None:
     assert r_comfy["ok"] is False and "invalid video content_path" in r_comfy["error"].lower()
 
 
+def test_secret_redaction_approvals_and_library_bundle_limits(tmp_path, monkeypatch) -> None:
+    import importlib.util
+    import io
+    import tarfile
+
+    from agent import core, observability
+
+    # 1. observability.redact_text scrubs JSON, query, userinfo, Basic/Bearer, Cookie, and token prefixes
+    samples = [
+        '{"api_key": "live-key-999", "x-eis-agent-token": "eis-tok-888"}',
+        "Authorization: Basic dXNlcjpwYXNzMTIzNDU=",
+        "Cookie: miyori_session=sess_secret_abc; theme=dark",
+        "https://alice:topsecret99@internal.example/v1?api_key=qsec123&token=qtok456",
+        "leaked ghp_1234567890abcdefghij123456 and glpat-abcdef1234567890ab and AIzaSyA1234567890abcdefghijklmno and hf_1234567890abcdefghijkl",
+    ]
+    secrets_list = [
+        "live-key-999",
+        "eis-tok-888",
+        "dXNlcjpwYXNzMTIzNDU=",
+        "sess_secret_abc",
+        "topsecret99",
+        "qsec123",
+        "qtok456",
+        "ghp_1234567890abcdefghij123456",
+        "glpat-abcdef1234567890ab",
+        "AIzaSyA1234567890abcdefghijklmno",
+        "hf_1234567890abcdefghijkl",
+    ]
+    joined = "\n".join(observability.redact_text(s) for s in samples)
+    for sec in secrets_list:
+        assert sec not in joined
+
+    # 2. core._preview_tool_args delegates to mcp._redact_args (scrubs query secrets + Basic/Token)
+    prev = core._preview_tool_args({
+        "url": "https://api.example/run?api_key=qsecret777&token=tok888",
+        "header": "Authorization: Basic c2VjcmV0X2Jhc2lj",
+    })
+    assert "qsecret777" not in prev
+    assert "tok888" not in prev
+    assert "c2VjcmV0X2Jhc2lj" not in prev
+
+    # 3. bin/miyori-library-import.py scrubs literal secrets in _default_mcp_library and bounds apply_bundle
+    imp_path = Path(__file__).resolve().parent.parent / "bin" / "miyori-library-import.py"
+    spec = importlib.util.spec_from_file_location("miyori_library_import_s2", imp_path)
+    assert spec and spec.loader
+    imp_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(imp_mod)
+
+    fake_root = tmp_path / "repo"
+    (fake_root / "config" / "mcp").mkdir(parents=True)
+    (fake_root / "config" / "mcp" / "servers.json").write_text(
+        json.dumps({
+            "servers": {
+                "custom_srv": {
+                    "transport": "http",
+                    "url": "http://127.0.0.1:9999/mcp",
+                    "headers": {
+                        "Authorization": "Bearer ${MY_TOKEN}",
+                        "X-Api-Key": "hardcoded-live-secret",
+                    },
+                    "env": {
+                        "KEEP_PLACEHOLDER": "${SAFE_VAR}",
+                        "DB_PASSWORD": "raw-db-password",
+                    },
+                    "auth": {"token": "raw-auth-tok"},
+                }
+            }
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(imp_mod, "ROOT", fake_root)
+    lib = imp_mod._default_mcp_library()
+    csrv = lib["servers"]["custom_srv"]
+    assert csrv["headers"]["Authorization"] == "Bearer ${MY_TOKEN}"
+    assert csrv["headers"]["X-Api-Key"] == ""
+    assert csrv["env"]["KEEP_PLACEHOLDER"] == "${SAFE_VAR}"
+    assert csrv["env"]["DB_PASSWORD"] == ""
+    assert csrv["auth"]["token"] == ""
+
+    # Oversized single member in apply_bundle rejected
+    bad_bundle = tmp_path / "oversized.tar.gz"
+    with tarfile.open(bad_bundle, "w:gz") as tar:
+        big = b"A" * (imp_mod._MAX_ASSET_BYTES + 10)
+        ti = tarfile.TarInfo(name="skills/big/SKILL.md")
+        ti.size = len(big)
+        tar.addfile(ti, io.BytesIO(big))
+    with pytest.raises(ValueError, match="size limit"):
+        imp_mod.apply_bundle(bad_bundle, tmp_path / "ws_big", git_commit=False)
+
+    # Oversized cumulative bundle rejected
+    monkeypatch.setattr(imp_mod, "_MAX_BUNDLE_BYTES", 1024)
+    total_bundle = tmp_path / "total_big.tar.gz"
+    with tarfile.open(total_bundle, "w:gz") as tar:
+        for i in range(3):
+            chunk = b"B" * 600
+            ti = tarfile.TarInfo(name=f"skills/s{i}/SKILL.md")
+            ti.size = len(chunk)
+            tar.addfile(ti, io.BytesIO(chunk))
+    with pytest.raises(ValueError, match="total extracted size limit"):
+        imp_mod.apply_bundle(total_bundle, tmp_path / "ws_tot", git_commit=False)
+
+
+

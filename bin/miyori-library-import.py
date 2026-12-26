@@ -27,9 +27,17 @@ _ALLOWED_EXTS = {
     ".js", ".mjs", ".ts", ".html", ".css", ".svg", ".jinja",
 }
 _SECRET_VALUE_RE = re.compile(
-    r"(?:ghp_[A-Za-z0-9]{20,}|glpat-[A-Za-z0-9_-]{16,}|sk-proj-[A-Za-z0-9_-]{20,}|sk-ant-[A-Za-z0-9_-]{20,})"
+    r"(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|"
+    r"sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}|AIzaSy[A-Za-z0-9_-]{20,}|hf_[A-Za-z0-9]{20,})"
 )
+_SENSITIVE_KEY_RE = re.compile(
+    r"(pass(word|phrase)?|secret|token|api[_-]?key|auth(orization)?|cookie|credential|private[_-]?key)",
+    re.IGNORECASE,
+)
+_ENV_PLACEHOLDER_RE = re.compile(r"^(?:(?:Bearer|Basic|Token)\s+)?\$\{[A-Za-z_][A-Za-z0-9_]*\}$")
 _MAX_ASSET_BYTES = 512 * 1024
+_MAX_BUNDLE_BYTES = 64 * 1024 * 1024
+_MAX_BUNDLE_MEMBERS = 5000
 
 _PLUGIN_DESCRIPTIONS: dict[str, tuple[str, list[str]]] = {
     "agy-powertools": ("Branching and external subagent delegation tools", []),
@@ -81,13 +89,36 @@ def _add_bytes_to_tar(tar: tarfile.TarFile, arcname: str, data: bytes) -> None:
     tar.addfile(info, io.BytesIO(data))
 
 
+def _scrub_mcp_spec(spec: dict[str, Any]) -> dict[str, Any]:
+    """Strip non-${VAR} secret literals from auth/headers/env before exporting a bundle."""
+    cleaned = json.loads(json.dumps(spec))
+    for section in ("auth", "headers", "env"):
+        block = cleaned.get(section)
+        if isinstance(block, dict):
+            for k, v in list(block.items()):
+                if not isinstance(v, str) or not v.strip():
+                    continue
+                sv = v.strip()
+                if _ENV_PLACEHOLDER_RE.fullmatch(sv):
+                    continue
+                if section == "auth" or _SENSITIVE_KEY_RE.search(str(k)) or _SECRET_VALUE_RE.search(sv):
+                    block[k] = ""
+        elif isinstance(block, str) and block.strip() and not _ENV_PLACEHOLDER_RE.fullmatch(block.strip()):
+            cleaned[section] = ""
+    return cleaned
+
+
 def _default_mcp_library() -> dict[str, Any]:
     """Return merged MCP servers catalog: 6 core gVisor HTTP sidecars + 12 opt-in library connectors."""
     base_cfg_path = ROOT / "config" / "mcp" / "servers.json"
     base_servers: dict[str, Any] = {}
     if base_cfg_path.is_file():
         try:
-            base_servers = dict((json.loads(base_cfg_path.read_text(encoding="utf-8")).get("servers") or {}))
+            raw_servers = dict((json.loads(base_cfg_path.read_text(encoding="utf-8")).get("servers") or {}))
+            base_servers = {
+                k: (_scrub_mcp_spec(v) if isinstance(v, dict) else v)
+                for k, v in raw_servers.items()
+            }
         except (OSError, ValueError):
             base_servers = {}
 
@@ -387,10 +418,17 @@ def apply_bundle(bundle_path: Path, workspace_dir: Path, *, git_commit: bool = T
         except (OSError, ValueError):
             existing_mcp_servers = {}
 
+    total_bytes = 0
+    member_count = 0
     with tarfile.open(bundle_path, "r:gz") as tar:
         for member in tar.getmembers():
+            member_count += 1
+            if member_count > _MAX_BUNDLE_MEMBERS:
+                raise ValueError(f"bundle exceeds max member limit ({_MAX_BUNDLE_MEMBERS})")
             if not member.isfile() or member.issym() or member.islnk():
                 continue
+            if member.size < 0 or member.size > _MAX_ASSET_BYTES:
+                raise ValueError(f"archive member exceeds size limit ({_MAX_ASSET_BYTES} bytes): {member.name}")
             rel = Path(member.name)
             if rel.is_absolute() or ".." in rel.parts:
                 raise ValueError(f"unsafe archive path: {member.name}")
@@ -402,7 +440,12 @@ def apply_bundle(bundle_path: Path, workspace_dir: Path, *, git_commit: bool = T
             fobj = tar.extractfile(member)
             if fobj is None:
                 continue
-            data = fobj.read()
+            data = fobj.read(_MAX_ASSET_BYTES + 1)
+            if len(data) > _MAX_ASSET_BYTES:
+                raise ValueError(f"archive member exceeds size limit ({_MAX_ASSET_BYTES} bytes): {member.name}")
+            total_bytes += len(data)
+            if total_bytes > _MAX_BUNDLE_BYTES:
+                raise ValueError(f"bundle exceeds total extracted size limit ({_MAX_BUNDLE_BYTES} bytes)")
             if member.name == "mcp/servers.json":
                 incoming = json.loads(data.decode("utf-8"))
                 inc_servers = dict(incoming.get("servers") or {})

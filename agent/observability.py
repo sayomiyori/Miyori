@@ -23,10 +23,24 @@ import httpx
 from . import security
 
 _TRACEPARENT_RE = re.compile(r"^([0-9a-f]{2})-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$", re.IGNORECASE)
+_SECRET_KEY_NAMES = (
+    r"x-api-key|x-eis-agent-token|api[_-]?key|password|passwd|secret|"
+    r"access[_-]?token|refresh[_-]?token|private[_-]?key|miyori_session|token"
+)
+_JSON_SECRET_RE = re.compile(
+    rf'(?i)("(?P<k>{_SECRET_KEY_NAMES})"\s*:\s*")[^"]*(")'
+)
+_URL_USERINFO_RE = re.compile(r"(https?://)([^:/\s@]+):([^@/\s]+)@")
+_QUERY_SECRET_RE = re.compile(
+    rf"(?i)([?&](?:{_SECRET_KEY_NAMES}|key|auth|credential)=)[^&\s\"'#;]+"
+)
+_COOKIE_HDR_RE = re.compile(r"(?i)((?:set-)?cookie\s*[:=]\s*)[^\r\n]+")
 _SECRET_RE = re.compile(
     r"(?i)"
-    r"((?:authorization\s*[:=]\s*bearer\s+|bearer\s+|x-api-key\s*[:=]\s*|api[_-]?key\s*[:=]\s*|password\s*[:=]\s*|token\s*[:=]\s*)[^\s,;\"'&]+)"
-    r"|\b(sk-(?:ant-|proj-)?[A-Za-z0-9_-]{8,})"
+    r"((?:authorization\s*[:=]\s*(?:bearer|basic|token)\s+|bearer\s+|basic\s+[A-Za-z0-9+/=]{8,}|"
+    rf"(?:{_SECRET_KEY_NAMES})\s*[:=]\s*)[^\s,;\"'&#]+)"
+    r"|\b(sk-(?:ant-|proj-)?[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
+    r"glpat-[A-Za-z0-9_-]{16,}|AIzaSy[A-Za-z0-9_-]{20,}|hf_[A-Za-z0-9]{20,})"
 )
 
 _TRACE_CTX: contextvars.ContextVar[dict[str, str]] = contextvars.ContextVar(
@@ -39,7 +53,11 @@ def redact_text(raw: str | None) -> str:
     s = str(raw or "")
     if not s:
         return ""
-    return _SECRET_RE.sub(lambda m: "[REDACTED]", s)
+    s = _URL_USERINFO_RE.sub(r"\1[REDACTED]@", s)
+    s = _QUERY_SECRET_RE.sub(r"\1[REDACTED]", s)
+    s = _JSON_SECRET_RE.sub(r"\1[REDACTED]\3", s)
+    s = _COOKIE_HDR_RE.sub(r"\1[REDACTED]", s)
+    return _SECRET_RE.sub(lambda _m: "[REDACTED]", s)
 
 
 def parse_traceparent(header: str | None) -> tuple[str, str, str] | None:
