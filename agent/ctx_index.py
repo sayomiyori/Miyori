@@ -336,6 +336,16 @@ def _qdrant_point_id(source_id: str, chunk_idx: int) -> str:
 def _qdrant_ensure_collection(client: httpx.Client, base: str, col: str, dim: int, headers: dict[str, str]) -> bool:
     resp = client.get(f"{base}/collections/{col}", headers=headers)
     if resp.status_code == 200:
+        try:
+            body = resp.json() if getattr(resp, "content", None) else {}
+        except ValueError:
+            body = {}
+        vectors_cfg = (((body.get("result") or {}).get("config") or {}).get("params") or {}).get("vectors")
+        existing_size = vectors_cfg.get("size") if isinstance(vectors_cfg, dict) else None
+        if isinstance(existing_size, int) and existing_size > 0 and existing_size != int(dim):
+            raise RuntimeError(
+                f"Qdrant collection '{col}' vector dimension mismatch: expected {int(dim)}, got {existing_size}"
+            )
         return True
     if resp.status_code != 404:
         return False
@@ -353,17 +363,21 @@ def _qdrant_filter(
     owner: str | None = None,
     allow_legacy: bool = False,
     source_id: str = "",
+    exact_session: bool = False,
 ) -> dict[str, Any] | None:
     must: list[dict[str, Any]] = []
     if source_id and source_id.strip():
         must.append({"key": "source_id", "match": {"value": source_id.strip()}})
     if session_id and session_id.strip():
-        must.append({
-            "should": [
-                {"key": "session_id", "match": {"value": session_id.strip()}},
-                {"key": "session_id", "match": {"value": ""}},
-            ]
-        })
+        if exact_session:
+            must.append({"key": "session_id", "match": {"value": session_id.strip()}})
+        else:
+            must.append({
+                "should": [
+                    {"key": "session_id", "match": {"value": session_id.strip()}},
+                    {"key": "session_id", "match": {"value": ""}},
+                ]
+            })
     if owner is not None:
         if allow_legacy:
             must.append({
@@ -493,7 +507,12 @@ def _qdrant_delete(
         return False
     col = _qdrant_collection()
     headers = _qdrant_headers()
-    q_filter = _qdrant_filter(session_id=session_id, owner=owner, allow_legacy=allow_legacy)
+    q_filter = _qdrant_filter(
+        session_id=session_id,
+        owner=owner,
+        allow_legacy=allow_legacy,
+        exact_session=bool((session_id or "").strip()),
+    )
     body: dict[str, Any] = {"filter": q_filter} if q_filter is not None else {"filter": {"must": []}}
     try:
         with httpx.Client(trust_env=not security.is_local_url(base), timeout=15.0) as client:
@@ -523,30 +542,35 @@ def index_text(
     clean_label = (label or "source").strip()[:120]
     emb_res = _embed_texts([ch["body"] for ch in chunks], embed_fn=embed_fn)
     with closing(_con()) as con:
-        con.execute(
-            "insert into ctx_sources(id, session_id, owner, label, raw_bytes, context_bytes, chunk_count, created) "
-            "values(?,?,?,?,?,?,?,?)",
-            (sid, session_id or "", owner or "", clean_label, raw_bytes, eff_ctx_bytes, len(chunks), now),
-        )
-        con.executemany(
-            "insert into ctx_fts(source_id, chunk_idx, session_id, owner, label, body) values(?,?,?,?,?,?)",
-            [(sid, idx, session_id or "", owner or "", clean_label, ch["body"]) for idx, ch in enumerate(chunks)],
-        )
-        con.executemany(
-            "insert into ctx_chunk_meta(source_id, chunk_idx, line_start, line_end, page) values(?,?,?,?,?)",
-            [(sid, idx, int(ch["line_start"]), int(ch["line_end"]), ch["page"]) for idx, ch in enumerate(chunks)],
-        )
-        if emb_res is not None:
-            model_name, vecs = emb_res
-            con.executemany(
-                "insert into ctx_chunk_vec(source_id, chunk_idx, model, dim, vec_json) values(?,?,?,?,?)",
-                [
-                    (sid, idx, model_name, len(vec), json.dumps(vec))
-                    for idx, vec in enumerate(vecs)
-                    if vec
-                ],
+        try:
+            con.execute(
+                "insert into ctx_sources(id, session_id, owner, label, raw_bytes, context_bytes, chunk_count, created) "
+                "values(?,?,?,?,?,?,?,?)",
+                (sid, session_id or "", owner or "", clean_label, raw_bytes, eff_ctx_bytes, len(chunks), now),
             )
-        con.commit()
+            con.executemany(
+                "insert into ctx_fts(source_id, chunk_idx, session_id, owner, label, body) values(?,?,?,?,?,?)",
+                [(sid, idx, session_id or "", owner or "", clean_label, ch["body"]) for idx, ch in enumerate(chunks)],
+            )
+            con.executemany(
+                "insert into ctx_chunk_meta(source_id, chunk_idx, line_start, line_end, page) values(?,?,?,?,?)",
+                [(sid, idx, int(ch["line_start"]), int(ch["line_end"]), ch["page"]) for idx, ch in enumerate(chunks)],
+            )
+            if emb_res is not None:
+                model_name, vecs = emb_res
+                con.executemany(
+                    "insert into ctx_chunk_vec(source_id, chunk_idx, model, dim, vec_json) values(?,?,?,?,?)",
+                    [
+                        (sid, idx, model_name, len(vec), json.dumps(vec))
+                        for idx, vec in enumerate(vecs)
+                        if vec
+                    ],
+                )
+            con.commit()
+        except BaseException:
+            if con.in_transaction:
+                con.rollback()
+            raise
     qdrant_upserted = False
     if emb_res is not None and _qdrant_url():
         qdrant_upserted = _qdrant_upsert(sid, session_id or "", owner or "", clean_label, chunks, emb_res[1])
@@ -696,6 +720,16 @@ def search(
             )
             if q_hits is not None:
                 vector_backend = "qdrant"
+                if q_hits:
+                    cand_sids = sorted({str(pl.get("source_id") or "") for _, pl in q_hits if pl.get("source_id")})
+                    if cand_sids:
+                        ph = ",".join("?" for _ in cand_sids)
+                        live_rows = con.execute(
+                            f"SELECT id FROM ctx_sources WHERE id IN ({ph})",
+                            cand_sids,
+                        ).fetchall()
+                        live_sids = {str(r["id"]) for r in live_rows}
+                        q_hits = [(sc, pl) for sc, pl in q_hits if str(pl.get("source_id") or "") in live_sids]
                 if q_hits:
                     mode = "hybrid"
                     vec_scored = q_hits[:pool_lim]
@@ -851,26 +885,52 @@ def stats(
     }
 
 
+def _purge_scope_sql(
+    session_id: str = "",
+    owner: str | None = None,
+    allow_legacy: bool = False,
+) -> tuple[str, list[Any]]:
+    wheres: list[str] = []
+    args: list[Any] = []
+    clean_sid = (session_id or "").strip()
+    if clean_sid:
+        wheres.append("session_id=?")
+        args.append(clean_sid)
+    if owner is not None:
+        if allow_legacy:
+            wheres.append("(owner=? OR owner='')")
+            args.append(owner)
+        else:
+            wheres.append("owner=?")
+            args.append(owner)
+    return (" AND ".join(wheres)) if wheres else "1=1", args
+
+
 def purge(
     owner: str | None = None,
     session_id: str = "",
     allow_legacy: bool = False,
 ) -> int:
-    filter_sql, args = _scope_sql(session_id=session_id, owner=owner, allow_legacy=allow_legacy)
+    filter_sql, args = _purge_scope_sql(session_id=session_id, owner=owner, allow_legacy=allow_legacy)
     with closing(_con()) as con:
-        src_filter = filter_sql.replace("source_id=?", "id=?")
-        con.execute(
-            f"DELETE FROM ctx_chunk_vec WHERE source_id IN (SELECT id FROM ctx_sources WHERE {src_filter})",
-            args,
-        )
-        con.execute(
-            f"DELETE FROM ctx_chunk_meta WHERE source_id IN (SELECT id FROM ctx_sources WHERE {src_filter})",
-            args,
-        )
-        cur = con.execute(f"DELETE FROM ctx_sources WHERE {src_filter}", args)
-        con.execute(f"DELETE FROM ctx_fts WHERE {filter_sql}", args)
-        con.commit()
-        deleted = max(0, int(cur.rowcount or 0))
+        try:
+            src_filter = filter_sql.replace("source_id=?", "id=?")
+            con.execute(
+                f"DELETE FROM ctx_chunk_vec WHERE source_id IN (SELECT id FROM ctx_sources WHERE {src_filter})",
+                args,
+            )
+            con.execute(
+                f"DELETE FROM ctx_chunk_meta WHERE source_id IN (SELECT id FROM ctx_sources WHERE {src_filter})",
+                args,
+            )
+            cur = con.execute(f"DELETE FROM ctx_sources WHERE {src_filter}", args)
+            con.execute(f"DELETE FROM ctx_fts WHERE {filter_sql}", args)
+            con.commit()
+            deleted = max(0, int(cur.rowcount or 0))
+        except BaseException:
+            if con.in_transaction:
+                con.rollback()
+            raise
     if _qdrant_url():
         _qdrant_delete(session_id=session_id, owner=owner, allow_legacy=allow_legacy)
     return deleted

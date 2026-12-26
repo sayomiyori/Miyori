@@ -1,7 +1,7 @@
 """Session, project, account, auth-token, and explicit memory store for the Miyori agent daemon."""
 from __future__ import annotations
 
-from contextlib import closing
+from contextlib import closing, suppress
 import hashlib
 import hmac
 import json
@@ -34,7 +34,9 @@ class _PooledConn:
         self._raw = raw
 
     def close(self) -> None:
-        pass
+        if self._raw.in_transaction:
+            with suppress(sqlite3.Error):
+                self._raw.rollback()
 
     def real_close(self) -> None:
         self._raw.close()
