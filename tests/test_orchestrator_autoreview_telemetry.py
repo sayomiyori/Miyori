@@ -11,6 +11,8 @@ from pathlib import Path
 
 
 def _init_env(monkeypatch, tmp_path: Path):
+    from models import registry as model_registry
+
     ws = tmp_path / "ws"
     ws.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("MIYORI_ROOT", str(tmp_path))
@@ -18,6 +20,11 @@ def _init_env(monkeypatch, tmp_path: Path):
     monkeypatch.setenv("MIYORI_SESSIONS_DB", str(tmp_path / "sessions.sqlite"))
     monkeypatch.setenv("MIYORI_MCP_CONFIG", str(tmp_path / "missing-mcp.json"))
     monkeypatch.setenv("MIYORI_PROVIDERS_FILE", str(tmp_path / "providers.json"))
+    monkeypatch.setenv("MIYORI_MODELS_FILE", str(tmp_path / "missing-profiles.json"))
+    monkeypatch.setattr(model_registry, "CATALOG", tmp_path / "missing-profiles.json")
+    monkeypatch.setattr(model_registry, "STATE", tmp_path / "models" / "state.json")
+    monkeypatch.setattr(model_registry, "LOCK", tmp_path / "models" / "state.lock")
+    monkeypatch.setattr(model_registry, "LOG_DIR", tmp_path / "logs")
 
     from agent import core, providers, store, telemetry, tools
     importlib.reload(providers)

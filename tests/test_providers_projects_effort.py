@@ -13,6 +13,8 @@ from fastapi.testclient import TestClient
 
 
 def _setup_app(monkeypatch, tmp_path):
+    from models import registry as model_registry
+
     monkeypatch.setenv("MIYORI_USER", "admin")
     monkeypatch.setenv("MIYORI_PASS", "admin-pass-123")
     monkeypatch.setenv("MIYORI_ROOT", str(tmp_path))
@@ -20,6 +22,11 @@ def _setup_app(monkeypatch, tmp_path):
     monkeypatch.setenv("MIYORI_SESSIONS_DB", str(tmp_path / "sessions.sqlite"))
     monkeypatch.setenv("MIYORI_MCP_CONFIG", str(tmp_path / "missing-mcp.json"))
     monkeypatch.setenv("MIYORI_PROVIDERS_FILE", str(tmp_path / "providers.json"))
+    monkeypatch.setenv("MIYORI_MODELS_FILE", str(tmp_path / "missing-profiles.json"))
+    monkeypatch.setattr(model_registry, "CATALOG", tmp_path / "missing-profiles.json")
+    monkeypatch.setattr(model_registry, "STATE", tmp_path / "models" / "state.json")
+    monkeypatch.setattr(model_registry, "LOCK", tmp_path / "models" / "state.lock")
+    monkeypatch.setattr(model_registry, "LOG_DIR", tmp_path / "logs")
 
     from agent import app as agent_app, core, providers, store, tools
     importlib.reload(providers)

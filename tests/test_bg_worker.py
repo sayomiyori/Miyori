@@ -9,9 +9,11 @@ import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-import numpy as np
-from PIL import Image, ImageDraw
 import pytest
+
+np = pytest.importorskip("numpy")
+pytest.importorskip("PIL.Image")
+from PIL import Image, ImageDraw
 
 
 def _load_worker_module():

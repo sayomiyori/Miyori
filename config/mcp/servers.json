@@ -65,7 +65,7 @@
       "transport": "streamable-http",
       "url": "http://127.0.0.1:9106/mcp",
       "purpose": "EIS HARD-PRO catalog, MODX moderation, 1C sync/exchanges diagnostics, POS, WB/Ozon, and product image search/upload",
-      "timeout_ms": 60000
+      "timeout_ms": 180000
     }
   },
   "profiles": {
