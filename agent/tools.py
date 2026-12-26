@@ -93,7 +93,7 @@ def browse_dirs(path: str = "", kind: str = "local", ssh_host: str = "") -> dict
         host = validate_ssh_host(ssh_host or "hardpro-llm")
         target = (path or "/home/hp_local_llm/miyori-workspaces").strip()
         py_script = (
-            "import inspect, os, pathlib, sys; "
+            "import json, os, pathlib, sys; "
             "p = pathlib.Path(sys.argv[1]).expanduser(); "
             "p.mkdir(parents=True, exist_ok=True); "
             "cur = p.resolve(); "
@@ -182,7 +182,12 @@ def _resolve_remote_path(base_root: str, path: str) -> str:
         return clean
     if clean == ".":
         return base_root
-    return f"{base_root.rstrip('/')}/{clean.lstrip('./')}"
+    while clean.startswith("./"):
+        clean = clean[2:]
+    clean = clean.lstrip("/")
+    if not clean or clean == ".":
+        return base_root
+    return f"{base_root.rstrip('/')}/{clean}"
 
 
 def shell(cmd: str, cwd: str | None = None, timeout: int | None = None) -> dict:
@@ -234,11 +239,11 @@ def read_file(path: str, offset: int = 0, limit: int = 400) -> dict:
         host, rroot = rc
         rpath = _resolve_remote_path(rroot, path)
         py = (
-            "import inspect, pathlib, sys; p = pathlib.Path(sys.argv[1]); "
+            "import json, pathlib, sys; p = pathlib.Path(sys.argv[1]); "
             "off, lim = int(sys.argv[2]), int(sys.argv[3]); "
-            "print(json.dumps({'ok': False, 'error': f'no such file: {p}'}) if not p.is_file() else "
+            "print(json.dumps({'ok': False, 'error': f'no such file: {p}'} if not p.is_file() else "
             "{'ok': True, 'path': str(p), 'total_lines': len(ls := p.read_text(errors='replace').splitlines()), "
-            "'content': '\\n'.join(f'{off+i+1}: {ln}' for i, ln in enumerate(ls[off:off+lim]))})"
+            "'content': '\\n'.join(f'{off+i+1}: {ln}' for i, ln in enumerate(ls[off:off+lim]))}))"
         )
         proc = _ssh_exec(host, f"python3 -c {shlex.quote(py)} {shlex.quote(rpath)} {int(offset)} {int(limit)}")
         try:
@@ -267,7 +272,7 @@ def write_file(path: str, content: str) -> dict:
         host, rroot = rc
         rpath = _resolve_remote_path(rroot, path)
         py = (
-            "import inspect, pathlib, sys; p = pathlib.Path(sys.argv[1]); "
+            "import json, pathlib, sys; p = pathlib.Path(sys.argv[1]); "
             "data = sys.stdin.read(); p.parent.mkdir(parents=True, exist_ok=True); "
             "p.write_text(data, encoding='utf-8'); "
             "print(json.dumps({'ok': True, 'path': str(p), 'bytes': len(data.encode())}))"
@@ -294,12 +299,17 @@ def edit_file(path: str, old: str, new: str, replace_all: bool = False) -> dict:
         rpath = _resolve_remote_path(rroot, path)
         payload = json.dumps({"old": old, "new": new, "replace_all": bool(replace_all)}, ensure_ascii=False)
         py = (
-            "import inspect, pathlib, sys; p = pathlib.Path(sys.argv[1]); req = json.loads(sys.stdin.read()); "
-            "if not p.is_file(): print(json.dumps({'ok': False, 'error': f'no such file: {p}'})); sys.exit(0); "
-            "t = p.read_text(encoding='utf-8', errors='replace'); o, n, ra = req['old'], req['new'], req['replace_all']; "
-            "if o not in t: print(json.dumps({'ok': False, 'error': 'fragment not found'})); sys.exit(0); "
-            "if (not ra) and t.count(o) > 1: print(json.dumps({'ok': False, 'error': f'fragment occurs {t.count(o)} times'})); sys.exit(0); "
-            "p.write_text(t.replace(o, n, -1 if ra else 1), encoding='utf-8'); "
+            "import json, pathlib, sys\n"
+            "p = pathlib.Path(sys.argv[1])\n"
+            "req = json.loads(sys.stdin.read())\n"
+            "if not p.is_file():\n"
+            "  print(json.dumps({'ok': False, 'error': f'no such file: {p}'})); sys.exit(0)\n"
+            "t = p.read_text(encoding='utf-8', errors='replace'); o, n, ra = req['old'], req['new'], req['replace_all']\n"
+            "if o not in t:\n"
+            "  print(json.dumps({'ok': False, 'error': 'fragment not found'})); sys.exit(0)\n"
+            "if (not ra) and t.count(o) > 1:\n"
+            "  print(json.dumps({'ok': False, 'error': f'fragment occurs {t.count(o)} times'})); sys.exit(0)\n"
+            "p.write_text(t.replace(o, n, -1 if ra else 1), encoding='utf-8')\n"
             "print(json.dumps({'ok': True, 'path': str(p)}))"
         )
         proc = _ssh_exec(host, f"python3 -c {shlex.quote(py)} {shlex.quote(rpath)}", input_text=payload)
@@ -326,9 +336,11 @@ def list_dir(path: str = ".", depth: int = 1) -> dict:
         host, rroot = rc
         rpath = _resolve_remote_path(rroot, path)
         py = (
-            "import inspect, os, pathlib, sys; base = pathlib.Path(sys.argv[1]); depth = max(1, min(int(sys.argv[2]), 3)); "
-            "if not base.is_dir(): print(json.dumps({'ok': False, 'error': f'no such directory: {base}'})); sys.exit(0); "
-            "out = []; skip = {'.git','node_modules','__pycache__','.venv','venv','.cache'}; rp = len(base.parts); "
+            "import json, os, pathlib, sys\n"
+            "base = pathlib.Path(sys.argv[1]); depth = max(1, min(int(sys.argv[2]), 3))\n"
+            "if not base.is_dir():\n"
+            "  print(json.dumps({'ok': False, 'error': f'no such directory: {base}'})); sys.exit(0)\n"
+            "out = []; skip = {'.git','node_modules','__pycache__','.venv','venv','.cache'}; rp = len(base.parts)\n"
             "for cur, dirs, files in os.walk(base):\n"
             "  dirs[:] = sorted(d for d in dirs if d not in skip)\n"
             "  rel = pathlib.Path(cur).parts[rp:]\n"
@@ -1014,8 +1026,9 @@ def safe_workspace_file(root: Path, relpath: str) -> Path:
 def list_workspace_files(root: Path | str, kind: str = "local", ssh_host: str = "") -> dict[str, Any]:
     if kind == "remote" and ssh_host:
         py = (
-            "import inspect, os, pathlib, sys; base = pathlib.Path(sys.argv[1]); "
-            "skip = {'.git','node_modules','__pycache__','.venv','venv','.cache'}; items = []; "
+            "import json, os, pathlib, sys\n"
+            "base = pathlib.Path(sys.argv[1])\n"
+            "skip = {'.git','node_modules','__pycache__','.venv','venv','.cache'}; items = []\n"
             "if base.is_dir():\n"
             "  for cur, dirs, files in os.walk(base):\n"
             "    dirs[:] = sorted(d for d in dirs if d not in skip)\n"
@@ -1027,9 +1040,9 @@ def list_workspace_files(root: Path | str, kind: str = "local", ssh_host: str = 
             "      except OSError: pass\n"
             "      if len(items) >= 400: break\n"
             "    if len(items) >= 400: break\n"
-            "items.sort(key=lambda x: x['path'].lower()); "
-            "htmls = [x['path'] for x in items if x['path'].lower().endswith(('.html', '.htm'))]; "
-            "entry = 'index.html' if 'index.html' in htmls else (htmls[0] if htmls else ''); "
+            "items.sort(key=lambda x: x['path'].lower())\n"
+            "htmls = [x['path'] for x in items if x['path'].lower().endswith(('.html', '.htm'))]\n"
+            "entry = 'index.html' if 'index.html' in htmls else (htmls[0] if htmls else '')\n"
             "print(json.dumps({'ok': True, 'root': str(base), 'files': items, 'entry_html': entry}))"
         )
         proc = _ssh_exec(ssh_host, f"python3 -c {shlex.quote(py)} {shlex.quote(str(root))}", timeout=15)

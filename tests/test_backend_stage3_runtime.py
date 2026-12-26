@@ -86,3 +86,67 @@ def test_voice_turn_unmocked_core_and_error_handling(tmp_path: Path, monkeypatch
         assert data["reply"] == "Привет из реального run_turn."
     finally:
         agent_app.app.dependency_overrides.pop(agent_app.auth, None)
+
+
+def test_remote_ssh_helpers_import_json_and_preserve_dotfiles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shlex
+    from agent import tools
+
+    # Dotfile paths must not lose leading dots
+    assert tools._resolve_remote_path("/srv/ws", ".env") == "/srv/ws/.env"
+    assert tools._resolve_remote_path("/srv/ws", "./.env") == "/srv/ws/.env"
+    assert tools._resolve_remote_path("/srv/ws", ".github/workflows/ci.yml") == "/srv/ws/.github/workflows/ci.yml"
+    assert tools._resolve_remote_path("/srv/ws", "././src/app.py") == "/srv/ws/src/app.py"
+    assert tools._resolve_remote_path("/srv/ws", ".") == "/srv/ws"
+
+    # Execute the exact generated python3 -c one-liners locally with sys.executable
+    def _local_ssh_exec(_host: str, remote_cmd: str, *, timeout: int = 30, input_text: str | None = None):
+        argv = shlex.split(remote_cmd)
+        assert argv[0] == "python3"
+        argv[0] = sys.executable
+        return subprocess.run(
+            argv,
+            input=input_text,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            errors="replace",
+        )
+
+    monkeypatch.setattr(tools, "_ssh_exec", _local_ssh_exec)
+    remote_root = tmp_path / "remote_proj"
+    (remote_root / "sub").mkdir(parents=True)
+
+    # 1. browse_dirs
+    b = tools.browse_dirs(str(remote_root), kind="remote", ssh_host="hardpro-llm")
+    assert b["ok"] is True and any(d["name"] == "sub" for d in b["dirs"])
+
+    tok = tools.set_project_context({"kind": "remote", "ssh_host": "hardpro-llm", "workspace_path": str(remote_root)})
+    try:
+        # 2. write_file on dotfile (.env)
+        w = tools.write_file(".env", "MODE=staging\nPORT=8003\n")
+        assert w["ok"] is True and (remote_root / ".env").is_file()
+
+        # 3. read_file returns valid JSON dict (not Python repr)
+        r = tools.read_file(".env")
+        assert r["ok"] is True and "MODE=staging" in r["content"] and r["total_lines"] == 2
+
+        # 4. edit_file updates dotfile cleanly
+        e = tools.edit_file(".env", "MODE=staging", "MODE=prod")
+        assert e["ok"] is True
+        assert "MODE=prod" in (remote_root / ".env").read_text(encoding="utf-8")
+
+        # 5. list_dir
+        ld = tools.list_dir(".", depth=2)
+        assert ld["ok"] is True and ".env" in ld["entries"]
+
+        # 6. list_workspace_files
+        (remote_root / "index.html").write_text("<h1>ok</h1>", encoding="utf-8")
+        lw = tools.list_workspace_files(str(remote_root), kind="remote", ssh_host="hardpro-llm")
+        assert lw["ok"] is True and lw["entry_html"] == "index.html"
+        assert any(item["path"] == ".env" for item in lw["files"])
+    finally:
+        tools.reset_project_context(tok)
+
