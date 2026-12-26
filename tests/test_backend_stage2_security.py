@@ -35,6 +35,11 @@ def test_gateway_blocks_bare_lf_cl_te_and_fake_ws_pipeline(monkeypatch: pytest.M
     # Non-GET Upgrade: websocket does not bypass Connection: close
     post_ws = gateway.rewrite(b"POST /agent/ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n\r\n")
     assert post_ws is not None and b"Connection: close" in post_ws[0]
+    # Upgrade: websocket paired with Connection: keep-alive (without Upgrade token) forces Connection: close
+    fake_ka_ws = gateway.rewrite(
+        b"GET /agent/ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: keep-alive\r\n\r\n"
+    )
+    assert fake_ka_ws is not None and b"Connection: close" in fake_ka_ws[0]
 
     # TRUST_PROXY=False strips X-Forwarded-Proto and X-Forwarded-Host even from loopback peer
     monkeypatch.setattr(gateway, "TRUST_PROXY", False)
@@ -109,9 +114,9 @@ def test_gateway_blocks_bare_lf_cl_te_and_fake_ws_pipeline(monkeypatch: pytest.M
         gw_port = gw_srv.sockets[0].getsockname()[1]
         try:
             r, w = await asyncio.open_connection("127.0.0.1", gw_port)
-            # Send fake Upgrade: websocket followed immediately by pipelined second request with spoofed XFF
+            # Send fake Upgrade: websocket + Connection: Upgrade followed immediately by pipelined second request with spoofed XFF
             w.write(
-                b"GET /agent/healthz HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: keep-alive\r\n\r\n"
+                b"GET /agent/healthz HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
                 b"GET /agent/smuggled HTTP/1.1\r\nHost: x\r\nX-Forwarded-For: 9.9.9.9\r\n\r\n"
             )
             await w.drain()
@@ -408,6 +413,34 @@ def test_ssrf_ip_global_local_url_and_provider_validation(tmp_path, monkeypatch)
     ok_local = providers_mod.upsert_provider({"id": "local_ol", "base": "http://127.0.0.1:11434/v1"})
     assert ok_local["base"] == "http://127.0.0.1:11434/v1"
 
+    # Post-save DNS rebinding to metadata IP is caught before dialing in ask_external_sync and stream_anthropic
+    providers_mod.upsert_provider({
+        "id": "rebind_later",
+        "base": "https://rebind-later.invalid/v1",
+        "protocol": "anthropic",
+        "models": ["m1"],
+    })
+    monkeypatch.setattr(
+        security.socket,
+        "getaddrinfo",
+        lambda host, port, *a, **kw: [(security.socket.AF_INET, security.socket.SOCK_STREAM, 6, "", ("169.254.169.254", port))]
+        if host == "rebind-later.invalid"
+        else orig_getaddrinfo(host, port, *a, **kw),
+    )
+    sync_res = providers_mod.ask_external_sync("api:rebind_later/m1", "hi")
+    assert sync_res["ok"] is False and "blocked" in sync_res["error"].lower()
+    with pytest.raises(ValueError, match="blocked"):
+        asyncio.run(
+            providers_mod.stream_anthropic(
+                [{"role": "user", "content": "hi"}],
+                [],
+                "https://rebind-later.invalid/v1",
+                "m1",
+                "k",
+                256,
+            )
+        )
+
     # web_search must route through security.guarded_get
     seen: list[str] = []
 
@@ -636,10 +669,36 @@ def test_mcp_media_eis_and_comfy_ssrf_guards(tmp_path, monkeypatch) -> None:
         idx = cmd.index("-protocol_whitelist")
         assert cmd[idx + 1] == "file"
         f_idx = cmd.index("-format_whitelist")
-        assert cmd[f_idx + 1] == "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi"
+        assert cmd[f_idx + 1] == "mov,mp4,m4a,3gp,3g2,mj2"
         d_idx = cmd.index("-enable_drefs")
         assert cmd[d_idx + 1] == "0"
     assert "-i" in cmds[0] and cmds[0][cmds[0].index("-i") + 1] == str(mp4)
+
+    # .webm gets matroska,webm WITHOUT MOV-only -enable_drefs
+    cmds.clear()
+    webm = ws / "clip.webm"
+    webm.write_bytes(b"\x00" * 32)
+    media_srv._extract_frames(webm, 1)
+    assert len(cmds) == 2
+    for cmd in cmds:
+        assert cmd[cmd.index("-protocol_whitelist") + 1] == "file"
+        assert cmd[cmd.index("-format_whitelist") + 1] == "matroska,webm"
+        assert "-enable_drefs" not in cmd
+
+    # .avi gets avi WITHOUT MOV-only -enable_drefs
+    cmds.clear()
+    avi = ws / "clip.avi"
+    avi.write_bytes(b"\x00" * 32)
+    media_srv._extract_frames(avi, 1)
+    assert len(cmds) == 2
+    for cmd in cmds:
+        assert cmd[cmd.index("-protocol_whitelist") + 1] == "file"
+        assert cmd[cmd.index("-format_whitelist") + 1] == "avi"
+        assert "-enable_drefs" not in cmd
+
+    # Unmapped extension fails explicitly in _extract_frames
+    with pytest.raises(ValueError, match="unsupported video extension"):
+        media_srv._extract_frames(ws / "clip.flv", 1)
 
     # 2. eis_srv blocks loopback, metadata, CGNAT, NAT64, 6to4, Teredo, invalid port, userinfo, backslash, non-http, and DNS rebinding
     monkeypatch.setenv("EIS_ALLOW_WRITE", "1")

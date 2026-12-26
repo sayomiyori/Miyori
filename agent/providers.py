@@ -611,6 +611,7 @@ async def stream_anthropic(
     """Call Anthropic native /v1/messages SSE stream and return OpenAI-compatible 4-tuple."""
     if cancel_event is not None and cancel_event.is_set():
         raise asyncio.CancelledError()
+    base = security.validate_provider_base_url(base)
     system_txt, anth_msgs, anth_tools = _to_anthropic_payload(messages, schema)
     url = f"{base.rstrip('/')}/messages" if base.rstrip("/").endswith("/v1") else f"{base.rstrip('/')}/v1/messages"
     body: dict[str, Any] = {
@@ -744,7 +745,10 @@ def ask_external_sync(
     if not info:
         return {"ok": False, "error": f"invalid API model id: {model_id}"}
 
-    base = str(info.get("base") or "").rstrip("/")
+    try:
+        base = security.validate_provider_base_url(str(info.get("base") or ""))
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
     protocol = str(info.get("protocol") or "openai")
     api_key = str(info.get("api_key") or "")
     remote_model = str(info.get("remote_model") or "")

@@ -45,15 +45,28 @@ def route(path: str) -> tuple[tuple[str, int], str]:
 def _is_websocket_upgrade(raw_headers: bytes, method: str = "GET") -> bool:
     if method.upper() != "GET":
         return False
+    has_ws_upgrade = False
+    saw_connection = False
+    has_conn_upgrade = False
     for line in raw_headers.split(b"\r\n"):
         if b":" not in line:
             continue
         name, _, val = line.partition(b":")
-        if name.strip().lower() == b"upgrade":
+        lname = name.strip().lower()
+        if lname == b"upgrade":
             tokens = {t.strip().lower() for t in val.split(b",")}
             if b"websocket" in tokens:
-                return True
-    return False
+                has_ws_upgrade = True
+        elif lname == b"connection":
+            saw_connection = True
+            tokens = {t.strip().lower() for t in val.split(b",")}
+            if b"upgrade" in tokens:
+                has_conn_upgrade = True
+    if not has_ws_upgrade:
+        return False
+    if saw_connection and not has_conn_upgrade:
+        return False
+    return True
 
 
 def _parse_valid_ip(raw: str) -> str:
