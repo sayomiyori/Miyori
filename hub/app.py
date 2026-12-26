@@ -401,7 +401,12 @@ if models_api is not None:
 
 def embed_state(payload: str) -> str:
     """Escape a JSON payload for a <script> block without changing its meaning."""
-    return payload.replace("</", "<\\/")
+    return (
+        payload.replace("</", "<\\/")
+        .replace("<!--", "<\\!--")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
 
 
 @app.get("/")
@@ -514,7 +519,7 @@ function renderGpus(){
 
 function modelOptions(current){
   return (M.models||[]).map(m =>
-    `<option value="${esc(m.id)}"${m.id===current?' selected':''}>${esc(m.label)}${(m.gpus||[]).length?' · GPU '+m.gpus.join(','):''}${m.online?' ●':''}</option>`).join('');
+    `<option value="${esc(m.id)}"${m.id===current?' selected':''}>${esc(m.label)}${(m.gpus||[]).length?' · GPU '+esc(m.gpus.join(',')):''}${m.online?' ●':''}</option>`).join('');
 }
 
 function renderRoles(){
@@ -531,7 +536,8 @@ function renderRoles(){
   document.querySelectorAll('button[data-goswitch]').forEach(btn => {
     btn.onclick = async () => {
       const role = btn.getAttribute('data-goswitch');
-      const model = document.querySelector(`select[data-role="${role}"]`).value;
+      const sel = [...document.querySelectorAll('select[data-role]')].find(s => s.getAttribute('data-role') === role);
+      const model = sel ? sel.value : '';
       btn.disabled = true;
       mmsg(role + ': starting ' + model + '…');
       try {
@@ -595,7 +601,7 @@ function renderProfiles(){
     const rolesChips = (m.roles||[]).map(r => `<span class="pin on">${esc(r)}</span>`).join('')
       || '<span class="dim">no role bound</span>';
     const gpuBoxes = (M.gpu||[]).map(g =>
-      `<label class="gbox"><input type="checkbox" data-gpu="${g.index}" ${(m.gpus||[]).includes(g.index)?'checked':''}> GPU ${g.index}</label>`).join('')
+      `<label class="gbox"><input type="checkbox" data-gpu="${esc(g.index)}" ${(m.gpus||[]).includes(g.index)?'checked':''}> GPU ${esc(g.index)}</label>`).join('')
       || '<span class="dim">no GPUs declared</span>';
     const isExternal = m.backend === 'external';
     const isLlama = m.backend === 'llamacpp';
@@ -607,10 +613,10 @@ function renderProfiles(){
       ${!isExternal ? `
         <div class="frow"><span class="flab">GPUs</span>${gpuBoxes}</div>
         <div class="fgrid">
-          <label>port<input class="f-port" type="number" value="${m.port||''}"></label>
-          <label>context<input class="f-ctx" type="number" value="${m.n_ctx||''}" placeholder="0 - from the model"></label>
-          ${isLlama ? `<label>GPU layers<input class="f-ngl" value="${m.n_gpu_layers==null?'':m.n_gpu_layers}" placeholder="empty = auto (--fit)"></label>` : ''}
-          <label>VRAM, MiB<input class="f-vram" type="number" value="${m.vram_mib||0}"></label>
+          <label>port<input class="f-port" type="number" value="${esc(m.port||'')}"></label>
+          <label>context<input class="f-ctx" type="number" value="${esc(m.n_ctx||'')}"></label>
+          ${isLlama ? `<label>GPU layers<input class="f-ngl" value="${esc(m.n_gpu_layers==null?'':m.n_gpu_layers)}" placeholder="empty = auto (--fit)"></label>` : ''}
+          <label>VRAM, MiB<input class="f-vram" type="number" value="${esc(m.vram_mib||0)}"></label>
         </div>
         ${isLlama ? `
         <div class="fgrid">
@@ -687,7 +693,7 @@ function cards(){
   $('cards') && ($('cards').innerHTML = (S.cards||[]).map(c => `
     <article class="card ${c.online?'on':'off'}">
       <div class="ttl"><i class="dot"></i>${esc(c.title)}</div>
-      <div class="kind">${esc(c.kind)}${c.ctx? ' · ctx '+c.ctx : ''}</div>
+      <div class="kind">${esc(c.kind)}${c.ctx? ' · ctx '+esc(c.ctx) : ''}</div>
       <div class="model">${esc(c.model)}</div>
       <div class="note">${esc(c.note||'')}</div>
       <div class="metrics">
@@ -695,7 +701,7 @@ function cards(){
         <div><b>${c.last?fmt(c.last.ttft_ms,0):'—'}</b><span>ttft, ms</span></div>
         <div><b>${c.last?fmt(c.last.prompt_tps):'—'}</b><span>prompt t/s</span></div>
       </div>
-      ${c.online && c.bench ? `<a class="go" href="api/bench/${c.id}" onclick="return false">bench</a>`:''}
+      ${c.online && c.bench ? `<a class="go" href="api/bench/${esc(encodeURIComponent(c.id))}" onclick="return false">bench</a>`:''}
     </article>`).join(''));
   document.querySelectorAll('.go').forEach(el => {
     el.onclick = async () => {
@@ -708,13 +714,17 @@ function cards(){
     };
   });
   $('gpu').innerHTML = (S.gpu||[]).map(g =>
-    `<div class="gpucard"><b>GPU ${g.index}</b> ${esc(g.name)}<div class="bar"><i style="width:${Math.round(g.used/g.total*100)}%"></i></div>
-     <span>${g.used}/${g.total} MiB · ${g.util}%</span></div>`).join('');
+    `<div class="gpucard"><b>GPU ${esc(g.index)}</b> ${esc(g.name)}<div class="bar"><i style="width:${Math.max(0,Math.min(100,Math.round(g.used/Math.max(1,g.total)*100)))}%"></i></div>
+     <span>${esc(g.used)}/${esc(g.total)} MiB · ${esc(g.util)}%</span></div>`).join('');
   $('ws').innerHTML = S.workspace && Object.keys(S.workspace).length
-    ? Object.entries(S.workspace).map(([k,v])=>`<span class="chip">${esc(k)}: <b>${v}</b></span>`).join('')
+    ? Object.entries(S.workspace).map(([k,v])=>`<span class="chip">${esc(k)}: <b>${esc(v)}</b></span>`).join('')
     : '<span class="chip dim">workspace is empty</span>';
-  $('links').innerHTML = (S.links||[]).map(l =>
-    `<a class="link" href="${l.url}" target="_blank"><b>${esc(l.title)}</b><span>${esc(l.note)}</span></a>`).join('');
+  $('links').innerHTML = (S.links||[]).map(l => {
+    const rawUrl = String(l.url||'').trim();
+    const lowUrl = rawUrl.toLowerCase();
+    const safeUrl = (lowUrl.startsWith('https://') || lowUrl.startsWith('http://') || rawUrl.startsWith('/')) ? rawUrl : '#';
+    return `<a class="link" href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer"><b>${esc(l.title)}</b><span>${esc(l.note)}</span></a>`;
+  }).join('');
   $('hist').innerHTML = Object.entries(S.hist||{}).map(([id, rows]) => {
     if(!rows.length) return '';
     const max = Math.max(...rows.map(r=>r.gen_tps||0), 1);

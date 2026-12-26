@@ -18,7 +18,7 @@ from typing import Any
 ROOT = Path(os.environ.get("MIYORI_ROOT", Path.home() / "miyori"))
 DB = Path(os.environ.get("MIYORI_SESSIONS_DB", ROOT / "agent" / "sessions.sqlite"))
 
-_VALID_USER_RE = re.compile(r"^[A-Za-z0-9_.-]{2,48}$")
+_VALID_USER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,46}[A-Za-z0-9]$")
 _SCHEMA_LOCK = threading.Lock()
 _INITIALIZED_DBS: set[str] = set()
 _SQLITE_POOL_ENABLED = os.environ.get("MIYORI_SQLITE_POOL", "0" if os.name == "nt" else "1") not in ("0", "false", "no")
@@ -295,10 +295,35 @@ def update_user_password(username: str, new_password: str) -> bool:
 
 def delete_user(username: str) -> bool:
     with closing(_con()) as con:
-        con.execute("delete from auth_sessions where username=?", (username,))
+        con.execute("BEGIN IMMEDIATE")
         cur = con.execute("delete from users where username=?", (username,))
+        if cur.rowcount <= 0:
+            con.rollback()
+            return False
+        con.execute("delete from auth_sessions where username=?", (username,))
+        con.execute("delete from memories where owner=?", (username,))
+        con.execute("delete from projects where owner=?", (username,))
+        sids = [r["id"] for r in con.execute("select id from sessions where owner=?", (username,)).fetchall()]
+        if sids:
+            ph = ",".join("?" for _ in sids)
+            con.execute(f"delete from messages where session_id in ({ph})", sids)
+            con.execute(f"delete from compaction_snapshots where session_id in ({ph})", sids)
+            con.execute(f"delete from session_state where session_id in ({ph})", sids)
+            con.execute(f"delete from turns where session_id in ({ph})", sids)
+            con.execute(f"delete from sessions where id in ({ph})", sids)
+        con.execute("delete from turns where owner=?", (username,))
+        for opt_sql in (
+            "delete from kg_facts where owner=?",
+            "delete from kg_entities where owner=?",
+            "delete from workflow_steps where workflow_id in (select id from workflows where owner=?)",
+            "delete from workflows where owner=?",
+        ):
+            try:
+                con.execute(opt_sql, (username,))
+            except sqlite3.OperationalError:
+                pass
         con.commit()
-        return cur.rowcount > 0
+        return True
 
 
 def get_user_prefs(username: str) -> dict[str, Any]:

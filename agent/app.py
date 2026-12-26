@@ -531,8 +531,17 @@ async def api_delete_user(username: str, info: dict[str, Any] = Depends(auth_inf
     _require_admin(info)
     if username == USER:
         raise HTTPException(400, "cannot delete bootstrap admin")
+    core.cancel_owner_turns(owner=username, allow_legacy=False)
     if not store.delete_user(username):
         raise HTTPException(404, "user not found")
+    devices_mod.revoke_owner_devices(username)
+    await asyncio.to_thread(ctx_index_mod.purge, username)
+    if store._VALID_USER_RE.fullmatch(username):
+        ws_root = core.WORKSPACE.resolve()
+        for rel_parent in ("users", "projects"):
+            target_dir = (ws_root / rel_parent / username).resolve()
+            if ws_root in target_dir.parents and target_dir.is_dir():
+                shutil.rmtree(target_dir, ignore_errors=True)
     return JSONResponse({"ok": True})
 
 
@@ -1059,7 +1068,7 @@ def _sync_mcp_config_from_catalog(catalog_path: Path, dst_path: Path) -> list[st
                 entry[key] = spec[key]
         out["servers"][name] = entry
     dst_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dst_path.with_name(f".{dst_path.name}.{os.getpid()}.tmp")
+    tmp = dst_path.with_name(f".{dst_path.name}.{os.getpid()}.{os.urandom(4).hex()}.tmp")
     tmp.write_text(json.dumps(out, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     if os.name != "nt":
         os.chmod(tmp, 0o600)
@@ -1181,7 +1190,7 @@ async def api_mcp_catalog_toggle(
         raise HTTPException(400, f"{name} requires {spec['unsupported_platform']} (not supported on this host)")
     spec["disabled"] = not body.enabled
     ws_cfg.parent.mkdir(parents=True, exist_ok=True)
-    tmp = ws_cfg.with_name(f".{ws_cfg.name}.{os.getpid()}.tmp")
+    tmp = ws_cfg.with_name(f".{ws_cfg.name}.{os.getpid()}.{os.urandom(4).hex()}.tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     if os.name != "nt":
         os.chmod(tmp, 0o600)
@@ -1782,7 +1791,7 @@ def _raw_file_response(raw: bytes, path: str, *, download: int = 0, inline: int 
             "Cache-Control": "no-store",
             "X-Content-Type-Options": "nosniff",
         }
-        if mime.startswith("text/html") or mime.startswith("image/svg") or mime.startswith("application/xhtml"):
+        if not mime.startswith("application/pdf"):
             headers["Content-Security-Policy"] = (
                 "sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob: https:;"
             )
@@ -1845,7 +1854,7 @@ def _preview_response(raw: bytes, relpath: str) -> Response:
     }
     if mime == "application/pdf":
         headers["Content-Disposition"] = "inline"
-    if mime.startswith("text/html") or mime.startswith("image/svg") or mime.startswith("application/xhtml"):
+    else:
         headers["Content-Security-Policy"] = (
             "sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob: https:;"
         )
@@ -2908,6 +2917,7 @@ async def api_chat(request: Request, body: ChatIn, user: str = Depends(auth)) ->
     raw_images = [img.strip() for img in body.images[:6] if isinstance(img, str) and img.strip()]
     saved_images = [] if is_ephemeral else _persist_user_images(raw_images, user)
     clean_attachments: list[dict[str, Any]] = []
+    member_roots = None if _allow_legacy(user) else _member_allowed_roots(user)
     for raw_att in (body.attachments or [])[:8]:
         if not isinstance(raw_att, dict):
             continue
@@ -2916,6 +2926,18 @@ async def api_chat(request: Request, body: ChatIn, user: str = Depends(auth)) ->
         att_name = str(raw_att.get("name") or Path(ws_p or "file").name).strip()[:120]
         if not ws_p and not rel_p:
             continue
+        if member_roots is not None:
+            for cand_raw in (ws_p, rel_p):
+                if not cand_raw:
+                    continue
+                norm_parts = Path(cand_raw.replace("\\", "/")).parts
+                if ".." in norm_parts:
+                    raise HTTPException(403, "attachment path outside member sandbox")
+                p_obj = Path(cand_raw)
+                if p_obj.is_absolute():
+                    resolved_att = p_obj.expanduser().resolve()
+                    if not any(resolved_att == r or resolved_att.is_relative_to(r) for r in member_roots):
+                        raise HTTPException(403, "attachment path outside member sandbox")
         clean_attachments.append({
             "name": att_name,
             "saved_name": str(raw_att.get("saved_name") or Path(ws_p).name).strip()[:160],

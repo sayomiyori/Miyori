@@ -113,7 +113,7 @@ async def api_restart(body: ModelIn) -> dict:
 
 @router.post("/api/models/profile")
 async def api_profile(body: ProfileIn) -> dict:
-    return await _run(registry.upsert_profile, body.model, body.spec)
+    return await _run(registry.upsert_profile, body.model, body.spec, from_http=True)
 
 
 @router.delete("/api/models/profile/{model}")

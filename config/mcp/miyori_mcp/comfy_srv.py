@@ -29,7 +29,7 @@ from .common import DEFAULT_WORKSPACE, env, env_int, fail, ok, resolve_path
 
 mcp = FastMCP(
     "miyori-comfy",
-    host=env("MCP_HOST", "0.0.0.0"),
+    host=env("MCP_HOST", "127.0.0.1"),
     port=env_int("COMFY_PORT", 9102),
     stateless_http=True,
 )

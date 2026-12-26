@@ -18,7 +18,7 @@ from .common import clip, env, env_int, fail, ok, resolve_path
 
 mcp = FastMCP(
     "miyori-docs",
-    host=env("MCP_HOST", "0.0.0.0"),
+    host=env("MCP_HOST", "127.0.0.1"),
     port=env_int("DOCS_PORT", 9101),
     stateless_http=True,
 )

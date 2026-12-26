@@ -184,7 +184,25 @@ def model_for_role(role: str) -> str | None:
     return catalog()["roles"].get(role)
 
 
+_ALLOWED_BACKENDS = frozenset({"llamacpp", "vllm", "seppia", "command", "external"})
+_HTTP_LOCKED_PROFILE_KEYS = ("bin", "env", "systemd_unit", "systemd_scope")
+_HTTP_TOKEN_ENV_RE = re.compile(r"^MIYORI_MODEL_TOKEN_[A-Z0-9_]+$")
+
+
+def _as_int_field(name: str, val: Any, *, allow_none: bool = False) -> int | None:
+    if val is None and allow_none:
+        return None
+    if isinstance(val, bool) or not isinstance(val, (int, str)):
+        raise RegistryError(f"{name} must be an integer")
+    try:
+        return int(val)
+    except ValueError as exc:
+        raise RegistryError(f"{name} must be an integer") from exc
+
+
 def set_role(role: str, model: str) -> dict:
+    if not role or not re.fullmatch(r"[A-Za-z0-9._-]+", role):
+        raise RegistryError("role name: letters, digits, . _ -")
     with _lock():
         cat = catalog()
         _profile(cat, model)
@@ -193,13 +211,45 @@ def set_role(role: str, model: str) -> dict:
     return {"role": role, "model": model}
 
 
-def upsert_profile(model: str, spec: dict) -> dict:
+def upsert_profile(model: str, spec: dict, *, from_http: bool = False) -> dict:
     if not model or not re.fullmatch(r"[A-Za-z0-9._:/-]+", model):
         raise RegistryError("model name: letters, digits, . _ : / -")
     clean = {k: v for k, v in spec.items() if k not in ("id",)}
+    if "backend" in clean and clean["backend"] not in _ALLOWED_BACKENDS:
+        raise RegistryError(f"unsupported backend: {clean['backend']!r}")
+    for key, allow_none in (("port", False), ("vram_mib", False), ("n_ctx", True), ("n_gpu_layers", True)):
+        if key in clean:
+            clean[key] = _as_int_field(key, clean[key], allow_none=allow_none)
+    if "gpus" in clean:
+        raw_gpus = clean["gpus"]
+        if not isinstance(raw_gpus, list):
+            raise RegistryError("gpus must be a list of integers")
+        clean["gpus"] = [_as_int_field("gpus", g, allow_none=False) for g in raw_gpus]
     with _lock():
         cat = catalog()
         current = cat["profiles"].get(model) or {}
+        if from_http:
+            for key in _HTTP_LOCKED_PROFILE_KEYS:
+                if key in clean and clean[key] != current.get(key):
+                    raise RegistryError(f"{key} cannot be modified over HTTP")
+            if clean.get("backend") == "command" and current.get("backend") != "command":
+                raise RegistryError("command backend profiles must be declared in profiles.json on disk")
+            if "token_env" in clean and clean["token_env"] and clean["token_env"] != current.get("token_env"):
+                if not _HTTP_TOKEN_ENV_RE.fullmatch(str(clean["token_env"])):
+                    raise RegistryError("token_env over HTTP must match MIYORI_MODEL_TOKEN_*")
+            if "base" in clean and clean["base"] and clean["base"] != current.get("base"):
+                import urllib.parse
+
+                parsed = urllib.parse.urlsplit(str(clean["base"]))
+                host = (parsed.hostname or "").lower()
+                if parsed.scheme not in ("http", "https") or not host:
+                    raise RegistryError("external base must be a valid http(s) URL")
+                if host.startswith("169.254.") or host == "metadata.google.internal":
+                    raise RegistryError(f"external base host is blocked: {host}")
+                old_host = (urllib.parse.urlsplit(str(current.get("base") or "")).hostname or "").lower()
+                eff_token_env = clean["token_env"] if "token_env" in clean else current.get("token_env")
+                if eff_token_env and old_host and host != old_host:
+                    raise RegistryError("clear token_env before changing external base host")
         current.update(clean)
         cat["profiles"][model] = current
         _write_json(CATALOG, cat)

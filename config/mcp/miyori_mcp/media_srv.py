@@ -20,7 +20,7 @@ from .common import clip, env, env_int, fail, ok, resolve_path
 
 mcp = FastMCP(
     "miyori-media",
-    host=env("MCP_HOST", "0.0.0.0"),
+    host=env("MCP_HOST", "127.0.0.1"),
     port=env_int("MEDIA_PORT", 9104),
     stateless_http=True,
 )

@@ -69,6 +69,11 @@ def test_mcp_compose_loopback_and_host_network_invariants() -> None:
             continue
         if name == "mcp-browser":
             assert "@sha256:" in str(svc.get("image") or ""), "mcp-browser must stay digest-pinned"
+        if name in ("mcp-docs", "mcp-shell"):
+            env_map = _env_lookup(svc.get("environment"))
+            assert env_map.get("MCP_HOST") == "0.0.0.0", (
+                f"{name} bridge container must bind 0.0.0.0 inside container namespace"
+            )
         ports = svc.get("ports") or []
         assert ports, f"{name} must explicitly bind loopback ports"
         for binding in ports:
@@ -101,8 +106,8 @@ def test_mcp_host_network_sidecars_read_mcp_host_env() -> None:
             and isinstance(host_kw.value.args[0], ast.Constant)
             and host_kw.value.args[0].value == "MCP_HOST"
             and isinstance(host_kw.value.args[1], ast.Constant)
-            and host_kw.value.args[1].value == "0.0.0.0"
-        ), f"FastMCP host must be env('MCP_HOST', '0.0.0.0') in {path.name}"
+            and host_kw.value.args[1].value == "127.0.0.1"
+        ), f"FastMCP host must be env('MCP_HOST', '127.0.0.1') in {path.name}"
 
 
 def test_mcp_servers_and_profiles_gpu2_router_and_sc117() -> None:

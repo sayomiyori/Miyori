@@ -155,10 +155,24 @@ def _clip(text: str) -> str:
     return text[:MAX_OUT] + f"\n… truncated, {len(text)} characters total"
 
 
+def _allowed_local_roots() -> list[Path] | None:
+    ctx = _PROJECT_CTX.get()
+    raw = (ctx or {}).get("_allowed_roots") if isinstance(ctx, dict) else None
+    if not isinstance(raw, list) or not raw:
+        return None
+    return [Path(str(r)).expanduser().resolve() for r in raw]
+
+
 def _resolve(path: str) -> Path:
     p = Path(path).expanduser()
     if not p.is_absolute():
         p = _active_local_root() / p
+    roots = _allowed_local_roots()
+    if roots is not None:
+        resolved = p.resolve()
+        if not any(resolved == r or resolved.is_relative_to(r) for r in roots):
+            raise PermissionError(f"path outside member workspace sandbox: {path}")
+        return resolved
     return p
 
 
@@ -173,6 +187,8 @@ def _resolve_remote_path(base_root: str, path: str) -> str:
 
 def shell(cmd: str, cwd: str | None = None, timeout: int | None = None) -> dict:
     """Run a shell command on the active local or remote workspace."""
+    if _allowed_local_roots() is not None:
+        return {"ok": False, "error": "host shell tool requires admin permission"}
     rc = _remote_ctx()
     if rc:
         host, rroot = rc
@@ -987,6 +1003,8 @@ def safe_workspace_file(root: Path, relpath: str) -> Path:
     target = (resolved_root / clean).resolve()
     if not target.is_relative_to(resolved_root) or target == resolved_root:
         raise ValueError("path outside workspace")
+    if resolved_root == WORKSPACE.resolve() and target.relative_to(resolved_root).parts[0] in ("mcp", "users"):
+        raise ValueError("protected workspace directory")
     return target
 
 
@@ -1019,16 +1037,24 @@ def list_workspace_files(root: Path | str, kind: str = "local", ssh_host: str = 
                     "error": (proc.stderr or proc.stdout or "remote list failed").strip()[:300]}
 
     base = Path(root).expanduser().resolve()
+    ws_root = WORKSPACE.resolve()
     files_out: list[dict[str, Any]] = []
     if base.is_dir():
         for cur, dirs, files in os.walk(base):
-            dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
+            cur_p = Path(cur).resolve()
+            dirs[:] = sorted(
+                d for d in dirs
+                if d not in SKIP_DIRS and not (cur_p == ws_root and d in ("mcp", "users"))
+            )
             rel_dir = Path(cur).relative_to(base)
             for fn in sorted(files):
                 fp = Path(cur) / fn
-                rel = (rel_dir / fn).as_posix() if str(rel_dir) != "." else fn
                 try:
-                    st = fp.stat()
+                    resolved_fp = fp.resolve()
+                    if not resolved_fp.is_relative_to(base):
+                        continue
+                    st = resolved_fp.stat()
+                    rel = (rel_dir / fn).as_posix() if str(rel_dir) != "." else fn
                     files_out.append({"path": rel, "size": st.st_size, "mtime": st.st_mtime})
                 except OSError:
                     continue
@@ -1100,11 +1126,16 @@ def zip_workspace_bytes(root: Path | str, kind: str = "local", ssh_host: str = "
             "    dirs[:] = sorted(d for d in dirs if d not in skip)\n"
             "    rel_dir = pathlib.Path(cur).relative_to(base)\n"
             "    for fn in sorted(files):\n"
-            "      fp = pathlib.Path(cur)/fn; sz = fp.stat().st_size\n"
+            "      fp = pathlib.Path(cur)/fn\n"
+            "      try:\n"
+            "        rfp = fp.resolve()\n"
+            "        if not rfp.is_relative_to(base): continue\n"
+            "        sz = rfp.stat().st_size\n"
+            "      except OSError: continue\n"
             "      if tot + sz > 52428800: continue\n"
             "      tot += sz\n"
             "      arc = (rel_dir/fn).as_posix() if str(rel_dir) != '.' else fn\n"
-            "      zf.write(fp, arcname=arc)\n"
+            "      zf.write(rfp, arcname=arc)\n"
             "sys.stdout.write(base64.b64encode(buf.getvalue()).decode('ascii'))"
         )
         proc = _ssh_exec(ssh_host, f"python3 -c {shlex.quote(py)} {shlex.quote(str(root))}", timeout=45)
@@ -1116,23 +1147,31 @@ def zip_workspace_bytes(root: Path | str, kind: str = "local", ssh_host: str = "
     import zipfile
 
     base = Path(root).expanduser().resolve()
+    ws_root = WORKSPACE.resolve()
     if not base.is_dir():
         raise FileNotFoundError(str(base))
     buf = io.BytesIO()
     total = 0
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         for cur, dirs, files in os.walk(base):
-            dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
+            cur_p = Path(cur).resolve()
+            dirs[:] = sorted(
+                d for d in dirs
+                if d not in SKIP_DIRS and not (cur_p == ws_root and d in ("mcp", "users"))
+            )
             rel_dir = Path(cur).relative_to(base)
             for fn in sorted(files):
                 fp = Path(cur) / fn
                 try:
-                    sz = fp.stat().st_size
+                    resolved_fp = fp.resolve()
+                    if not resolved_fp.is_relative_to(base):
+                        continue
+                    sz = resolved_fp.stat().st_size
                 except OSError:
                     continue
                 if total + sz > _MAX_ZIP_BYTES:
                     continue
                 total += sz
                 arc = (rel_dir / fn).as_posix() if str(rel_dir) != "." else fn
-                zf.write(fp, arcname=arc)
+                zf.write(resolved_fp, arcname=arc)
     return buf.getvalue()

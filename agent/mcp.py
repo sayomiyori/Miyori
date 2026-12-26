@@ -1096,10 +1096,48 @@ class McpServer:
         with self._state_lock:
             self._total_calls += 1
 
-        from . import ctx_index as _ctx_idx
+        from . import ctx_index as _ctx_idx, store as _store, tools as _tools
         scope_owner = str(_ctx_idx.current_ctx_scope().get("owner") or "").strip()
         admin_user = os.environ.get("MIYORI_USER", "miyori")
+        is_member_scope = bool(
+            scope_owner
+            and scope_owner != admin_user
+            and _store.get_user_public(scope_owner, admin_user=admin_user).get("role") != "admin"
+        )
         call_args = dict(arguments or {})
+        if is_member_scope:
+            if self.name in ("shell", "ssh"):
+                raise McpRpcError(f"{self.name}: tool requires admin permission")
+            if self.name in ("docs", "media", "comfy"):
+                ws_root = WORKSPACE.resolve()
+                allowed_roots = [
+                    (ws_root / "users" / scope_owner).resolve(),
+                    (ws_root / "projects" / scope_owner).resolve(),
+                ]
+                active_root = _tools._active_local_root().expanduser().resolve()
+                if not any(active_root == r or active_root.is_relative_to(r) for r in allowed_roots):
+                    active_root = (ws_root / "users" / scope_owner / "scratch").resolve()
+                if self.name == "docs" and tool == "doc_list" and not str(call_args.get("path") or "").strip():
+                    call_args["path"] = active_root.relative_to(ws_root).as_posix()
+                for key in ("path", "output_path", "input_path", "image_path", "video_path"):
+                    raw_val = call_args.get(key)
+                    if not isinstance(raw_val, str) or not raw_val.strip():
+                        continue
+                    clean_val = raw_val.strip()
+                    norm_rel = clean_val.replace("\\", "/").lstrip("/")
+                    top_seg = norm_rel.split("/", 1)[0]
+                    if Path(clean_val).is_absolute():
+                        resolved = Path(clean_val).expanduser().resolve()
+                    elif top_seg in ("users", "projects", "mcp", "skills"):
+                        resolved = (ws_root / norm_rel).resolve()
+                    else:
+                        resolved = (active_root / clean_val).resolve()
+                    if (
+                        not any(resolved == r or resolved.is_relative_to(r) for r in allowed_roots)
+                        or not resolved.is_relative_to(ws_root)
+                    ):
+                        raise McpRpcError(f"{self.name}.{tool}: path outside member workspace sandbox: {clean_val}")
+                    call_args[key] = resolved.relative_to(ws_root).as_posix()
         if self.name == "comfy" and tool == "gen_video":
             call_args.pop("output_subdir", None)
             has_subdir_prop = any(
@@ -1107,7 +1145,7 @@ class McpServer:
                 and "output_subdir" in ((t.get("inputSchema") or {}).get("properties") or {})
                 for t in self._tools
             )
-            if has_subdir_prop and scope_owner and scope_owner != admin_user:
+            if has_subdir_prop and is_member_scope:
                 call_args["output_subdir"] = f"users/{scope_owner}/media"
 
         released = False

@@ -22,20 +22,22 @@ from .common import clip, env, env_int, fail, ok, resolve_path
 
 mcp = FastMCP(
     "miyori-shell",
-    host=env("MCP_HOST", "0.0.0.0"),
+    host=env("MCP_HOST", "127.0.0.1"),
     port=env_int("SHELL_PORT", 9105),
     stateless_http=True,
 )
 
 MODE = env("SHELL_MODE", "deny").lower()
+SSH_MODE = env("SSH_MODE", "deny").lower()
 TIMEOUT = env_int("SHELL_TIMEOUT", 180)
 MAX_OUTPUT = env_int("SHELL_MAX_OUTPUT", 40000)
 SSH_TIMEOUT = env_int("SSH_TIMEOUT", 180)
 SSH_MAX_OUTPUT = env_int("SSH_MAX_OUTPUT", 60000)
+_SENSITIVE_ENV_RE = re.compile(r"(?:^SSH_TARGETS$|TOKEN|KEY|PASSWORD|SECRET|PASS)", re.I)
 
 
-def _allow_patterns() -> list[re.Pattern[str]]:
-    raw = env("SHELL_ALLOW")
+def _allow_patterns(env_name: str = "SHELL_ALLOW") -> list[re.Pattern[str]]:
+    raw = env(env_name)
     if not raw:
         return []
     return [re.compile(line.strip()) for line in raw.splitlines() if line.strip()]
@@ -73,6 +75,28 @@ def _gate(command: str) -> list[list[str]]:
     return parsed_commands
 
 
+def _ssh_gate(command: str) -> str:
+    if SSH_MODE != "allow":
+        raise PermissionError(
+            "remote ssh_run is disabled (SSH_MODE != allow); set SSH_MODE=allow and a "
+            "SSH_ALLOW pattern list on the sidecar to enable it"
+        )
+    patterns = _allow_patterns("SSH_ALLOW")
+    if not patterns:
+        raise PermissionError("SSH_ALLOW is empty; refusing to run remote command")
+    if _FORBIDDEN_SHELL_META.search(command or ""):
+        raise PermissionError(
+            "shell chaining, pipes, subshells, and redirection are refused in SSH_MODE=allow"
+        )
+    non_empty = [line.strip() for line in (command or "").splitlines() if line.strip()]
+    if not non_empty:
+        raise ValueError("empty command")
+    for line in non_empty:
+        if not any(p.match(line) for p in patterns):
+            raise PermissionError(f"command not in SSH_ALLOW: {line[:120]}")
+    return "\n".join(non_empty)
+
+
 @mcp.tool()
 def run(command: str, cwd: str = "", timeout: int = 0) -> str:
     """Run an allowlisted command inside the sidecar container without /bin/sh chaining.
@@ -88,7 +112,9 @@ def run(command: str, cwd: str = "", timeout: int = 0) -> str:
         commands = _gate(command)
         workdir = str(resolve_path(cwd, must_exist=True)) if cwd else str(resolve_path("."))
         limit = timeout or TIMEOUT
-        run_env = {**os.environ, "PAGER": "cat", "GIT_PAGER": "cat"}
+        run_env = {k: v for k, v in os.environ.items() if not _SENSITIVE_ENV_RE.search(k)}
+        run_env["PAGER"] = "cat"
+        run_env["GIT_PAGER"] = "cat"
         stdouts: list[str] = []
         stderrs: list[str] = []
         exit_code = 0
@@ -168,6 +194,7 @@ def ssh_run(target: str, command: str, timeout: int = 0) -> str:
         timeout: Seconds; 0 uses SSH_TIMEOUT.
     """
     try:
+        safe_command = _ssh_gate(command)
         import paramiko
 
         spec = _targets().get(target)
@@ -197,10 +224,11 @@ def ssh_run(target: str, command: str, timeout: int = 0) -> str:
             connect["password"] = spec["password"]
         client.connect(**connect)
         try:
-            stdin, stdout, stderr = client.exec_command(command, timeout=timeout or SSH_TIMEOUT)
+            stdin, stdout, stderr = client.exec_command(safe_command, timeout=timeout or SSH_TIMEOUT)
             stdin.close()
-            out = stdout.read().decode("utf-8", "replace")
-            err = stderr.read().decode("utf-8", "replace")
+            read_cap = max(4096, SSH_MAX_OUTPUT * 4)
+            out = stdout.read(read_cap).decode("utf-8", "replace")
+            err = stderr.read(read_cap).decode("utf-8", "replace")
             code = stdout.channel.recv_exit_status()
         finally:
             client.close()
@@ -222,10 +250,11 @@ def shell_info() -> str:
         allowed = env("SHELL_ALLOW")
         return ok(
             mode=MODE,
+            ssh_mode=SSH_MODE,
             allow_patterns=[line for line in allowed.splitlines() if line.strip()],
             workspace=str(resolve_path(".")),
             ssh_targets=sorted(_targets()),
-            note="deny means local execution is off; ssh_run is independent of this gate",
+            note="both local run (SHELL_MODE) and remote ssh_run (SSH_MODE) are default-closed",
         )
     except Exception as exc:  # noqa: BLE001
         return fail(f"{type(exc).__name__}: {exc}")

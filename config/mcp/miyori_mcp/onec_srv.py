@@ -30,7 +30,7 @@ from .common import clip, env, env_flag, env_int, fail, ok
 
 mcp = FastMCP(
     "miyori-onec",
-    host=env("MCP_HOST", "0.0.0.0"),
+    host=env("MCP_HOST", "127.0.0.1"),
     port=env_int("ONEC_PORT", 9103),
     stateless_http=True,
 )

@@ -195,6 +195,33 @@ def get_device(device_id: str, owner: str | None = None, allow_legacy: bool = Fa
     return _public_device(row) if row else None
 
 
+def revoke_owner_devices(owner: str) -> int:
+    clean = (owner or "").strip()
+    if not clean:
+        return 0
+    with closing(_con()) as con:
+        rows = con.execute("select id from devices where owner=? and revoked=0", (clean,)).fetchall()
+        dev_ids = [str(r["id"]) for r in rows]
+        if not dev_ids:
+            return 0
+        ph = ",".join("?" for _ in dev_ids)
+        con.execute(f"update devices set revoked=1, status='revoked' where id in ({ph})", dev_ids)
+        con.commit()
+    for did in dev_ids:
+        _wake_device_waiters(did)
+        with _BROKER_LOCK:
+            _QUEUES.pop(did, None)
+            for rid, entry in list(_INFLIGHT.items()):
+                if entry.get("device_id") == did:
+                    fut = entry.get("future")
+                    if fut is not None and not fut.done():
+                        loop = entry.get("loop")
+                        if loop is not None:
+                            loop.call_soon_threadsafe(fut.set_result, {"ok": False, "error": "device revoked"})
+                    _INFLIGHT.pop(rid, None)
+    return len(dev_ids)
+
+
 def revoke_device(device_id: str, owner: str | None = None, allow_legacy: bool = False) -> bool:
     clause, oparams = store._owner_clause(owner, allow_legacy)
     owner_sql = f"and {clause}" if clause else ""

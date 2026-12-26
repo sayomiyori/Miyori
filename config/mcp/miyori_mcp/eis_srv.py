@@ -16,7 +16,7 @@ from .common import clip, env, env_flag, env_int, fail, ok
 
 mcp = FastMCP(
     "miyori-eis",
-    host=env("MCP_HOST", "0.0.0.0"),
+    host=env("MCP_HOST", "127.0.0.1"),
     port=env_int("EIS_MCP_PORT", 9106),
     stateless_http=True,
 )

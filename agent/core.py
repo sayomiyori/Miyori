@@ -1818,6 +1818,15 @@ def _collect_review_file_snapshots(
             blocks.append(f"### File: {rel}\n[omitted: snapshot budget {max_total_chars} chars reached; call read_file]")
             continue
         try:
+            root = tools._active_local_root().expanduser().resolve()
+            cand = tools._resolve(rel).resolve()
+            if not (cand == root or cand.is_relative_to(root)):
+                blocks.append(f"### File: {rel}\n[omitted: path outside active workspace]")
+                continue
+        except Exception as exc:
+            blocks.append(f"### File: {rel}\n[omitted: {exc}]")
+            continue
+        try:
             res = tools.call("read_file", {"path": rel})
         except Exception as exc:
             blocks.append(f"### File: {rel}\n[read error: {exc}]")
@@ -1895,6 +1904,8 @@ async def _run_auto_review_pass(
     eff_cancel: asyncio.Event,
     emit: Emit,
     recent_context: str = "",
+    disabled_set: set[str] | None = None,
+    is_member: bool = False,
 ) -> dict[str, Any]:
     """Run a bounded 4-step read-only inspection pass by review_id on the worker's output."""
     try:
@@ -2035,18 +2046,24 @@ async def _run_auto_review_pass(
                     except ValueError as exc:
                         r_payload = json.dumps({"ok": False, "error": f"bad tool JSON: {exc}"}, ensure_ascii=False)
                     else:
-                        rev_tools_used.append(rname)
-                        if rname == "read_file" and rargs.get("path") and str(rargs["path"]) not in inspected_files:
-                            inspected_files.append(str(rargs["path"]))
-                        rres = await asyncio.to_thread(tools.call, rname, rargs)
-                        r_raw_json = json.dumps(json_safe(rres), ensure_ascii=False)
-                        if len(r_raw_json) > 12_000:
-                            r_payload = (
-                                r_raw_json[:12_000]
-                                + f"\n[truncated: showing 12000 of {len(r_raw_json)} chars]"
-                            )
+                        rev_blocked = _is_tool_blocked(
+                            rname, "safe_read", disabled_set or set(), rargs, is_member=is_member
+                        )
+                        if rev_blocked:
+                            r_payload = json.dumps({"ok": False, "error": rev_blocked}, ensure_ascii=False)
                         else:
-                            r_payload = r_raw_json
+                            rev_tools_used.append(rname)
+                            if rname == "read_file" and rargs.get("path") and str(rargs["path"]) not in inspected_files:
+                                inspected_files.append(str(rargs["path"]))
+                            rres = await asyncio.to_thread(tools.call, rname, rargs)
+                            r_raw_json = json.dumps(json_safe(rres), ensure_ascii=False)
+                            if len(r_raw_json) > 12_000:
+                                r_payload = (
+                                    r_raw_json[:12_000]
+                                    + f"\n[truncated: showing 12000 of {len(r_raw_json)} chars]"
+                                )
+                            else:
+                                r_payload = r_raw_json
                 rev_msgs.append({
                     "role": "tool",
                     "tool_call_id": rc.get("id", ""),
@@ -2075,6 +2092,7 @@ async def _run_subagent_loop(
     turn_id: str,
     session_id: str,
     eff_owner: str,
+    is_member: bool = False,
 ) -> dict[str, Any]:
     """Run a multi-step tool-using subagent on worker_id and return structured results."""
     try:
@@ -2190,7 +2208,7 @@ async def _run_subagent_loop(
                         sargs = {}
                         sres: Any = {"ok": False, "error": f"bad tool JSON: {exc}"}
                     else:
-                        blocked = _is_tool_blocked(sname, eff_perm, disabled_set)
+                        blocked = _is_tool_blocked(sname, eff_perm, disabled_set, sargs, is_member=is_member)
                         if blocked:
                             sres = {"ok": False, "error": blocked}
                         else:
@@ -2238,17 +2256,34 @@ async def _run_subagent_loop(
         _TURN_OPTS.reset(w_tok_guard)
 
 
-_WRITE_TOOLS = frozenset({"write_file", "edit_file", "memory_graph_add"})
-_EXEC_TOOLS = frozenset({"shell"})
+_WRITE_TOOLS = frozenset({"write_file", "edit_file", "memory_graph_add", "doc_ingest", "ctx_index"})
+_HOST_SHELL_TOOLS = frozenset({"shell", "model_switch", "model_stop"})
 
 
-def _is_tool_blocked(tool_name: str, permission_mode: str, disabled: set[str]) -> str | None:
+def _is_tool_blocked(
+    tool_name: str,
+    permission_mode: str,
+    disabled: set[str],
+    args: dict[str, Any] | None = None,
+    *,
+    is_member: bool = False,
+) -> str | None:
     if tool_name in disabled:
         return f"tool '{tool_name}' is disabled in user tool settings"
+    low = (tool_name or "").strip().lower()
+    is_host_shell = low in _HOST_SHELL_TOOLS or low.startswith(("mcp__shell__", "mcp__ssh__"))
+    if is_member and is_host_shell:
+        return f"tool '{tool_name}' requires admin permission"
+    act = str((args or {}).get("action") or "").strip().lower() if isinstance(args, dict) else ""
+    is_exec = is_host_shell or (low == "device_exec" and act == "run_shell")
     mode = (permission_mode or "auto").strip().lower()
-    is_exec = tool_name in _EXEC_TOOLS or tool_name.startswith("mcp__shell__")
-    if mode == "safe_read" and (is_exec or tool_name in _WRITE_TOOLS):
-        return f"tool '{tool_name}' is blocked by Read-Only (safe_read) permission mode"
+    if mode == "safe_read":
+        if is_exec or low in _WRITE_TOOLS:
+            return f"tool '{tool_name}' is blocked by Read-Only (safe_read) permission mode"
+        if low == "device_exec" and args is None:
+            return None
+        if classify_tool_risk(low, args) != "read":
+            return f"tool '{tool_name}' is blocked by Read-Only (safe_read) permission mode"
     if mode == "no_shell" and is_exec:
         return f"tool '{tool_name}' is blocked by No-Shell (no_shell) permission mode"
     return None
@@ -2576,8 +2611,9 @@ async def _run_turn_inner(
         store.append(session_id, "user", text, user_extra)
         store.touch(session_id, text.strip().splitlines()[0][:90] if text.strip() else None)
 
+    eff_admin_user = (admin_user or os.environ.get("MIYORI_USER", "miyori")).strip()
     user_pub = (
-        store.get_user_public(eff_owner, admin_user=admin_user)
+        store.get_user_public(eff_owner, admin_user=eff_admin_user)
         if eff_owner
         else {}
     )
@@ -2596,17 +2632,39 @@ async def _run_turn_inner(
         if model_prompts
         else (stored_prefs.get("modelPrompts") if isinstance(stored_prefs.get("modelPrompts"), dict) else None)
     )
+    is_member = bool(eff_owner and eff_owner != eff_admin_user and user_pub.get("role") != "admin")
     eff_proj_ctx: dict[str, Any] | None = dict(project) if project else None
     active_ws: Path | str = WORKSPACE
-    if eff_proj_ctx and eff_proj_ctx.get("workspace_path"):
+    if is_member:
+        member_proj_root = (WORKSPACE / "projects" / eff_owner).resolve()
+        member_user_root = (WORKSPACE / "users" / eff_owner).resolve()
+        member_roots = [member_proj_root, member_user_root]
+        if eff_proj_ctx and eff_proj_ctx.get("kind") == "remote":
+            err_msg = "remote SSH projects require admin permission"
+            await emit({"type": "error", "text": err_msg})
+            return "failed", err_msg
+        if eff_proj_ctx and eff_proj_ctx.get("workspace_path"):
+            cand_ws = Path(str(eff_proj_ctx["workspace_path"])).expanduser().resolve()
+            if not any(cand_ws == r or cand_ws.is_relative_to(r) for r in member_roots):
+                err_msg = "workspace path outside member sandbox"
+                await emit({"type": "error", "text": err_msg})
+                return "failed", err_msg
+            cand_ws.mkdir(parents=True, exist_ok=True)
+            eff_proj_ctx["_allowed_roots"] = [str(r) for r in member_roots]
+            active_ws = cand_ws
+        else:
+            u_ws = (member_user_root / "scratch").resolve()
+            u_ws.mkdir(parents=True, exist_ok=True)
+            eff_proj_ctx = {
+                "kind": "local",
+                "_user_root": str(u_ws),
+                "_allowed_roots": [str(r) for r in member_roots],
+            }
+            active_ws = u_ws
+    elif eff_proj_ctx and eff_proj_ctx.get("workspace_path"):
         active_ws = eff_proj_ctx["workspace_path"]
         if eff_proj_ctx.get("kind") != "remote":
             Path(str(active_ws)).expanduser().mkdir(parents=True, exist_ok=True)
-    elif eff_owner and eff_owner != admin_user and user_pub.get("role") != "admin":
-        u_ws = (WORKSPACE / "users" / eff_owner / "scratch").resolve()
-        u_ws.mkdir(parents=True, exist_ok=True)
-        eff_proj_ctx = {"kind": "local", "_user_root": str(u_ws)}
-        active_ws = u_ws
 
     eff_key = (effort or "").strip().lower()
     effort_prof = EFFORT_PROFILES.get(eff_key)
@@ -2617,6 +2675,8 @@ async def _run_turn_inner(
     )
     desired_tok = effort_prof["max_tokens"] if effort_prof else MAX_TOKENS
     eff_perm = (permission_mode or "auto").strip().lower()
+    if is_member and eff_perm not in ("safe_read", "no_shell", "ask"):
+        eff_perm = "no_shell"
     disabled_set = {str(n).strip() for n in (disabled_tools or []) if str(n).strip()}
     eff_ext_chars = max(2048, int(ctx_externalize_chars)) if ctx_externalize_chars is not None else CTX_EXTERNALIZE_CHARS
 
@@ -2654,7 +2714,12 @@ async def _run_turn_inner(
     schema = [
         item
         for item in tools.schemas()
-        if not _is_tool_blocked(str((item.get("function") or {}).get("name") or ""), eff_perm, disabled_set)
+        if not _is_tool_blocked(
+            str((item.get("function") or {}).get("name") or ""),
+            eff_perm,
+            disabled_set,
+            is_member=is_member,
+        )
     ]
     if orchestrating:
         schema.append(_DELEGATE_TOOL_SCHEMA)
@@ -2921,6 +2986,8 @@ async def _run_turn_inner(
                         eff_cancel=eff_cancel,
                         emit=emit,
                         recent_context=recent_context,
+                        disabled_set=disabled_set,
+                        is_member=is_member,
                     )
                     await emit({"type": "tool_result", "name": "auto_review", "result": rev_res})
                     if not rev_res.get("ok"):
@@ -3002,7 +3069,7 @@ async def _run_turn_inner(
                         result = {"ok": False, "error": f"bad tool JSON: {exc}: {raw_args[:200]}"}
                     else:
                         await emit({"type": "tool", "name": name, "args": args})
-                        blocked_reason = _is_tool_blocked(name, eff_perm, disabled_set)
+                        blocked_reason = _is_tool_blocked(name, eff_perm, disabled_set, args, is_member=is_member)
                         if blocked_reason:
                             result = {"ok": False, "error": blocked_reason}
                         else:
@@ -3065,6 +3132,7 @@ async def _run_turn_inner(
                                             turn_id=tid,
                                             session_id=session_id,
                                             eff_owner=eff_owner or "",
+                                            is_member=is_member,
                                         )
                                         for tf in (result.get("touched_files") or []):
                                             touched_files.add(str(tf))
