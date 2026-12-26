@@ -113,6 +113,7 @@ def test_mcp_host_network_sidecars_read_mcp_host_env() -> None:
 def test_mcp_servers_and_profiles_gpu2_router_and_sc117() -> None:
     servers_cfg = json.loads(SERVERS_PATH.read_text(encoding="utf-8"))
     assert int(servers_cfg["servers"]["comfy"]["timeout_ms"]) >= 600000
+    assert int(servers_cfg["servers"]["eis"]["timeout_ms"]) >= 160000
 
     profiles_cfg = json.loads(PROFILES_PATH.read_text(encoding="utf-8"))
     profs = profiles_cfg["profiles"]
@@ -140,3 +141,10 @@ def test_default_models_profiles_respect_gpu_isolation_and_512k_policy() -> None
             assert int(prof.get("n_ctx", 0)) >= 524288, f"{pid} n_ctx below 512K"
             ctx = prof.get("context") or {}
             assert int(ctx.get("max", 0)) >= 524288, f"{pid} context.max below 512K"
+
+
+def test_agent_ui_sidebar_rows_do_not_shrink() -> None:
+    ui_html = (HERE / "agent" / "ui.html").read_text(encoding="utf-8")
+    idx = ui_html.index("#list .s{")
+    block = ui_html[idx : ui_html.index("}", idx) + 1]
+    assert "flex-shrink:0" in block.replace(" ", "")

@@ -18,6 +18,7 @@ def _init_env(monkeypatch, tmp_path: Path):
     monkeypatch.setenv("MIYORI_SESSIONS_DB", str(tmp_path / "sessions.sqlite"))
     monkeypatch.setenv("MIYORI_MCP_CONFIG", str(tmp_path / "missing-mcp.json"))
     monkeypatch.setenv("MIYORI_PROVIDERS_FILE", str(tmp_path / "providers.json"))
+    monkeypatch.setenv("MIYORI_MODELS_FILE", str(tmp_path / "missing-profiles.json"))
 
     from agent import core, providers, store, telemetry, tools
     importlib.reload(providers)
