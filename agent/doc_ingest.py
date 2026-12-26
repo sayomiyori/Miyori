@@ -47,9 +47,9 @@ def _env_int(name: str, default: int) -> int:
 
 
 def _is_local_url(url: str) -> bool:
-    from . import providers as _providers
+    from . import security
 
-    return _providers._is_local_url(url)
+    return security.is_local_url(url)
 
 
 def _normalize_ocr_response(data: Any) -> str:
@@ -150,29 +150,51 @@ def _ocr_via_http(image_bytes: bytes, mime: str, *, page_num: int) -> str | None
         return _normalize_ocr_response(resp.json())
 
 
-def _ocr_via_vision(image_bytes: bytes, mime: str, *, page_num: int) -> str | None:
+def _resolve_vision_ocr_target() -> tuple[str, str, str] | None:
     base = (
         os.environ.get("MIYORI_OCR_VISION_BASE")
         or os.environ.get("MIYORI_MODEL_BASE")
         or ""
     ).strip().rstrip("/")
-    if not base:
+    if base:
+        model = (
+            os.environ.get("MIYORI_OCR_VISION_MODEL")
+            or os.environ.get("MIYORI_MODEL_NAME")
+            or os.environ.get("MIYORI_MODEL")
+            or "qwen4-35b-a3b"
+        ).strip()
+        key = (
+            os.environ.get("MIYORI_OCR_VISION_KEY")
+            or os.environ.get("MIYORI_MODEL_KEY")
+            or ""
+        ).strip()
+        return base, model, key
+    try:
+        from . import core as _core
+
+        reg = getattr(_core, "model_registry", None)
+        if reg is not None:
+            def_model = _core.default_model()
+            if def_model and reg.online(def_model):
+                c_base, c_model, c_tok, _proto, _ctx = _core.endpoint_info(def_model)
+                if c_base:
+                    eff_m = (os.environ.get("MIYORI_OCR_VISION_MODEL") or c_model).strip()
+                    return c_base.rstrip("/"), eff_m, c_tok
+    except Exception:
+        pass
+    return None
+
+
+def _ocr_via_vision(image_bytes: bytes, mime: str, *, page_num: int) -> str | None:
+    resolved = _resolve_vision_ocr_target()
+    if resolved is None:
         return None
+    base, model, key = resolved
     import httpx
 
     endpoint = base if base.endswith("/chat/completions") else (
         f"{base}/chat/completions" if base.endswith("/v1") else f"{base}/v1/chat/completions"
     )
-    model = (
-        os.environ.get("MIYORI_OCR_VISION_MODEL")
-        or os.environ.get("MIYORI_MODEL")
-        or "qwen4-35b-a3b"
-    ).strip()
-    key = (
-        os.environ.get("MIYORI_OCR_VISION_KEY")
-        or os.environ.get("MIYORI_MODEL_KEY")
-        or ""
-    ).strip()
     headers = {"Content-Type": "application/json"}
     if key:
         headers["Authorization"] = f"Bearer {key}"
@@ -254,7 +276,7 @@ def _ocr_image_bytes(image_bytes: bytes, mime: str, *, page_num: int = 1) -> tup
         except Exception as exc:
             errors.append(str(exc))
 
-    if (os.environ.get("MIYORI_OCR_VISION_BASE") or os.environ.get("MIYORI_MODEL_BASE") or "").strip():
+    if _resolve_vision_ocr_target() is not None:
         try:
             txt = _ocr_via_vision(image_bytes, mime, page_num=page_num)
             if txt is not None:
@@ -592,13 +614,16 @@ def ingest_document(
                 backend = "none"
             else:
                 txt, ocr_backend = _run_ocr(target.read_bytes(), mime, 1)
+                if ocr_backend == "none":
+                    return {"ok": False, "error": txt or "OCR unavailable", "path": str(target)}
                 pages_out = [(1, txt)]
-                pages_ocr = 1 if ocr_backend != "none" else 0
+                pages_ocr = 1
                 backend = ocr_backend
         elif ext == ".pdf":
             raw_pdf_pages, pdf_backend = _extract_pdf_pages(target, page_start=page_start, page_end=page_end)
             backend = pdf_backend
             min_chars = _env_int("MIYORI_OCR_MIN_CHARS", 40)
+            ocr_failures: list[str] = []
             for pno, txt, img_blob in raw_pdf_pages:
                 needs_ocr = (ocr_mode == "force") or (ocr_mode == "auto" and len(txt.strip()) < min_chars)
                 if needs_ocr:
@@ -608,12 +633,16 @@ def ingest_document(
                         if ocr_backend != "none":
                             pages_ocr += 1
                             backend = f"{pdf_backend}+{ocr_backend}" if ocr_backend not in backend else backend
+                        elif ocr_txt.startswith("[OCR unavailable"):
+                            ocr_failures.append(ocr_txt)
                         txt = f"{txt}\n\n{ocr_txt}".strip() if txt and ocr_txt and not ocr_txt.startswith("[OCR ") else (ocr_txt or txt)
                     elif not txt:
                         txt = f"[OCR skipped on page {pno}: no PDF page renderer installed]"
                 elif ocr_mode == "off" and not txt:
                     txt = f"[OCR skipped on page {pno} (ocr=off)]"
                 pages_out.append((pno, txt))
+            if ocr_mode == "force" and pages_ocr == 0 and ocr_failures:
+                return {"ok": False, "error": ocr_failures[0], "path": str(target)}
         elif ext in OFFICE_EXTS:
             all_pages, backend = _extract_office_pages(target)
             start = max(1, int(page_start or 1))

@@ -842,9 +842,10 @@ class _InlineThinkSplitter:
     _OPEN = "<think>"
     _CLOSE = "</think>"
 
-    def __init__(self) -> None:
+    def __init__(self, *, allow_unopened_close: bool = False) -> None:
         self._state = "start"  # "start" | "in_think" | "content"
         self._buf = ""
+        self._allow_unopened_close = bool(allow_unopened_close)
 
     def feed(self, piece: str) -> tuple[str, str]:
         if not piece:
@@ -863,6 +864,16 @@ class _InlineThinkSplitter:
                 return self._drain_think()
             if self._OPEN.startswith(stripped):
                 return "", ""
+            if self._allow_unopened_close:
+                end_idx = self._buf.find(self._CLOSE)
+                if end_idx >= 0:
+                    r_part = self._buf[:end_idx]
+                    c_part = self._buf[end_idx + len(self._CLOSE):].lstrip("\r\n")
+                    self._buf = ""
+                    self._state = "content"
+                    return r_part, c_part
+                if len(self._buf) < 32768:
+                    return "", ""
             out = self._buf
             self._buf = ""
             self._state = "content"
@@ -1039,7 +1050,7 @@ async def _chat_stream(messages: list[dict], schema: list[dict],
     reasoning_buf: list[str] = []
     reasoning_buf_len = 0
     last_r_flush = time.perf_counter()
-    think_splitter = _InlineThinkSplitter()
+    think_splitter = _InlineThinkSplitter(allow_unopened_close=bool(eff_thinking))
     saw_structured_think = False
     calls: list[dict] = []
     announced_tools: set[int] = set()
@@ -1134,7 +1145,7 @@ async def _chat_stream(messages: list[dict], schema: list[dict],
                                 saw_structured_think = True
                                 await _push_reasoning(think)
                             if piece:
-                                if saw_structured_think:
+                                if saw_structured_think and think_splitter._state == "start" and not think_splitter._buf:
                                     await _push_content(piece)
                                 else:
                                     r_split, c_split = think_splitter.feed(piece)
@@ -1173,7 +1184,7 @@ async def _chat_stream(messages: list[dict], schema: list[dict],
     for i, slot in enumerate(calls):
         if not slot.get("id"):
             slot["id"] = f"call_{i}"
-    if not saw_structured_think:
+    if think_splitter._buf:
         r_tail, c_tail = think_splitter.flush()
         if r_tail:
             await _push_reasoning(r_tail)
@@ -2965,6 +2976,12 @@ async def _run_turn_inner(
                                 cur_opts.pop("desired_max_tokens", None)
                             else:
                                 cur_opts["desired_max_tokens"] = prev_desired
+                if not content.strip() and not calls and reasoning.strip():
+                    err_empty = (
+                        f"{model_name} exhausted max_tokens inside reasoning without producing an answer or tool call"
+                    )
+                    await emit({"type": "error", "text": err_empty})
+                    return "failed", err_empty
             except (httpx.HTTPError, RuntimeError) as exc:
                 err_msg = f"{model_name} did not answer: {exc}"
                 await emit({"type": "error", "text": err_msg})

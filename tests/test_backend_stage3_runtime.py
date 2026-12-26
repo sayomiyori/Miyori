@@ -375,4 +375,83 @@ def test_provider_protocols_openai_anthropic_gemini_parallel_tools_and_missing_m
         core.endpoint_info("nonexistent-model-xyz")
 
 
+def test_inline_think_splitter_ocr_error_cyrillic_kg_and_workflow_cancel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent import core, doc_ingest, memory_graph, store, temporal_bridge, workflows
 
+    monkeypatch.setattr(store, "DB", tmp_path / "s3_misc.db")
+    monkeypatch.setattr(store, "_INITIALIZED_DBS", set())
+    monkeypatch.setattr(memory_graph, "_INITIALIZED_DBS", set())
+    monkeypatch.setattr(workflows, "_INITIALIZED_DBS", set())
+
+    # 1. _InlineThinkSplitter handles prompt-opened reasoning (no leading <think>, only </think>)
+    sp = core._InlineThinkSplitter(allow_unopened_close=True)
+    r1, c1 = sp.feed("internal thought ")
+    r2, c2 = sp.feed("more thought</think>\nFinal answer")
+    r3, c3 = sp.flush()
+    assert (r1 + r2 + r3) == "internal thought more thought"
+    assert (c1 + c2 + c3) == "Final answer"
+
+    # Mixed stream: inline <think> followed by structured reasoning_content must not leak </think> or drop tail
+    sp2 = core._InlineThinkSplitter(allow_unopened_close=False)
+    ra, ca = sp2.feed("<think>abc</th")
+    rb, cb = sp2.feed("ink>\nOK")
+    rc, cc = sp2.flush()
+    assert (ra + rb + rc) == "abc" and (ca + cb + cc) == "OK"
+
+    # 2. Failed OCR on image returns ok=False instead of indexing error placeholder into FTS5
+    monkeypatch.delenv("MIYORI_OCR_URL", raising=False)
+    monkeypatch.delenv("MIYORI_OCR_VISION_BASE", raising=False)
+    monkeypatch.delenv("MIYORI_MODEL_BASE", raising=False)
+    monkeypatch.setattr(doc_ingest, "_resolve_vision_ocr_target", lambda: None)
+    monkeypatch.setattr(doc_ingest, "_ocr_via_local", lambda _b: None)
+    img = tmp_path / "scan.png"
+    img.write_bytes(b"\x89PNG\r\n\x1a\n")
+    res_ocr = doc_ingest.ingest_and_index(img, owner="alice")
+    assert res_ocr["ok"] is False and "OCR unavailable" in res_ocr["error"]
+
+    # 3. Cyrillic case-insensitive superseding and querying in memory_graph
+    f1 = memory_graph.assert_fact("alice", "Склад Севастополь", "адрес", "ул. Старая 1")
+    f2 = memory_graph.assert_fact("alice", "склад севастополь", "АДРЕС", "ул. Новая 2")
+    assert f1["ok"] is True and f2["superseded_count"] == 1
+    q = memory_graph.query_graph("alice", subject="СКЛАД СЕВАСТОПОЛЬ", predicate="адрес")
+    assert q["count"] == 1 and q["facts"][0]["object"] == "ул. Новая 2"
+    q_txt = memory_graph.query_graph("alice", query="НОВАЯ")
+    assert q_txt["count"] == 1
+
+    # 4. workflows.resume_workflow checkpoints shared_state per step and marks paused on cancel
+    wf = workflows.create_workflow(
+        "alice",
+        "Cancel Test",
+        [{"name": "step_fast"}, {"name": "step_slow"}],
+        max_concurrency=2,
+    )
+
+    async def _scenario() -> None:
+        started_slow = asyncio.Event()
+
+        async def _exec(step: dict, st: dict) -> dict:
+            if step["name"] == "step_fast":
+                st["fast_done"] = True
+                return {"ok": True}
+            started_slow.set()
+            await asyncio.sleep(5)
+            return {"ok": True}
+
+        t = asyncio.create_task(workflows.resume_workflow(wf["id"], _exec))
+        await started_slow.wait()
+        await asyncio.sleep(0.05)
+        t.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t
+
+    asyncio.run(_scenario())
+    wf_after = workflows.get_workflow(wf["id"], include_all=True)
+    assert wf_after is not None and wf_after["status"] == "paused"
+    assert wf_after["state"].get("fast_done") is True
+
+    # 5. temporal_bridge client cache prevents repeated connect leaks
+    monkeypatch.setenv("MIYORI_TEMPORAL_ADDRESS", "127.0.0.1:7233")
+    temporal_bridge._CLIENT_CACHE.clear()
+    assert temporal_bridge._STEP_HANDLER is None

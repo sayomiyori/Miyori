@@ -25,38 +25,43 @@ def _con() -> sqlite3.Connection:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     resolved = str(db_path.resolve())
     con = sqlite3.connect(db_path, timeout=15)
-    con.row_factory = sqlite3.Row
-    con.execute("PRAGMA journal_mode=WAL")
-    con.execute("PRAGMA busy_timeout=15000")
-    if resolved not in _INITIALIZED_DBS:
-        with _INIT_LOCK:
-            if resolved not in _INITIALIZED_DBS:
-                con.execute("""CREATE TABLE IF NOT EXISTS kg_entities(
-                    id TEXT PRIMARY KEY,
-                    owner TEXT NOT NULL DEFAULT '',
-                    name TEXT NOT NULL,
-                    kind TEXT NOT NULL DEFAULT 'concept',
-                    summary TEXT NOT NULL DEFAULT '',
-                    first_seen REAL NOT NULL,
-                    last_seen REAL NOT NULL,
-                    UNIQUE(owner, name))""")
-                con.execute("""CREATE TABLE IF NOT EXISTS kg_facts(
-                    id TEXT PRIMARY KEY,
-                    owner TEXT NOT NULL DEFAULT '',
-                    subject_id TEXT NOT NULL,
-                    subject_name TEXT NOT NULL,
-                    predicate TEXT NOT NULL,
-                    object_value TEXT NOT NULL,
-                    citation TEXT NOT NULL DEFAULT '',
-                    confidence REAL NOT NULL DEFAULT 1.0,
-                    valid_from REAL NOT NULL,
-                    valid_to REAL,
-                    superseded_by TEXT NOT NULL DEFAULT '',
-                    created REAL NOT NULL)""")
-                con.execute("CREATE INDEX IF NOT EXISTS kg_facts_subj ON kg_facts(owner, subject_name, predicate)")
-                con.execute("CREATE INDEX IF NOT EXISTS kg_facts_time ON kg_facts(owner, valid_from, valid_to)")
-                con.commit()
-                _INITIALIZED_DBS.add(resolved)
+    try:
+        con.row_factory = sqlite3.Row
+        con.create_function("CFOLD", 1, lambda s: str(s or "").casefold())
+        con.execute("PRAGMA journal_mode=WAL")
+        con.execute("PRAGMA busy_timeout=15000")
+        if resolved not in _INITIALIZED_DBS:
+            with _INIT_LOCK:
+                if resolved not in _INITIALIZED_DBS:
+                    con.execute("""CREATE TABLE IF NOT EXISTS kg_entities(
+                        id TEXT PRIMARY KEY,
+                        owner TEXT NOT NULL DEFAULT '',
+                        name TEXT NOT NULL,
+                        kind TEXT NOT NULL DEFAULT 'concept',
+                        summary TEXT NOT NULL DEFAULT '',
+                        first_seen REAL NOT NULL,
+                        last_seen REAL NOT NULL,
+                        UNIQUE(owner, name))""")
+                    con.execute("""CREATE TABLE IF NOT EXISTS kg_facts(
+                        id TEXT PRIMARY KEY,
+                        owner TEXT NOT NULL DEFAULT '',
+                        subject_id TEXT NOT NULL,
+                        subject_name TEXT NOT NULL,
+                        predicate TEXT NOT NULL,
+                        object_value TEXT NOT NULL,
+                        citation TEXT NOT NULL DEFAULT '',
+                        confidence REAL NOT NULL DEFAULT 1.0,
+                        valid_from REAL NOT NULL,
+                        valid_to REAL,
+                        superseded_by TEXT NOT NULL DEFAULT '',
+                        created REAL NOT NULL)""")
+                    con.execute("CREATE INDEX IF NOT EXISTS kg_facts_subj ON kg_facts(owner, subject_name, predicate)")
+                    con.execute("CREATE INDEX IF NOT EXISTS kg_facts_time ON kg_facts(owner, valid_from, valid_to)")
+                    con.commit()
+                    _INITIALIZED_DBS.add(resolved)
+    except Exception:
+        con.close()
+        raise
     return con
 
 
@@ -110,11 +115,13 @@ def assert_fact(
     eff_from = float(valid_from) if valid_from is not None else now
     fact_id = "kgf_" + uuid.uuid4().hex[:12]
 
+    subj_cf = clean_subj.casefold()
+    pred_cf = clean_pred.casefold()
     with closing(_con()) as con:
         con.execute("BEGIN IMMEDIATE")
         ent = con.execute(
-            "SELECT id FROM kg_entities WHERE owner=? AND name=?",
-            (clean_owner, clean_subj),
+            "SELECT id FROM kg_entities WHERE owner=? AND CFOLD(name)=?",
+            (clean_owner, subj_cf),
         ).fetchone()
         if ent is None:
             ent_id = "kge_" + uuid.uuid4().hex[:12]
@@ -134,8 +141,8 @@ def assert_fact(
         if supersede:
             cur = con.execute(
                 "UPDATE kg_facts SET valid_to=?, superseded_by=? "
-                "WHERE owner=? AND subject_name=? AND predicate=? AND valid_to IS NULL",
-                (eff_from, fact_id, clean_owner, clean_subj, clean_pred),
+                "WHERE owner=? AND CFOLD(subject_name)=? AND CFOLD(predicate)=? AND valid_to IS NULL",
+                (eff_from, fact_id, clean_owner, subj_cf, pred_cf),
             )
             superseded_count = int(cur.rowcount or 0)
 
@@ -203,20 +210,20 @@ def query_graph(
 
     clean_subj = " ".join((subject or "").split())
     if clean_subj:
-        wheres.append("LOWER(subject_name) = LOWER(?)")
-        args.append(clean_subj)
+        wheres.append("CFOLD(subject_name) = ?")
+        args.append(clean_subj.casefold())
 
     clean_pred = " ".join((predicate or "").split())
     if clean_pred:
-        wheres.append("LOWER(predicate) = LOWER(?)")
-        args.append(clean_pred)
+        wheres.append("CFOLD(predicate) = ?")
+        args.append(clean_pred.casefold())
 
-    clean_q = (query or "").strip().lower()
+    clean_q = (query or "").strip().casefold()
     if clean_q:
         like = f"%{clean_q}%"
         wheres.append(
-            "(LOWER(subject_name) LIKE ? OR LOWER(predicate) LIKE ? "
-            "OR LOWER(object_value) LIKE ? OR LOWER(citation) LIKE ?)"
+            "(CFOLD(subject_name) LIKE ? OR CFOLD(predicate) LIKE ? "
+            "OR CFOLD(object_value) LIKE ? OR CFOLD(citation) LIKE ?)"
         )
         args.extend([like, like, like, like])
 
