@@ -190,6 +190,47 @@ def _resolve_remote_path(base_root: str, path: str) -> str:
     return f"{base_root.rstrip('/')}/{clean}"
 
 
+_USABLE_BASH_CACHE: str | None = None
+_USABLE_BASH_CHECKED = False
+
+
+def _find_usable_bash() -> str | None:
+    """Return a usable bash executable, skipping broken Windows System32 WSL stubs."""
+    global _USABLE_BASH_CACHE, _USABLE_BASH_CHECKED
+    if _USABLE_BASH_CHECKED:
+        return _USABLE_BASH_CACHE
+    import shutil as _shutil
+
+    cand = _shutil.which("bash")
+    if os.name == "nt":
+        if cand and "system32" in cand.lower():
+            # Check Git Bash locations first; only accept System32\bash.exe if a WSL distro works.
+            for git_bash in (
+                r"C:\Program Files\Git\bin\bash.exe",
+                r"C:\Program Files\Git\usr\bin\bash.exe",
+                r"C:\Program Files (x86)\Git\bin\bash.exe",
+            ):
+                if Path(git_bash).is_file():
+                    cand = git_bash
+                    break
+            else:
+                try:
+                    probe = subprocess.run(
+                        [cand, "-c", "true"],
+                        capture_output=True,
+                        text=True,
+                        timeout=3,
+                        check=False,
+                    )
+                    if probe.returncode != 0:
+                        cand = None
+                except (OSError, subprocess.SubprocessError):
+                    cand = None
+    _USABLE_BASH_CACHE = cand
+    _USABLE_BASH_CHECKED = True
+    return cand
+
+
 def shell(cmd: str, cwd: str | None = None, timeout: int | None = None) -> dict:
     """Run a shell command on the active local or remote workspace."""
     if _allowed_local_roots() is not None:
@@ -215,11 +256,20 @@ def shell(cmd: str, cwd: str | None = None, timeout: int | None = None) -> dict:
 
     workdir = _resolve(cwd) if cwd else _active_local_root()
     workdir.mkdir(parents=True, exist_ok=True)
+    bash_bin = _find_usable_bash() if os.name == "nt" else "bash"
     try:
-        proc = subprocess.run(
-            ["bash", "-lc", cmd], cwd=str(workdir), capture_output=True,
-            text=True, timeout=eff_timeout, errors="replace",
-        )
+        if bash_bin:
+            proc = subprocess.run(
+                [bash_bin, "-lc", cmd], cwd=str(workdir), capture_output=True,
+                text=True, timeout=eff_timeout, errors="replace",
+            )
+        elif os.name == "nt":
+            proc = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", cmd], cwd=str(workdir),
+                capture_output=True, text=True, timeout=eff_timeout, errors="replace",
+            )
+        else:
+            return {"ok": False, "error": "bash not found"}
     except FileNotFoundError:
         if os.name == "nt":
             proc = subprocess.run(
@@ -391,6 +441,40 @@ def list_dir(path: str = ".", depth: int = 1) -> dict:
     return {"ok": True, "root": str(base), "entries": _clip("\n".join(out))}
 
 
+def _python_grep_fallback(pattern: str, base: Path, glob: str, limit: int) -> list[str]:
+    import fnmatch
+
+    try:
+        rx = re.compile(pattern)
+    except re.error:
+        rx = re.compile(re.escape(pattern))
+    hits: list[str] = []
+    cap = max(1, int(limit or 120))
+    targets: list[Path] = []
+    if base.is_file():
+        targets = [base]
+    elif base.is_dir():
+        for cur, dirs, files in os.walk(base):
+            dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
+            for fname in sorted(files):
+                if glob and glob != "*" and not fnmatch.fnmatch(fname, glob):
+                    continue
+                targets.append(Path(cur) / fname)
+    for fp in targets:
+        try:
+            raw = fp.read_bytes()
+        except OSError:
+            continue
+        if b"\x00" in raw[:4096]:
+            continue
+        for lineno, line in enumerate(raw.decode("utf-8", errors="replace").splitlines(), 1):
+            if rx.search(line):
+                hits.append(f"{fp}:{lineno}:{line}")
+                if len(hits) >= cap:
+                    return hits
+    return hits
+
+
 def grep(pattern: str, path: str = ".", glob: str = "*", limit: int = 120) -> dict:
     rc = _remote_ctx()
     if rc:
@@ -407,8 +491,14 @@ def grep(pattern: str, path: str = ".", glob: str = "*", limit: int = 120) -> di
     try:
         proc = subprocess.run(args, capture_output=True, text=True, timeout=60, errors="replace")
     except FileNotFoundError:
-        args = ["grep", "-rn", "--include", glob, "--", pattern, str(base)]
-        proc = subprocess.run(args, capture_output=True, text=True, timeout=60, errors="replace")
+        try:
+            args = ["grep", "-rn", "--include", glob, "--", pattern, str(base)]
+            proc = subprocess.run(args, capture_output=True, text=True, timeout=60, errors="replace")
+        except FileNotFoundError:
+            lines = _python_grep_fallback(pattern, base, glob, limit)
+            return {"ok": True, "matches": len(lines), "content": _clip("\n".join(lines))}
+        except (OSError, subprocess.SubprocessError) as exc:
+            return {"ok": False, "error": str(exc)}
     except (OSError, subprocess.SubprocessError) as exc:
         return {"ok": False, "error": str(exc)}
     lines = proc.stdout.splitlines()[:limit]

@@ -168,9 +168,42 @@ class OnecReaderBridge:
         return self._config_path() is not None
 
     def stores_map(self) -> dict[str, str]:
-        if not self._stores and self.is_configured():
+        with self._lock:
+            stores = dict(self._stores)
+        if not stores and self.is_configured():
             self._load_config()
-        return dict(self._stores)
+            with self._lock:
+                stores = dict(self._stores)
+        return stores
+
+    @staticmethod
+    def _decode_chunked_http_body(body: bytes, max_bytes: int = _MAX_READER_BYTES) -> bytes:
+        out = bytearray()
+        pos = 0
+        n = len(body)
+        while pos < n:
+            crlf = body.find(b"\r\n", pos)
+            if crlf < 0:
+                raise RuntimeError("1C reader returned malformed chunked response")
+            size_tok = body[pos:crlf].split(b";", 1)[0].strip()
+            try:
+                chunk_size = int(size_tok, 16)
+            except ValueError as exc:
+                raise RuntimeError("1C reader returned invalid chunk size") from exc
+            if chunk_size < 0:
+                raise RuntimeError("1C reader returned negative chunk size")
+            pos = crlf + 2
+            if chunk_size == 0:
+                break
+            if pos + chunk_size > n:
+                raise RuntimeError("1C reader returned truncated chunked body")
+            if len(out) + chunk_size > max_bytes:
+                raise RuntimeError("1C reader response exceeded 2 MiB limit")
+            out.extend(body[pos : pos + chunk_size])
+            pos += chunk_size
+            if body[pos : pos + 2] == b"\r\n":
+                pos += 2
+        return bytes(out)
 
     def _request_raw_once(self, route: str, params: dict[str, Any] | None = None, timeout: float = 20.0) -> tuple[int, str]:
         cfg = self._load_config()
@@ -208,9 +241,18 @@ class OnecReaderBridge:
         head, sep, body = raw.partition(b"\r\n\r\n")
         if not sep:
             raise RuntimeError("1C reader returned an incomplete HTTP response")
-        first_line = head.splitlines()[0].decode("utf-8", "replace")
+        head_lines = head.splitlines()
+        first_line = head_lines[0].decode("utf-8", "replace")
         parts = first_line.split(" ", 2)
         status = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
+        is_chunked = False
+        for hline in head_lines[1:]:
+            k, _, v = hline.partition(b":")
+            if k.strip().lower() == b"transfer-encoding" and b"chunked" in v.lower():
+                is_chunked = True
+                break
+        if is_chunked:
+            body = self._decode_chunked_http_body(body, max_bytes=_MAX_READER_BYTES)
         return status, body.decode("utf-8", "replace")
 
     def request_raw(self, route: str, params: dict[str, Any] | None = None, timeout: float = 20.0) -> tuple[int, str]:
@@ -390,8 +432,14 @@ class OnecReaderBridge:
             }
 
     def resolve_product_tokens(self, tokens_csv: str) -> tuple[list[str], list[str]]:
-        """Resolve codes, articles, or product UUIDs -> (list_of_product_uuids, unresolved_tokens)."""
+        """Resolve codes, articles, or product UUIDs into (list_of_product_uuids, unresolved_tokens)."""
         self.ensure_catalog(trigger_bg_refresh=True)
+        with self._lock:
+            rows = self._rows
+            by_product = self._by_product
+            by_code = self._by_code
+            by_article = self._by_article
+        configured = self.is_configured()
         resolved: list[str] = []
         unresolved: list[str] = []
         seen: set[str] = set()
@@ -403,14 +451,14 @@ class OnecReaderBridge:
             matched_prod: str | None = None
             try:
                 uid = str(UUID(tok)).lower()
-                if uid in self._by_product or self.is_configured():
+                if uid in by_product or configured:
                     matched_prod = uid
             except ValueError:
                 pass
-            if matched_prod is None and low in self._by_code:
-                matched_prod = self._rows[self._by_code[low][0]]["product"]
-            if matched_prod is None and low in self._by_article:
-                matched_prod = self._rows[self._by_article[low][0]]["product"]
+            if matched_prod is None and low in by_code:
+                matched_prod = rows[by_code[low][0]]["product"]
+            if matched_prod is None and low in by_article:
+                matched_prod = rows[by_article[low][0]]["product"]
             if matched_prod:
                 if matched_prod not in seen:
                     seen.add(matched_prod)

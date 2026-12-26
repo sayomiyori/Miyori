@@ -335,3 +335,211 @@ def test_studioflow_sr_downscale_numeric_validation_and_external_port_collision(
         Image.new("RGB", (20, 20), (1, 2, 3)).save(buf, format="PNG")
         with pytest.raises(ValueError, match="pixel safety limit|Invalid raster image"):
             eng.process_image(buf.getvalue(), track="realplksr")
+
+
+def test_onec_chunked_comfy_image_path_gateway_and_traceproxy_hardening(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import asyncio
+    import types
+    from fastapi.testclient import TestClient
+
+    if importlib.util.find_spec("mcp") is None:
+        class _DummyFastMCP:
+            def __init__(self, *a, **kw) -> None:
+                pass
+
+            def tool(self, *a, **kw):
+                return lambda fn: fn
+
+            def run(self, *a, **kw) -> None:
+                pass
+
+        mcp_pkg = types.ModuleType("mcp")
+        mcp_srv = types.ModuleType("mcp.server")
+        mcp_fast = types.ModuleType("mcp.server.fastmcp")
+        mcp_fast.FastMCP = _DummyFastMCP  # type: ignore[attr-defined]
+        mcp_fast.Image = None  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "mcp", mcp_pkg)
+        monkeypatch.setitem(sys.modules, "mcp.server", mcp_srv)
+        monkeypatch.setitem(sys.modules, "mcp.server.fastmcp", mcp_fast)
+
+    from config.mcp.miyori_mcp import comfy_srv, onec_srv
+    from gateway import gateway
+    from traceproxy import aggregator, trace_proxy
+
+    # 1. onec_srv chunked decoding + locked token resolution
+    chunked = b"5\r\nhello\r\n6;ext=1\r\n world\r\n0\r\n\r\n"
+    assert onec_srv.OnecReaderBridge._decode_chunked_http_body(chunked) == b"hello world"
+    with pytest.raises(RuntimeError, match="exceeded"):
+        onec_srv.OnecReaderBridge._decode_chunked_http_body(chunked, max_bytes=4)
+
+    bridge = onec_srv.OnecReaderBridge()
+    bridge._index_rows(
+        [{"код": "00-1", "товар": "Gloves", "артикул": "ART1", "product": "11111111-1111-1111-1111-111111111111", "id": "22222222-2222-2222-2222-222222222222", "вариант": "L"}],
+        source="snapshot",
+    )
+    resolved, unresolved = bridge.resolve_product_tokens("00-1,MISSING")
+    assert resolved == ["11111111-1111-1111-1111-111111111111"]
+    assert unresolved == ["MISSING"]
+
+    # 2. comfy_srv explicitly fails when unsupported non-empty image_path is passed
+    img_res = json.loads(comfy_srv.gen_image(prompt="cat", image_path="ref.png"))
+    assert img_res["ok"] is False and "image_path" in img_res["error"]
+    vid_res = json.loads(comfy_srv.gen_video(prompt="cat", image_path="ref.png"))
+    assert vid_res["ok"] is False and "image_path" in vid_res["error"]
+
+    # 3. gateway constants, per-loop semaphore, and idle timeout in pump()
+    assert gateway.MAX_CONNS == 256
+    assert gateway.IDLE_TIMEOUT == 300.0
+    assert gateway.WS_CLOSE_DRAIN_S == 2.0
+
+    class HangingReader:
+        async def read(self, n: int) -> bytes:
+            await asyncio.sleep(5.0)
+            return b""
+
+    class DummyWriter:
+        def can_write_eof(self) -> bool:
+            return False
+
+        def write(self, data: bytes) -> None:
+            pass
+
+        async def drain(self) -> None:
+            pass
+
+    asyncio.run(gateway.pump(HangingReader(), DummyWriter(), idle_timeout=0.05))
+
+    # 4. traceproxy: skip tail on tool_calls / response_format, block bad passthrough paths, cap body 413
+    assert trace_proxy._should_skip_tail({"response_format": {"type": "json_object"}}) is True
+    assert trace_proxy._should_skip_tail({}, has_tool_calls=True) is True
+    assert trace_proxy._should_skip_tail({}, finish="tool_calls") is True
+    assert trace_proxy._should_skip_tail({"response_format": {"type": "text"}}) is False
+    assert "x-forwarded-for" in trace_proxy._STRIPPED_HEADERS
+
+    with TestClient(trace_proxy.app) as cli:
+        assert cli.get("/etc/passwd").status_code == 404
+        assert cli.get("/v1/../secret").status_code == 404
+        r413 = cli.post(
+            "/v1/chat/completions",
+            headers={"Content-Length": str(trace_proxy.MAX_BODY_BYTES + 1024)},
+            content=b"{}",
+        )
+        assert r413.status_code == 413
+
+    # 5. aggregator refresh_registry cooldown deduplicates concurrent refresh stampedes
+    calls = 0
+
+    class FakeResp:
+        status_code = 200
+
+        def json(self):
+            return {"data": [{"id": "m1"}]}
+
+    class FakeClient:
+        is_closed = False
+
+        async def get(self, *a, **kw):
+            nonlocal calls
+            calls += 1
+            await asyncio.sleep(0.05)
+            return FakeResp()
+
+        async def aclose(self):
+            pass
+
+    monkeypatch.setattr(aggregator, "UPSTREAMS", [{"base": "http://127.0.0.1:19999", "token": ""}])
+    monkeypatch.setattr(aggregator, "_registry", {})
+    monkeypatch.setattr(aggregator, "_registry_at", 0.0)
+    monkeypatch.setattr(aggregator, "_last_refresh_attempt_at", 0.0)
+    monkeypatch.setattr(aggregator, "_REFRESH_COOLDOWN_S", 5.0)
+    monkeypatch.setattr(aggregator, "_shared_client", lambda trust_env: (FakeClient(), False))
+
+    async def _run_concurrent_refresh():
+        await asyncio.gather(
+            aggregator.refresh_registry(force=True),
+            aggregator.refresh_registry(force=True),
+            aggregator.refresh_registry(force=True),
+        )
+
+    asyncio.run(_run_concurrent_refresh())
+    assert calls == 1
+
+
+def test_windows_compat_observability_prometheus_and_bench_env_checks(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from agent import observability, status_report, telemetry, tools as agent_tools
+
+    # 1. agent/tools.py pure-Python grep fallback when rg & grep are missing
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "sample.py").write_text("alpha = 1\nneedle_token = 42\n", encoding="utf-8")
+    monkeypatch.setattr(agent_tools, "WORKSPACE", ws)
+    monkeypatch.setattr(agent_tools, "_active_local_root", lambda: ws)
+    monkeypatch.setattr(agent_tools, "_allowed_local_roots", lambda: None)
+    monkeypatch.setattr(agent_tools, "_remote_ctx", lambda: None)
+
+    def _missing(*a, **kw):
+        raise FileNotFoundError("no binary")
+
+    monkeypatch.setattr(agent_tools.subprocess, "run", _missing)
+    gres = agent_tools.grep("needle_token", ".", "*.py", 10)
+    assert gres["ok"] is True and gres["matches"] == 1 and "needle_token" in gres["content"]
+
+    # 2. status_report _safe_tz fallback and right-to-left CSV parsing with commas in GPU name
+    tz_msk = status_report._safe_tz("Europe/Moscow")
+    assert tz_msk is not None
+    tz_fallback = status_report._safe_tz("No/Such_Zone_123")
+    assert tz_fallback.utcoffset(None).total_seconds() == 0
+
+    class FakeProc:
+        stdout = "0, NVIDIA RTX 3090, Rev A, 10240, 24576\n"
+        returncode = 0
+
+    monkeypatch.setattr(status_report.subprocess, "run", lambda *a, **kw: FakeProc())
+    glines = status_report.gpu_lines()
+    assert len(glines) == 1 and "NVIDIA RTX 3090, Rev A" in glines[0] and "10.00 free" in glines[0]
+
+    # 3. miyori-device Windows shlex quote stripping & 4 MiB write_file cap
+    dev = _load_script("bin/miyori-device.py", "_test_miyori_device_s5")
+    assert dev._split_command_argv('python -c "print(1)"', is_windows=True) == ["python", "-c", "print(1)"]
+    big_res = dev.execute_command(
+        tmp_path,
+        {"action": "write_file", "params": {"path": "huge.txt", "content": "x" * (dev.MAX_WRITE_BYTES + 16)}},
+        allow_write=True,
+    )
+    assert big_res["ok"] is False and "limit" in big_res["error"]
+
+    # 4. observability JSONL rotation at threshold & bounded exporter pool
+    log_file = tmp_path / "turns.jsonl"
+    monkeypatch.setenv("MIYORI_TURN_LOG", str(log_file))
+    monkeypatch.setattr(observability, "_MAX_TURN_LOG_BYTES", 64)
+    observability.record_turn_span(
+        turn_id="t1", session_id="s1", owner="admin", model="m1", status="completed", steps=1, async_otlp=False
+    )
+    observability.record_turn_span(
+        turn_id="t2", session_id="s1", owner="admin", model="m1", status="completed", steps=1, async_otlp=False
+    )
+    assert log_file.is_file()
+    assert (tmp_path / "turns.jsonl.1").is_file()
+
+    # 5. telemetry Prometheus label escaping for backslash, quote, newline
+    escaped = telemetry._escape_prom_label('GPU\\0 "Fast"\nLine2')
+    assert escaped == 'GPU\\\\0 \\"Fast\\"\\nLine2'
+    prom = telemetry.format_prometheus({"gpus": [{"index": 0, "name": 'RTX\\3090 "A"\nB', "used_mib": 1, "total_mib": 2}]})
+    assert 'name="RTX\\\\3090 \\"A\\"\\nB"' in prom
+
+    # 6. miyori-bench fails explicitly on unset ${VAR} placeholder in MCP discovery
+    bench = _load_script("bin/miyori-bench.py", "_test_miyori_bench_s5")
+    fake_root = tmp_path / "bench_root"
+    (fake_root / "agent").mkdir(parents=True)
+    (fake_root / "agent" / "mcp.json").write_text(
+        json.dumps({"servers": {"s1": {"url": "http://127.0.0.1:9100/mcp", "auth": "Bearer ${UNSET_BENCH_TOK_XYZ}"}}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(bench, "ROOT", fake_root)
+    monkeypatch.delenv("UNSET_BENCH_TOK_XYZ", raising=False)
+    with pytest.raises(RuntimeError, match="unset"):
+        bench._discover_mcp_target("")

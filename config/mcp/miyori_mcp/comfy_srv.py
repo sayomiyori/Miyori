@@ -370,6 +370,12 @@ def gen_image(
         variants: Number of variants to generate (1..4).
     """
     try:
+        ref_image = str(image_path or "").strip()
+        if ref_image:
+            return fail(
+                "image_path is not supported by text-to-image gen_image (use upscale_image or a dedicated img2img workflow)",
+                image_path=ref_image,
+            )
         neg = (negative or negative_prompt).strip()
         n_variants = max(1, min(int(variants or 1), 4))
         resolved_seed = random.randint(0, 2**31 - 1) if seed < 0 else int(seed)
@@ -495,6 +501,12 @@ def gen_video(
         image_path: Optional init/reference image path.
     """
     try:
+        ref_image = str(image_path or "").strip()
+        if ref_image:
+            return fail(
+                "image_path is not supported by text-to-video gen_video on this endpoint",
+                image_path=ref_image,
+            )
         neg = (negative or negative_prompt).strip()
         resolved_seed = random.randint(0, 2**31 - 1) if seed < 0 else int(seed)
         with httpx.Client(timeout=max(COMFY_TIMEOUT, 600.0)) as client:

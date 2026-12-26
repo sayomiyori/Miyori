@@ -6,6 +6,7 @@ the direct engine path stays overhead-free unless `MIYORI_TURN_LOG` or
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 import contextvars
 import json
@@ -49,6 +50,56 @@ _TRACE_CTX: contextvars.ContextVar[dict[str, str]] = contextvars.ContextVar(
     "miyori_trace_ctx", default={}
 )
 _LOG_LOCK = threading.Lock()
+_MAX_TURN_LOG_BYTES = 50 * 1024 * 1024
+_EXPORT_LOCK = threading.Lock()
+_EXPORT_POOL: ThreadPoolExecutor | None = None
+_EXPORT_INFLIGHT = 0
+_MAX_EXPORT_PENDING = 256
+
+
+def _submit_export(fn, *args) -> bool:
+    global _EXPORT_POOL, _EXPORT_INFLIGHT
+    with _EXPORT_LOCK:
+        if _EXPORT_INFLIGHT >= _MAX_EXPORT_PENDING:
+            return False
+        if _EXPORT_POOL is None:
+            _EXPORT_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="miyori-obs")
+        _EXPORT_INFLIGHT += 1
+
+    def _run() -> None:
+        global _EXPORT_INFLIGHT
+        try:
+            fn(*args)
+        finally:
+            with _EXPORT_LOCK:
+                _EXPORT_INFLIGHT = max(0, _EXPORT_INFLIGHT - 1)
+
+    try:
+        _EXPORT_POOL.submit(_run)
+        return True
+    except RuntimeError:
+        with _EXPORT_LOCK:
+            _EXPORT_INFLIGHT = max(0, _EXPORT_INFLIGHT - 1)
+        return False
+
+
+def _append_turn_log_line(path: Path, line: str) -> None:
+    with _LOG_LOCK:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            if path.is_file() and path.stat().st_size >= _MAX_TURN_LOG_BYTES:
+                backup = path.with_name(path.name + ".1")
+                os.replace(path, backup)
+        except OSError:
+            pass
+        if os.name != "nt":
+            flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(path, flags, 0o600)
+            with os.fdopen(fd, "a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
+        else:
+            with path.open("a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
 
 
 def redact_text(raw: str | None) -> str:
@@ -247,12 +298,7 @@ def record_turn_span(
         p = Path(log_target).expanduser()
         line = json.dumps(span, ensure_ascii=False)
         try:
-            with _LOG_LOCK:
-                p.parent.mkdir(parents=True, exist_ok=True)
-                with p.open("a", encoding="utf-8") as fh:
-                    fh.write(line + "\n")
-                with suppress(OSError):
-                    os.chmod(p, 0o600)
+            _append_turn_log_line(p, line)
         except OSError:
             pass
 
@@ -260,8 +306,7 @@ def record_turn_span(
     if otlp_endpoint:
         payload = build_otlp_payload(span)
         if async_otlp:
-            t = threading.Thread(target=_post_otlp_sync, args=(otlp_endpoint, payload), daemon=True)
-            t.start()
+            _submit_export(_post_otlp_sync, otlp_endpoint, payload)
         else:
             _post_otlp_sync(otlp_endpoint, payload)
 
@@ -270,12 +315,7 @@ def record_turn_span(
         lf_host, lf_pk, lf_sk = lf
         lf_batch = build_langfuse_batch(span)
         if async_otlp:
-            t_lf = threading.Thread(
-                target=_post_langfuse_sync,
-                args=(lf_host, lf_pk, lf_sk, lf_batch),
-                daemon=True,
-            )
-            t_lf.start()
+            _submit_export(_post_langfuse_sync, lf_host, lf_pk, lf_sk, lf_batch)
         else:
             _post_langfuse_sync(lf_host, lf_pk, lf_sk, lf_batch)
 

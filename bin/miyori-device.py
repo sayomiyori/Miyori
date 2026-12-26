@@ -18,6 +18,21 @@ import httpx
 
 DEFAULT_CONFIG = Path.home() / ".miyori" / "device.json"
 MAX_READ_BYTES = 256_000
+MAX_WRITE_BYTES = 4 * 1024 * 1024
+
+
+def _split_command_argv(command: str, *, is_windows: bool | None = None) -> list[str]:
+    win = (os.name == "nt") if is_windows is None else bool(is_windows)
+    raw_argv = shlex.split(command, posix=not win)
+    if not win:
+        return raw_argv
+    cleaned: list[str] = []
+    for tok in raw_argv:
+        if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'"):
+            cleaned.append(tok[1:-1])
+        else:
+            cleaned.append(tok)
+    return cleaned
 
 
 def resolve_sandbox_path(root: Path, rel_path: str = ".") -> Path:
@@ -77,9 +92,12 @@ def execute_command(
                 return {"ok": False, "error": "device started without --allow-write"}
             target = resolve_sandbox_path(root, str(params.get("path") or ""))
             content = str(params.get("content") or "")
+            raw_bytes = content.encode("utf-8")
+            if len(raw_bytes) > MAX_WRITE_BYTES:
+                return {"ok": False, "error": f"content exceeds {MAX_WRITE_BYTES} byte limit"}
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(content, encoding="utf-8")
-            return {"ok": True, "result": {"bytes": len(content.encode("utf-8"))}}
+            target.write_bytes(raw_bytes)
+            return {"ok": True, "result": {"bytes": len(raw_bytes)}}
 
         if action == "run_shell":
             if not allow_shell:
@@ -90,7 +108,7 @@ def execute_command(
             cwd = resolve_sandbox_path(root, str(params.get("path") or "."))
             if not cwd.is_dir():
                 return {"ok": False, "error": "invalid working directory"}
-            argv = shlex.split(command, posix=(os.name != "nt"))
+            argv = _split_command_argv(command)
             if not argv:
                 return {"ok": False, "error": "empty command"}
             timeout = max(1, min(int(params.get("timeout") or 30), 60))

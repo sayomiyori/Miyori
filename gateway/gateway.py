@@ -18,6 +18,7 @@ import ipaddress
 import os
 import signal
 import sys
+import weakref
 
 LISTEN_HOST = os.environ.get("MIYORI_GW_HOST", "127.0.0.1")
 LISTEN_PORT = int(os.environ.get("MIYORI_GW_PORT", "8775"))
@@ -26,8 +27,21 @@ AGENT = ("127.0.0.1", int(os.environ.get("MIYORI_GW_AGENT_PORT", "9444")))
 FRONTEND = ("127.0.0.1", int(os.environ.get("MIYORI_GW_FRONTEND_PORT", "8080")))
 GRAFANA = ("127.0.0.1", int(os.environ.get("MIYORI_GW_GRAFANA_PORT", "3001")))
 HEADER_TIMEOUT = float(os.environ.get("MIYORI_GW_HEADER_TIMEOUT", "30"))
+IDLE_TIMEOUT = float(os.environ.get("MIYORI_GW_IDLE_TIMEOUT", "300"))
+MAX_CONNS = max(1, int(os.environ.get("MIYORI_GW_MAX_CONNS", "256")))
+WS_CLOSE_DRAIN_S = float(os.environ.get("MIYORI_GW_WS_CLOSE_DRAIN", "2.0"))
 TRUST_PROXY = os.environ.get("MIYORI_GW_TRUST_PROXY", "0").strip().lower() in {"1", "true", "yes", "on"}
 ROUTES = (("/hub", HUB), ("/agent", AGENT))
+_CONN_SEMS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = weakref.WeakKeyDictionary()
+
+
+def _conn_semaphore() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    sem = _CONN_SEMS.get(loop)
+    if sem is None:
+        sem = asyncio.Semaphore(MAX_CONNS)
+        _CONN_SEMS[loop] = sem
+    return sem
 
 
 def route(path: str) -> tuple[tuple[str, int], str]:
@@ -208,10 +222,14 @@ async def _close_writer(w: asyncio.StreamWriter) -> None:
         await w.wait_closed()
 
 
-async def pump(src: asyncio.StreamReader, dst: asyncio.StreamWriter) -> None:
+async def pump(src: asyncio.StreamReader, dst: asyncio.StreamWriter, *, idle_timeout: float | None = None) -> None:
+    eff_idle = IDLE_TIMEOUT if idle_timeout is None else idle_timeout
     try:
         while True:
-            chunk = await src.read(65536)
+            if eff_idle > 0:
+                chunk = await asyncio.wait_for(src.read(65536), timeout=eff_idle)
+            else:
+                chunk = await src.read(65536)
             if not chunk:
                 if dst.can_write_eof():
                     with contextlib.suppress(OSError, RuntimeError):
@@ -219,11 +237,29 @@ async def pump(src: asyncio.StreamReader, dst: asyncio.StreamWriter) -> None:
                 break
             dst.write(chunk)
             await dst.drain()
-    except (ConnectionError, asyncio.CancelledError, OSError):
+    except (ConnectionError, asyncio.CancelledError, asyncio.TimeoutError, OSError):
         pass
 
 
 async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    sem = _conn_semaphore()
+    try:
+        await asyncio.wait_for(sem.acquire(), timeout=15.0)
+    except asyncio.TimeoutError:
+        body = b"gateway overloaded"
+        with contextlib.suppress(OSError):
+            writer.write(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: " +
+                         str(len(body)).encode() + b"\r\n\r\n" + body)
+            await writer.drain()
+        await _close_writer(writer)
+        return
+    try:
+        await _handle_acquired(reader, writer)
+    finally:
+        sem.release()
+
+
+async def _handle_acquired(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
     try:
         header = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=HEADER_TIMEOUT)
     except (
@@ -284,9 +320,12 @@ async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> 
                 t_req = asyncio.create_task(pump(reader, up_writer))
                 t_res = asyncio.create_task(pump(up_reader, writer))
                 _, pending = await asyncio.wait({t_req, t_res}, return_when=asyncio.FIRST_COMPLETED)
+                if pending and WS_CLOSE_DRAIN_S > 0:
+                    _, pending = await asyncio.wait(pending, timeout=WS_CLOSE_DRAIN_S)
                 for task in pending:
                     task.cancel()
-                await asyncio.gather(*pending, return_exceptions=True)
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
             else:
                 orig_lines = [ln for ln in resp_header[:-4].split(b"\r\n") if ln]
                 out_lines = [

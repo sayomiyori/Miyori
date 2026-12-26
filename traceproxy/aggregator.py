@@ -22,15 +22,34 @@ import json
 import os
 import time
 from typing import Any, AsyncIterator
+import weakref
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 try:
-    from .trace_proxy import _is_local_url, _sse, _tail as _base_tail
+    from .trace_proxy import (
+        MAX_BODY_BYTES,
+        _STRIPPED_HEADERS,
+        _is_local_url,
+        _read_body_capped,
+        _should_skip_tail,
+        _sse,
+        _tail as _base_tail,
+        _validate_passthrough_path,
+    )
 except ImportError:
-    from trace_proxy import _is_local_url, _sse, _tail as _base_tail
+    from trace_proxy import (
+        MAX_BODY_BYTES,
+        _STRIPPED_HEADERS,
+        _is_local_url,
+        _read_body_capped,
+        _should_skip_tail,
+        _sse,
+        _tail as _base_tail,
+        _validate_passthrough_path,
+    )
 
 TIMEOUT = httpx.Timeout(connect=10, read=3600, write=60, pool=10)
 
@@ -59,12 +78,34 @@ except ValueError:
 
 _registry: dict[str, dict[str, str]] = {}
 _registry_at = 0.0
+_last_refresh_attempt_at = 0.0
+_REFRESH_COOLDOWN_S = float(os.environ.get("MIYORI_TA_REFRESH_COOLDOWN", "2.0"))
+_REFRESH_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = weakref.WeakKeyDictionary()
+_CLIENTS: dict[bool, httpx.AsyncClient] = {}
 _skip_tail = os.environ.get("MIYORI_TA_SKIP_TAIL", "miyori-agent").split(",")
 _skip_tail = {s.strip() for s in _skip_tail if s.strip()}
 
 
+def _refresh_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    lock = _REFRESH_LOCKS.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _REFRESH_LOCKS[loop] = lock
+    return lock
+
+
+def _shared_client(trust_env: bool) -> tuple[httpx.AsyncClient, bool]:
+    cli = _CLIENTS.get(trust_env)
+    if cli is not None and not cli.is_closed:
+        return cli, False
+    return httpx.AsyncClient(timeout=TIMEOUT, trust_env=trust_env), True
+
+
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
+    _CLIENTS[False] = httpx.AsyncClient(timeout=TIMEOUT, trust_env=False)
+    _CLIENTS[True] = httpx.AsyncClient(timeout=TIMEOUT, trust_env=True)
     task = asyncio.create_task(_loop())
     try:
         yield
@@ -72,6 +113,10 @@ async def _lifespan(_app: FastAPI):
         task.cancel()
         with suppress(asyncio.CancelledError):
             await task
+        for key in list(_CLIENTS):
+            cli = _CLIENTS.pop(key, None)
+            if cli is not None:
+                await cli.aclose()
 
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=_lifespan)
@@ -85,26 +130,37 @@ def _headers(up: dict[str, str]) -> dict[str, str]:
 
 
 async def refresh_registry(force: bool = False) -> dict[str, dict[str, str]]:
-    global _registry, _registry_at
-    if not force and _registry and (time.time() - _registry_at) < 60:
+    global _registry, _registry_at, _last_refresh_attempt_at
+    now = time.monotonic()
+    if not force and _registry and (now - _registry_at) < 60:
         return _registry
-    found: dict[str, dict[str, str]] = {}
-    for up in UPSTREAMS:
-        try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(8), trust_env=not _is_local_url(up["base"])) as cli:
-                r = await cli.get(f"{up['base']}/v1/models", headers=_headers(up))
-            if r.status_code != 200:
+    async with _refresh_lock():
+        now = time.monotonic()
+        if not force and _registry and (now - _registry_at) < 60:
+            return _registry
+        if _last_refresh_attempt_at > 0.0 and (now - _last_refresh_attempt_at) < _REFRESH_COOLDOWN_S:
+            return _registry
+        _last_refresh_attempt_at = now
+        found: dict[str, dict[str, str]] = {}
+        for up in UPSTREAMS:
+            cli, owned = _shared_client(not _is_local_url(up["base"]))
+            try:
+                r = await cli.get(f"{up['base']}/v1/models", headers=_headers(up), timeout=8.0)
+                if r.status_code != 200:
+                    continue
+                for item in r.json().get("data", []) or []:
+                    mid = item.get("id") or item.get("name")
+                    if mid:
+                        found[str(mid)] = up
+            except (httpx.HTTPError, ValueError):
                 continue
-            for item in r.json().get("data", []) or []:
-                mid = item.get("id") or item.get("name")
-                if mid:
-                    found[str(mid)] = up
-        except (httpx.HTTPError, ValueError):
-            continue
-    if found:
-        _registry = found
-        _registry_at = time.time()
-    return _registry
+            finally:
+                if owned:
+                    await cli.aclose()
+        if found:
+            _registry = found
+            _registry_at = time.monotonic()
+        return _registry
 
 
 def pick(model: str) -> dict[str, str]:
@@ -150,10 +206,12 @@ async def models() -> JSONResponse:
 
 @app.post("/v1/chat/completions")
 async def chat(request: Request) -> Any:
-    raw = await request.body()
+    raw = await _read_body_capped(request, MAX_BODY_BYTES)
     try:
         body = json.loads(raw or b"{}")
     except ValueError:
+        body = {}
+    if not isinstance(body, dict):
         body = {}
     model = str(body.get("model") or "")
     stream = bool(body.get("stream"))
@@ -164,12 +222,15 @@ async def chat(request: Request) -> Any:
     trust_env = not _is_local_url(up["base"])
 
     if not stream:
+        cli, owned = _shared_client(trust_env)
         try:
-            async with httpx.AsyncClient(timeout=TIMEOUT, trust_env=trust_env) as cli:
-                resp = await cli.post(f"{up['base']}/v1/chat/completions", content=raw,
-                                      headers=_headers(up))
+            resp = await cli.post(f"{up['base']}/v1/chat/completions", content=raw,
+                                  headers=_headers(up))
         except httpx.HTTPError as exc:
             return JSONResponse({"detail": str(exc)}, status_code=502)
+        finally:
+            if owned:
+                await cli.aclose()
         elapsed = time.perf_counter() - started
         if resp.status_code != 200:
             try:
@@ -188,6 +249,8 @@ async def chat(request: Request) -> Any:
             for ch in data.get("choices", []):
                 finish = ch.get("finish_reason")
                 msg = ch.get("message") or {}
+                if _should_skip_tail(body, has_tool_calls=bool(msg.get("tool_calls")), finish=finish):
+                    continue
                 msg["content"] = (msg.get("content") or "") + _tail(
                     model, elapsed, None, tokens, usage, timings, finish)
         return JSONResponse(data)
@@ -198,54 +261,60 @@ async def chat(request: Request) -> Any:
         usage: dict = {}
         timings: dict = {}
         finish: str | None = None
+        saw_tool_calls = False
         sent = False
+        cli, owned = _shared_client(trust_env)
         try:
-            async with httpx.AsyncClient(timeout=TIMEOUT, trust_env=trust_env) as cli:
-                async with cli.stream("POST", f"{up['base']}/v1/chat/completions", content=raw,
-                                      headers=_headers(up)) as resp:
-                    if resp.status_code != 200:
-                        payload = (await resp.aread())[:400].decode("utf-8", "replace")
-                        yield _sse({"error": {"message": payload}}).encode()
+            async with cli.stream("POST", f"{up['base']}/v1/chat/completions", content=raw,
+                                  headers=_headers(up)) as resp:
+                if resp.status_code != 200:
+                    payload = (await resp.aread())[:400].decode("utf-8", "replace")
+                    yield _sse({"error": {"message": payload}}).encode()
+                    yield b"data: [DONE]\n\n"
+                    return
+                async for line in resp.aiter_lines():
+                    if not line or not line.startswith("data:"):
+                        continue
+                    data = line[5:].strip()
+                    if data == "[DONE]":
+                        if tail_on and not sent and not _should_skip_tail(body, has_tool_calls=saw_tool_calls, finish=finish):
+                            sent = True
+                            yield _sse({"choices": [{"index": 0, "finish_reason": None,
+                                "delta": {"content": _tail(model, time.perf_counter() - started,
+                                                           ttft, tokens, usage, timings, finish)}}]}
+                            ).encode()
                         yield b"data: [DONE]\n\n"
-                        return
-                    async for line in resp.aiter_lines():
-                        if not line or not line.startswith("data:"):
-                            continue
-                        data = line[5:].strip()
-                        if data == "[DONE]":
-                            if tail_on and not sent:
-                                sent = True
-                                yield _sse({"choices": [{"index": 0, "finish_reason": None,
-                                    "delta": {"content": _tail(model, time.perf_counter() - started,
-                                                               ttft, tokens, usage, timings, finish)}}]}
-                                ).encode()
-                            yield b"data: [DONE]\n\n"
-                            break
-                        try:
-                            obj = json.loads(data)
-                        except ValueError:
-                            yield ("data: " + data + "\n\n").encode()
-                            continue
-                        if obj.get("usage"):
-                            usage = obj["usage"]
-                        if obj.get("timings"):
-                            timings = obj["timings"]
-                        for ch in obj.get("choices", []):
-                            delta = ch.get("delta") or {}
-                            if (delta.get("content") or "") or (delta.get("reasoning_content") or ""):
-                                tokens += 1
-                                if ttft is None:
-                                    ttft = time.perf_counter() - started
-                            if ch.get("finish_reason"):
-                                finish = ch["finish_reason"]
+                        break
+                    try:
+                        obj = json.loads(data)
+                    except ValueError:
                         yield ("data: " + data + "\n\n").encode()
-            if tail_on and not sent:
+                        continue
+                    if obj.get("usage"):
+                        usage = obj["usage"]
+                    if obj.get("timings"):
+                        timings = obj["timings"]
+                    for ch in obj.get("choices", []):
+                        delta = ch.get("delta") or {}
+                        if delta.get("tool_calls"):
+                            saw_tool_calls = True
+                        if (delta.get("content") or "") or (delta.get("reasoning_content") or ""):
+                            tokens += 1
+                            if ttft is None:
+                                ttft = time.perf_counter() - started
+                        if ch.get("finish_reason"):
+                            finish = ch["finish_reason"]
+                    yield ("data: " + data + "\n\n").encode()
+            if tail_on and not sent and not _should_skip_tail(body, has_tool_calls=saw_tool_calls, finish=finish):
                 yield _sse({"choices": [{"index": 0, "finish_reason": None,
                     "delta": {"content": _tail(model, time.perf_counter() - started, ttft, tokens,
                                                usage, timings, finish)}}]}).encode()
         except httpx.HTTPError as exc:
             yield _sse({"error": {"message": str(exc)}}).encode()
             yield b"data: [DONE]\n\n"
+        finally:
+            if owned:
+                await cli.aclose()
 
     return StreamingResponse(relay(), media_type="text/event-stream",
                              headers={"Cache-Control": "no-store"})
@@ -253,7 +322,8 @@ async def chat(request: Request) -> Any:
 
 @app.api_route("/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"])
 async def passthrough(path: str, request: Request) -> Any:
-    raw = await request.body()
+    clean_path = _validate_passthrough_path(path)
+    raw = await _read_body_capped(request, MAX_BODY_BYTES)
     model = ""
     try:
         payload = json.loads(raw or b"{}")
@@ -269,14 +339,17 @@ async def passthrough(path: str, request: Request) -> Any:
     else:
         raise HTTPException(503, "no upstream configured")
     headers = {k: v for k, v in request.headers.items()
-               if k.lower() not in ("host", "content-length", "connection")}
+               if k.lower() not in _STRIPPED_HEADERS}
+    cli, owned = _shared_client(not _is_local_url(up["base"]))
     try:
-        async with httpx.AsyncClient(timeout=TIMEOUT, trust_env=not _is_local_url(up["base"])) as cli:
-            resp = await cli.request(request.method, f"{up['base']}/{path}",
-                                     content=raw, headers=headers,
-                                     params=request.query_params)
+        resp = await cli.request(request.method, f"{up['base']}/{clean_path}",
+                                 content=raw, headers=headers,
+                                 params=request.query_params)
     except httpx.HTTPError as exc:
         return JSONResponse({"detail": str(exc)}, status_code=502)
+    finally:
+        if owned:
+            await cli.aclose()
     ctype = resp.headers.get("content-type", "")
     if ctype.startswith("application/json"):
         try:

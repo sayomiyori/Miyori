@@ -157,7 +157,7 @@ def _discover_mcp_target(explicit: str, extra_auth: str = "") -> tuple[str, dict
     if explicit.strip():
         return explicit.strip(), hdrs
 
-    fallback: tuple[str, dict[str, str]] | None = None
+    missing_detail = ""
     for candidate in (ROOT / "agent" / "mcp.json", ROOT / "config" / "mcp" / "servers.json"):
         if not candidate.is_file():
             continue
@@ -165,7 +165,7 @@ def _discover_mcp_target(explicit: str, extra_auth: str = "") -> tuple[str, dict
             cfg = json.loads(candidate.read_text(encoding="utf-8-sig"))
         except (OSError, ValueError):
             continue
-        for spec in (cfg.get("servers") or {}).values():
+        for srv_name, spec in (cfg.get("servers") or {}).items():
             if not isinstance(spec, dict) or spec.get("disabled") or not spec.get("url"):
                 continue
             url = str(spec["url"])
@@ -189,10 +189,10 @@ def _discover_mcp_target(explicit: str, extra_auth: str = "") -> tuple[str, dict
             srv_hdrs.update(hdrs)
             if not missing_var:
                 return url, srv_hdrs
-            if fallback is None:
-                fallback = (url, srv_hdrs)
-    if fallback is not None:
-        return fallback
+            if not missing_detail:
+                missing_detail = f"MCP server {srv_name!r} ({url}) references unset ${{VAR}} environment placeholder(s)"
+    if missing_detail:
+        raise RuntimeError(missing_detail)
     return "", hdrs
 
 
