@@ -120,3 +120,100 @@ def test_devices_schema_init_cache_dynamic_offline_and_async_offload(
     listed2 = devices.list_devices(owner="alice")
     assert listed2[0]["status"] == "online"
 
+
+def test_office_oom_entity_bombs_windows_paths_and_app_upload_media_rbac_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent import app as agent_app
+    from agent import doc_ingest, office_preview, store
+
+    # 1. Sparse XLSX column bomb (ZZZZZZ1 = 321M cols) does not OOM and marks truncated
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            "xl/workbook.xml",
+            '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+            '<sheets><sheet name="Bomb" sheetId="1" r:id="rId1"/></sheets></workbook>',
+        )
+        zf.writestr(
+            "xl/_rels/workbook.xml.rels",
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>'
+            "</Relationships>",
+        )
+        zf.writestr(
+            "xl/worksheets/sheet1.xml",
+            '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+            '<sheetData><row r="1"><c r="A1"><v>42</v></c><c r="ZZZZZZ1"><v>1</v></c></row></sheetData></worksheet>',
+        )
+    res_xlsx = office_preview.parse_preview(buf.getvalue(), "bomb.xlsx")
+    assert res_xlsx["ok"] is True
+    assert res_xlsx["sheets"][0]["truncated"] is True
+    assert res_xlsx["sheets"][0]["rows"] == [["42"]]
+
+    # 2. XML entity bomb rejected in both office_preview and doc_ingest._extract_docx_pages
+    ent_buf = io.BytesIO()
+    with zipfile.ZipFile(ent_buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            "word/document.xml",
+            '<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY xxe "boom">]><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body/></w:document>',
+        )
+    res_ent = office_preview.parse_preview(ent_buf.getvalue(), "evil.docx")
+    assert res_ent["ok"] is False and "entity" in res_ent["error"].lower()
+    with pytest.raises(ValueError, match="entity"):
+        doc_ingest._extract_docx_pages(ent_buf.getvalue())
+
+    # 3. Windows backslash path in CSV preview produces clean basename
+    res_csv = office_preview.parse_preview(b"a,b\n1,2\n", r"reports\sales.csv")
+    assert res_csv["ok"] is True and res_csv["sheets"][0]["name"] == "sales.csv"
+
+    # 4. Audio classification, .mkv media serving, secondary admin media dir, session ownership, and probe RBAC
+    monkeypatch.setattr(store, "DB", tmp_path / "s4_app.db")
+    monkeypatch.setattr(store, "_INITIALIZED_DBS", set())
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    monkeypatch.setattr(agent_app.core, "WORKSPACE", ws, raising=False)
+    monkeypatch.setattr(agent_app, "USER", "admin")
+    monkeypatch.setattr(agent_app, "PASS", "AdminPass!1")
+    store.create_user("alice", "AlicePass!1", role="member")
+    store.create_user("bob", "BobPass!1", role="member")
+    store.create_user("co_admin", "CoAdminPass!1", role="admin")
+    assert agent_app._user_media_dir("co_admin") == (ws / "media").resolve()
+
+    mdir = ws / "users" / "alice" / "media"
+    mdir.mkdir(parents=True)
+    (mdir / "clip.mp3").write_bytes(b"ID3")
+    (mdir / "movie.mkv").write_bytes(b"\x1a\x45\xdf\xa3")
+    listed = {item["name"]: item for item in agent_app._list_user_media(mdir, results_only=False)}
+    assert listed["clip.mp3"]["kind"] == "audio"
+    assert listed["movie.mkv"]["kind"] == "video"
+
+    bob_sid = store.new_session("default", owner="bob")
+    hdr = {"X-Miyori-Request": "1"}
+    with TestClient(agent_app.app) as cli:
+        # Member cannot run global MCP probe=true
+        assert cli.get("/api/mcp/status?probe=true", auth=("alice", "AlicePass!1")).status_code == 403
+        # Member cannot attach workflow or doc ingest to another user's session_id
+        r_wf = cli.post(
+            "/api/workflows",
+            auth=("alice", "AlicePass!1"),
+            headers=hdr,
+            json={"title": "t", "steps": [{"name": "s1"}], "session_id": bob_sid},
+        )
+        assert r_wf.status_code == 404
+        r_doc = cli.post(
+            "/api/docs/ingest",
+            auth=("alice", "AlicePass!1"),
+            headers=hdr,
+            json={"path": "a.txt", "session_id": bob_sid},
+        )
+        assert r_doc.status_code == 404
+        # Early Content-Length cap returns 413 before reading oversized upload
+        r_413 = cli.post(
+            "/api/workspace/upload?name=big.txt",
+            auth=("alice", "AlicePass!1"),
+            headers={**hdr, "Content-Length": str(agent_app._MAX_UPLOAD_FILE_BYTES + 1024)},
+            content=b"small",
+        )
+        assert r_413.status_code == 413

@@ -6,6 +6,7 @@ import base64
 import csv
 import io
 import mimetypes
+from pathlib import Path
 import posixpath
 import re
 import zipfile
@@ -16,8 +17,12 @@ MAX_XML_BYTES = 8 * 1024 * 1024
 MAX_IMG_BYTES = 2 * 1024 * 1024
 MAX_IMAGES = 20
 MAX_SPREADSHEET_ROWS = 500
+MAX_SPREADSHEET_COLS = 256
+MAX_SLIDES = 200
+MAX_SHEETS = 50
 MAX_ARCHIVE_ENTRIES = 500
 EMU_PER_PT = 12700.0
+_XML_ENTITY_RE = re.compile(rb"<!\s*ENTITY\b", re.IGNORECASE)
 
 _NS = {
     "a": "http://schemas.openxmlformats.org/drawingml/2006/main",
@@ -48,6 +53,8 @@ def _parse_xml(zf: zipfile.ZipFile, name: str) -> ET.Element | None:
     if name not in zf.namelist():
         return None
     raw = _read_zip_member(zf, name, MAX_XML_BYTES)
+    if _XML_ENTITY_RE.search(raw):
+        raise ValueError(f"XML entity declarations are not allowed in {name}")
     return ET.fromstring(raw)
 
 
@@ -290,7 +297,7 @@ def _parse_pptx(raw: bytes) -> dict[str, Any]:
 
         img_count = [0]
         slides: list[dict[str, Any]] = []
-        for idx, spath in enumerate(slide_paths, start=1):
+        for idx, spath in enumerate(slide_paths[:MAX_SLIDES], start=1):
             sroot = _parse_xml(zf, spath)
             if sroot is None:
                 continue
@@ -444,7 +451,7 @@ def _parse_xlsx(raw: bytes) -> dict[str, Any]:
             sheet_entries = [(f"Sheet {i}", path) for i, path in enumerate(candidates, start=1)]
 
         sheets: list[dict[str, Any]] = []
-        for name, path in sheet_entries:
+        for name, path in sheet_entries[:MAX_SHEETS]:
             sroot = _parse_xml(zf, path)
             if sroot is None:
                 continue
@@ -463,6 +470,9 @@ def _parse_xlsx(raw: bytes) -> dict[str, Any]:
                     for c_el in r_el.findall("s:c", _NS):
                         ref = c_el.attrib.get("r", "")
                         col_idx = _col_ref_to_idx(ref) if ref else len(row_vals)
+                        if col_idx >= MAX_SPREADSHEET_COLS:
+                            truncated = True
+                            continue
                         while len(row_vals) <= col_idx:
                             row_vals.append("")
                         ctype = c_el.attrib.get("t", "")
@@ -500,7 +510,7 @@ def _parse_delimited(raw: bytes, filename: str) -> dict[str, Any]:
     if text is None:
         return {"ok": False, "error": "unable to decode delimited text"}
 
-    ext = posixpath.splitext(filename.lower())[1]
+    ext = Path(filename.replace("\\", "/")).suffix.lower()
     delim = "\t" if ext == ".tsv" else ","
     if ext != ".tsv":
         sample = text[:4096]
@@ -514,10 +524,12 @@ def _parse_delimited(raw: bytes, filename: str) -> dict[str, Any]:
     for row in reader:
         total_rows += 1
         if len(rows) < MAX_SPREADSHEET_ROWS:
-            rows.append(row)
+            rows.append(row[:MAX_SPREADSHEET_COLS])
+            if len(row) > MAX_SPREADSHEET_COLS:
+                truncated = True
         else:
             truncated = True
-    sheet_name = posixpath.basename(filename) or "Data"
+    sheet_name = Path(filename.replace("\\", "/")).name or "Data"
     return {
         "ok": True,
         "kind": "spreadsheet",
@@ -542,7 +554,7 @@ def _parse_zip(raw: bytes) -> dict[str, Any]:
 
 def parse_preview(raw: bytes, filename: str) -> dict[str, Any]:
     """Parse Office/tabular/archive bytes into a structured JSON preview payload."""
-    ext = posixpath.splitext(filename.lower())[1]
+    ext = Path(filename.replace("\\", "/")).suffix.lower()
     try:
         if ext == ".pptx":
             return _parse_pptx(raw)

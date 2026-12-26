@@ -244,10 +244,15 @@ def doc_list(path: str = ".", recursive: bool = False, limit: int = 200) -> str:
             return fail("not a directory", path=str(root))
         walker = root.rglob("*") if recursive else root.iterdir()
         entries = []
+        root_resolved = root.resolve()
         for item in walker:
             if len(entries) >= limit:
                 break
             try:
+                if item.is_symlink():
+                    resolved_item = item.resolve()
+                    if resolved_item != root_resolved and root_resolved not in resolved_item.parents:
+                        continue
                 if item.is_dir():
                     continue
                 entries.append(
@@ -276,6 +281,9 @@ def doc_convert(source: str, destination: str, overwrite: bool = False) -> str:
     """
     try:
         src = resolve_path(source, must_exist=True)
+        size_limit = env_int("DOCS_MAX_INPUT_BYTES", 50 * 1024 * 1024)
+        if src.stat().st_size > size_limit:
+            return fail(f"file exceeds {size_limit // (1024 * 1024)} MB limit", source=str(src))
         dst = resolve_path(destination)
         if dst.exists() and not overwrite:
             return fail("destination exists; pass overwrite=true", path=str(dst))
@@ -310,6 +318,9 @@ def doc_parse(
         target = resolve_path(path, must_exist=True)
         if target.is_dir():
             return fail("path is a directory, use doc_list", path=str(target))
+        size_limit = env_int("DOCS_MAX_INPUT_BYTES", 50 * 1024 * 1024)
+        if target.stat().st_size > size_limit:
+            return fail(f"file exceeds {size_limit // (1024 * 1024)} MB limit", path=str(target))
         ext = target.suffix.lower()
         if ext not in (_READABLE | _IMAGE_EXTS):
             return fail(f"unsupported extension {ext!r}", path=str(target))
