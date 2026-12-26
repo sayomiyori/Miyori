@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ipaddress
 import os
 import signal
 import sys
@@ -25,6 +26,7 @@ AGENT = ("127.0.0.1", int(os.environ.get("MIYORI_GW_AGENT_PORT", "9444")))
 FRONTEND = ("127.0.0.1", int(os.environ.get("MIYORI_GW_FRONTEND_PORT", "8080")))
 GRAFANA = ("127.0.0.1", int(os.environ.get("MIYORI_GW_GRAFANA_PORT", "3001")))
 HEADER_TIMEOUT = float(os.environ.get("MIYORI_GW_HEADER_TIMEOUT", "30"))
+TRUST_PROXY = os.environ.get("MIYORI_GW_TRUST_PROXY", "0").strip().lower() in {"1", "true", "yes", "on"}
 ROUTES = (("/hub", HUB), ("/agent", AGENT))
 
 
@@ -40,7 +42,9 @@ def route(path: str) -> tuple[tuple[str, int], str]:
     return FRONTEND, path
 
 
-def _is_websocket_upgrade(raw_headers: bytes) -> bool:
+def _is_websocket_upgrade(raw_headers: bytes, method: str = "GET") -> bool:
+    if method.upper() != "GET":
+        return False
     for line in raw_headers.split(b"\r\n"):
         if b":" not in line:
             continue
@@ -52,49 +56,109 @@ def _is_websocket_upgrade(raw_headers: bytes) -> bool:
     return False
 
 
-def rewrite(header: bytes, client_ip: str = "") -> tuple[bytes, tuple[str, int]] | None:
+def _parse_valid_ip(raw: str) -> str:
     try:
-        first, _, rest = header.partition(b"\r\n")
-        method, target, version = first.decode("latin-1").split(" ", 2)
+        return str(ipaddress.ip_address(raw.strip()))
     except ValueError:
+        return ""
+
+
+def rewrite(header: bytes, client_ip: str = "") -> tuple[bytes, tuple[str, int]] | None:
+    body_hdr = header[:-4] if header.endswith(b"\r\n\r\n") else header
+    raw_lines = body_hdr.split(b"\r\n")
+    if not raw_lines or any(b"\r" in ln or b"\n" in ln for ln in raw_lines):
         return None
-    if not version.upper().startswith("HTTP/"):
+    while raw_lines and not raw_lines[-1]:
+        raw_lines.pop()
+    if not raw_lines:
         return None
+    req_parts = raw_lines[0].decode("latin-1").split(" ")
+    if len(req_parts) != 3 or not all(req_parts):
+        return None
+    method, target, version = req_parts
+    if version.upper() not in ("HTTP/1.1", "HTTP/1.0"):
+        return None
+
+    hdr_lines: list[tuple[bytes, bytes, bytes]] = []
+    seen_te = False
+    cl_value: int | None = None
+    trusted_xff = ""
+    trusted_proto = ""
+    clean_ip = (client_ip or "").strip()
+    is_loopback_peer = clean_ip in ("127.0.0.1", "::1")
+
+    for line in raw_lines[1:]:
+        if not line:
+            return None
+        raw_name, sep, raw_val = line.partition(b":")
+        if not sep or not raw_name or raw_name != raw_name.strip() or b" " in raw_name or b"\t" in raw_name:
+            return None
+        lname = raw_name.lower()
+        if lname == b"transfer-encoding":
+            seen_te = True
+        elif lname == b"content-length":
+            val_str = raw_val.strip().decode("latin-1")
+            if not val_str.isdigit():
+                return None
+            parsed_cl = int(val_str)
+            if cl_value is not None and cl_value != parsed_cl:
+                return None
+            cl_value = parsed_cl
+        if is_loopback_peer:
+            if lname == b"x-forwarded-proto":
+                proto_val = raw_val.strip().decode("latin-1").split(",")[0].strip().lower()
+                if proto_val in ("https", "http"):
+                    trusted_proto = proto_val
+            elif TRUST_PROXY and lname == b"x-forwarded-for":
+                for part in reversed(raw_val.decode("latin-1").split(",")):
+                    cand = _parse_valid_ip(part)
+                    if cand:
+                        trusted_xff = cand
+                        break
+            elif TRUST_PROXY and lname == b"x-real-ip" and not trusted_xff:
+                cand = _parse_valid_ip(raw_val.decode("latin-1"))
+                if cand:
+                    trusted_xff = cand
+        hdr_lines.append((lname, raw_name, line))
+
+    if seen_te and cl_value is not None:
+        return None
+
     if not target.startswith("/"):
         target = "/" + target.split("://", 1)[-1].partition("/")[2]
-    path, sep, query = target.partition("?")
+    path, sep_q, query = target.partition("?")
     backend, new_path = route(path or "/")
-    if sep:
+    if sep_q:
         new_path += "?" + query
     lines = [f"{method} {new_path} {version}".encode("latin-1")]
-    clean_ip = (client_ip or "").strip()
+    rest = b"\r\n".join(orig for _, _, orig in hdr_lines)
+    eff_ip = trusted_xff or clean_ip
 
     # A WebSocket handshake must keep its Connection/Upgrade pair: uvicorn
-    # answers 400 if the pair is broken. Pass the request through and let the
-    # byte pump do the rest.
-    if _is_websocket_upgrade(rest):
-        for line in rest.split(b"\r\n"):
-            if not line:
+    # answers 400 if the pair is broken.
+    if _is_websocket_upgrade(rest, method=method):
+        for lname, _, line in hdr_lines:
+            if eff_ip and lname in (b"x-forwarded-for", b"x-real-ip"):
                 continue
-            name = line.split(b":", 1)[0].strip().lower()
-            if clean_ip and name in (b"x-forwarded-for", b"x-real-ip"):
+            if lname == b"x-forwarded-proto":
                 continue
             lines.append(line)
-        if clean_ip:
-            lines.append(f"X-Forwarded-For: {clean_ip}".encode("latin-1"))
+        if eff_ip:
+            lines.append(f"X-Forwarded-For: {eff_ip}".encode("latin-1"))
+        if trusted_proto:
+            lines.append(f"X-Forwarded-Proto: {trusted_proto}".encode("latin-1"))
         return b"\r\n".join(lines) + b"\r\n\r\n", backend
 
-    for line in rest.split(b"\r\n"):
-        if not line:
+    for lname, _, line in hdr_lines:
+        if lname in (b"connection", b"keep-alive", b"proxy-connection", b"x-forwarded-proto"):
             continue
-        name = line.split(b":", 1)[0].strip().lower()
-        if name in (b"connection", b"keep-alive", b"proxy-connection"):
-            continue
-        if clean_ip and name in (b"x-forwarded-for", b"x-real-ip"):
+        if eff_ip and lname in (b"x-forwarded-for", b"x-real-ip"):
             continue
         lines.append(line)
-    if clean_ip:
-        lines.append(f"X-Forwarded-For: {clean_ip}".encode("latin-1"))
+    if eff_ip:
+        lines.append(f"X-Forwarded-For: {eff_ip}".encode("latin-1"))
+    if trusted_proto:
+        lines.append(f"X-Forwarded-Proto: {trusted_proto}".encode("latin-1"))
     lines.append(b"Connection: close")
     return b"\r\n".join(lines) + b"\r\n\r\n", backend
 
@@ -144,7 +208,9 @@ async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> 
         await _close_writer(writer)
         return
     new_header, backend = prepared
-    is_ws = _is_websocket_upgrade(header.partition(b"\r\n")[2])
+    req_first, _, req_rest = header.partition(b"\r\n")
+    req_method = req_first.decode("latin-1", errors="ignore").split(" ", 1)[0]
+    is_ws = _is_websocket_upgrade(req_rest, method=req_method)
 
     try:
         up_reader, up_writer = await asyncio.wait_for(asyncio.open_connection(*backend), timeout=10)
@@ -162,14 +228,54 @@ async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> 
     try:
         up_writer.write(new_header)
         await up_writer.drain()
-        t_req = asyncio.create_task(pump(reader, up_writer))
-        t_res = asyncio.create_task(pump(up_reader, writer))
         if is_ws:
-            _, pending = await asyncio.wait({t_req, t_res}, return_when=asyncio.FIRST_COMPLETED)
-            for task in pending:
-                task.cancel()
-            await asyncio.gather(*pending, return_exceptions=True)
+            try:
+                resp_header = await asyncio.wait_for(up_reader.readuntil(b"\r\n\r\n"), timeout=HEADER_TIMEOUT)
+            except (
+                asyncio.IncompleteReadError,
+                asyncio.LimitOverrunError,
+                asyncio.TimeoutError,
+                ConnectionError,
+                OSError,
+            ):
+                return
+            resp_first = resp_header.split(b"\r\n", 1)[0]
+            if resp_first.startswith((b"HTTP/1.1 101 ", b"HTTP/1.1 101\r", b"HTTP/1.0 101 ")):
+                writer.write(resp_header)
+                await writer.drain()
+                t_req = asyncio.create_task(pump(reader, up_writer))
+                t_res = asyncio.create_task(pump(up_reader, writer))
+                _, pending = await asyncio.wait({t_req, t_res}, return_when=asyncio.FIRST_COMPLETED)
+                for task in pending:
+                    task.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+            else:
+                out_lines = [
+                    ln for ln in resp_header[:-4].split(b"\r\n")
+                    if ln and ln.split(b":", 1)[0].strip().lower() not in (b"connection", b"keep-alive")
+                ]
+                out_lines.append(b"Connection: close")
+                writer.write(b"\r\n".join(out_lines) + b"\r\n\r\n")
+                await writer.drain()
+                cl_val: int | None = None
+                for ln in out_lines[1:]:
+                    k, _, v = ln.partition(b":")
+                    if k.strip().lower() == b"content-length":
+                        with contextlib.suppress(ValueError):
+                            cl_val = max(0, int(v.strip()))
+                        break
+                if cl_val is not None:
+                    rem = cl_val
+                    while rem > 0:
+                        chunk = await asyncio.wait_for(up_reader.read(min(65536, rem)), timeout=10.0)
+                        if not chunk:
+                            break
+                        writer.write(chunk)
+                        await writer.drain()
+                        rem -= len(chunk)
         else:
+            t_req = asyncio.create_task(pump(reader, up_writer))
+            t_res = asyncio.create_task(pump(up_reader, writer))
             # Connection: close ends when upstream finishes the HTTP response;
             # cancel a lingering client upload pump instead of blocking forever.
             await t_res

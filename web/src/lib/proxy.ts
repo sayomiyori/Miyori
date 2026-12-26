@@ -8,7 +8,6 @@ const PASSTHROUGH_HEADERS = [
   "content-type",
   "accept",
   "cookie",
-  "x-forwarded-for",
   "range",
   "if-range",
   "if-none-match",
@@ -55,6 +54,16 @@ export async function proxyToUpstream(
     const val = req.headers.get(name);
     if (val) headers.set(name, val);
   }
+  if (process.env.MIYORI_TRUST_PROXY === "1") {
+    const xff = req.headers.get("x-forwarded-for");
+    if (xff) headers.set("x-forwarded-for", xff);
+  }
+  const rawProto = (req.headers.get("x-forwarded-proto") || "").split(",")[0].trim().toLowerCase();
+  if (incomingUrl.protocol === "https:") {
+    headers.set("x-forwarded-proto", "https");
+  } else if (rawProto === "https" || rawProto === "http") {
+    headers.set("x-forwarded-proto", rawProto);
+  }
   if (req.headers.get("origin")) {
     headers.set("origin", new URL(base).origin);
   }
@@ -93,6 +102,8 @@ export async function proxyToUpstream(
     "content-disposition",
     "content-security-policy",
     "x-content-type-options",
+    "x-frame-options",
+    "referrer-policy",
     "x-accel-buffering",
     "retry-after",
   ]) {

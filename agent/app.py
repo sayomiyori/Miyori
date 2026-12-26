@@ -83,10 +83,19 @@ async def _traceparent_middleware(request: Request, call_next):
     finally:
         observability.reset_trace_context(tok)
     response.headers.setdefault("traceparent", ctx["traceparent"])
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "same-origin")
+    if "content-security-policy" not in response.headers:
+        response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
     return response
 
 
 def _is_https(request: Request) -> bool:
+    override = os.environ.get("MIYORI_COOKIE_SECURE", "").strip().lower()
+    if override in ("1", "true", "yes", "on"):
+        return True
+    if override in ("0", "false", "no", "off"):
+        return False
     proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
     return proto == "https" or request.url.scheme == "https"
 
