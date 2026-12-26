@@ -168,7 +168,7 @@ textarea{
       </div>
     </div>
     <div class="beacon-wrap">
-      <button id="jump" type="button">Jump to latest ↓</button>
+      <button id="jump" type="button">Jump to latest</button>
     </div>
     <div class="composer-dock">
       <div class="ta">
@@ -239,7 +239,7 @@ function updateJumpBeacon(){
   const distBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight;
   stickyScroll = distBottom <= 80;
   if (!stickyScroll && feed.scrollHeight > feed.clientHeight + 40){
-    jumpBtn.textContent = working ? 'Working… ↓' : 'Jump to latest ↓';
+    jumpBtn.textContent = working ? 'Working…' : 'Jump to latest';
     jumpBtn.classList.add('show');
   } else {
     jumpBtn.classList.remove('show');
@@ -460,7 +460,7 @@ async function send(){
         else if (ev.type === 'status') stateEl.textContent = ev.text;
         else if (ev.type === 'compacted'){
           updateContextMeter(ev.after_tokens || 0);
-          add('status', 'compacted (' + (ev.tier || 'auto') + ')', (ev.before_tokens||0) + ' -> ' + (ev.after_tokens||0) + ' tok');
+          add('status', 'compacted (' + (ev.tier || 'auto') + ')', 'from ' + (ev.before_tokens||0) + ' to ' + (ev.after_tokens||0) + ' tok');
         }
         else if (ev.type === 'approval_required' && ev.id){
           const aprCard = add('status', 'approval required (' + (ev.risk||'write') + '): ' + (ev.tool||'tool'), ev.args_preview || '{}');
@@ -598,7 +598,7 @@ document.getElementById('apply').onclick = async (e)=>{
     const d = await r.json();
     if (!r.ok) throw new Error(d.detail || ('HTTP '+r.status));
     stateEl.textContent = 'ready · ' + model + ' on GPU ' + (d.gpus||[]).join(',');
-    add('status','switch', model + ' -> card ' + (d.gpus||[]).join(',') +
+    add('status','switch', model + ' · card ' + (d.gpus||[]).join(',') +
         ' · port ' + d.port + (d.evicted && d.evicted.length ? ' · evicted: '+d.evicted.join(', ') : ''));
   }catch(err){
     add('err','switch', String(err));

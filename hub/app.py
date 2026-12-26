@@ -536,7 +536,7 @@ function renderRoles(){
       mmsg(role + ': starting ' + model + '…');
       try {
         const d = await call('api/models/switch', {role, model, start: true});
-        mmsg(role + ' -> ' + model + ' · GPU ' + (d.gpus||[]).join(',') + ' · port ' + d.port +
+        mmsg(role + ': ' + model + ' · GPU ' + (d.gpus||[]).join(',') + ' · port ' + d.port +
           (d.evicted && d.evicted.length ? ' · evicted: ' + d.evicted.join(', ') : ''));
       } catch(e){ mmsg('error: ' + (e.message||e), true); }
       btn.disabled = false;
@@ -546,7 +546,7 @@ function renderRoles(){
   $('addrole').onclick = async () => {
     const role = $('newrole').value.trim(), model = $('newrolemodel').value;
     if (!role) return mmsg('role name is empty', true);
-    try { await call('api/models/role', {role, model}); mmsg('role ' + role + ' -> ' + model); }
+    try { await call('api/models/role', {role, model}); mmsg('role ' + role + ': ' + model); }
     catch(e){ return mmsg('error: ' + (e.message||e), true); }
     loadModels();
   };
@@ -600,7 +600,7 @@ function renderProfiles(){
     const isExternal = m.backend === 'external';
     const isLlama = m.backend === 'llamacpp';
     const isSeppia = m.backend === 'seppia';
-    const existsWarn = (isLlama || m.backend === 'vllm') && m.model_exists === false ? '<span class="bad">model file missing</span>' : '';
+    const existsWarn = (isLlama || m.backend === 'vllm' || m.backend === 'command') && m.model_exists === false ? '<span class="bad">model file missing</span>' : '';
     return `<article class="mcard ${m.online?'on':(m.running?'load':'off')}" data-id="${esc(m.id)}">
       <div class="mttl"><div class="mtop"><input class="f-label" value="${esc(m.label)}">${status}</div>
         <div class="mid">${esc(m.id)} · ${esc(m.backend)} ${existsWarn}</div></div>

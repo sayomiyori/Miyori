@@ -53,7 +53,7 @@ def model_lines() -> list[str]:
     with httpx.Client(timeout=2, trust_env=False) as client:
         for card in registry.status()["models"]:
             engine, port = card["backend"], card.get("port")
-            if not card["online"] or engine not in {"llamacpp", "vllm", "seppia"} or port in ports:
+            if not card["online"] or engine not in {"llamacpp", "vllm", "seppia", "command"} or port in ports:
                 continue
             ports.add(int(port))
             base = f"http://127.0.0.1:{int(port)}"

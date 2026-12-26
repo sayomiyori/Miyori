@@ -526,7 +526,30 @@ def _http_ok(url: str, token: str = "", timeout: float = 3.0) -> bool:
 
 
 def _health(port: int, timeout: float = 3.0) -> bool:
-    return _http_ok(f"http://127.0.0.1:{int(port)}/health", timeout=timeout)
+    import urllib.error
+    import urllib.request
+
+    url = f"http://127.0.0.1:{int(port)}/health"
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(urllib.request.Request(url), timeout=timeout) as resp:
+            code = int(getattr(resp, "status", 0) or 0)
+            if not (200 <= code < 400):
+                return False
+            raw = resp.read(4096)
+    except (urllib.error.URLError, OSError, ValueError):
+        return False
+    if raw:
+        try:
+            data = json.loads(raw.decode("utf-8", errors="ignore"))
+        except ValueError:
+            return True
+        if isinstance(data, dict):
+            if data.get("loaded") is False:
+                return False
+            if str(data.get("status", "")).lower() == "loading":
+                return False
+    return True
 
 
 def online(model: str) -> bool:
@@ -542,11 +565,25 @@ def online(model: str) -> bool:
     return _health(int(prof["port"]))
 
 
+def _cmd_command(prof: dict) -> list[str]:
+    """Arbitrary local OpenAI server command (e.g. Maya or Strata Python serve scripts)."""
+    binary = str(_expand(prof.get("bin")) or "")
+    if not binary or not (Path(binary).is_file() or shutil.which(binary)):
+        raise RegistryError(f"no command binary: {binary}")
+    path = _expand(prof.get("model_path"))
+    if path and not Path(path).exists():
+        raise RegistryError(f"model missing: {path}")
+    extra = prof.get("args") or []
+    return [binary, *(str(a) for a in extra)] if isinstance(extra, list) else [binary]
+
+
 def _cmd(prof: dict) -> list[str]:
     if prof["backend"] == "seppia":
         return _cmd_seppia(prof)
     if prof["backend"] == "vllm":
         return _cmd_vllm(prof)
+    if prof["backend"] == "command":
+        return _cmd_command(prof)
     if prof["backend"] != "llamacpp":
         raise RegistryError("an external backend is not started locally")
     path = _expand(prof.get("model_path"))
@@ -640,6 +677,9 @@ def _binary_for(prof: dict) -> tuple[str, str, str]:
         return str(_expand(prof.get("bin")) or SEPPIA), "MIYORI_SEPPIA_BIN", "seppia"
     if prof["backend"] == "vllm":
         return str(_expand(prof.get("bin")) or VLLM), "MIYORI_VLLM_BIN", "vllm"
+    if prof["backend"] == "command":
+        binary = str(_expand(prof.get("bin")) or "")
+        return binary, "bin", (Path(binary).name or "command")
     return str(_expand(prof.get("bin")) or LLAMA), "MIYORI_LLAMA_BIN", Path(LLAMA).name
 
 
@@ -995,8 +1035,10 @@ def status() -> dict:
         rec = live.get(mid) or {}
         backend = prof["backend"]
         path = _expand(prof.get("model_path"))
-        path_ok = bool(path) and (Path(path).is_file() or
-                                  (backend in ("vllm", "seppia") and Path(path).is_dir()))
+        path_ok = (backend == "command" and not path) or (
+            bool(path) and (Path(path).is_file() or
+                            (backend in ("vllm", "seppia", "command") and Path(path).is_dir()))
+        )
         try:
             context = context_limits(mid)
             context_error = None
@@ -1041,7 +1083,7 @@ def status() -> dict:
             "pid": rec.get("pid"),
             "base": base_for(mid) if (prof.get("base") or prof.get("port")) else None,
             "online": online(mid),
-            "startable": backend in ("llamacpp", "vllm", "seppia"),
+            "startable": backend in ("llamacpp", "vllm", "seppia", "command"),
         }
         cards.append(card)
     return {"roles": cat["roles"], "models": cards, "gpu": gpus(),
@@ -1075,7 +1117,15 @@ def switch_check() -> dict:
             mm = _expand(prof.get("mmproj"))
             if mm and not Path(mm).is_file():
                 notes.append(f"{mid}: mmproj missing at {mm} (native vision disabled until downloaded)")
-        if prof["backend"] == "seppia" and not path:
+        if prof["backend"] == "command":
+            binary = str(_expand(prof.get("bin")) or "")
+            if not binary or not (Path(binary).is_file() or shutil.which(binary)):
+                problems.append(f"{mid}: binary missing at {binary or 'unset'}")
+            if path:
+                exists = p is not None and (p.is_file() or p.is_dir())
+                if not exists:
+                    problems.append(f"{mid}: model missing at {path}")
+        elif prof["backend"] == "seppia" and not path:
             # seppia reads its weights from the directory it starts in.
             cwd = _expand(prof.get("cwd"))
             exists = bool(cwd) and Path(cwd).is_dir()

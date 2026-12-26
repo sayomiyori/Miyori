@@ -867,7 +867,7 @@ def register_models(models_module) -> None:
                             "ok": False,
                             "error": (
                                 f"review model '{target}' is not configured "
-                                "(select a review model in Settings -> API & Orchestrator or set provider credentials)"
+                                "(select a review model in Settings / API & Orchestrator or set provider credentials)"
                             ),
                         }
 
@@ -885,7 +885,7 @@ def register_models(models_module) -> None:
                     "ok": False,
                     "error": (
                         f"review model '{target}' is not configured "
-                        "(select a review model in Settings -> API & Orchestrator or set provider credentials)"
+                        "(select a review model in Settings / API & Orchestrator or set provider credentials)"
                     ),
                 }
             return {"ok": False, "error": f"unknown model: {target} ({exc})"}

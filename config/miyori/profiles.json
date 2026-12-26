@@ -150,7 +150,7 @@
       "context": { "default": 0, "max": 0 },
       "autostart": false,
       "label": "GPU 2 Media Router (:8180)",
-      "note": "Not a language model. Declared so the board shows GPU 2 (media_router -> ed-server/tela/upscaler/ComfyUI) and nothing evicts it."
+      "note": "Not a language model. Declared so the board shows GPU 2 (media_router: ed-server, tela, upscaler, ComfyUI) and nothing evicts it."
     },
     "qwen3-asr": {
       "backend": "external",
