@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tarfile
 from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -27,9 +28,18 @@ _ALLOWED_EXTS = {
     ".js", ".mjs", ".ts", ".html", ".css", ".svg", ".jinja",
 }
 _SECRET_VALUE_RE = re.compile(
-    r"(?:ghp_[A-Za-z0-9]{20,}|glpat-[A-Za-z0-9_-]{16,}|sk-proj-[A-Za-z0-9_-]{20,}|sk-ant-[A-Za-z0-9_-]{20,})"
+    r"(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|"
+    r"sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}|AIzaSy[A-Za-z0-9_-]{20,}|hf_[A-Za-z0-9]{20,})"
 )
+_SENSITIVE_KEY_RE = re.compile(
+    r"(pass(word|phrase)?|secret|token|api[_-]?key|auth(orization)?|cookie|credential|private[_-]?key)",
+    re.IGNORECASE,
+)
+_INLINE_AUTH_VAL_RE = re.compile(r"^\s*(?:Bearer|Basic|Token)\s+\S+", re.IGNORECASE)
+_ENV_PLACEHOLDER_RE = re.compile(r"^(?:(?:Bearer|Basic|Token)\s+)?\$\{[A-Za-z_][A-Za-z0-9_]*\}$")
 _MAX_ASSET_BYTES = 512 * 1024
+_MAX_BUNDLE_BYTES = 64 * 1024 * 1024
+_MAX_BUNDLE_MEMBERS = 5000
 
 _PLUGIN_DESCRIPTIONS: dict[str, tuple[str, list[str]]] = {
     "agy-powertools": ("Branching and external subagent delegation tools", []),
@@ -81,13 +91,118 @@ def _add_bytes_to_tar(tar: tarfile.TarFile, arcname: str, data: bytes) -> None:
     tar.addfile(info, io.BytesIO(data))
 
 
+def _scrub_url(raw: str) -> str:
+    s = raw.strip()
+    if not s:
+        return s
+    try:
+        sp = urlsplit(s)
+    except ValueError:
+        return _SECRET_VALUE_RE.sub("", s)
+    netloc = sp.netloc
+    if "@" in netloc:
+        userinfo, _, hostport = netloc.rpartition("@")
+        if not _ENV_PLACEHOLDER_RE.fullmatch(userinfo):
+            netloc = hostport
+    query = sp.query
+    if query:
+        pairs = parse_qsl(query, keep_blank_values=True)
+        cleaned_pairs: list[tuple[str, str]] = []
+        for k, v in pairs:
+            if (
+                v
+                and not _ENV_PLACEHOLDER_RE.fullmatch(v.strip())
+                and (_SENSITIVE_KEY_RE.search(k) or k.lower() in ("key", "auth") or _SECRET_VALUE_RE.search(v))
+            ):
+                cleaned_pairs.append((k, ""))
+            else:
+                cleaned_pairs.append((k, v))
+        query = urlencode(cleaned_pairs)
+    out = urlunsplit((sp.scheme, netloc, sp.path, query, sp.fragment))
+    return _SECRET_VALUE_RE.sub("", out)
+
+
+def _is_secret_flag(flag: str) -> bool:
+    return flag == "-p" or bool(_SENSITIVE_KEY_RE.search(flag.lstrip("-")))
+
+
+def _scrub_mcp_spec(spec: dict[str, Any]) -> dict[str, Any]:
+    """Strip non-${VAR} secret literals from auth/headers/env/args/url before exporting a bundle."""
+    cleaned = json.loads(json.dumps(spec))
+    for section in ("auth", "headers", "env"):
+        block = cleaned.get(section)
+        if isinstance(block, dict):
+            for k, v in list(block.items()):
+                if not isinstance(v, str) or not v.strip():
+                    continue
+                sv = v.strip()
+                if _ENV_PLACEHOLDER_RE.fullmatch(sv):
+                    continue
+                if (
+                    section == "auth"
+                    or _SENSITIVE_KEY_RE.search(str(k))
+                    or _SECRET_VALUE_RE.search(sv)
+                    or (section == "headers" and _INLINE_AUTH_VAL_RE.match(sv))
+                ):
+                    block[k] = ""
+        elif isinstance(block, str) and block.strip() and not _ENV_PLACEHOLDER_RE.fullmatch(block.strip()):
+            cleaned[section] = ""
+    if isinstance(cleaned.get("url"), str) and cleaned["url"].strip():
+        cleaned["url"] = _scrub_url(cleaned["url"])
+    raw_args = cleaned.get("args")
+    if isinstance(raw_args, list):
+        new_args: list[Any] = []
+        expect_secret_val = False
+        for item in raw_args:
+            if not isinstance(item, str):
+                expect_secret_val = False
+                new_args.append(item)
+                continue
+            sv = item.strip()
+            if expect_secret_val:
+                expect_secret_val = False
+                if sv and not _ENV_PLACEHOLDER_RE.fullmatch(sv):
+                    new_args.append("")
+                else:
+                    new_args.append(item)
+                continue
+            if sv.startswith("-") and "=" in sv:
+                flag, _, val = item.partition("=")
+                if (
+                    _is_secret_flag(flag.strip())
+                    or _SECRET_VALUE_RE.search(val)
+                    or _INLINE_AUTH_VAL_RE.match(val)
+                ) and val.strip() and not _ENV_PLACEHOLDER_RE.fullmatch(val.strip()):
+                    new_args.append(f"{flag}=")
+                else:
+                    new_args.append(item)
+                continue
+            if sv.startswith("-") and _is_secret_flag(sv):
+                expect_secret_val = True
+                new_args.append(item)
+                continue
+            if sv.lower().startswith(("http://", "https://")):
+                new_args.append(_scrub_url(item))
+                continue
+            if (_SECRET_VALUE_RE.search(sv) or _INLINE_AUTH_VAL_RE.match(sv)) and not _ENV_PLACEHOLDER_RE.fullmatch(sv):
+                new_args.append("")
+                continue
+            new_args.append(item)
+        cleaned["args"] = new_args
+    return cleaned
+
+
 def _default_mcp_library() -> dict[str, Any]:
     """Return merged MCP servers catalog: 6 core gVisor HTTP sidecars + 12 opt-in library connectors."""
     base_cfg_path = ROOT / "config" / "mcp" / "servers.json"
     base_servers: dict[str, Any] = {}
     if base_cfg_path.is_file():
         try:
-            base_servers = dict((json.loads(base_cfg_path.read_text(encoding="utf-8")).get("servers") or {}))
+            raw_servers = dict((json.loads(base_cfg_path.read_text(encoding="utf-8")).get("servers") or {}))
+            base_servers = {
+                k: (_scrub_mcp_spec(v) if isinstance(v, dict) else v)
+                for k, v in raw_servers.items()
+            }
         except (OSError, ValueError):
             base_servers = {}
 
@@ -387,12 +502,22 @@ def apply_bundle(bundle_path: Path, workspace_dir: Path, *, git_commit: bool = T
         except (OSError, ValueError):
             existing_mcp_servers = {}
 
+    total_bytes = 0
+    member_count = 0
     with tarfile.open(bundle_path, "r:gz") as tar:
-        for member in tar.getmembers():
+        for member in tar:
+            member_count += 1
+            if member_count > _MAX_BUNDLE_MEMBERS:
+                raise ValueError(f"bundle exceeds max member limit ({_MAX_BUNDLE_MEMBERS})")
             if not member.isfile() or member.issym() or member.islnk():
                 continue
-            rel = Path(member.name)
-            if rel.is_absolute() or ".." in rel.parts:
+            if member.size < 0 or member.size > _MAX_ASSET_BYTES:
+                raise ValueError(f"archive member exceeds size limit ({_MAX_ASSET_BYTES} bytes): {member.name}")
+            raw_name = member.name or ""
+            if not raw_name or "\\" in raw_name or "\x00" in raw_name:
+                raise ValueError(f"unsafe archive path: {raw_name!r}")
+            rel = Path(raw_name)
+            if not rel.parts or rel.is_absolute() or ".." in rel.parts:
                 raise ValueError(f"unsafe archive path: {member.name}")
             if rel.parts[0] not in ("skills", "plugins", "references", "mcp"):
                 raise ValueError(f"unexpected top-level archive dir: {member.name}")
@@ -402,8 +527,13 @@ def apply_bundle(bundle_path: Path, workspace_dir: Path, *, git_commit: bool = T
             fobj = tar.extractfile(member)
             if fobj is None:
                 continue
-            data = fobj.read()
-            if member.name == "mcp/servers.json":
+            data = fobj.read(_MAX_ASSET_BYTES + 1)
+            if len(data) > _MAX_ASSET_BYTES:
+                raise ValueError(f"archive member exceeds size limit ({_MAX_ASSET_BYTES} bytes): {member.name}")
+            total_bytes += len(data)
+            if total_bytes > _MAX_BUNDLE_BYTES:
+                raise ValueError(f"bundle exceeds total extracted size limit ({_MAX_BUNDLE_BYTES} bytes)")
+            if rel.as_posix() == "mcp/servers.json":
                 incoming = json.loads(data.decode("utf-8"))
                 inc_servers = dict(incoming.get("servers") or {})
                 for k, old_spec in existing_mcp_servers.items():

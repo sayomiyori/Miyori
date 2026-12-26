@@ -17,6 +17,8 @@ from typing import Any, Awaitable, Callable
 
 import httpx
 
+from . import security
+
 ROOT = Path(os.environ.get("MIYORI_ROOT", Path.home() / "miyori"))
 
 PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
@@ -244,9 +246,9 @@ def upsert_provider(spec: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("provider id: 1-48 chars [A-Za-z0-9_-]")
 
     prev = st["providers"].get(pid) if isinstance(st["providers"].get(pid), dict) else {}
-    base = str(spec.get("base") if spec.get("base") is not None else (prev.get("base") or preset["base"])).strip().rstrip("/")
-    if not re.match(r"^https?://", base, flags=re.IGNORECASE):
-        raise ValueError("base URL must start with http:// or https://")
+    base = security.validate_provider_base_url(
+        str(spec.get("base") if spec.get("base") is not None else (prev.get("base") or preset["base"]))
+    )
 
     protocol = str(spec.get("protocol") or prev.get("protocol") or preset["protocol"]).strip().lower()
     if protocol not in ("openai", "anthropic"):
@@ -357,7 +359,7 @@ def resolve_model(model_id: str) -> dict[str, Any] | None:
 
 
 def _is_local_url(base: str) -> bool:
-    return bool(re.match(r"^https?://(127\.0\.0\.1|localhost|192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)", base, re.I))
+    return security.is_local_url(base)
 
 
 _ALWAYS_THINKING_RE = re.compile(
@@ -452,7 +454,7 @@ async def test_provider_connection(provider_id: str) -> dict[str, Any]:
     prov = st["providers"].get(provider_id)
     if not isinstance(prov, dict):
         raise RuntimeError(f"provider not found: {provider_id}")
-    base = str(prov.get("base") or "").rstrip("/")
+    base = security.validate_provider_base_url(str(prov.get("base") or ""))
     protocol = str(prov.get("protocol") or "openai")
     api_key = str(prov.get("api_key") or "")
 
@@ -609,6 +611,7 @@ async def stream_anthropic(
     """Call Anthropic native /v1/messages SSE stream and return OpenAI-compatible 4-tuple."""
     if cancel_event is not None and cancel_event.is_set():
         raise asyncio.CancelledError()
+    base = security.validate_provider_base_url(base)
     system_txt, anth_msgs, anth_tools = _to_anthropic_payload(messages, schema)
     url = f"{base.rstrip('/')}/messages" if base.rstrip("/").endswith("/v1") else f"{base.rstrip('/')}/v1/messages"
     body: dict[str, Any] = {
@@ -742,7 +745,10 @@ def ask_external_sync(
     if not info:
         return {"ok": False, "error": f"invalid API model id: {model_id}"}
 
-    base = str(info.get("base") or "").rstrip("/")
+    try:
+        base = security.validate_provider_base_url(str(info.get("base") or ""))
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
     protocol = str(info.get("protocol") or "openai")
     api_key = str(info.get("api_key") or "")
     remote_model = str(info.get("remote_model") or "")

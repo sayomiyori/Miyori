@@ -257,8 +257,8 @@ def create_user(username: str, password: str, role: str = "member", display_name
     clean = (username or "").strip()
     if not _VALID_USER_RE.fullmatch(clean):
         raise ValueError("username must be 2-48 chars: A-Z a-z 0-9 _ . -")
-    if len(password or "") < 4:
-        raise ValueError("password must be at least 4 characters")
+    if len(password or "") < 6:
+        raise ValueError("password must be at least 6 characters")
     eff_role = "admin" if role == "admin" else "member"
     now = time.time()
     ph = _hash_password(password)
@@ -283,12 +283,14 @@ def list_users() -> list[dict[str, Any]]:
 
 
 def update_user_password(username: str, new_password: str) -> bool:
-    if len(new_password or "") < 4:
-        raise ValueError("password must be at least 4 characters")
+    if len(new_password or "") < 6:
+        raise ValueError("password must be at least 6 characters")
     ph = _hash_password(new_password)
     now = time.time()
     with closing(_con()) as con:
         cur = con.execute("update users set pass_hash=?, updated=? where username=?", (ph, now, username))
+        if cur.rowcount > 0:
+            con.execute("delete from auth_sessions where username=?", (username,))
         con.commit()
         return cur.rowcount > 0
 
@@ -358,6 +360,15 @@ def set_user_prefs(username: str, prefs: dict[str, Any], role_hint: str = "membe
     return clean
 
 
+def user_has_password_hash(username: str) -> bool:
+    clean = (username or "").strip()
+    if not clean:
+        return False
+    with closing(_con()) as con:
+        row = con.execute("select pass_hash from users where username=?", (clean,)).fetchone()
+    return bool(row and row["pass_hash"])
+
+
 def verify_user_credentials(username: str, password: str,
                             admin_user: str = "", admin_pass: str = "") -> dict[str, Any] | None:
     clean = (username or "").strip()
@@ -368,7 +379,9 @@ def verify_user_credentials(username: str, password: str,
             "select username, pass_hash, role, display_name, prefs_json from users where username=?",
             (clean,),
         ).fetchone()
-    if row and row["pass_hash"] and _verify_password(password, row["pass_hash"]):
+    if row and row["pass_hash"]:
+        if not _verify_password(password, row["pass_hash"]):
+            return None
         try:
             prefs = json.loads(row["prefs_json"] or "{}")
         except ValueError:
@@ -1190,6 +1203,24 @@ def get_turn(turn_id: str, owner: str | None = None, allow_legacy: bool = False)
             [turn_id, *oparams],
         ).fetchone()
     return _turn_dict(row) if row else None
+
+
+def turn_exists_for_trace(
+    trace_id: str,
+    owner: str | None = None,
+    allow_legacy: bool = False,
+) -> bool:
+    tid = (trace_id or "").strip()
+    if not tid:
+        return False
+    clause, oparams = _owner_clause(owner, allow_legacy)
+    owner_sql = f"and {clause}" if clause else ""
+    with closing(_con()) as con:
+        row = con.execute(
+            f"select 1 from turns where trace_id=? {owner_sql} limit 1",
+            [tid, *oparams],
+        ).fetchone()
+    return row is not None
 
 
 def list_turns(

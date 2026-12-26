@@ -31,6 +31,24 @@ MODEL = env("MEDIA_MODEL", "qwen4-35b-a3b")
 TIMEOUT = env_int("MEDIA_TIMEOUT", 180)
 MAX_FRAMES = env_int("MEDIA_MAX_FRAMES", 12)
 FRAME_WIDTH = env_int("MEDIA_FRAME_MAX_WIDTH", 1024)
+_VIDEO_DEMUX_FLAGS: dict[str, tuple[str, ...]] = {
+    ".mp4": ("-format_whitelist", "mov,mp4,m4a,3gp,3g2,mj2", "-enable_drefs", "0"),
+    ".mov": ("-format_whitelist", "mov,mp4,m4a,3gp,3g2,mj2", "-enable_drefs", "0"),
+    ".m4v": ("-format_whitelist", "mov,mp4,m4a,3gp,3g2,mj2", "-enable_drefs", "0"),
+    ".webm": ("-format_whitelist", "matroska,webm"),
+    ".mkv": ("-format_whitelist", "matroska,webm"),
+    ".avi": ("-format_whitelist", "avi"),
+}
+_VIDEO_EXTS = frozenset(_VIDEO_DEMUX_FLAGS.keys())
+_MAX_VIDEO_BYTES = 500 * 1024 * 1024
+
+
+def _video_demux_flags(video: Path) -> list[str]:
+    ext = video.suffix.lower()
+    flags = _VIDEO_DEMUX_FLAGS.get(ext)
+    if flags is None:
+        raise ValueError(f"unsupported video extension: {ext or '(none)'}")
+    return list(flags)
 
 
 def _mime(path: Path) -> str:
@@ -74,10 +92,15 @@ def _vision(images: list[tuple[bytes, str]], prompt: str, max_tokens: int = 2048
 
 def _extract_frames(video: Path, count: int) -> list[tuple[bytes, str]]:
     """Sample `count` evenly spaced frames. Duration comes from ffprobe."""
+    demux_flags = _video_demux_flags(video)
     probe = subprocess.run(
         [
-            "ffprobe", "-v", "error", "-show_entries", "format=duration",
-            "-of", "default=noprint_wrappers=1:nokey=1", str(video),
+            "ffprobe", "-v", "error",
+            "-protocol_whitelist", "file",
+            *demux_flags,
+            "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1",
+            "-i", str(video),
         ],
         capture_output=True,
         text=True,
@@ -97,7 +120,10 @@ def _extract_frames(video: Path, count: int) -> list[tuple[bytes, str]]:
             target = Path(tmp) / f"f{index:02d}.jpg"
             subprocess.run(
                 [
-                    "ffmpeg", "-v", "error", "-ss", f"{stamp:.3f}", "-i", str(video),
+                    "ffmpeg", "-v", "error",
+                    "-protocol_whitelist", "file",
+                    *demux_flags,
+                    "-ss", f"{stamp:.3f}", "-i", str(video),
                     "-frames:v", "1", "-vf", f"scale='min({FRAME_WIDTH},iw)':-2",
                     "-q:v", "3", "-y", str(target),
                 ],
@@ -146,6 +172,13 @@ def analyze_video(path: str, prompt: str = "", frames: int = 8) -> str:
     """
     try:
         target = resolve_path(path, must_exist=True)
+        if target.suffix.lower() not in _VIDEO_EXTS:
+            return fail(
+                f"unsupported video extension: {target.suffix or '(none)'}",
+                path=str(target),
+            )
+        if target.stat().st_size > _MAX_VIDEO_BYTES:
+            return fail("video larger than 500 MB; trim or downscale it first", path=str(target))
         count = max(1, min(int(frames), MAX_FRAMES))
         shots = _extract_frames(target, count)
         if not shots:

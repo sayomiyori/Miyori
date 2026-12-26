@@ -235,7 +235,7 @@ def _scrub_secret_text(text: str) -> str:
     text = _INLINE_AUTH_RE.sub(r"\1***", text)
     text = _URL_USERINFO_RE.sub(r"\1***:***@", text)
     text = _QUERY_SECRET_RE.sub(r"\1***", text)
-    return text
+    return observability.redact_text(text)
 
 
 def _redact_args(obj: Any, depth: int = 0) -> Any:

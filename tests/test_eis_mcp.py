@@ -100,6 +100,11 @@ def test_eis_srv_read_and_write_gates(monkeypatch: pytest.MonkeyPatch, eis_srv_m
 
     # Enable writes
     monkeypatch.setenv("EIS_ALLOW_WRITE", "1")
+    monkeypatch.setattr(
+        eis_srv_mod.socket,
+        "getaddrinfo",
+        lambda host, port, *a, **kw: [(eis_srv_mod.socket.AF_INET, eis_srv_mod.socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))],
+    )
     res_ok = json.loads(eis_srv_mod.eis_moderate_product(12, "approve"))
     assert res_ok["ok"] is True
     assert calls[-1]["method"] == "POST"

@@ -23,12 +23,7 @@ from typing import Any, Callable
 
 import httpx
 
-from . import store
-
-_LOCAL_URL_RE = re.compile(
-    r"^https?://(127\.0\.0\.1|localhost|192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)",
-    re.IGNORECASE,
-)
+from . import security, store
 
 _CTX_SCOPE: contextvars.ContextVar[dict[str, Any]] = contextvars.ContextVar(
     "miyori_ctx_scope", default={}
@@ -245,7 +240,7 @@ def _embed_texts(
         headers["authorization"] = f"Bearer {api_key}"
     url = base if base.endswith("/embeddings") else f"{base}/embeddings"
     try:
-        with httpx.Client(trust_env=not bool(_LOCAL_URL_RE.match(url)), timeout=15.0) as client:
+        with httpx.Client(trust_env=not security.is_local_url(url), timeout=15.0) as client:
             resp = client.post(url, json={"model": model, "input": texts}, headers=headers)
             if resp.status_code >= 400:
                 return None
@@ -291,7 +286,7 @@ def _rerank_hits(
     url = base if base.endswith("/rerank") else f"{base}/rerank"
     docs = [str(h.get("snippet") or "") for h in hits]
     try:
-        with httpx.Client(trust_env=not bool(_LOCAL_URL_RE.match(url)), timeout=15.0) as client:
+        with httpx.Client(trust_env=not security.is_local_url(url), timeout=15.0) as client:
             resp = client.post(url, json={"model": model, "query": query, "documents": docs, "top_n": len(docs)})
             if resp.status_code >= 400:
                 return hits, False
@@ -417,7 +412,7 @@ def _qdrant_upsert(
     if not points:
         return False
     try:
-        with httpx.Client(trust_env=not bool(_LOCAL_URL_RE.match(base)), timeout=15.0) as client:
+        with httpx.Client(trust_env=not security.is_local_url(base), timeout=15.0) as client:
             if not _qdrant_ensure_collection(client, base, col, first_dim, headers):
                 return False
             resp = client.put(
@@ -458,7 +453,7 @@ def _qdrant_search(
     if q_filter is not None:
         body["filter"] = q_filter
     try:
-        with httpx.Client(trust_env=not bool(_LOCAL_URL_RE.match(base)), timeout=15.0) as client:
+        with httpx.Client(trust_env=not security.is_local_url(base), timeout=15.0) as client:
             resp = client.post(
                 f"{base}/collections/{col}/points/search",
                 json=body,
@@ -501,7 +496,7 @@ def _qdrant_delete(
     q_filter = _qdrant_filter(session_id=session_id, owner=owner, allow_legacy=allow_legacy)
     body: dict[str, Any] = {"filter": q_filter} if q_filter is not None else {"filter": {"must": []}}
     try:
-        with httpx.Client(trust_env=not bool(_LOCAL_URL_RE.match(base)), timeout=15.0) as client:
+        with httpx.Client(trust_env=not security.is_local_url(base), timeout=15.0) as client:
             resp = client.post(
                 f"{base}/collections/{col}/points/delete?wait=true",
                 json=body,
@@ -952,7 +947,7 @@ def backfill_qdrant(
                         if vec
                     ]
                     if points:
-                        with httpx.Client(trust_env=not bool(_LOCAL_URL_RE.match(base)), timeout=30.0) as client:
+                        with httpx.Client(trust_env=not security.is_local_url(base), timeout=30.0) as client:
                             if not _qdrant_ensure_collection(client, base, col, first_dim, headers):
                                 return {"ok": False, "error": "failed to ensure Qdrant collection"}
                             resp = client.put(

@@ -17,6 +17,7 @@ import hmac
 import inspect
 import json
 import logging
+import math
 import mimetypes
 import os
 import re
@@ -33,7 +34,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Streamin
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel, Field
 
-from . import core, ctx_index as ctx_index_mod, devices as devices_mod, doc_ingest as doc_ingest_mod, mcp as mcp_mod, memory_graph as memory_graph_mod, observability, office_preview, prompts as prompts_mod, providers as providers_mod, status_report, store, telemetry as telemetry_mod, temporal_bridge, voice as voice_mod, workflows as workflows_mod
+from . import core, ctx_index as ctx_index_mod, devices as devices_mod, doc_ingest as doc_ingest_mod, mcp as mcp_mod, memory_graph as memory_graph_mod, observability, office_preview, prompts as prompts_mod, providers as providers_mod, security as security_mod, status_report, store, telemetry as telemetry_mod, temporal_bridge, voice as voice_mod, workflows as workflows_mod
 from .security import auth_limiter, check_csrf
 
 try:
@@ -83,12 +84,31 @@ async def _traceparent_middleware(request: Request, call_next):
     finally:
         observability.reset_trace_context(tok)
     response.headers.setdefault("traceparent", ctx["traceparent"])
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "same-origin")
+    if "content-security-policy" not in response.headers:
+        response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
     return response
 
 
 def _is_https(request: Request) -> bool:
-    proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
-    return proto == "https" or request.url.scheme == "https"
+    override = os.environ.get("MIYORI_COOKIE_SECURE", "").strip().lower()
+    if override in ("1", "true", "yes", "on"):
+        return True
+    if override in ("0", "false", "no", "off"):
+        return False
+    if request.url.scheme == "https":
+        return True
+    client = getattr(request, "client", None)
+    host = (getattr(client, "host", None) or "").strip().lower()
+    if security_mod._is_loopback_host(host):
+        raw_vals = security_mod._header_values(request.headers, "x-forwarded-proto")
+        parts = ",".join(raw_vals).split(",") if raw_vals else []
+        for part in reversed(parts):
+            val = part.strip().lower()
+            if val in ("https", "http"):
+                return val == "https"
+    return False
 
 
 def _unauthorized(request: Request) -> HTTPException:
@@ -358,16 +378,32 @@ class WorkflowCreateIn(BaseModel):
     state: dict[str, Any] = Field(default_factory=dict)
 
 
+def _token_rate_key(prefix: str, raw_token: str) -> str:
+    clean = (raw_token or "").strip()
+    if not clean:
+        return f"tok:{prefix}:missing"
+    return f"tok:{prefix}:{hashlib.sha256(clean.encode('utf-8')).hexdigest()[:12]}"
+
+
+def _verify_env_bearer_pass(token: str) -> bool:
+    if not PASS or not token:
+        return False
+    if store.user_has_password_hash(USER):
+        return False
+    return hmac.compare_digest(token.encode(), PASS.encode())
+
+
 def auth_openai(request: Request) -> str:
     """Bearer for API clients, Basic for the browser and curl users."""
     header = request.headers.get("authorization", "")
     if header.lower().startswith("bearer "):
-        auth_limiter.check(request, "bearer")
         token = header[7:].strip()
-        if PASS and hmac.compare_digest(token.encode(), PASS.encode()):
-            auth_limiter.record_success(request, "bearer")
+        rate_key = _token_rate_key("api", token)
+        auth_limiter.check(request, rate_key)
+        if _verify_env_bearer_pass(token):
+            auth_limiter.record_success(request, rate_key)
             return "api"
-        auth_limiter.record_failure(request, "bearer")
+        auth_limiter.record_failure(request, rate_key)
         raise HTTPException(401, "bad token")
     basic = request.headers.get("authorization", "")
     if basic.lower().startswith("basic "):
@@ -375,8 +411,8 @@ def auth_openai(request: Request) -> str:
             raw = base64.b64decode(basic[6:]).decode("utf-8", "replace")
             user, _, password = raw.partition(":")
         except (ValueError, TypeError):
-            auth_limiter.check(request, "basic")
-            auth_limiter.record_failure(request, "basic")
+            auth_limiter.check(request, "tok:basic:malformed")
+            auth_limiter.record_failure(request, "tok:basic:malformed")
             raise HTTPException(401, "bad basic") from None
         auth_limiter.check(request, user)
         verified = store.verify_user_credentials(user, password, admin_user=USER, admin_pass=PASS)
@@ -491,18 +527,39 @@ async def api_save_prefs(body: UserPrefsIn, info: dict[str, Any] = Depends(auth_
 
 
 @app.post("/api/auth/password")
-async def api_change_password(body: PasswordChangeIn, info: dict[str, Any] = Depends(auth_info)) -> JSONResponse:
+async def api_change_password(
+    request: Request,
+    body: PasswordChangeIn,
+    info: dict[str, Any] = Depends(auth_info),
+) -> JSONResponse:
     uname = str(info["username"])
-    if uname == USER and not any(u["username"] == USER for u in store.list_users()):
+    if uname == USER and not store.user_has_password_hash(USER):
         raise HTTPException(400, "env bootstrap admin password is changed in config/miyori.env")
+    auth_limiter.check(request, uname)
     verified = store.verify_user_credentials(uname, body.current_password, admin_user=USER, admin_pass=PASS)
     if verified is None:
+        auth_limiter.record_failure(request, uname)
         raise HTTPException(400, "current password is incorrect")
+    auth_limiter.record_success(request, uname)
+    if len(body.new_password or "") < 8:
+        raise HTTPException(400, "password must be at least 8 characters")
     try:
         ok = store.update_user_password(uname, body.new_password)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
-    return JSONResponse({"ok": ok})
+    resp = JSONResponse({"ok": ok})
+    if ok and request.cookies.get(COOKIE_NAME):
+        fresh_tok = store.issue_auth_token(uname)
+        resp.set_cookie(
+            key=COOKIE_NAME,
+            value=fresh_tok,
+            httponly=True,
+            samesite="lax",
+            secure=_is_https(request),
+            path="/",
+            max_age=30 * 86400,
+        )
+    return resp
 
 
 @app.get("/api/users")
@@ -519,6 +576,8 @@ async def api_create_user(body: UserCreateIn, info: dict[str, Any] = Depends(aut
     _require_admin(info)
     if body.username.strip() == USER:
         raise HTTPException(400, "cannot overwrite bootstrap admin")
+    if len(body.password or "") < 8:
+        raise HTTPException(400, "password must be at least 8 characters")
     try:
         created = store.create_user(body.username, body.password, role=body.role, display_name=body.display_name)
     except ValueError as exc:
@@ -557,8 +616,8 @@ async def v1_models(request: Request) -> JSONResponse:
         "owned_by": "miyori", "name": "Miyori Host Report"}]})
 
 
-def _normalize_content(content: object) -> tuple[str, str | list[dict] | None]:
-    """Extract plain text for storage while preserving multimodal image_url blocks."""
+def _normalize_content(content: object, user: str = "") -> tuple[str, str | list[dict] | None]:
+    """Extract plain text for storage while preserving and validating multimodal image_url blocks."""
     if isinstance(content, str):
         return content, content
     if isinstance(content, list):
@@ -572,8 +631,9 @@ def _normalize_content(content: object) -> tuple[str, str | list[dict] | None]:
             if ptype == "image_url" and isinstance(part.get("image_url"), dict):
                 url = part["image_url"].get("url")
                 if isinstance(url, str) and url:
+                    hydrated = _hydrate_chat_image_url(url, user)
                     has_image = True
-                    img = {"url": url}
+                    img = {"url": hydrated}
                     if part["image_url"].get("detail"):
                         img["detail"] = str(part["image_url"]["detail"])
                     parts.append({"type": "image_url", "image_url": img})
@@ -594,6 +654,8 @@ async def v1_chat(request: Request) -> StreamingResponse:
         raise HTTPException(400, "bad json") from None
     if body.get("model") == status_report.MODEL_ID:
         return await status_report.completion(bool(body.get("stream")))
+    owner = "" if caller == "api" else caller
+    allow_leg = True if caller == "api" else _allow_legacy(caller)
     messages = body.get("messages") or []
     history: list[dict] = []
     text = ""
@@ -602,7 +664,7 @@ async def v1_chat(request: Request) -> StreamingResponse:
         if not isinstance(msg, dict):
             continue
         role = msg.get("role")
-        plain, normalized = _normalize_content(msg.get("content"))
+        plain, normalized = _normalize_content(msg.get("content"), user=owner)
         if normalized is None:
             continue
         if role in ("user", "assistant"):
@@ -619,8 +681,6 @@ async def v1_chat(request: Request) -> StreamingResponse:
     if not text.strip() and not has_images:
         raise HTTPException(400, "no user message")
 
-    owner = "" if caller == "api" else caller
-    allow_leg = True if caller == "api" else _allow_legacy(caller)
     req_sid = (request.headers.get("x-miyori-session-id") or str(body.get("session_id") or "")).strip()
     if req_sid:
         try:
@@ -915,16 +975,18 @@ async def api_skills_rollback(
 def _auth_device(request: Request) -> dict[str, Any]:
     header = request.headers.get("authorization", "")
     if not header.lower().startswith("bearer "):
-        auth_limiter.check(request, "device_bearer")
-        auth_limiter.record_failure(request, "device_bearer")
+        rate_key = _token_rate_key("dev", "")
+        auth_limiter.check(request, rate_key)
+        auth_limiter.record_failure(request, rate_key)
         raise HTTPException(401, "device token required")
     tok = header[7:].strip()
-    auth_limiter.check(request, "device_bearer")
+    rate_key = _token_rate_key("dev", tok)
+    auth_limiter.check(request, rate_key)
     dev = devices_mod.authenticate_token(tok)
     if not dev:
-        auth_limiter.record_failure(request, "device_bearer")
+        auth_limiter.record_failure(request, rate_key)
         raise HTTPException(401, "invalid or revoked device token")
-    auth_limiter.record_success(request, "device_bearer")
+    auth_limiter.record_success(request, rate_key)
     return dev
 
 
@@ -1221,12 +1283,13 @@ def _auth_telemetry_prom(request: Request, cred: HTTPBasicCredentials | None = D
             return uname
     header = request.headers.get("authorization", "")
     if header.lower().startswith("bearer "):
-        auth_limiter.check(request, "bearer")
         raw_tok = header[7:].strip()
-        if hmac.compare_digest(raw_tok.encode(), PASS.encode()):
-            auth_limiter.record_success(request, "bearer")
+        rate_key = _token_rate_key("prom", raw_tok)
+        auth_limiter.check(request, rate_key)
+        if _verify_env_bearer_pass(raw_tok):
+            auth_limiter.record_success(request, rate_key)
             return USER
-        auth_limiter.record_failure(request, "bearer")
+        auth_limiter.record_failure(request, rate_key)
         raise HTTPException(401, "bad token")
     if cred is not None:
         auth_limiter.check(request, cred.username)
@@ -1254,14 +1317,38 @@ async def api_langfuse_status(user: str = Depends(auth)) -> JSONResponse:
 
 
 @app.post("/api/observability/langfuse/score")
-async def api_langfuse_score(request: Request, user: str = Depends(auth)) -> JSONResponse:
+async def api_langfuse_score(request: Request, info: dict[str, Any] = Depends(auth_info)) -> JSONResponse:
     check_csrf(request)
-    body = await request.json()
+    try:
+        body = await request.json()
+    except (json.JSONDecodeError, ValueError):
+        raise HTTPException(400, "invalid json body") from None
+    if not isinstance(body, dict):
+        raise HTTPException(400, "json object required")
+    trace_id = str(body.get("trace_id") or "").strip()
+    if info.get("role") != "admin":
+        if not trace_id:
+            raise HTTPException(400, "trace_id and name are required")
+        owns_trace = await asyncio.to_thread(
+            store.turn_exists_for_trace,
+            trace_id,
+            owner=info["username"],
+            allow_legacy=_allow_legacy(info["username"]),
+        )
+        if not owns_trace:
+            raise HTTPException(403, "trace does not belong to current user")
+    try:
+        raw_val = body.get("value")
+        score_val = float(raw_val if raw_val is not None else 0.0)
+    except (ValueError, TypeError):
+        raise HTTPException(400, "value must be a number") from None
+    if not math.isfinite(score_val):
+        raise HTTPException(400, "value must be finite")
     res = await asyncio.to_thread(
         observability.langfuse_score,
-        str(body.get("trace_id") or ""),
+        trace_id,
         str(body.get("name") or ""),
-        float(body.get("value") if body.get("value") is not None else 0.0),
+        score_val,
         comment=str(body.get("comment") or ""),
     )
     if not res.get("ok"):
@@ -1271,11 +1358,18 @@ async def api_langfuse_score(request: Request, user: str = Depends(auth)) -> JSO
 
 
 @app.get("/api/observability/langfuse/prompt/{name}")
-async def api_langfuse_prompt(name: str, label: str = "production", user: str = Depends(auth)) -> JSONResponse:
+async def api_langfuse_prompt(name: str, label: str = "production", info: dict[str, Any] = Depends(auth_info)) -> JSONResponse:
+    _require_admin(info)
     res = await asyncio.to_thread(observability.langfuse_get_prompt, name, label=label)
     if not res.get("ok"):
         err = str(res.get("error") or "prompt lookup failed")
-        raise HTTPException(503 if "not configured" in err else 404, err)
+        if "not configured" in err:
+            code = 503
+        elif "invalid" in err.lower() or "required" in err.lower():
+            code = 400
+        else:
+            code = 404
+        raise HTTPException(code, err)
     return JSONResponse(res)
 
 
@@ -2110,6 +2204,8 @@ async def api_test_provider(pid: str, info: dict[str, Any] = Depends(auth_info))
     _require_admin(info)
     try:
         res = await providers_mod.test_provider_connection(pid)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(404, str(exc)) from exc
     return JSONResponse(res)
@@ -2867,26 +2963,42 @@ async def _cleanup_turn_task(task: asyncio.Task[Any], cancel_ev: asyncio.Event) 
                 pass
 
 
+_HYDRATE_IMAGE_MIMES = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+}
+_MAX_DATA_IMAGE_URI_CHARS = int(_MAX_UPLOAD_BYTES * 4 / 3) + 256
+
+
 def _hydrate_chat_image_url(raw: str, user: str) -> str:
     """Resolve persisted media references back into data URIs for upstream vision inference."""
     clean = (raw or "").strip()
     for prefix in ("/agent/api/media/file/", "api/media/file/"):
         if clean.startswith(prefix):
-            fname = clean[len(prefix):].split("?", 1)[0].strip("/")
-            media_dir = _user_media_dir(user)
+            fname = unquote(clean[len(prefix):].split("?", 1)[0]).strip("/")
+            if not fname or ".." in fname or "/" in fname or "\\" in fname or "\x00" in fname:
+                raise HTTPException(404, "media file not found")
+            media_dir = _user_media_dir(user).resolve()
             target = (media_dir / fname).resolve()
             if media_dir not in target.parents or not target.is_file():
                 raise HTTPException(404, "media file not found")
             ext = target.suffix.lower()
-            mime = {
-                ".png": "image/png",
-                ".jpg": "image/jpeg",
-                ".jpeg": "image/jpeg",
-                ".webp": "image/webp",
-                ".gif": "image/gif",
-            }.get(ext) or (mimetypes.guess_type(target.name)[0] or "image/png")
+            mime = _HYDRATE_IMAGE_MIMES.get(ext)
+            if not mime:
+                raise HTTPException(400, "unsupported image type")
+            if target.stat().st_size > _MAX_UPLOAD_BYTES:
+                raise HTTPException(413, "image too large")
             b64 = base64.b64encode(target.read_bytes()).decode("ascii")
             return f"data:{mime};base64,{b64}"
+    if not clean.lower().startswith("data:image/"):
+        raise HTTPException(400, "only uploaded media files or data:image URIs are allowed")
+    if len(clean) > _MAX_DATA_IMAGE_URI_CHARS:
+        raise HTTPException(413, "image too large")
+    if not _DATA_IMAGE_RE.match(clean):
+        raise HTTPException(400, "only uploaded media files or data:image URIs are allowed")
     return clean
 
 

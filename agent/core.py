@@ -65,12 +65,7 @@ def _local_semaphore() -> asyncio.Semaphore:
         _LOCAL_SEMS[loop] = sem
     return sem
 
-_SENSITIVE_ARG_RE = re.compile(
-    r"(pass(word|phrase)?|secret|token|api[_-]?key|auth(orization)?|cookie|credential|private[_-]?key)",
-    re.IGNORECASE,
-)
-_INLINE_BEARER_RE = re.compile(r"(Bearer\s+)[^\s'\";]+", re.IGNORECASE)
-_URL_USERINFO_RE = re.compile(r"(https?://)([^:/\s@]+):([^@/\s]+)@")
+# Approval arg redaction is centralized in agent.mcp._redact_args.
 _MCP_DANGEROUS_SERVERS = frozenset({"shell", "ssh"})
 _MCP_DANGEROUS_WORDS = frozenset({
     "exec", "shell", "run", "delete", "remove", "drop", "write", "create",
@@ -201,27 +196,8 @@ def classify_tool_risk(name: str, args: dict[str, Any] | None = None) -> str:
     return "write"
 
 
-def _scrub_inline_secrets(text: str) -> str:
-    text = _INLINE_BEARER_RE.sub(r"\1***", text)
-    text = _URL_USERINFO_RE.sub(r"\1***:***@", text)
-    return text
-
-
 def _redact_approval_value(val: Any, depth: int = 0) -> Any:
-    if depth >= 4:
-        return "..."
-    if isinstance(val, dict):
-        out: dict[str, Any] = {}
-        for k, v in list(val.items())[:25]:
-            ks = str(k)
-            out[ks] = "***" if _SENSITIVE_ARG_RE.search(ks) else _redact_approval_value(v, depth + 1)
-        return out
-    if isinstance(val, (list, tuple)):
-        return [_redact_approval_value(item, depth + 1) for item in list(val)[:20]]
-    if isinstance(val, str):
-        scrubbed = _scrub_inline_secrets(val)
-        return scrubbed if len(scrubbed) <= 240 else scrubbed[:240] + "...[truncated]"
-    return val
+    return mcp_mod._redact_args(val, depth=depth)
 
 
 def _preview_tool_args(args: dict[str, Any] | None) -> str:

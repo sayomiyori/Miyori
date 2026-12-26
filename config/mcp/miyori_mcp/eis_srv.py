@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import html
+import ipaddress
 import json
 import re
+import socket
 from typing import Any
 from urllib.parse import quote_plus, urlsplit
 
@@ -778,6 +780,86 @@ def eis_moderate_product(
     return ok(moderated=data)
 
 
+_NAT64_NETS = (
+    ipaddress.ip_network("64:ff9b::/96"),
+    ipaddress.ip_network("64:ff9b:1::/48"),
+)
+
+
+def _ip_addr_is_public(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(addr, ipaddress.IPv6Address):
+        if any(addr in net for net in _NAT64_NETS):
+            return False
+        if addr.ipv4_mapped is not None:
+            return _ip_addr_is_public(addr.ipv4_mapped)
+        if addr.sixtofour is not None and not _ip_addr_is_public(addr.sixtofour):
+            return False
+        if addr.teredo is not None:
+            server, client = addr.teredo
+            if not (_ip_addr_is_public(server) and _ip_addr_is_public(client)):
+                return False
+    return bool(
+        addr.is_global
+        and not (
+            addr.is_private
+            or addr.is_loopback
+            or addr.is_link_local
+            or addr.is_multicast
+            or addr.is_reserved
+            or addr.is_unspecified
+        )
+    )
+
+
+def _is_public_ip(value: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    return _ip_addr_is_public(addr)
+
+
+def _validate_public_media_url(raw: str) -> tuple[str, str | None]:
+    # shortcut: EIS API accepts only a URL string, so EIS backend download must also enforce IP-pinning and redirect validation.
+    clean = (raw or "").strip()
+    if not clean:
+        return "", "URL is required"
+    if "\\" in clean or "\r" in clean or "\n" in clean:
+        return "", "invalid characters in URL"
+    try:
+        parts = urlsplit(clean)
+        port = parts.port or (443 if parts.scheme.lower() == "https" else 80)
+    except ValueError:
+        return "", "invalid URL"
+    if parts.scheme.lower() not in ("http", "https"):
+        return "", f"URL scheme not allowed: {parts.scheme or '(none)'}"
+    if parts.username is not None or parts.password is not None:
+        return "", "URL credentials are not allowed"
+    host = (parts.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return "", "URL must include a hostname"
+    try:
+        ipaddress.ip_address(host)
+        is_literal = True
+    except ValueError:
+        is_literal = False
+    if is_literal:
+        if not _is_public_ip(host):
+            return "", f"non-public destination blocked: {host}"
+        return clean, None
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        return "", f"cannot resolve host {host}: {exc}"
+    addresses = [info[4][0] for info in infos]
+    if not addresses:
+        return "", f"no addresses resolved for {host}"
+    for addr in addresses:
+        if not _is_public_ip(addr):
+            return "", f"destination resolves to non-public address: {host}"
+    return clean, None
+
+
 @mcp.tool()
 def eis_manage_media(
     action: str,
@@ -800,10 +882,11 @@ def eis_manage_media(
     if act == "attach_url":
         if not product_id or int(product_id) <= 0:
             return fail("product_id is required for attach_url")
-        if not (image_url or "").strip():
-            return fail("image_url is required for attach_url")
+        clean_url, url_err = _validate_public_media_url(image_url)
+        if url_err:
+            return fail(url_err)
         payload: dict[str, Any] = {
-            "url": image_url.strip(),
+            "url": clean_url,
             "remove_bg": bool(remove_bg),
         }
         if variant_id is not None:
@@ -814,9 +897,9 @@ def eis_manage_media(
     elif act == "attach_page_gallery":
         if not product_id or int(product_id) <= 0:
             return fail("product_id is required for attach_page_gallery")
-        target_page = (page_url or image_url or "").strip()
-        if not target_page:
-            return fail("page_url is required for attach_page_gallery")
+        target_page, page_err = _validate_public_media_url(page_url or image_url)
+        if page_err:
+            return fail(page_err)
         payload = {
             "page_url": target_page,
             "max_images": max(1, min(int(max_images or 10), 12)),
