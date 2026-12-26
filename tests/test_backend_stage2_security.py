@@ -113,3 +113,108 @@ def test_agent_security_headers_and_secure_cookie_flag(
         assert r_login.headers.get("x-content-type-options") == "nosniff"
         assert r_login.headers.get("referrer-policy") == "same-origin"
         assert r_login.headers.get("x-frame-options") == "SAMEORIGIN"
+
+
+def test_rate_limiter_rightmost_xff_bounded_buckets_and_global_user_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    from fastapi import HTTPException
+    from agent import security
+
+    monkeypatch.setenv("MIYORI_AUTH_MAX_FAILURES", "2")
+    monkeypatch.setenv("MIYORI_AUTH_WINDOW_S", "60")
+    limiter = security.AuthRateLimiter()
+
+    def _req(xff: str) -> SimpleNamespace:
+        return SimpleNamespace(
+            client=SimpleNamespace(host="127.0.0.1"),
+            headers={"x-forwarded-for": xff},
+        )
+
+    # Rightmost XFF wins over attacker-prepended spoofed IPs
+    assert security._client_ip(_req("10.0.0.1, 203.0.113.50")) == "203.0.113.50"
+
+    # Global per-username bucket triggers even when source IP rotates across every attempt
+    for i in range(8):
+        limiter.record_failure(_req(f"198.51.100.{i + 1}"), "victim")
+    with pytest.raises(HTTPException) as exc:
+        limiter.check(_req("198.51.100.200"), "victim")
+    assert exc.value.status_code == 429
+
+    # FIFO cap bounds _buckets memory under high-cardinality floods
+    limiter.MAX_BUCKETS = 32
+    for i in range(60):
+        limiter.record_failure(_req(f"192.0.2.{(i % 250) + 1}"), f"u{i}")
+    assert len(limiter._buckets) <= 35
+
+
+def test_password_rotation_revokes_sessions_blocks_old_env_pass_and_rate_limits(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("MIYORI_USER", "admin")
+    monkeypatch.setenv("MIYORI_PASS", "EnvBootstrapPass!1")
+    monkeypatch.setenv("MIYORI_ROOT", str(tmp_path))
+    monkeypatch.setenv("MIYORI_WORKSPACE", str(tmp_path / "workspace"))
+    monkeypatch.setenv("MIYORI_SESSIONS_DB", str(tmp_path / "sessions.sqlite"))
+    monkeypatch.setenv("MIYORI_MCP_CONFIG", str(tmp_path / "missing-mcp.json"))
+    monkeypatch.setenv("MIYORI_PROVIDERS_FILE", str(tmp_path / "providers.json"))
+    monkeypatch.setenv("MIYORI_AUTH_MAX_FAILURES", "3")
+
+    from agent import app as agent_app, core, security, store
+
+    for mod in (store, security, core, agent_app):
+        importlib.reload(mod)
+    core._mcp_ready = True
+    core._mcp_servers = []
+    hdr = {"X-Miyori-Request": "1"}
+
+    # Bootstrap admin saves prefs (inserts row with empty pass_hash), then rotates password in DB
+    store.set_user_prefs("admin", {"lang": "ru"}, role_hint="admin")
+    assert store.update_user_password("admin", "NewAdminPass!2026") is True
+    # Old env MIYORI_PASS must no longer authenticate once DB hash exists
+    assert store.verify_user_credentials("admin", "EnvBootstrapPass!1", admin_user="admin", admin_pass="EnvBootstrapPass!1") is None
+    assert store.verify_user_credentials("admin", "NewAdminPass!2026", admin_user="admin", admin_pass="EnvBootstrapPass!1") is not None
+
+    # Create user, issue two session cookies, rotate password -> old stolen cookie is revoked
+    store.create_user("carol", "CarolOldPass!1", role="member")
+    stolen_tok = store.issue_auth_token("carol")
+    assert store.resolve_auth_token(stolen_tok) == "carol"
+
+    with TestClient(agent_app.app) as cli:
+        # Short HTTP password rejected
+        r_short = cli.post(
+            "/api/users",
+            auth=("admin", "NewAdminPass!2026"),
+            headers=hdr,
+            json={"username": "shorty", "password": "1234567"},
+        )
+        assert r_short.status_code == 400
+
+        # Login carol via cookie, rotate password -> stolen_tok revoked, caller stays authenticated
+        r_in = cli.post("/api/auth/login", headers=hdr, json={"username": "carol", "password": "CarolOldPass!1"})
+        assert r_in.status_code == 200
+        r_pw = cli.post(
+            "/api/auth/password",
+            headers=hdr,
+            json={"current_password": "CarolOldPass!1", "new_password": "CarolNewPass!2026"},
+        )
+        assert r_pw.status_code == 200
+        assert store.resolve_auth_token(stolen_tok) is None
+        assert cli.get("/api/auth/me").status_code == 200
+
+        # Rate limiting on /api/auth/password
+        for _ in range(3):
+            r_bad = cli.post(
+                "/api/auth/password",
+                headers=hdr,
+                json={"current_password": "wrong-password", "new_password": "AnotherNew!2026"},
+            )
+            assert r_bad.status_code == 400
+        r_lim = cli.post(
+            "/api/auth/password",
+            headers=hdr,
+            json={"current_password": "wrong-password", "new_password": "AnotherNew!2026"},
+        )
+        assert r_lim.status_code == 429
+

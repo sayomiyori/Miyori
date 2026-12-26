@@ -257,8 +257,8 @@ def create_user(username: str, password: str, role: str = "member", display_name
     clean = (username or "").strip()
     if not _VALID_USER_RE.fullmatch(clean):
         raise ValueError("username must be 2-48 chars: A-Z a-z 0-9 _ . -")
-    if len(password or "") < 4:
-        raise ValueError("password must be at least 4 characters")
+    if len(password or "") < 6:
+        raise ValueError("password must be at least 6 characters")
     eff_role = "admin" if role == "admin" else "member"
     now = time.time()
     ph = _hash_password(password)
@@ -283,12 +283,14 @@ def list_users() -> list[dict[str, Any]]:
 
 
 def update_user_password(username: str, new_password: str) -> bool:
-    if len(new_password or "") < 4:
-        raise ValueError("password must be at least 4 characters")
+    if len(new_password or "") < 6:
+        raise ValueError("password must be at least 6 characters")
     ph = _hash_password(new_password)
     now = time.time()
     with closing(_con()) as con:
         cur = con.execute("update users set pass_hash=?, updated=? where username=?", (ph, now, username))
+        if cur.rowcount > 0:
+            con.execute("delete from auth_sessions where username=?", (username,))
         con.commit()
         return cur.rowcount > 0
 
@@ -368,7 +370,9 @@ def verify_user_credentials(username: str, password: str,
             "select username, pass_hash, role, display_name, prefs_json from users where username=?",
             (clean,),
         ).fetchone()
-    if row and row["pass_hash"] and _verify_password(password, row["pass_hash"]):
+    if row and row["pass_hash"]:
+        if not _verify_password(password, row["pass_hash"]):
+            return None
         try:
             prefs = json.loads(row["prefs_json"] or "{}")
         except ValueError:

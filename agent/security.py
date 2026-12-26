@@ -81,20 +81,27 @@ _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost", "local", "testclie
 def _client_ip(request: Request) -> str:
     client = getattr(request, "client", None)
     host = (getattr(client, "host", "") if client else "" or "local").strip().lower()
-    # Trust X-Forwarded-For only when the direct peer is loopback (gateway / Next proxy),
-    # which strips and overwrites untrusted forwarding headers at the edge.
+    # Trust X-Forwarded-For only when the direct peer is loopback (gateway / reverse proxy).
+    # Read rightmost valid IP by default so client-prepended entries cannot spoof the rate limiter.
     if host in ("127.0.0.1", "::1", "localhost"):
-        xff = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
-        if xff:
+        raw_xff = request.headers.get("x-forwarded-for") or ""
+        parts = raw_xff.split(",")
+        ordered = parts if _truthy(os.environ.get("MIYORI_XFF_FIRST")) else reversed(parts)
+        for part in ordered:
+            cand = part.strip()
+            if not cand:
+                continue
             try:
-                return str(ipaddress.ip_address(xff)).lower()
+                return str(ipaddress.ip_address(cand)).lower()
             except ValueError:
-                pass
+                continue
     return host or "local"
 
 
 class AuthRateLimiter:
     """Bounded sliding-window failed-authentication limiter (zero external deps)."""
+
+    MAX_BUCKETS = 4096
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -131,8 +138,11 @@ class AuthRateLimiter:
         ip = _client_ip(request)
         uname = (username or "").strip().lower()[:48]
         ip_cap = self._ip_cap(ip, uname, max_fail)
+        checks: list[tuple[str, int]] = [(f"u:{ip}:{uname}", max_fail), (f"ip:{ip}", ip_cap)]
+        if uname and not uname.startswith("tok:"):
+            checks.append((f"ug:{uname}", max_fail * 4))
         with self._lock:
-            for key, cap in ((f"u:{ip}:{uname}", max_fail), (f"ip:{ip}", ip_cap)):
+            for key, cap in checks:
                 q = self._prune_key(key, cutoff)
                 if q and len(q) >= cap:
                     retry = max(1, int(math.ceil(window_s - (now - q[0]))))
@@ -148,11 +158,16 @@ class AuthRateLimiter:
         cutoff = now - window_s
         ip = _client_ip(request)
         uname = (username or "").strip().lower()[:48]
+        keys = [f"u:{ip}:{uname}", f"ip:{ip}"]
+        if uname and not uname.startswith("tok:"):
+            keys.append(f"ug:{uname}")
         with self._lock:
-            if len(self._buckets) > 2048:
+            if len(self._buckets) >= 2048:
                 for k in list(self._buckets.keys()):
                     self._prune_key(k, cutoff)
-            for key in (f"u:{ip}:{uname}", f"ip:{ip}"):
+            while len(self._buckets) >= self.MAX_BUCKETS:
+                self._buckets.pop(next(iter(self._buckets)))
+            for key in keys:
                 q = self._buckets.setdefault(key, deque())
                 while q and q[0] <= cutoff:
                     q.popleft()

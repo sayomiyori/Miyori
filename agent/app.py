@@ -367,16 +367,24 @@ class WorkflowCreateIn(BaseModel):
     state: dict[str, Any] = Field(default_factory=dict)
 
 
+def _token_rate_key(prefix: str, raw_token: str) -> str:
+    clean = (raw_token or "").strip()
+    if not clean:
+        return f"tok:{prefix}:missing"
+    return f"tok:{prefix}:{hashlib.sha256(clean.encode('utf-8')).hexdigest()[:12]}"
+
+
 def auth_openai(request: Request) -> str:
     """Bearer for API clients, Basic for the browser and curl users."""
     header = request.headers.get("authorization", "")
     if header.lower().startswith("bearer "):
-        auth_limiter.check(request, "bearer")
         token = header[7:].strip()
+        rate_key = _token_rate_key("api", token)
+        auth_limiter.check(request, rate_key)
         if PASS and hmac.compare_digest(token.encode(), PASS.encode()):
-            auth_limiter.record_success(request, "bearer")
+            auth_limiter.record_success(request, rate_key)
             return "api"
-        auth_limiter.record_failure(request, "bearer")
+        auth_limiter.record_failure(request, rate_key)
         raise HTTPException(401, "bad token")
     basic = request.headers.get("authorization", "")
     if basic.lower().startswith("basic "):
@@ -500,18 +508,39 @@ async def api_save_prefs(body: UserPrefsIn, info: dict[str, Any] = Depends(auth_
 
 
 @app.post("/api/auth/password")
-async def api_change_password(body: PasswordChangeIn, info: dict[str, Any] = Depends(auth_info)) -> JSONResponse:
+async def api_change_password(
+    request: Request,
+    body: PasswordChangeIn,
+    info: dict[str, Any] = Depends(auth_info),
+) -> JSONResponse:
     uname = str(info["username"])
     if uname == USER and not any(u["username"] == USER for u in store.list_users()):
         raise HTTPException(400, "env bootstrap admin password is changed in config/miyori.env")
+    auth_limiter.check(request, uname)
     verified = store.verify_user_credentials(uname, body.current_password, admin_user=USER, admin_pass=PASS)
     if verified is None:
+        auth_limiter.record_failure(request, uname)
         raise HTTPException(400, "current password is incorrect")
+    auth_limiter.record_success(request, uname)
+    if len(body.new_password or "") < 8:
+        raise HTTPException(400, "password must be at least 8 characters")
     try:
         ok = store.update_user_password(uname, body.new_password)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
-    return JSONResponse({"ok": ok})
+    resp = JSONResponse({"ok": ok})
+    if ok and request.cookies.get(COOKIE_NAME):
+        fresh_tok = store.issue_auth_token(uname)
+        resp.set_cookie(
+            key=COOKIE_NAME,
+            value=fresh_tok,
+            httponly=True,
+            samesite="lax",
+            secure=_is_https(request),
+            path="/",
+            max_age=30 * 86400,
+        )
+    return resp
 
 
 @app.get("/api/users")
@@ -528,6 +557,8 @@ async def api_create_user(body: UserCreateIn, info: dict[str, Any] = Depends(aut
     _require_admin(info)
     if body.username.strip() == USER:
         raise HTTPException(400, "cannot overwrite bootstrap admin")
+    if len(body.password or "") < 8:
+        raise HTTPException(400, "password must be at least 8 characters")
     try:
         created = store.create_user(body.username, body.password, role=body.role, display_name=body.display_name)
     except ValueError as exc:
@@ -924,16 +955,18 @@ async def api_skills_rollback(
 def _auth_device(request: Request) -> dict[str, Any]:
     header = request.headers.get("authorization", "")
     if not header.lower().startswith("bearer "):
-        auth_limiter.check(request, "device_bearer")
-        auth_limiter.record_failure(request, "device_bearer")
+        rate_key = _token_rate_key("dev", "")
+        auth_limiter.check(request, rate_key)
+        auth_limiter.record_failure(request, rate_key)
         raise HTTPException(401, "device token required")
     tok = header[7:].strip()
-    auth_limiter.check(request, "device_bearer")
+    rate_key = _token_rate_key("dev", tok)
+    auth_limiter.check(request, rate_key)
     dev = devices_mod.authenticate_token(tok)
     if not dev:
-        auth_limiter.record_failure(request, "device_bearer")
+        auth_limiter.record_failure(request, rate_key)
         raise HTTPException(401, "invalid or revoked device token")
-    auth_limiter.record_success(request, "device_bearer")
+    auth_limiter.record_success(request, rate_key)
     return dev
 
 
