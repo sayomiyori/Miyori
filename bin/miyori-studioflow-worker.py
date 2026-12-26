@@ -16,7 +16,11 @@ import gc
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 import json
+import math
 import os
+
+os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
+
 from pathlib import Path
 import sys
 import threading
@@ -28,6 +32,57 @@ VALID_TRACKS = ("realplksr", "dat2_bf16", "dat2_iclight_studio", "kandinsky_hybr
 VALID_MATTINGS = ("birefnet", "floodfill")
 _MAX_IMAGE_BYTES = 15 * 1024 * 1024
 _MAX_BODY_BYTES = 24 * 1024 * 1024
+_MAX_IMAGE_PIXELS = 50_000_000
+
+
+class _PixelLimitError(ValueError):
+    """Raised when an input image exceeds the configured pixel safety cap."""
+
+
+def _visible_physical_gpu_ids() -> list[int] | None:
+    raw = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if raw is None:
+        return None
+    s = raw.strip()
+    if not s:
+        return []
+    ids: list[int] = []
+    for part in s.split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        try:
+            ids.append(int(tok))
+        except ValueError:
+            return None
+    return ids
+
+
+def _downscale_for_sr(fg_rgba: Any, target_size: int) -> Any:
+    """Cap foreground dimensions before 4x SR so 48-MP photos never trigger CUDA OOM."""
+    from PIL import Image
+
+    max_sr_edge = max(1024, int(target_size) // 2)
+    if max(fg_rgba.size) <= max_sr_edge:
+        return fg_rgba
+    resized = fg_rgba.copy()
+    resized.thumbnail((max_sr_edge, max_sr_edge), Image.Resampling.LANCZOS)
+    return resized
+
+
+def _parse_num_param(payload: dict[str, Any], key: str, default: Any, kind: type, lo: Any, hi: Any) -> Any:
+    raw = payload.get(key)
+    if raw is None or raw == "":
+        return default
+    if isinstance(raw, bool):
+        raise ValueError(f"Invalid numeric parameter: {key}")
+    try:
+        val = kind(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid numeric parameter: {key}") from exc
+    if isinstance(val, float) and not math.isfinite(val):
+        raise ValueError(f"Invalid numeric parameter: {key}")
+    return max(lo, min(hi, val))
 
 
 def _env(name: str, default: str = "") -> str:
@@ -103,22 +158,35 @@ def _pick_device(
     if count <= 0:
         return "cpu"
 
+    visible_ids = _visible_physical_gpu_ids()
+
     if pref != "auto":
         try:
-            idx = int(pref)
+            want_phys = int(pref)
         except ValueError as exc:
             raise ValueError(f"Invalid GPU selector: {preferred_gpu!r}") from exc
-        if idx == 1 and not allow_gpu1:
+        if want_phys == 1 and not allow_gpu1:
             raise ValueError("GPU 1 is excluded by ADR-0009; set MIYORI_STUDIOFLOW_ALLOW_GPU1=1 to override")
-        if 0 <= idx < count:
-            return f"cuda:{idx}"
+        if visible_ids is not None:
+            if want_phys not in visible_ids:
+                return "cpu"
+            logical_idx = visible_ids.index(want_phys)
+            return f"cuda:{logical_idx}" if 0 <= logical_idx < count else "cpu"
+        if 0 <= want_phys < count:
+            return f"cuda:{want_phys}"
         return "cpu"
 
     min_bytes = max(512, int(min_free_mib)) * 1024 * 1024
     best_idx = -1
     best_free = 0
     for idx in range(count):
-        if idx == 1 and not allow_gpu1:
+        if visible_ids is not None:
+            if idx >= len(visible_ids):
+                continue
+            phys = visible_ids[idx]
+        else:
+            phys = idx
+        if phys == 1 and not allow_gpu1:
             continue
         try:
             free_b, _total_b = torch_mod.cuda.mem_get_info(idx)
@@ -372,6 +440,7 @@ class _StudioFlowEngine:
         min_free_mib: int = 2500,
         allow_gpu1: bool = False,
         birefnet_id: str = "ZhengPeng7/BiRefNet",
+        birefnet_revision: str = "",
         realplksr_weights: str = "models/upscale_models/4xNomosWebPhoto_RealPLKSR.safetensors",
         dat2_weights: str = "models/upscale_models/4xRealWebPhoto_v4_dat2.safetensors",
         kandinsky_dir: str = "models/kandinsky-imagesr2",
@@ -385,6 +454,10 @@ class _StudioFlowEngine:
         self.allow_gpu1 = allow_gpu1
         self.studioflow_root = _discover_studioflow_root()
         self.birefnet_id = birefnet_id
+        self.birefnet_revision = (
+            birefnet_revision.strip()
+            or _env("MIYORI_BG_REVISION", _env("HF_HUB_REVISION", "main"))
+        )
         self.realplksr_weights = _resolve_weight_path(realplksr_weights, self.studioflow_root)
         self.dat2_weights = _resolve_weight_path(dat2_weights, self.studioflow_root)
         self.kandinsky_dir = _resolve_weight_path(kandinsky_dir, self.studioflow_root)
@@ -467,7 +540,9 @@ class _StudioFlowEngine:
 
             dtype = torch_mod.float16 if device.startswith("cuda") else torch_mod.float32
             model = AutoModelForImageSegmentation.from_pretrained(
-                self.birefnet_id, trust_remote_code=True
+                self.birefnet_id,
+                trust_remote_code=True,
+                revision=self.birefnet_revision,
             )
             self._birefnet = model.to(device=device, dtype=dtype).eval()
         return self._birefnet
@@ -532,9 +607,16 @@ class _StudioFlowEngine:
 
         try:
             from PIL import Image, ImageOps, UnidentifiedImageError
+            Image.MAX_IMAGE_PIXELS = _MAX_IMAGE_PIXELS
             with Image.open(BytesIO(raw_bytes)) as opened:
+                if (opened.width * opened.height) > _MAX_IMAGE_PIXELS:
+                    raise _PixelLimitError(f"Image exceeds {_MAX_IMAGE_PIXELS} pixel safety limit")
                 opened.load()
                 raw_img = ImageOps.exif_transpose(opened).convert("RGB")
+        except _PixelLimitError:
+            raise
+        except Image.DecompressionBombError as exc:
+            raise ValueError(f"Image exceeds {_MAX_IMAGE_PIXELS} pixel safety limit") from exc
         except (UnidentifiedImageError, OSError, ValueError) as exc:
             raise ValueError("Invalid raster image") from exc
 
@@ -576,14 +658,15 @@ class _StudioFlowEngine:
             deskew_deg = 0.0
 
             if track in ("realplksr", "dat2_bf16", "dat2_iclight_studio"):
+                fg_for_sr = _downscale_for_sr(fg_rgba, target_size)
                 upscaled_fg = _tiled_spandrel_sr(
-                    fg_rgba.convert("RGB"),
+                    fg_for_sr.convert("RGB"),
                     self._sr_model,
                     device=device,
                     dtype=self._sr_dtype,
                     model_scale=4,
                 )
-                alpha_scaled = fg_rgba.getchannel("A").resize(
+                alpha_scaled = fg_for_sr.getchannel("A").resize(
                     upscaled_fg.size, Image.Resampling.BICUBIC
                 )
                 upscaled_rgba = upscaled_fg.convert("RGBA")
@@ -681,6 +764,7 @@ class _StudioFlowEngine:
 def _make_handler(engine: _StudioFlowEngine) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        timeout = 30
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
@@ -748,10 +832,14 @@ def _make_handler(engine: _StudioFlowEngine) -> type[BaseHTTPRequestHandler]:
                 self._send_json(413, {"ok": False, "error": "Image exceeds 15 MB limit"})
                 return
 
-            target_size = max(512, min(4096, int(payload.get("target_size") or 2048)))
-            light_mix = max(0.0, min(1.0, float(payload.get("light_mix") if payload.get("light_mix") is not None else 0.45)))
-            occupancy = max(0.5, min(0.95, float(payload.get("occupancy") if payload.get("occupancy") is not None else 0.82)))
-            creativity = max(1, min(5, int(payload.get("creativity") or 2)))
+            try:
+                target_size = _parse_num_param(payload, "target_size", 2048, int, 512, 4096)
+                light_mix = _parse_num_param(payload, "light_mix", 0.45, float, 0.0, 1.0)
+                occupancy = _parse_num_param(payload, "occupancy", 0.82, float, 0.5, 0.95)
+                creativity = _parse_num_param(payload, "creativity", 2, int, 1, 5)
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+                return
             auto_level = bool(payload.get("auto_level", True))
             add_contact_shadow = bool(payload.get("add_contact_shadow", True))
 

@@ -270,7 +270,7 @@ def test_traceproxy_tail_decode_speed_and_non_json_502(monkeypatch: pytest.Monke
     assert r_chat.status_code == 502
     assert "Bad Gateway HTML" in r_chat.json()["detail"]
 
-    r_pass = cli.get("/some/raw/page")
+    r_pass = cli.get("/v1/some/raw/page")
     assert r_pass.status_code == 502
     assert r_pass.text == "Bad Gateway HTML"
 

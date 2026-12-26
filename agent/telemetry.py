@@ -64,23 +64,37 @@ def _read_gpus_nvidia_smi() -> list[dict[str, Any]]:
         return []
     gpus: list[dict[str, Any]] = []
     for line in proc.stdout.splitlines():
-        parts = [p.strip() for p in line.split(",")]
-        if len(parts) < 5:
+        if not line.strip() or "," not in line:
             continue
-        idx = _to_int(parts[0])
+        idx_s, rest = line.split(",", 1)
+        idx = _to_int(idx_s)
         if idx is None:
             continue
-        used_mib = _to_int(parts[3]) or 0
-        total_mib = _to_int(parts[4]) or 0
+        tail = [p.strip() for p in rest.rsplit(",", 6)]
+        if len(tail) == 7:
+            name, util_s, used_s, total_s, temp_s, pwr_s, lim_s = tail
+        else:
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) < 5:
+                continue
+            name = parts[1]
+            util_s = parts[2]
+            used_s = parts[3]
+            total_s = parts[4]
+            temp_s = parts[5] if len(parts) > 5 else ""
+            pwr_s = parts[6] if len(parts) > 6 else ""
+            lim_s = parts[7] if len(parts) > 7 else ""
+        used_mib = _to_int(used_s) or 0
+        total_mib = _to_int(total_s) or 0
         gpus.append({
             "index": idx,
-            "name": parts[1],
-            "util_pct": _to_float(parts[2]),
+            "name": name,
+            "util_pct": _to_float(util_s),
             "used_mib": used_mib,
             "total_mib": total_mib,
-            "temp_c": _to_float(parts[5]) if len(parts) > 5 else None,
-            "power_w": _to_float(parts[6]) if len(parts) > 6 else None,
-            "power_limit_w": _to_float(parts[7]) if len(parts) > 7 else None,
+            "temp_c": _to_float(temp_s) if temp_s else None,
+            "power_w": _to_float(pwr_s) if pwr_s else None,
+            "power_limit_w": _to_float(lim_s) if lim_s else None,
         })
     return gpus
 
@@ -442,6 +456,17 @@ def collect_telemetry(owner: str = "", allow_legacy: bool = False) -> dict[str, 
     }
 
 
+def _escape_prom_label(value: Any) -> str:
+    raw = "" if value is None else str(value)
+    return (
+        raw
+        .replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\n", "\\n")
+        .replace("\r", "")
+    )
+
+
 def format_prometheus(snap: dict[str, Any]) -> str:
     eng = snap.get("engine") or {}
     lr = eng.get("last_request") or {}
@@ -480,8 +505,8 @@ def format_prometheus(snap: dict[str, Any]) -> str:
         "# TYPE miyori_gpu_power_watts gauge",
     ]
     for g in snap.get("gpus") or []:
-        idx = g.get("index", 0)
-        name = str(g.get("name") or "").replace('"', '\\"')
+        idx = _escape_prom_label(g.get("index", 0))
+        name = _escape_prom_label(g.get("name"))
         lbl = f'gpu="{idx}",name="{name}"'
         lines.append(f"miyori_gpu_vram_used_mib{{{lbl}}} {int(g.get('used_mib') or 0)}")
         lines.append(f"miyori_gpu_vram_total_mib{{{lbl}}} {int(g.get('total_mib') or 0)}")

@@ -16,7 +16,7 @@ def catalog(tmp_path, monkeypatch):
         "roles": {"agent": "plain"},
         "profiles": {
             "plain": {"gpus": [0], "port": 9001, "model_path": str(tmp_path / "missing.gguf")},
-            "long": {"gpus": [1], "port": 9002, "model_path": str(tmp_path / "missing.gguf"),
+            "long": {"gpus": [3], "port": 9002, "model_path": str(tmp_path / "missing.gguf"),
                      "context": {"default": 524288, "max": 1048576}},
             "bad": {"gpus": [2], "port": 9003, "model_path": str(tmp_path / "missing.gguf"),
                     "context": {"default": 1048576, "max": 524288}},

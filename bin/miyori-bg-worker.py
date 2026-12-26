@@ -10,6 +10,9 @@ import importlib.util
 from io import BytesIO
 import json
 import os
+
+os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
+
 from pathlib import Path
 import sys
 import threading
@@ -22,9 +25,34 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 
 _MAX_BODY_BYTES = 15 * 1024 * 1024
 _MAX_IMAGE_EDGE = 2048
+_MAX_IMAGE_PIXELS = 36_000_000
+Image.MAX_IMAGE_PIXELS = _MAX_IMAGE_PIXELS
 _INPUT_SIZE = (1024, 1024)
 _IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32).reshape(1, 1, 3)
 _IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(1, 1, 3)
+
+
+class _PixelLimitError(ValueError):
+    """Raised when an input image exceeds the configured pixel safety cap."""
+
+
+def _visible_physical_gpu_ids() -> list[int] | None:
+    raw = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if raw is None:
+        return None
+    s = raw.strip()
+    if not s:
+        return []
+    ids: list[int] = []
+    for part in s.split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        try:
+            ids.append(int(tok))
+        except ValueError:
+            return None
+    return ids
 
 
 def _env(name: str, default: str = "") -> str:
@@ -39,6 +67,7 @@ def _env_int(name: str, default: int) -> int:
 
 
 DEFAULT_MODEL_ID = _env("MIYORI_BG_MODEL", "ZhengPeng7/BiRefNet")
+DEFAULT_MODEL_REVISION = _env("MIYORI_BG_REVISION", _env("HF_HUB_REVISION", "main"))
 DEFAULT_IDLE_SECONDS = max(30, _env_int("MIYORI_BG_IDLE_SECONDS", 300))
 DEFAULT_MIN_FREE_MIB = max(512, _env_int("MIYORI_BG_MIN_FREE_MIB", 2500))
 
@@ -46,8 +75,15 @@ DEFAULT_MIN_FREE_MIB = max(512, _env_int("MIYORI_BG_MIN_FREE_MIB", 2500))
 class _BgEngine:
     """Lazy-loading BiRefNet engine with dynamic GPU selection and idle VRAM unload."""
 
-    def __init__(self, model_id: str, idle_seconds: int, min_free_mib: int) -> None:
+    def __init__(
+        self,
+        model_id: str,
+        idle_seconds: int,
+        min_free_mib: int,
+        revision: str = DEFAULT_MODEL_REVISION,
+    ) -> None:
         self.model_id = model_id
+        self.revision = (revision or DEFAULT_MODEL_REVISION).strip() or "main"
         self.idle_seconds = idle_seconds
         self.min_free_mib = min_free_mib
         self._lock = threading.Lock()
@@ -71,7 +107,7 @@ class _BgEngine:
             return self._local_dir
         from huggingface_hub import snapshot_download
 
-        local = snapshot_download(repo_id=self.model_id)
+        local = snapshot_download(repo_id=self.model_id, revision=self.revision)
         self._local_dir = Path(local)
         return self._local_dir
 
@@ -79,10 +115,20 @@ class _BgEngine:
     def _pick_device(torch: Any, min_free_mib: int) -> str:
         if not torch.cuda.is_available():
             return "cpu"
+        allow_gpu1 = _env("MIYORI_BG_ALLOW_GPU1", "") == "1"
+        visible_ids = _visible_physical_gpu_ids()
         min_bytes = min_free_mib * 1024 * 1024
         best_idx = -1
         best_free = 0
         for idx in range(torch.cuda.device_count()):
+            if visible_ids is not None:
+                if idx >= len(visible_ids):
+                    continue
+                phys = visible_ids[idx]
+            else:
+                phys = idx
+            if phys == 1 and not allow_gpu1:
+                continue
             try:
                 free_b, _total_b = torch.cuda.mem_get_info(idx)
             except Exception:
@@ -332,10 +378,17 @@ def remove_background_bytes(
     pad: bool = True,
     pad_ratio: float = 0.07,
 ) -> tuple[bytes, bool, str]:
+    Image.MAX_IMAGE_PIXELS = _MAX_IMAGE_PIXELS
     try:
         with Image.open(BytesIO(raw)) as opened:
+            if (opened.width * opened.height) > _MAX_IMAGE_PIXELS:
+                raise _PixelLimitError(f"Image exceeds {_MAX_IMAGE_PIXELS} pixel safety limit")
             opened.load()
             img = ImageOps.exif_transpose(opened)
+    except _PixelLimitError:
+        raise
+    except Image.DecompressionBombError as exc:
+        raise ValueError(f"Image exceeds {_MAX_IMAGE_PIXELS} pixel safety limit") from exc
     except (UnidentifiedImageError, OSError, ValueError) as exc:
         raise ValueError("Invalid raster image") from exc
 
@@ -368,6 +421,7 @@ def remove_background_bytes(
 def _make_handler(engine: _BgEngine) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        timeout = 30
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return

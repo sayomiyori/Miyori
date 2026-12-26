@@ -14,9 +14,9 @@ import shutil
 import subprocess
 import time
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
 from starlette.responses import JSONResponse, StreamingResponse
@@ -24,6 +24,16 @@ from starlette.responses import JSONResponse, StreamingResponse
 MODEL_ID = "miyori_host_report"
 TZ = os.environ.get("MIYORI_TIMEZONE", "UTC")
 DISK_PATHS = [p for p in os.environ.get("MIYORI_DISK_PATHS", "/").split(",") if p.strip()]
+
+
+def _safe_tz(name: str):
+    clean = (name or "UTC").strip()
+    try:
+        return ZoneInfo(clean)
+    except (ZoneInfoNotFoundError, KeyError, ValueError):
+        if clean.lower() in ("europe/moscow", "msk", "utc+3"):
+            return timezone(timedelta(hours=3), name="MSK")
+        return timezone.utc
 
 
 def vllm_weights(port: int) -> str:
@@ -96,8 +106,14 @@ def gpu_lines() -> list[str]:
     )
     lines = []
     for row in data.stdout.splitlines():
-        index, name, free, total = row.split(", ")
-        lines.append(f"• GPU {index} · {name}: {int(free) / 1024:.2f} free of "
+        if not row.strip() or "," not in row:
+            continue
+        idx_part, rest = row.split(",", 1)
+        tail_parts = rest.rsplit(",", 2)
+        if len(tail_parts) != 3:
+            continue
+        name, free, total = (p.strip() for p in tail_parts)
+        lines.append(f"• GPU {idx_part.strip()} · {name}: {int(free) / 1024:.2f} free of "
                      f"{int(total) / 1024:.2f} GiB")
     return lines or ["• No data"]
 
@@ -114,7 +130,7 @@ def disk_lines() -> list[str]:
 
 
 def report() -> str:
-    stamp = datetime.now(ZoneInfo(TZ)).strftime("%Y-%m-%d %H:%M:%S %Z")
+    stamp = datetime.now(_safe_tz(TZ)).strftime("%Y-%m-%d %H:%M:%S %Z")
     sections = [f"Miyori host report · {stamp}"]
     for title, read in [("Language models", model_lines), ("GPU memory", gpu_lines),
                         ("Disks", disk_lines)]:

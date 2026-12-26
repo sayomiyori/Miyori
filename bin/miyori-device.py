@@ -18,6 +18,64 @@ import httpx
 
 DEFAULT_CONFIG = Path.home() / ".miyori" / "device.json"
 MAX_READ_BYTES = 256_000
+MAX_WRITE_BYTES = 4 * 1024 * 1024
+
+
+def _split_windows_argv(command: str) -> list[str]:
+    """Parse a Windows command line following CommandLineToArgvW quoting rules."""
+    argv: list[str] = []
+    buf: list[str] = []
+    in_token = False
+    in_quote = False
+    i = 0
+    n = len(command)
+    while i < n:
+        ch = command[i]
+        if ch in (" ", "\t") and not in_quote:
+            if in_token:
+                argv.append("".join(buf))
+                buf.clear()
+                in_token = False
+            i += 1
+            continue
+        in_token = True
+        if ch == "\\":
+            bs = 0
+            while i < n and command[i] == "\\":
+                bs += 1
+                i += 1
+            if i < n and command[i] == '"':
+                buf.append("\\" * (bs // 2))
+                if bs % 2 == 1:
+                    buf.append('"')
+                else:
+                    in_quote = not in_quote
+                i += 1
+            else:
+                buf.append("\\" * bs)
+            continue
+        if ch == '"':
+            if in_quote and i + 1 < n and command[i + 1] == '"':
+                buf.append('"')
+                i += 2
+            else:
+                in_quote = not in_quote
+                i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    if in_quote:
+        raise ValueError("unterminated quote in command")
+    if in_token:
+        argv.append("".join(buf))
+    return argv
+
+
+def _split_command_argv(command: str, *, is_windows: bool | None = None) -> list[str]:
+    win = (os.name == "nt") if is_windows is None else bool(is_windows)
+    if win:
+        return _split_windows_argv(command)
+    return shlex.split(command, posix=True)
 
 
 def resolve_sandbox_path(root: Path, rel_path: str = ".") -> Path:
@@ -77,9 +135,12 @@ def execute_command(
                 return {"ok": False, "error": "device started without --allow-write"}
             target = resolve_sandbox_path(root, str(params.get("path") or ""))
             content = str(params.get("content") or "")
+            raw_bytes = content.encode("utf-8")
+            if len(raw_bytes) > MAX_WRITE_BYTES:
+                return {"ok": False, "error": f"content exceeds {MAX_WRITE_BYTES} byte limit"}
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(content, encoding="utf-8")
-            return {"ok": True, "result": {"bytes": len(content.encode("utf-8"))}}
+            target.write_bytes(raw_bytes)
+            return {"ok": True, "result": {"bytes": len(raw_bytes)}}
 
         if action == "run_shell":
             if not allow_shell:
@@ -90,7 +151,7 @@ def execute_command(
             cwd = resolve_sandbox_path(root, str(params.get("path") or "."))
             if not cwd.is_dir():
                 return {"ok": False, "error": "invalid working directory"}
-            argv = shlex.split(command, posix=(os.name != "nt"))
+            argv = _split_command_argv(command)
             if not argv:
                 return {"ok": False, "error": "empty command"}
             timeout = max(1, min(int(params.get("timeout") or 30), 60))

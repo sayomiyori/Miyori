@@ -26,7 +26,12 @@ ROOT = Path(__file__).resolve().parent.parent
 _VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 
-def _expand_vars(value: str, extra_env: dict[str, str] | None = None) -> tuple[str, bool]:
+def _expand_vars(
+    value: str,
+    extra_env: dict[str, str] | None = None,
+    *,
+    max_hops: int = 4,
+) -> tuple[str, bool]:
     missing = False
 
     def _sub(match: re.Match[str]) -> str:
@@ -39,7 +44,14 @@ def _expand_vars(value: str, extra_env: dict[str, str] | None = None) -> tuple[s
             missing = True
         return val
 
-    return _VAR_RE.sub(_sub, value), missing
+    cur = value
+    for _ in range(max(1, max_hops)):
+        nxt = _VAR_RE.sub(_sub, cur)
+        if nxt == cur or not _VAR_RE.search(nxt):
+            cur = nxt
+            break
+        cur = nxt
+    return cur, missing
 
 
 def is_local_url(url: str) -> bool:
@@ -157,7 +169,7 @@ def _discover_mcp_target(explicit: str, extra_auth: str = "") -> tuple[str, dict
     if explicit.strip():
         return explicit.strip(), hdrs
 
-    fallback: tuple[str, dict[str, str]] | None = None
+    missing_detail = ""
     for candidate in (ROOT / "agent" / "mcp.json", ROOT / "config" / "mcp" / "servers.json"):
         if not candidate.is_file():
             continue
@@ -165,34 +177,45 @@ def _discover_mcp_target(explicit: str, extra_auth: str = "") -> tuple[str, dict
             cfg = json.loads(candidate.read_text(encoding="utf-8-sig"))
         except (OSError, ValueError):
             continue
-        for spec in (cfg.get("servers") or {}).values():
+        for srv_name, spec in (cfg.get("servers") or {}).items():
             if not isinstance(spec, dict) or spec.get("disabled") or not spec.get("url"):
                 continue
-            url = str(spec["url"])
-            env_map = {str(k): str(v) for k, v in (spec.get("env") or {}).items()}
-            srv_hdrs: dict[str, str] = {}
+            raw_env = {str(k): str(v) for k, v in (spec.get("env") or {}).items()}
+            env_map: dict[str, str] = {}
+            for ek, ev in raw_env.items():
+                other_env = {ok: ov for ok, ov in raw_env.items() if ok != ek}
+                expanded_ev, _ = _expand_vars(ev, other_env)
+                env_map[ek] = expanded_ev
             missing_var = False
+            url, url_miss = _expand_vars(str(spec["url"]), env_map)
+            url = url.strip()
+            if url_miss or not url:
+                missing_var = True
+            has_cli_auth = bool(hdrs.get("Authorization"))
+            srv_hdrs: dict[str, str] = {}
             for k, v in (spec.get("headers") or {}).items():
+                if has_cli_auth and str(k).lower() == "authorization":
+                    continue
                 expanded, miss = _expand_vars(str(v), env_map)
                 clean = expanded.strip()
                 if miss:
                     missing_var = True
                 if clean and clean.lower() != "bearer":
                     srv_hdrs[str(k)] = clean
-            if spec.get("auth"):
+            if spec.get("auth") and not has_cli_auth and not any(k.lower() == "authorization" for k in srv_hdrs):
                 expanded_auth, miss = _expand_vars(str(spec["auth"]), env_map)
                 clean_auth = expanded_auth.strip()
                 if miss:
                     missing_var = True
-                if clean_auth and clean_auth.lower() != "bearer" and not any(k.lower() == "authorization" for k in srv_hdrs):
+                if clean_auth and clean_auth.lower() != "bearer":
                     srv_hdrs["Authorization"] = clean_auth
             srv_hdrs.update(hdrs)
             if not missing_var:
                 return url, srv_hdrs
-            if fallback is None:
-                fallback = (url, srv_hdrs)
-    if fallback is not None:
-        return fallback
+            if not missing_detail:
+                missing_detail = f"MCP server {srv_name!r} ({url}) references unset ${{VAR}} environment placeholder(s)"
+    if missing_detail:
+        raise RuntimeError(missing_detail)
     return "", hdrs
 
 
