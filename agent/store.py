@@ -580,6 +580,8 @@ def history(session_id: str, limit: int | None = None) -> list[dict]:
         msg = {"role": row["role"], "content": row["content"]}
         if extra.get("tool_calls"):
             msg["tool_calls"] = extra["tool_calls"]
+        if extra.get("thinking_blocks"):
+            msg["thinking_blocks"] = extra["thinking_blocks"]
         if extra.get("tool_call_id"):
             msg["tool_call_id"] = extra["tool_call_id"]
         if extra.get("name"):

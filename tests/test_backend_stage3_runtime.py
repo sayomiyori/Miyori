@@ -227,3 +227,152 @@ def test_compaction_preserves_over_200_msgs_concurrent_appends_active_409_and_ap
     assert parsed["ok"] is True and parsed["truncated"] is True and parsed["original_chars"] == len(huge)
 
 
+def test_provider_protocols_openai_anthropic_gemini_parallel_tools_and_missing_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent import core, providers, store
+    from models import registry
+
+    # 1. Gemini 2.5 Pro is always-thinking (never sends reasoning_effort="none")
+    assert providers.infer_thinking_mode("api:gemini/gemini-2.5-pro") == "always"
+    assert registry.infer_thinking_mode("gemini-2.5-pro") == "always"
+
+    # 2. OpenAI gpt-5.4 / o3 sends max_completion_tokens and omits temperature/top_p
+    captured_bodies: list[dict] = []
+
+    class _FakeResp:
+        status_code = 200
+
+        def __init__(self, lines: list[str]):
+            self._lines = lines
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def aiter_lines(self):
+            for ln in self._lines:
+                yield ln
+
+    class _FakeAsyncCli:
+        def __init__(self, **kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        def stream(self, method: str, url: str, json: dict = None, **kw):
+            captured_bodies.append(dict(json or {}))
+            if "/messages" in url:
+                return _FakeResp([
+                    'data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}',
+                    'data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Step A"}}',
+                    'data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig_xyz"}}',
+                    'data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"read_file"}}',
+                    'data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\\"path\\":\\"a.txt\\"}"}}',
+                    'data: {"type":"message_delta","usage":{"output_tokens":12}}',
+                ])
+            # OpenAI parallel tool_calls lacking "index" and "id"
+            return _FakeResp([
+                'data: {"choices":[{"delta":{"tool_calls":[{"function":{"name":"read_file","arguments":"{\\"path\\":\\"a.txt\\"}"}},{"function":{"name":"list_dir","arguments":"{\\"path\\":\\".\\"}"}}]}}]}',
+                "data: [DONE]",
+            ])
+
+    monkeypatch.setattr(core.httpx, "AsyncClient", _FakeAsyncCli)
+    monkeypatch.setattr(providers.httpx, "AsyncClient", _FakeAsyncCli)
+
+    c, r, calls, _ = asyncio.run(
+        core._chat_stream(
+            [{"role": "user", "content": "hi"}],
+            [],
+            "https://api.openai.com/v1",
+            "gpt-5.4",
+            token="sk-test",
+            max_tokens=4096,
+            thinking=True,
+            effort="medium",
+            protocol="openai",
+        )
+    )
+    assert "max_completion_tokens" in captured_bodies[-1]
+    assert "max_tokens" not in captured_bodies[-1]
+    assert "temperature" not in captured_bodies[-1] and "top_p" not in captured_bodies[-1]
+    assert len(calls) == 2
+    assert calls[0]["function"]["name"] == "read_file" and calls[0]["id"] == "call_0"
+    assert calls[1]["function"]["name"] == "list_dir" and calls[1]["id"] == "call_1"
+
+    # 3. Anthropic thinking + signature_delta capture and post-compaction role normalization
+    _, a_reason, a_calls, _ = asyncio.run(
+        providers.stream_anthropic(
+            [
+                {"role": "system", "content": "sys"},
+                {"role": "assistant", "content": "[Manual /compact checkpoint]\nSummary"},
+                {"role": "assistant", "content": "Followup assistant text"},
+                {"role": "user", "content": "Continue"},
+            ],
+            [],
+            "https://api.anthropic.com/v1",
+            "claude-sonnet-4-6",
+            "sk-ant-test",
+            4096,
+            thinking=True,
+            effort="medium",
+        )
+    )
+    anth_sent = captured_bodies[-1]["messages"]
+    assert anth_sent[0]["role"] == "user"
+    assert all(anth_sent[i]["role"] != anth_sent[i + 1]["role"] for i in range(len(anth_sent) - 1))
+    assert a_reason == "Step A"
+    assert a_calls and a_calls[0]["_anthropic_thinking"][0]["signature"] == "sig_xyz"
+
+    # Replaying signed thinking_blocks into _to_anthropic_payload preserves them before tool_use
+    _, replay_msgs, _ = providers._to_anthropic_payload(
+        [
+            {"role": "user", "content": "read"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "toolu_1", "type": "function", "function": {"name": "read_file", "arguments": '{"path":"a.txt"}'}}],
+                "thinking_blocks": a_calls[0]["_anthropic_thinking"],
+            },
+            {"role": "tool", "tool_call_id": "toolu_1", "content": "ok"},
+        ],
+        [],
+    )
+    assert replay_msgs[1]["content"][0]["type"] == "thinking"
+    assert replay_msgs[1]["content"][0]["signature"] == "sig_xyz"
+    assert providers._anthropic_history_supports_thinking(replay_msgs) is True
+
+    # Missing thinking signature in old assistant tool_use omits thinking instead of HTTP 400
+    _, legacy_msgs, _ = providers._to_anthropic_payload(
+        [
+            {"role": "user", "content": "read"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "toolu_1", "type": "function", "function": {"name": "read_file", "arguments": '{}'}}],
+            },
+            {"role": "tool", "tool_call_id": "toolu_1", "content": "ok"},
+        ],
+        [],
+    )
+    assert providers._anthropic_history_supports_thinking(legacy_msgs) is False
+
+    # 4. Missing catalog model raises explicit RuntimeError instead of silently falling back to :8081
+    cat_file = tmp_path / "profiles.json"
+    cat_file.write_text(
+        json.dumps({"roles": {"agent": "known-m"}, "profiles": {"known-m": {"backend": "seppia", "port": 18003, "gpus": [0]}}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(registry, "CATALOG", cat_file)
+    monkeypatch.setattr(core, "model_registry", registry)
+    with pytest.raises(RuntimeError, match="not registered"):
+        core.endpoint_info("nonexistent-model-xyz")
+
+
+

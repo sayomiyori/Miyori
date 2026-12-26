@@ -362,14 +362,24 @@ def _is_local_url(base: str) -> bool:
     return security.is_local_url(base)
 
 
-_ALWAYS_THINKING_RE = re.compile(
-    r"(muse-glimmer|nemochonk|\bo1\b|\bo3\b|\bo4(?:-mini)?\b|deepseek-r1|reasoner|\bqwq\b|\br1\b|-thinking\b)",
-    re.IGNORECASE,
-)
-_NO_THINKING_RE = re.compile(
-    r"(gpt-4o|gpt-4\.1|gpt-4-turbo|gpt-3\.5|codestral|whisper|tts-|embedding)",
-    re.IGNORECASE,
-)
+try:
+    from models.registry import _ALWAYS_THINKING_RE, _NO_THINKING_RE
+except ImportError:
+    _ALWAYS_THINKING_RE = re.compile(
+        r"(muse-glimmer|nemochonk|gemini-2\.5-pro|\bo1\b|\bo3\b|\bo4(?:-mini)?\b|deepseek-r1|reasoner|\bqwq\b|\br1\b|-thinking\b)",
+        re.IGNORECASE,
+    )
+    _NO_THINKING_RE = re.compile(
+        r"(gpt-4o|gpt-4\.1|gpt-4-turbo|gpt-3\.5|codestral|whisper|tts-|embedding)",
+        re.IGNORECASE,
+    )
+
+_OPENAI_REASONING_RE = re.compile(r"(?:^|/)(?:o1|o3|o4|gpt-5)(?:[-.]|$)", re.IGNORECASE)
+
+
+def is_openai_reasoning_model(model_name: str) -> bool:
+    """True for OpenAI reasoning/GPT-5 models requiring max_completion_tokens."""
+    return bool(_OPENAI_REASONING_RE.search(str(model_name or "").strip()))
 
 
 def infer_thinking_mode(model_id: str, protocol: str = "openai") -> str:
@@ -517,6 +527,13 @@ async def test_provider_connection(provider_id: str) -> dict[str, Any]:
         return {"ok": False, "error": last_err, "models": prov.get("models") or []}
 
 
+def _to_blocks(content: Any) -> list[dict]:
+    if isinstance(content, list):
+        return [b for b in content if isinstance(b, dict)]
+    txt = str(content or "")
+    return [{"type": "text", "text": txt}] if txt else []
+
+
 def _to_anthropic_payload(messages: list[dict], schema: list[dict]) -> tuple[str, list[dict], list[dict]]:
     sys_parts: list[str] = []
     out_msgs: list[dict] = []
@@ -542,6 +559,13 @@ def _to_anthropic_payload(messages: list[dict], schema: list[dict]) -> tuple[str
                     })
         return blocks or ""
 
+    def _append_msg(role: str, content: Any) -> None:
+        if out_msgs and out_msgs[-1]["role"] == role:
+            merged = _to_blocks(out_msgs[-1]["content"]) + _to_blocks(content)
+            out_msgs[-1]["content"] = merged or ""
+        else:
+            out_msgs.append({"role": role, "content": content})
+
     for msg in messages:
         role = msg.get("role")
         if role == "system":
@@ -554,13 +578,24 @@ def _to_anthropic_payload(messages: list[dict], schema: list[dict]) -> tuple[str
                 "tool_use_id": str(msg.get("tool_call_id") or ""),
                 "content": str(msg.get("content") or ""),
             }
-            if out_msgs and out_msgs[-1]["role"] == "user" and isinstance(out_msgs[-1]["content"], list):
-                out_msgs[-1]["content"].append(block)
-            else:
-                out_msgs.append({"role": "user", "content": [block]})
+            _append_msg("user", [block])
             continue
         if role == "assistant" and msg.get("tool_calls"):
             blocks: list[dict] = []
+            for tb in (msg.get("thinking_blocks") or []):
+                if not isinstance(tb, dict):
+                    continue
+                if tb.get("type") == "thinking" and tb.get("signature"):
+                    blocks.append({
+                        "type": "thinking",
+                        "thinking": str(tb.get("thinking") or ""),
+                        "signature": str(tb["signature"]),
+                    })
+                elif tb.get("type") == "redacted_thinking" and tb.get("data"):
+                    blocks.append({
+                        "type": "redacted_thinking",
+                        "data": str(tb["data"]),
+                    })
             if msg.get("content"):
                 blocks.append({"type": "text", "text": str(msg["content"])})
             for tc in msg["tool_calls"]:
@@ -575,12 +610,16 @@ def _to_anthropic_payload(messages: list[dict], schema: list[dict]) -> tuple[str
                     "name": str(fn.get("name") or ""),
                     "input": parsed if isinstance(parsed, dict) else {},
                 })
-            out_msgs.append({"role": "assistant", "content": blocks})
+            _append_msg("assistant", blocks)
             continue
-        out_msgs.append({
-            "role": "assistant" if role == "assistant" else "user",
-            "content": _conv_content(msg.get("content")),
-        })
+        _append_msg(
+            "assistant" if role == "assistant" else "user",
+            _conv_content(msg.get("content")),
+        )
+
+    # Anthropic requires the conversation to begin with a user turn.
+    if out_msgs and out_msgs[0]["role"] == "assistant":
+        out_msgs.insert(0, {"role": "user", "content": "[Session resumed from compaction checkpoint]"})
 
     tools_out = []
     for entry in schema:
@@ -591,6 +630,22 @@ def _to_anthropic_payload(messages: list[dict], schema: list[dict]) -> tuple[str
             "input_schema": fn.get("parameters") or {"type": "object", "properties": {}},
         })
     return "\n\n".join(sys_parts), out_msgs, tools_out
+
+
+def _anthropic_history_supports_thinking(anth_msgs: list[dict]) -> bool:
+    """Anthropic rejects thinking=enabled if a prior assistant tool_use turn lacks thinking blocks."""
+    for m in anth_msgs:
+        if m.get("role") != "assistant":
+            continue
+        content = m.get("content")
+        if not isinstance(content, list):
+            continue
+        has_tool_use = any(isinstance(b, dict) and b.get("type") == "tool_use" for b in content)
+        if has_tool_use:
+            first_type = content[0].get("type") if content and isinstance(content[0], dict) else ""
+            if first_type not in ("thinking", "redacted_thinking"):
+                return False
+    return True
 
 
 async def stream_anthropic(
@@ -624,7 +679,7 @@ async def stream_anthropic(
         body["system"] = system_txt
     if anth_tools:
         body["tools"] = anth_tools
-    if thinking and int(max_tokens) >= 2048:
+    if thinking and int(max_tokens) >= 2048 and _anthropic_history_supports_thinking(anth_msgs):
         budget_map = {"low": 1024, "medium": 2048, "high": 6144, "max": 10240}
         b_tok = min(int(max_tokens) - 512, budget_map.get(effort, 2048))
         if b_tok >= 1024:
@@ -645,6 +700,7 @@ async def stream_anthropic(
     reasoning_buf_len = 0
     last_r_flush = time.perf_counter()
     tool_blocks: dict[int, dict] = {}
+    thinking_blocks_map: dict[int, dict] = {}
     usage: dict[str, Any] = {}
 
     async with httpx.AsyncClient(timeout=httpx.Timeout(20, read=600), trust_env=not _is_local_url(base)) as cli:
@@ -676,7 +732,8 @@ async def stream_anthropic(
                 elif etype == "content_block_start":
                     idx = int(ev.get("index", 0))
                     cb = ev.get("content_block") or {}
-                    if cb.get("type") == "tool_use":
+                    cb_type = cb.get("type")
+                    if cb_type == "tool_use":
                         tool_name = str(cb.get("name") or "")
                         tool_blocks[idx] = {
                             "id": str(cb.get("id") or f"call_{idx}"),
@@ -685,6 +742,17 @@ async def stream_anthropic(
                         }
                         if on_tool_prepare is not None and tool_name:
                             await on_tool_prepare(tool_name)
+                    elif cb_type == "thinking":
+                        thinking_blocks_map[idx] = {
+                            "type": "thinking",
+                            "thinking": str(cb.get("thinking") or ""),
+                            "signature": str(cb.get("signature") or ""),
+                        }
+                    elif cb_type == "redacted_thinking":
+                        thinking_blocks_map[idx] = {
+                            "type": "redacted_thinking",
+                            "data": str(cb.get("data") or ""),
+                        }
                 elif etype == "content_block_delta":
                     idx = int(ev.get("index", 0))
                     delta = ev.get("delta") or {}
@@ -704,6 +772,8 @@ async def stream_anthropic(
                                     last_c_flush = now_c
                     elif dtype == "thinking_delta":
                         tpiece = str(delta.get("thinking") or "")
+                        if idx in thinking_blocks_map and thinking_blocks_map[idx].get("type") == "thinking":
+                            thinking_blocks_map[idx]["thinking"] += tpiece
                         if tpiece:
                             reasoning.append(tpiece)
                             if on_reasoning is not None:
@@ -715,6 +785,9 @@ async def stream_anthropic(
                                     reasoning_buf.clear()
                                     reasoning_buf_len = 0
                                     last_r_flush = now_r
+                    elif dtype == "signature_delta" and idx in thinking_blocks_map:
+                        if thinking_blocks_map[idx].get("type") == "thinking":
+                            thinking_blocks_map[idx]["signature"] += str(delta.get("signature") or "")
                     elif dtype == "input_json_delta" and idx in tool_blocks:
                         tool_blocks[idx]["function"]["arguments"] += str(delta.get("partial_json") or "")
 
@@ -726,6 +799,16 @@ async def stream_anthropic(
         content_buf.clear()
 
     calls = [tool_blocks[k] for k in sorted(tool_blocks)]
+    signed_thinking = [
+        thinking_blocks_map[k]
+        for k in sorted(thinking_blocks_map)
+        if (
+            (thinking_blocks_map[k].get("type") == "thinking" and thinking_blocks_map[k].get("signature"))
+            or (thinking_blocks_map[k].get("type") == "redacted_thinking" and thinking_blocks_map[k].get("data"))
+        )
+    ]
+    if calls and signed_thinking:
+        calls[0]["_anthropic_thinking"] = signed_thinking
     if "prompt_tokens" in usage or "completion_tokens" in usage:
         usage["total_tokens"] = int(usage.get("prompt_tokens", 0)) + int(usage.get("completion_tokens", 0))
     return "".join(content), "".join(reasoning), calls, usage
@@ -805,16 +888,16 @@ def ask_external_sync(
             }
             if api_key:
                 headers["Authorization"] = f"Bearer {api_key}"
-            resp = cli.post(
-                url,
-                headers=headers,
-                json={
-                    "model": remote_model,
-                    "messages": [{"role": "user", "content": prompt_text}],
-                    "max_tokens": safe_max,
-                    "stream": False,
-                },
-            )
+            req_body: dict[str, Any] = {
+                "model": remote_model,
+                "messages": [{"role": "user", "content": prompt_text}],
+                "stream": False,
+            }
+            if is_openai_reasoning_model(remote_model) and not _is_local_url(base):
+                req_body["max_completion_tokens"] = safe_max
+            else:
+                req_body["max_tokens"] = safe_max
+            resp = cli.post(url, headers=headers, json=req_body)
             if resp.status_code >= 400:
                 return {"ok": False, "error": f"model HTTP {resp.status_code}: {resp.text[:300]}"}
             data = resp.json()

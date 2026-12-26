@@ -494,15 +494,26 @@ async def cancel_all_active_turns(timeout: float = 3.0) -> int:
     return count
 
 
+def _registry_catalog_exists() -> bool:
+    if model_registry is None:
+        return False
+    cat_fn = getattr(model_registry, "_catalog_path", None)
+    cat_path = cat_fn() if callable(cat_fn) else getattr(model_registry, "CATALOG", None)
+    if isinstance(cat_path, Path):
+        return cat_path.is_file()
+    return True
+
+
 def default_model() -> str:
-    """The `agent` role from the catalog, falling back to the environment."""
+    """The `agent` role from the catalog, falling back to env only when no catalog exists."""
     if model_registry is not None:
         try:
             bound = model_registry.model_for_role("agent")
             if bound:
                 return bound
-        except model_registry.RegistryError:
-            pass
+        except model_registry.RegistryError as exc:
+            if _registry_catalog_exists():
+                raise RuntimeError(str(exc)) from exc
     return MODEL_NAME
 
 
@@ -523,14 +534,17 @@ def endpoint_info(model: str | None) -> tuple[str, str, str, str, int | None]:
     name = (model or "").strip() or default_model()
     if name.startswith("api:"):
         info = providers_mod.resolve_model(name)
-        assert info is not None
+        if info is None:
+            raise RuntimeError(f"unknown API model: {name}")
         return info["base"], info["remote_model"], info["api_key"], info["protocol"], info["context_max"]
     if model_registry is None:
         return MODEL_BASE, name, "", "local", None
     try:
         return model_registry.base_for(name), name, model_registry.token_for(name), "local", None
-    except model_registry.RegistryError:
-        return MODEL_BASE, name, "", "local", None
+    except model_registry.RegistryError as exc:
+        if not _registry_catalog_exists():
+            return MODEL_BASE, name, "", "local", None
+        raise RuntimeError(str(exc)) from exc
 
 
 def endpoint(model: str | None) -> tuple[str, str, str]:
@@ -1009,6 +1023,11 @@ async def _chat_stream(messages: list[dict], schema: list[dict],
         ):
             prof = EFFORT_PROFILES.get(str(eff_effort).lower(), EFFORT_PROFILES["medium"])
             body["reasoning_effort"] = prof["reasoning_effort"]
+        if providers_mod.is_openai_reasoning_model(name) and not providers_mod._is_local_url(url):
+            body["max_completion_tokens"] = body.pop("max_tokens")
+            if body.get("reasoning_effort") != "none":
+                body.pop("temperature", None)
+                body.pop("top_p", None)
     if schema:
         body["tools"] = schema
         body["tool_choice"] = "auto"
@@ -1124,14 +1143,20 @@ async def _chat_stream(messages: list[dict], schema: list[dict],
                                     if c_split:
                                         await _push_content(c_split)
                             for tc in delta.get("tool_calls") or []:
-                                idx = int(tc.get("index", 0))
+                                fn = tc.get("function") or {}
+                                raw_idx = tc.get("index")
+                                if raw_idx is not None:
+                                    idx = int(raw_idx)
+                                elif calls and (tc.get("id") or fn.get("name")):
+                                    idx = len(calls)
+                                else:
+                                    idx = max(0, len(calls) - 1)
                                 while len(calls) <= idx:
                                     calls.append({"id": "", "type": "function",
                                                   "function": {"name": "", "arguments": ""}})
                                 slot = calls[idx]
                                 if tc.get("id"):
                                     slot["id"] = tc["id"]
-                                fn = tc.get("function") or {}
                                 if fn.get("name"):
                                     slot["function"]["name"] += fn["name"]
                                 if fn.get("arguments"):
@@ -1145,6 +1170,9 @@ async def _chat_stream(messages: list[dict], schema: list[dict],
                                     announced_tools.add(idx)
                                     await eff_on_tool_prepare(slot["function"]["name"])
                     break
+    for i, slot in enumerate(calls):
+        if not slot.get("id"):
+            slot["id"] = f"call_{i}"
     if not saw_structured_think:
         r_tail, c_tail = think_splitter.flush()
         if r_tail:
@@ -3068,10 +3096,18 @@ async def _run_turn_inner(
                 })
                 return "completed", ""
 
-            assistant_msg = {"role": "assistant", "content": content, "tool_calls": calls}
+            thinking_blocks = None
+            if calls and isinstance(calls[0], dict) and "_anthropic_thinking" in calls[0]:
+                thinking_blocks = calls[0].pop("_anthropic_thinking")
+            assistant_msg: dict[str, Any] = {"role": "assistant", "content": content, "tool_calls": calls}
+            if thinking_blocks:
+                assistant_msg["thinking_blocks"] = thinking_blocks
             messages.append(assistant_msg)
             if not ephemeral:
-                store.append(session_id, "assistant", content, {"tool_calls": calls, "usage": usage})
+                a_extra: dict[str, Any] = {"tool_calls": calls, "usage": usage}
+                if thinking_blocks:
+                    a_extra["thinking_blocks"] = thinking_blocks
+                store.append(session_id, "assistant", content, a_extra)
 
             responded_idx = -1
             try:
