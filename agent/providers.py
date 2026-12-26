@@ -144,6 +144,7 @@ PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
 }
 
 _VALID_PID = re.compile(r"^[A-Za-z0-9_-]{1,48}$")
+_STATE_LOCK = threading.RLock()
 
 
 def _providers_file() -> Path:
@@ -175,17 +176,18 @@ def _read_state() -> dict[str, Any]:
 
 
 def _write_state(data: dict[str, Any]) -> None:
-    path = _providers_file()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    try:
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp, path)
-    finally:
+    with _STATE_LOCK:
+        path = _providers_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        try:
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, path)
+        finally:
+            with contextlib.suppress(OSError):
+                tmp.unlink()
         with contextlib.suppress(OSError):
-            tmp.unlink()
-    with contextlib.suppress(OSError):
-        os.chmod(path, 0o600)
+            os.chmod(path, 0o600)
 
 
 def mask_key(raw: str) -> str:
@@ -237,80 +239,83 @@ def _slug_id(kind: str, label: str, existing: dict[str, Any]) -> str:
 
 
 def upsert_provider(spec: dict[str, Any]) -> dict[str, Any]:
-    st = _read_state()
-    kind = str(spec.get("kind") or "custom").strip().lower()
-    preset = PROVIDER_PRESETS.get(kind, PROVIDER_PRESETS["custom"])
-    raw_id = str(spec.get("id") or "").strip()
-    pid = raw_id or _slug_id(kind, str(spec.get("label") or ""), st["providers"])
-    if not _VALID_PID.fullmatch(pid):
-        raise ValueError("provider id: 1-48 chars [A-Za-z0-9_-]")
+    with _STATE_LOCK:
+        st = _read_state()
+        kind = str(spec.get("kind") or "custom").strip().lower()
+        preset = PROVIDER_PRESETS.get(kind, PROVIDER_PRESETS["custom"])
+        raw_id = str(spec.get("id") or "").strip()
+        pid = raw_id or _slug_id(kind, str(spec.get("label") or ""), st["providers"])
+        if not _VALID_PID.fullmatch(pid):
+            raise ValueError("provider id: 1-48 chars [A-Za-z0-9_-]")
 
-    prev = st["providers"].get(pid) if isinstance(st["providers"].get(pid), dict) else {}
-    base = security.validate_provider_base_url(
-        str(spec.get("base") if spec.get("base") is not None else (prev.get("base") or preset["base"]))
-    )
+        prev = st["providers"].get(pid) if isinstance(st["providers"].get(pid), dict) else {}
+        base = security.validate_provider_base_url(
+            str(spec.get("base") if spec.get("base") is not None else (prev.get("base") or preset["base"]))
+        )
 
-    protocol = str(spec.get("protocol") or prev.get("protocol") or preset["protocol"]).strip().lower()
-    if protocol not in ("openai", "anthropic"):
-        raise ValueError("protocol must be openai or anthropic")
+        protocol = str(spec.get("protocol") or prev.get("protocol") or preset["protocol"]).strip().lower()
+        if protocol not in ("openai", "anthropic"):
+            raise ValueError("protocol must be openai or anthropic")
 
-    label = str(spec.get("label") or prev.get("label") or preset["label"]).strip()[:80] or pid
-    raw_models = spec.get("models")
-    if isinstance(raw_models, str):
-        models = [m.strip() for m in raw_models.replace("\n", ",").split(",") if m.strip()]
-    elif isinstance(raw_models, list):
-        models = [str(m).strip() for m in raw_models if str(m).strip()]
-    else:
-        models = list(prev.get("models") or preset["models"])
+        label = str(spec.get("label") or prev.get("label") or preset["label"]).strip()[:80] or pid
+        raw_models = spec.get("models")
+        if isinstance(raw_models, str):
+            models = [m.strip() for m in raw_models.replace("\n", ",").split(",") if m.strip()]
+        elif isinstance(raw_models, list):
+            models = [str(m).strip() for m in raw_models if str(m).strip()]
+        else:
+            models = list(prev.get("models") or preset["models"])
 
-    api_key = prev.get("api_key", "")
-    if spec.get("clear_key"):
-        api_key = ""
-    elif spec.get("api_key") is not None and str(spec.get("api_key")).strip():
-        api_key = str(spec.get("api_key")).strip()
+        api_key = prev.get("api_key", "")
+        if spec.get("clear_key"):
+            api_key = ""
+        elif spec.get("api_key") is not None and str(spec.get("api_key")).strip():
+            api_key = str(spec.get("api_key")).strip()
 
-    default_ctx = 200000 if protocol == "anthropic" else int(preset.get("context_max") or 524288)
-    context_max = max(4096, int(spec.get("context_max") or prev.get("context_max") or default_ctx))
-    enabled = bool(spec.get("enabled", prev.get("enabled", True)))
+        default_ctx = 200000 if protocol == "anthropic" else int(preset.get("context_max") or 524288)
+        context_max = max(4096, int(spec.get("context_max") or prev.get("context_max") or default_ctx))
+        enabled = bool(spec.get("enabled", prev.get("enabled", True)))
 
-    st["providers"][pid] = {
-        "kind": kind,
-        "label": label,
-        "base": base,
-        "protocol": protocol,
-        "api_key": api_key,
-        "models": models,
-        "enabled": enabled,
-        "context_max": context_max,
-    }
-    _write_state(st)
-    return _public_entry(pid, st["providers"][pid])
+        st["providers"][pid] = {
+            "kind": kind,
+            "label": label,
+            "base": base,
+            "protocol": protocol,
+            "api_key": api_key,
+            "models": models,
+            "enabled": enabled,
+            "context_max": context_max,
+        }
+        _write_state(st)
+        return _public_entry(pid, st["providers"][pid])
 
 
 def delete_provider(provider_id: str) -> bool:
-    st = _read_state()
-    if provider_id not in st["providers"]:
-        return False
-    st["providers"].pop(provider_id)
-    prefixes = (f"api:{provider_id}/", f"api:{provider_id}:")
-    if st["orchestrator_model"].startswith(prefixes):
-        st["orchestrator_model"] = ""
-        st["orchestrator_enabled"] = False
-    if st["review_model"].startswith(prefixes):
-        st["review_model"] = ""
-    _write_state(st)
-    return True
+    with _STATE_LOCK:
+        st = _read_state()
+        if provider_id not in st["providers"]:
+            return False
+        st["providers"].pop(provider_id)
+        prefixes = (f"api:{provider_id}/", f"api:{provider_id}:")
+        if st["orchestrator_model"].startswith(prefixes):
+            st["orchestrator_model"] = ""
+            st["orchestrator_enabled"] = False
+        if st["review_model"].startswith(prefixes):
+            st["review_model"] = ""
+        _write_state(st)
+        return True
 
 
 def set_orchestrator(model: str, enabled: bool) -> dict[str, Any]:
-    st = _read_state()
-    clean_model = (model or "").strip()
-    if clean_model.startswith("api:"):
-        resolve_model(clean_model)
-    st["orchestrator_model"] = clean_model
-    st["orchestrator_enabled"] = bool(enabled and clean_model)
-    _write_state(st)
-    return {"model": st["orchestrator_model"], "enabled": st["orchestrator_enabled"]}
+    with _STATE_LOCK:
+        st = _read_state()
+        clean_model = (model or "").strip()
+        if clean_model.startswith("api:"):
+            resolve_model(clean_model)
+        st["orchestrator_model"] = clean_model
+        st["orchestrator_enabled"] = bool(enabled and clean_model)
+        _write_state(st)
+        return {"model": st["orchestrator_model"], "enabled": st["orchestrator_enabled"]}
 
 
 def get_orchestrator() -> dict[str, Any]:
@@ -319,13 +324,14 @@ def get_orchestrator() -> dict[str, Any]:
 
 
 def set_review_model(model: str) -> dict[str, Any]:
-    st = _read_state()
-    clean_model = (model or "").strip()
-    if clean_model.startswith("api:"):
-        resolve_model(clean_model)
-    st["review_model"] = clean_model
-    _write_state(st)
-    return {"model": st["review_model"]}
+    with _STATE_LOCK:
+        st = _read_state()
+        clean_model = (model or "").strip()
+        if clean_model.startswith("api:"):
+            resolve_model(clean_model)
+        st["review_model"] = clean_model
+        _write_state(st)
+        return {"model": st["review_model"]}
 
 
 def get_review_model() -> str:
@@ -460,13 +466,28 @@ def extra_request_headers(url: str, session_id: str = "") -> dict[str, str]:
 
 
 async def test_provider_connection(provider_id: str) -> dict[str, Any]:
-    st = _read_state()
-    prov = st["providers"].get(provider_id)
-    if not isinstance(prov, dict):
-        raise RuntimeError(f"provider not found: {provider_id}")
-    base = security.validate_provider_base_url(str(prov.get("base") or ""))
-    protocol = str(prov.get("protocol") or "openai")
-    api_key = str(prov.get("api_key") or "")
+    with _STATE_LOCK:
+        st = _read_state()
+        prov = st["providers"].get(provider_id)
+        if not isinstance(prov, dict):
+            raise RuntimeError(f"provider not found: {provider_id}")
+        base = security.validate_provider_base_url(str(prov.get("base") or ""))
+        protocol = str(prov.get("protocol") or "openai")
+        api_key = str(prov.get("api_key") or "")
+        initial_models = list(prov.get("models") or [])
+
+    def _persist_models(discovered: list[str]) -> list[str]:
+        if not discovered:
+            return initial_models
+        trimmed = discovered[:50]
+        with _STATE_LOCK:
+            fresh_st = _read_state()
+            fresh_prov = fresh_st["providers"].get(provider_id)
+            if isinstance(fresh_prov, dict):
+                fresh_prov["models"] = trimmed
+                _write_state(fresh_st)
+                return list(fresh_prov["models"])
+        return trimmed
 
     async with httpx.AsyncClient(timeout=20, trust_env=not _is_local_url(base)) as cli:
         if protocol == "anthropic":
@@ -480,28 +501,26 @@ async def test_provider_connection(provider_id: str) -> dict[str, Any]:
                     if resp.status_code == 200:
                         data = resp.json().get("data") or []
                         models = [str(m.get("id")) for m in data if isinstance(m, dict) and m.get("id")]
-                        if models:
-                            prov["models"] = models[:50]
-                            _write_state(st)
-                        return {"ok": True, "models": prov["models"], "count": len(prov["models"]), "protocol": "anthropic"}
+                        saved = _persist_models(models)
+                        return {"ok": True, "models": saved, "count": len(saved), "protocol": "anthropic"}
                     last_err = f"HTTP {resp.status_code}: {resp.text[:200]}"
                 except httpx.HTTPError as exc:
                     last_err = f"{type(exc).__name__}: {exc}"
             # Fallback check: some Anthropic-compatible proxies only expose /messages
             msg_url = f"{base}/messages" if base.endswith("/v1") else f"{base}/v1/messages"
             try:
-                model_hint = (prov.get("models") or ["claude-sonnet-4-6"])[0]
+                model_hint = (initial_models or ["claude-sonnet-4-6"])[0]
                 r = await cli.post(
                     msg_url,
                     headers={**headers, "content-type": "application/json"},
                     json={"model": model_hint, "max_tokens": 1, "messages": [{"role": "user", "content": "ok"}]},
                 )
                 if r.status_code == 200:
-                    return {"ok": True, "models": prov.get("models") or [], "count": len(prov.get("models") or []), "protocol": "anthropic"}
+                    return {"ok": True, "models": initial_models, "count": len(initial_models), "protocol": "anthropic"}
                 last_err = f"HTTP {r.status_code}: {r.text[:200]}"
             except httpx.HTTPError as exc:
                 last_err = f"{type(exc).__name__}: {exc}"
-            return {"ok": False, "error": last_err, "models": prov.get("models") or []}
+            return {"ok": False, "error": last_err, "models": initial_models}
 
         headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
         last_err = ""
@@ -517,14 +536,12 @@ async def test_provider_connection(provider_id: str) -> dict[str, Any]:
                         and m.get("id")
                         and str(m.get("type") or "").lower() not in ("embedding", "decision")
                     ]
-                    if models:
-                        prov["models"] = models[:50]
-                        _write_state(st)
-                    return {"ok": True, "models": prov["models"], "count": len(prov["models"]), "protocol": "openai"}
+                    saved = _persist_models(models)
+                    return {"ok": True, "models": saved, "count": len(saved), "protocol": "openai"}
                 last_err = f"HTTP {resp.status_code}: {resp.text[:200]}"
             except httpx.HTTPError as exc:
                 last_err = f"{type(exc).__name__}: {exc}"
-        return {"ok": False, "error": last_err, "models": prov.get("models") or []}
+        return {"ok": False, "error": last_err, "models": initial_models}
 
 
 def _to_blocks(content: Any) -> list[dict]:

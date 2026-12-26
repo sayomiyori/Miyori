@@ -734,7 +734,8 @@ async def mcp_status(probe: bool = False) -> dict[str, Any]:
             was_init = srv._initialized
             snap = await asyncio.to_thread(srv.health_probe)
             if not was_init and srv._initialized and srv._tools:
-                _register_mcp_server_tools(srv, srv._tools)
+                async with _mcp_init_lock:
+                    _register_mcp_server_tools(srv, srv._tools)
             return snap
 
         snaps = list(await asyncio.gather(*(_probe_one(srv) for srv in _mcp_servers)))

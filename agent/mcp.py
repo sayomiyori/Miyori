@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import base64
 from collections import deque
+import contextlib
 import copy
 import json
 import os
@@ -23,7 +24,9 @@ from typing import Any
 
 import httpx
 
-from . import observability
+from . import observability, security
+
+_MAX_HTTP_RESPONSE_BYTES = 4 * 1024 * 1024
 
 WORKSPACE = Path(os.environ.get("MIYORI_WORKSPACE", Path.home() / "miyori" / "workspace"))
 
@@ -413,7 +416,10 @@ class McpServer:
         self.args = args or []
         self.env = {str(k): str(v) for k, v in (env or {}).items()}
         self.cwd = cwd
-        self.url = url.strip() if isinstance(url, str) and url.strip() else None
+        raw_url = url.strip() if isinstance(url, str) and url.strip() else None
+        if raw_url is not None:
+            security.validate_provider_base_url(raw_url)
+        self.url = raw_url
         self.timeout = float(timeout)
         self.sandbox = (sandbox or "").strip().lower()
         self.image = (image or "").strip()
@@ -516,8 +522,14 @@ class McpServer:
         """Manually reset transport circuit breaker and clear stale session state."""
         with self._rpc_lock:
             self._session_id = ""
-            if self.proc is not None and self.proc.poll() is not None:
-                self.proc = None
+            with self._waiters_lock:
+                stdio_closed = self._closed_eof
+            if self.proc is not None and (self.proc.poll() is not None or stdio_closed):
+                self.stop()
+            with self._waiters_lock:
+                if self.proc is None:
+                    self._closed_eof = False
+            proc_missing = self.proc is None
         with self._state_lock:
             self._cb_epoch += 1
             self._cb_state = "closed"
@@ -525,6 +537,8 @@ class McpServer:
             self._opened_at = 0.0
             self._half_open_in_flight = False
             self._last_error = ""
+            if not self._effective_url and proc_missing:
+                self._initialized = False
 
     @property
     def _effective_url(self) -> str | None:
@@ -653,12 +667,21 @@ class McpServer:
             if self.proc is not None and self.proc.poll() is None and not self._closed_eof:
                 return
             cmd, environ, workdir = self._build_stdio_command()
+            popen_kw: dict[str, Any] = {
+                "stdin": subprocess.PIPE,
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.PIPE,
+                "text": True,
+                "bufsize": 1,
+                "env": environ,
+                "cwd": workdir,
+            }
+            if os.name == "nt":
+                popen_kw["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            else:
+                popen_kw["start_new_session"] = True
             try:
-                self.proc = subprocess.Popen(
-                    cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE, text=True, bufsize=1, env=environ,
-                    cwd=workdir,
-                )
+                self.proc = subprocess.Popen(cmd, **popen_kw)
             except OSError as exc:
                 raise McpTransportError(f"{self.name}: {exc}") from exc
             with self._waiters_lock:
@@ -706,7 +729,8 @@ class McpServer:
         if mode in ("", "none"):
             if not self.command:
                 raise McpError(f"{self.name}: neither command nor url is configured")
-            return [self.command, *self.args], _safe_stdio_environ(self.env), workdir
+            exe = shutil.which(self.command) or self.command
+            return [exe, *self.args], _safe_stdio_environ(self.env), workdir
 
         if mode in ("docker", "gvisor", "runsc"):
             if not self.image:
@@ -795,14 +819,31 @@ class McpServer:
                         pass
                 self._thv_workload = ""
                 self._thv_url = None
-            if self.proc is not None:
-                if self.proc.poll() is None:
-                    self.proc.terminate()
+            proc = self.proc
+            self.proc = None
+            if proc is not None:
+                for stream in (proc.stdin, proc.stdout, proc.stderr):
+                    if stream is not None:
+                        with contextlib.suppress(OSError):
+                            stream.close()
+                if proc.poll() is None:
+                    terminated = False
                     try:
-                        self.proc.wait(timeout=5)
+                        from models import registry as _registry
+                        _registry._terminate(proc.pid)
+                        terminated = True
+                    except Exception:
+                        terminated = False
+                    if not terminated:
+                        with contextlib.suppress(OSError):
+                            proc.terminate()
+                    try:
+                        proc.wait(timeout=3)
                     except subprocess.TimeoutExpired:
-                        self.proc.kill()
-                self.proc = None
+                        with contextlib.suppress(OSError):
+                            proc.kill()
+                        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                            proc.wait(timeout=2)
             with self._waiters_lock:
                 self._closed_eof = True
                 for q in self._waiters.values():
@@ -861,6 +902,60 @@ class McpServer:
             raise McpRpcError(f"{self.name}: {last_msg['error'].get('message', 'rpc error')}")
         raise McpTransportError(f"{self.name}: missing SSE result for id {rid}")
 
+    def _read_http_body_capped(self, resp: httpx.Response, limit: int = _MAX_HTTP_RESPONSE_BYTES) -> bytes:
+        chunks: list[bytes] = []
+        total = 0
+        for chunk in resp.iter_bytes():
+            if not chunk:
+                continue
+            total += len(chunk)
+            if total > limit:
+                raise McpTransportError(f"{self.name}: HTTP response exceeded {limit} bytes")
+            chunks.append(chunk)
+        return b"".join(chunks)
+
+    def _read_sse_stream_result(self, resp: httpx.Response, rid: int) -> dict[str, Any]:
+        buf: list[str] = []
+        last_msg: dict[str, Any] | None = None
+        total_bytes = 0
+
+        def _flush() -> tuple[bool, dict[str, Any]]:
+            nonlocal last_msg
+            if not buf:
+                return False, {}
+            payload = "\n".join(buf)
+            buf.clear()
+            try:
+                msg = json.loads(payload)
+            except ValueError:
+                return False, {}
+            if isinstance(msg, dict):
+                last_msg = msg
+                if msg.get("id") == rid:
+                    if "error" in msg:
+                        raise McpRpcError(f"{self.name}: {msg['error'].get('message', 'rpc error')}")
+                    return True, (msg.get("result") or {})
+            return False, {}
+
+        for raw_line in resp.iter_lines():
+            total_bytes += len(raw_line.encode("utf-8", "replace")) + 1
+            if total_bytes > _MAX_HTTP_RESPONSE_BYTES:
+                raise McpTransportError(f"{self.name}: SSE response exceeded {_MAX_HTTP_RESPONSE_BYTES} bytes")
+            line = raw_line.rstrip("\r")
+            if not line:
+                matched, result = _flush()
+                if matched:
+                    return result
+                continue
+            if line.startswith("data:"):
+                buf.append(line[5:].lstrip())
+        matched, result = _flush()
+        if matched:
+            return result
+        if last_msg and "error" in last_msg:
+            raise McpRpcError(f"{self.name}: {last_msg['error'].get('message', 'rpc error')}")
+        raise McpTransportError(f"{self.name}: missing SSE result for id {rid}")
+
     def _http_request(self, method: str, params: dict[str, Any] | None,
                       timeout: float) -> dict[str, Any]:
         with self._rpc_lock:
@@ -875,12 +970,33 @@ class McpServer:
             http_cli = self._http
         payload = {"jsonrpc": "2.0", "id": rid, "method": method, "params": params or {}}
         attempts = 9 if (self.sandbox in ("toolhive", "thv") and not self._initialized) else 1
-        resp: httpx.Response | None = None
         for idx in range(attempts):
             try:
-                resp = http_cli.post(
-                    eff_url, json=payload, headers=headers, timeout=timeout
-                )
+                with http_cli.stream("POST", eff_url, json=payload, headers=headers, timeout=timeout) as resp:
+                    if resp.status_code in (502, 503) and idx + 1 < attempts:
+                        time.sleep(0.25)
+                        continue
+                    sid = resp.headers.get("mcp-session-id")
+                    if sid:
+                        with self._rpc_lock:
+                            self._session_id = sid
+                    if resp.status_code >= 500:
+                        snippet = self._read_http_body_capped(resp, limit=4096).decode("utf-8", "replace")[:300]
+                        raise McpTransportError(f"{self.name}: HTTP {resp.status_code}: {snippet}")
+                    if resp.status_code >= 400:
+                        snippet = self._read_http_body_capped(resp, limit=4096).decode("utf-8", "replace")[:300]
+                        raise McpRpcError(f"{self.name}: HTTP {resp.status_code}: {snippet}")
+                    ctype = (resp.headers.get("content-type") or "").lower()
+                    if "text/event-stream" in ctype:
+                        return self._read_sse_stream_result(resp, rid)
+                    raw_body = self._read_http_body_capped(resp, limit=_MAX_HTTP_RESPONSE_BYTES)
+                    try:
+                        msg = json.loads(raw_body.decode("utf-8", "replace"))
+                    except ValueError as exc:
+                        raise McpTransportError(f"{self.name}: invalid JSON response: {exc}") from exc
+                    if isinstance(msg, dict) and "error" in msg:
+                        raise McpRpcError(f"{self.name}: {msg['error'].get('message', 'rpc error')}")
+                    return (msg.get("result") or {}) if isinstance(msg, dict) else {}
             except (httpx.ConnectError, httpx.ReadError) as exc:
                 if idx + 1 < attempts:
                     time.sleep(0.25)
@@ -888,29 +1004,7 @@ class McpServer:
                 raise McpTransportError(f"{self.name}: {type(exc).__name__}: {exc}") from exc
             except httpx.HTTPError as exc:
                 raise McpTransportError(f"{self.name}: {type(exc).__name__}: {exc}") from exc
-            if resp.status_code in (502, 503) and idx + 1 < attempts:
-                time.sleep(0.25)
-                continue
-            break
-        assert resp is not None
-        sid = resp.headers.get("mcp-session-id")
-        if sid:
-            with self._rpc_lock:
-                self._session_id = sid
-        if resp.status_code >= 500:
-            raise McpTransportError(f"{self.name}: HTTP {resp.status_code}: {resp.text[:300]}")
-        if resp.status_code >= 400:
-            raise McpRpcError(f"{self.name}: HTTP {resp.status_code}: {resp.text[:300]}")
-        ctype = (resp.headers.get("content-type") or "").lower()
-        if "text/event-stream" in ctype:
-            return self._parse_sse_result(resp.text, rid)
-        try:
-            msg = resp.json()
-        except ValueError as exc:
-            raise McpTransportError(f"{self.name}: invalid JSON response: {exc}") from exc
-        if isinstance(msg, dict) and "error" in msg:
-            raise McpRpcError(f"{self.name}: {msg['error'].get('message', 'rpc error')}")
-        return (msg.get("result") or {}) if isinstance(msg, dict) else {}
+        raise McpTransportError(f"{self.name}: HTTP request exhausted retries")
 
     def _http_notify(self, method: str, params: dict[str, Any] | None) -> None:
         with self._rpc_lock:
@@ -1150,6 +1244,16 @@ class McpServer:
 
         released = False
         try:
+            if not self._effective_url and (self.command or self.image):
+                with self._waiters_lock:
+                    stdio_closed = self._closed_eof
+                with self._state_lock:
+                    is_init = self._initialized
+                proc_dead = self.proc is None or self.proc.poll() is not None or stdio_closed
+                if proc_dead and (was_half_open or not is_init):
+                    with self._rpc_lock:
+                        self.stop()
+                        self.initialize()
             res = self.request("tools/call", {"name": tool, "arguments": call_args}, timeout=eff_timeout)
             self._record_transport_ok(epoch, clear_error=True)
             released = True
@@ -1286,6 +1390,11 @@ def load_servers(path: Path) -> list[McpServer]:
         url = spec.get("url")
         if not command and not url and not (sandbox and image):
             continue
+        if isinstance(url, str) and url.strip():
+            try:
+                security.validate_provider_base_url(url)
+            except ValueError:
+                continue
         timeout_s = float(spec["timeout_ms"]) / 1000.0 if spec.get("timeout_ms") else 60.0
         servers.append(McpServer(
             name=name,

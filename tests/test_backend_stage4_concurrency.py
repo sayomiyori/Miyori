@@ -217,3 +217,204 @@ def test_office_oom_entity_bombs_windows_paths_and_app_upload_media_rbac_guards(
             content=b"small",
         )
         assert r_413.status_code == 413
+
+
+def test_mcp_streaming_sse_auto_respawn_url_validation_and_config_locks(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import json
+    import sys
+    import threading
+    import time
+
+    from agent import mcp as agent_mcp
+    from agent import prompts as agent_prompts
+    from agent import providers as agent_providers
+    from agent import skills as agent_skills
+    from agent import tools as agent_tools
+
+    # 1. MCP HTTP URL validation blocks metadata SSRF in McpServer & load_servers
+    with pytest.raises(ValueError):
+        agent_mcp.McpServer(name="ssrf", url="http://169.254.169.254/latest/meta-data")
+    cfg = tmp_path / "mcp.json"
+    cfg.write_text(
+        json.dumps({
+            "servers": {
+                "bad": {"url": "http://169.254.169.254/mcp"},
+                "ok": {"url": "http://127.0.0.1:9199/mcp"},
+            }
+        }),
+        encoding="utf-8",
+    )
+    loaded = agent_mcp.load_servers(cfg)
+    assert [s.name for s in loaded] == ["ok"]
+
+    # 2. Streaming SSE returns immediately on matching id even if server holds stream open
+    hold_open = threading.Event()
+
+    class OpenSseHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length") or 0)
+            req = json.loads(self.rfile.read(length).decode("utf-8"))
+            rid = req.get("id")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            ev = {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": "stream-ok"}]}}
+            self.wfile.write(("event: message\ndata: " + json.dumps(ev) + "\n\n").encode("utf-8"))
+            self.wfile.flush()
+            # Keep the connection open until test signals exit; non-streaming client would hang!
+            hold_open.wait(timeout=5.0)
+
+        def do_DELETE(self) -> None:  # noqa: N802
+            self.send_response(204)
+            self.end_headers()
+
+    http_srv = ThreadingHTTPServer(("127.0.0.1", 0), OpenSseHandler)
+    http_th = threading.Thread(target=http_srv.serve_forever, daemon=True)
+    http_th.start()
+    sse_mcp = agent_mcp.McpServer(
+        name="sse_live", url=f"http://127.0.0.1:{http_srv.server_address[1]}/mcp", timeout=3.0
+    )
+    try:
+        t0 = time.perf_counter()
+        out = sse_mcp.call("ping", {})
+        elapsed = time.perf_counter() - t0
+        assert out == {"ok": True, "content": "stream-ok"}
+        assert elapsed < 2.0
+    finally:
+        hold_open.set()
+        sse_mcp.stop()
+        http_srv.shutdown()
+        http_srv.server_close()
+
+    # 3. Dead stdio MCP child auto-respawns on direct call() after reset_circuit() and half_open
+    script = tmp_path / "respawn_mcp.py"
+    script.write_text(
+        "import json, sys\n"
+        "for raw in sys.stdin:\n"
+        "    raw = raw.strip()\n"
+        "    if not raw: continue\n"
+        "    req = json.loads(raw)\n"
+        "    m = req.get('method'); rid = req.get('id')\n"
+        "    if m == 'initialize':\n"
+        "        print(json.dumps({'jsonrpc':'2.0','id':rid,'result':{'protocolVersion':'2025-06-18'}}), flush=True)\n"
+        "    elif m == 'notifications/initialized':\n"
+        "        continue\n"
+        "    elif m == 'tools/list':\n"
+        "        print(json.dumps({'jsonrpc':'2.0','id':rid,'result':{'tools':[{'name':'echo'}]}}), flush=True)\n"
+        "    elif m == 'tools/call':\n"
+        "        act = (req.get('params') or {}).get('arguments', {}).get('act')\n"
+        "        if act == 'die': sys.exit(1)\n"
+        "        print(json.dumps({'jsonrpc':'2.0','id':rid,'result':{'content':[{'type':'text','text':'alive'}]}}), flush=True)\n",
+        encoding="utf-8",
+    )
+    stdio_mcp = agent_mcp.McpServer(name="stdio_respawn", command=sys.executable, args=[str(script)], timeout=2.0)
+    stdio_mcp.cb_threshold = 1
+    stdio_mcp.cb_cooldown = 0.08
+    try:
+        stdio_mcp.initialize()
+        with pytest.raises(agent_mcp.McpTransportError):
+            stdio_mcp.call("echo", {"act": "die"})
+        assert stdio_mcp.snapshot()["circuit_state"] == "open"
+        # After cooldown, half_open call() auto-respawns the dead stdio child
+        time.sleep(0.12)
+        assert stdio_mcp.call("echo", {"act": "ok"}) == {"ok": True, "content": "alive"}
+        # Kill again, reset_circuit(), and verify direct call() auto-respawns without health_probe
+        with pytest.raises(agent_mcp.McpTransportError):
+            stdio_mcp.call("echo", {"act": "die"})
+        stdio_mcp.reset_circuit()
+        assert stdio_mcp.call("echo", {"act": "ok"}) == {"ok": True, "content": "alive"}
+    finally:
+        stdio_mcp.stop()
+
+    # 4. providers.test_provider_connection preserves concurrent upsert_provider writes
+    pfile = tmp_path / "providers.json"
+    monkeypatch.setenv("MIYORI_PROVIDERS_FILE", str(pfile))
+    agent_providers.upsert_provider({
+        "id": "p1",
+        "kind": "custom",
+        "base": "http://127.0.0.1:18080/v1",
+        "protocol": "openai",
+        "models": ["old-m"],
+    })
+
+    class FakeResp:
+        status_code = 200
+        text = ""
+
+        def json(self) -> dict:
+            return {"data": [{"id": "new-m"}]}
+
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url: str, headers: dict | None = None):
+            # Concurrent mutation arrives while the HTTP probe is in flight
+            agent_providers.upsert_provider({
+                "id": "p2",
+                "kind": "custom",
+                "base": "http://127.0.0.1:18081/v1",
+                "protocol": "openai",
+                "models": ["m2"],
+            })
+            return FakeResp()
+
+    monkeypatch.setattr(agent_providers.httpx, "AsyncClient", FakeAsyncClient)
+    probe_res = asyncio.run(agent_providers.test_provider_connection("p1"))
+    assert probe_res["ok"] is True and probe_res["models"] == ["new-m"]
+    st_after = agent_providers._read_state()
+    assert "p2" in st_after["providers"]
+    assert st_after["providers"]["p1"]["models"] == ["new-m"]
+
+    # 5. prompts.save_server_prompts thread-safe atomic writes + skills atomic swap & schemas copy + timeout clamp
+    pr_file = tmp_path / "prompts.json"
+    monkeypatch.setenv("MIYORI_PROMPTS_FILE", str(pr_file))
+    errs: list[Exception] = []
+
+    def _save_worker(i: int) -> None:
+        try:
+            agent_prompts.save_server_prompts(model_prompts={f"m{i}": f"prompt-{i}"})
+        except Exception as exc:  # noqa: BLE001
+            errs.append(exc)
+
+    threads = [threading.Thread(target=_save_worker, args=(i,)) for i in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5.0)
+    assert not errs
+    assert isinstance(agent_prompts.load_server_prompts()["model_prompts"], dict)
+
+    sdir = tmp_path / "skills"
+    (sdir / "alpha").mkdir(parents=True)
+    (sdir / "alpha" / "SKILL.md").write_text("---\nname: alpha\ndescription: A\n---\nbody\n", encoding="utf-8")
+    monkeypatch.setattr(agent_skills, "SKILLS_DIR", sdir)
+    agent_skills.load()
+    old_cache = agent_skills._cache
+    agent_skills.load()
+    assert agent_skills._cache is not old_cache
+    assert not hasattr(agent_skills, "write_json")
+
+    copy_schemas = agent_tools.schemas()
+    copy_schemas.append({"type": "function", "function": {"name": "rogue"}})
+    assert all(s.get("function", {}).get("name") != "rogue" for s in agent_tools.SCHEMA)
+
+    captured_timeout: list[float] = []
+    monkeypatch.setattr(
+        "agent.devices.dispatch_sync",
+        lambda device_id, action, params, **kw: (captured_timeout.append(params.get("timeout")), {"ok": True})[1],
+    )
+    agent_tools.device_exec("dev1", "run_shell", command="echo hi", timeout=999999.0)
+    assert captured_timeout == [300.0]

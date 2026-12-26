@@ -1,13 +1,16 @@
 """Account-aware (team vs engineering) and per-model system prompt builder + server defaults."""
 from __future__ import annotations
 
+import contextlib
 from datetime import datetime
 import json
 import os
 from pathlib import Path
+import threading
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
+_PROMPTS_LOCK = threading.Lock()
 
 _TEAM_PREFIXES = ("team_", "team-", "staff", "manager", "sales", "content", "guest", "client", "member")
 _MAX_PROMPT_OVERRIDE_CHARS = 2500
@@ -212,32 +215,37 @@ def save_server_prompts(
     model_prompts: dict[str, str] | None = None,
 ) -> dict[str, dict[str, str]]:
     """Persist server-wide account & per-model prompt overrides (mode 0600 on POSIX)."""
-    current = load_server_prompts()
-    if account_prompts is not None:
-        cleaned_acc: dict[str, str] = {}
-        for k, v in account_prompts.items():
-            kk = str(k).strip().lower()
-            vv = str(v or "").strip()[:_MAX_PROMPT_OVERRIDE_CHARS]
-            if kk in ACCOUNT_PROFILES and vv:
-                cleaned_acc[kk] = vv
-        current["account_prompts"] = cleaned_acc
-    if model_prompts is not None:
-        cleaned_mod: dict[str, str] = {}
-        for k, v in model_prompts.items():
-            kk = str(k).strip()
-            vv = str(v or "").strip()[:_MAX_PROMPT_OVERRIDE_CHARS]
-            if kk and vv:
-                cleaned_mod[kk] = vv
-        current["model_prompts"] = cleaned_mod
+    with _PROMPTS_LOCK:
+        current = load_server_prompts()
+        if account_prompts is not None:
+            cleaned_acc: dict[str, str] = {}
+            for k, v in account_prompts.items():
+                kk = str(k).strip().lower()
+                vv = str(v or "").strip()[:_MAX_PROMPT_OVERRIDE_CHARS]
+                if kk in ACCOUNT_PROFILES and vv:
+                    cleaned_acc[kk] = vv
+            current["account_prompts"] = cleaned_acc
+        if model_prompts is not None:
+            cleaned_mod: dict[str, str] = {}
+            for k, v in model_prompts.items():
+                kk = str(k).strip()
+                vv = str(v or "").strip()[:_MAX_PROMPT_OVERRIDE_CHARS]
+                if kk and vv:
+                    cleaned_mod[kk] = vv
+            current["model_prompts"] = cleaned_mod
 
-    path = _prompts_file()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(current, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    if os.name != "nt":
-        os.chmod(tmp, 0o600)
-    os.replace(tmp, path)
-    return current
+        path = _prompts_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        try:
+            tmp.write_text(json.dumps(current, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            if os.name != "nt":
+                os.chmod(tmp, 0o600)
+            os.replace(tmp, path)
+        finally:
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+        return current
 
 
 def resolve_account_profile(
