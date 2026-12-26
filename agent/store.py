@@ -1196,6 +1196,24 @@ def get_turn(turn_id: str, owner: str | None = None, allow_legacy: bool = False)
     return _turn_dict(row) if row else None
 
 
+def turn_exists_for_trace(
+    trace_id: str,
+    owner: str | None = None,
+    allow_legacy: bool = False,
+) -> bool:
+    tid = (trace_id or "").strip()
+    if not tid:
+        return False
+    clause, oparams = _owner_clause(owner, allow_legacy)
+    owner_sql = f"and {clause}" if clause else ""
+    with closing(_con()) as con:
+        row = con.execute(
+            f"select 1 from turns where trace_id=? {owner_sql} limit 1",
+            [tid, *oparams],
+        ).fetchone()
+    return row is not None
+
+
 def list_turns(
     session_id: str | None = None,
     owner: str | None = None,

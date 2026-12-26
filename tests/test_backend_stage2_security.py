@@ -3,7 +3,10 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import json
 from pathlib import Path
+import sys
+import types
 
 from fastapi.testclient import TestClient
 import pytest
@@ -217,4 +220,267 @@ def test_password_rotation_revokes_sessions_blocks_old_env_pass_and_rate_limits(
             json={"current_password": "wrong-password", "new_password": "AnotherNew!2026"},
         )
         assert r_lim.status_code == 429
+
+
+def test_ssrf_ip_global_local_url_and_provider_validation(tmp_path, monkeypatch) -> None:
+    from agent import providers as providers_mod
+    from agent import security, tools
+
+    # CGNAT (100.64/10 incl. Alibaba metadata 100.100.100.200) and benchmark ranges are non-global
+    assert security.ip_is_public("100.100.100.200") is False
+    assert security.ip_is_public("100.64.0.1") is False
+    assert security.ip_is_public("198.18.0.1") is False
+    assert security.ip_is_public("93.184.216.34") is True
+
+    # is_local_url must not be tricked by prefix-spoofed domains or cloud link-local metadata
+    assert security.is_local_url("http://127.0.0.1.evil.com/v1") is False
+    assert security.is_local_url("http://localhost.evil.com/v1") is False
+    assert security.is_local_url("http://169.254.169.254/latest/meta-data") is False
+    assert security.is_local_url("http://127.0.0.1:11434/v1") is True
+    assert security.is_local_url("http://[::1]:8080/v1") is True
+    assert security.is_local_url("http://192.168.1.50:8000/v1") is True
+
+    # Provider base URL validation blocks metadata & non-HTTP schemes, allows LAN/local/public
+    monkeypatch.setenv("MIYORI_PROVIDERS_FILE", str(tmp_path / "providers.json"))
+    for bad in (
+        "http://169.254.169.254/latest/meta-data",
+        "http://metadata.google.internal/computeMetadata/v1",
+        "http://100.100.100.200/latest",
+        "http://0.0.0.0:8080/v1",
+        "file:///etc/passwd",
+    ):
+        with pytest.raises(ValueError):
+            providers_mod.upsert_provider({"id": "badprov", "base": bad})
+
+    ok_local = providers_mod.upsert_provider({"id": "local_ol", "base": "http://127.0.0.1:11434/v1"})
+    assert ok_local["base"] == "http://127.0.0.1:11434/v1"
+
+    # web_search must route through security.guarded_get
+    seen: list[str] = []
+
+    def _fake_guarded_get(url: str, **_kw):
+        seen.append(url)
+        return {
+            "ok": True,
+            "status": 200,
+            "text": '<a rel="nofollow" class="result__a" href="https://example.org/doc">Doc</a>',
+        }
+
+    monkeypatch.setattr(security, "guarded_get", _fake_guarded_get)
+    res = tools.web_search("miyori security", max_results=3)
+    assert res["ok"] is True
+    assert len(seen) == 1 and "duckduckgo.com" in seen[0]
+    assert res["results"][0]["url"] == "https://example.org/doc"
+
+
+def test_chat_image_hydration_and_langfuse_rbac_and_traversal(tmp_path, monkeypatch) -> None:
+    import httpx
+    from fastapi import HTTPException
+    from fastapi.testclient import TestClient
+    from agent import app as agent_app
+    from agent import observability, store
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    monkeypatch.setattr(agent_app.core, "WORKSPACE", ws, raising=False)
+    monkeypatch.setattr(agent_app, "USER", "admin")
+    monkeypatch.setattr(agent_app, "PASS", "AdminPass!1")
+    monkeypatch.setattr(store, "DB", tmp_path / "lf.db")
+    monkeypatch.setattr(store, "_INITIALIZED_DBS", set())
+
+    # _hydrate_chat_image_url rejects external URLs and encoded traversal
+    with pytest.raises(HTTPException) as ei_url:
+        agent_app._hydrate_chat_image_url("http://169.254.169.254/latest", "alice")
+    assert ei_url.value.status_code == 400
+
+    with pytest.raises(HTTPException) as ei_trav:
+        agent_app._hydrate_chat_image_url("api/media/file/%2e%2e%2fsecret.txt", "alice")
+    assert ei_trav.value.status_code == 404
+
+    valid_data = "data:image/png;base64,iVBORw0KGgo="
+    assert agent_app._hydrate_chat_image_url(valid_data, "alice") == valid_data
+
+    # Langfuse prompt traversal & RBAC
+    monkeypatch.setenv("MIYORI_LANGFUSE_HOST", "http://127.0.0.1:3002")
+    monkeypatch.setenv("MIYORI_LANGFUSE_PUBLIC_KEY", "pk-test")
+    monkeypatch.setenv("MIYORI_LANGFUSE_SECRET_KEY", "sk-test")
+
+    bad_prompt = observability.langfuse_get_prompt("../traces")
+    assert bad_prompt["ok"] is False and "invalid" in bad_prompt["error"].lower()
+    bad_prompt2 = observability.langfuse_get_prompt("a/b?c=1")
+    assert bad_prompt2["ok"] is False
+
+    class _Resp:
+        status_code = 200
+        content = b'{"id":"ok"}'
+        text = '{"id":"ok"}'
+
+        def json(self):
+            return {"id": "ok"}
+
+    class _Cli:
+        def __init__(self, *a, **kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def post(self, url, **kw):
+            return _Resp()
+
+        def get(self, url, **kw):
+            return _Resp()
+
+    monkeypatch.setattr(httpx, "Client", _Cli)
+    store.create_user("alice", "AlicePass!1", role="member")
+    store.create_user("bob", "BobPass!1", role="member")
+    sid_a = store.new_session("default", owner="alice")
+    store.create_turn("turn_a1", sid_a, owner="alice", trace_id="trace_alice_1")
+    sid_b = store.new_session("default", owner="bob")
+    store.create_turn("turn_b1", sid_b, owner="bob", trace_id="trace_bob_1")
+
+    hdr = {"X-Miyori-Request": "1"}
+    with TestClient(agent_app.app) as cli:
+        # Member cannot read Langfuse prompts
+        r_pr = cli.get("/api/observability/langfuse/prompt/system_default", auth=("alice", "AlicePass!1"))
+        assert r_pr.status_code == 403
+
+        # Member cannot score another user's trace
+        r_forbid = cli.post(
+            "/api/observability/langfuse/score",
+            auth=("alice", "AlicePass!1"),
+            headers=hdr,
+            json={"trace_id": "trace_bob_1", "name": "quality", "value": 1.0},
+        )
+        assert r_forbid.status_code == 403
+
+        # Member can score their own trace
+        r_own = cli.post(
+            "/api/observability/langfuse/score",
+            auth=("alice", "AlicePass!1"),
+            headers=hdr,
+            json={"trace_id": "trace_alice_1", "name": "quality", "value": 1.0},
+        )
+        assert r_own.status_code == 200
+
+
+def test_mcp_media_eis_and_comfy_ssrf_guards(tmp_path, monkeypatch) -> None:
+    class _FakeFastMCP:
+        def __init__(self, name: str, **kwargs) -> None:
+            self.name = name
+            self.kwargs = kwargs
+
+        def tool(self):
+            def _dec(fn):
+                return fn
+            return _dec
+
+        def run(self, **kwargs) -> None:
+            return None
+
+    mcp_mod = types.ModuleType("mcp")
+    srv_mod = types.ModuleType("mcp.server")
+    fmcp_mod = types.ModuleType("mcp.server.fastmcp")
+    fmcp_mod.FastMCP = _FakeFastMCP  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "mcp", mcp_mod)
+    monkeypatch.setitem(sys.modules, "mcp.server", srv_mod)
+    monkeypatch.setitem(sys.modules, "mcp.server.fastmcp", fmcp_mod)
+
+    mcp_root = str(Path(__file__).resolve().parent.parent / "config" / "mcp")
+    if mcp_root not in sys.path:
+        sys.path.insert(0, mcp_root)
+
+    for mname in ("miyori_mcp.media_srv", "miyori_mcp.eis_srv", "miyori_mcp.comfy_srv"):
+        sys.modules.pop(mname, None)
+    media_srv = importlib.import_module("miyori_mcp.media_srv")
+    eis_srv = importlib.import_module("miyori_mcp.eis_srv")
+    comfy_srv = importlib.import_module("miyori_mcp.comfy_srv")
+
+    # 1. media_srv rejects .m3u8 playlist and passes -protocol_whitelist file,pipe
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    playlist = ws / "evil.m3u8"
+    playlist.write_text("#EXTM3U\nhttp://169.254.169.254/latest\n", encoding="utf-8")
+    monkeypatch.setattr(media_srv, "resolve_path", lambda p, must_exist=True: (ws / Path(p).name))
+    res_m3u = json.loads(media_srv.analyze_video("evil.m3u8"))
+    assert res_m3u["ok"] is False and "extension" in res_m3u["error"].lower()
+
+    cmds: list[list[str]] = []
+
+    class _Proc:
+        stdout = "2.0\n"
+        stderr = ""
+        returncode = 0
+
+    def _fake_run(cmd, **_kw):
+        cmds.append(list(cmd))
+        return _Proc()
+
+    monkeypatch.setattr(media_srv.subprocess, "run", _fake_run)
+    mp4 = ws / "clip.mp4"
+    mp4.write_bytes(b"\x00" * 32)
+    media_srv._extract_frames(mp4, 1)
+    assert len(cmds) == 2
+    for cmd in cmds:
+        idx = cmd.index("-protocol_whitelist")
+        assert cmd[idx + 1] == "file,pipe"
+
+    # 2. eis_srv blocks loopback, metadata, CGNAT, non-http, and DNS rebinding to private IP
+    monkeypatch.setenv("EIS_ALLOW_WRITE", "1")
+    monkeypatch.setattr(eis_srv, "_call_eis", lambda *a, **kw: (True, {"unexpected": True}))
+    for bad_url in (
+        "http://127.0.0.1:8000/secret.png",
+        "http://169.254.169.254/latest/meta-data",
+        "http://100.100.100.200/latest",
+        "file:///etc/passwd",
+    ):
+        r_bad = json.loads(eis_srv.eis_manage_media(action="attach_url", product_id=1, image_url=bad_url))
+        assert r_bad["ok"] is False
+
+    monkeypatch.setattr(
+        eis_srv.socket,
+        "getaddrinfo",
+        lambda host, port, *a, **kw: [(eis_srv.socket.AF_INET, eis_srv.socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))],
+    )
+    r_rebind = json.loads(
+        eis_srv.eis_manage_media(action="attach_page_gallery", product_id=1, page_url="https://rebind.example/p")
+    )
+    assert r_rebind["ok"] is False and "non-public" in r_rebind["error"].lower()
+
+    # 3. comfy_srv rejects off-origin or traversal content_path from router
+    class _FakeResp:
+        def __init__(self, payload: dict):
+            self.status_code = 200
+            self._payload = payload
+            self.text = json.dumps(payload)
+            self.content = self.text.encode("utf-8")
+
+        def json(self):
+            return self._payload
+
+    class _FakeHttpxClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def get(self, url, **kw):
+            if url.endswith("/health"):
+                return _FakeResp({"active_profile": "daily", "backends": {}})
+            raise AssertionError(f"must not fetch evil content_path: {url}")
+
+        def post(self, url, **kw):
+            return _FakeResp({"id": "v1", "status": "completed", "content_path": "//169.254.169.254/latest"})
+
+    monkeypatch.setattr(comfy_srv.httpx, "Client", _FakeHttpxClient)
+    r_comfy = json.loads(comfy_srv.gen_video(prompt="test"))
+    assert r_comfy["ok"] is False and "invalid video content_path" in r_comfy["error"].lower()
+
 

@@ -418,17 +418,20 @@ def http_fetch(url: str, max_chars: int = 12000) -> dict:
 
 
 def web_search(query: str, max_results: int = 8) -> dict:
-    import httpx
+    from . import security
 
     url = "https://html.duckduckgo.com/html/?q=" + urllib.parse.quote(query)
-    try:
-        with httpx.Client(timeout=30, follow_redirects=True,
-                          headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64)"}) as cli:
-            r = cli.get(url)
-    except httpx.HTTPError as exc:
-        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+    result = security.guarded_get(
+        url,
+        max_bytes=256_000,
+        timeout=30.0,
+        user_agent="Mozilla/5.0 (X11; Linux x86_64)",
+    )
+    if not result.get("ok"):
+        return {"ok": False, "error": str(result.get("error") or f"HTTP {result.get('status')}")}
+    text = str(result.get("text") or "")
     hits = []
-    for m in re.finditer(r'<a rel="nofollow" class="result__a" href="([^"]+)">(.*?)</a>', r.text, re.S):
+    for m in re.finditer(r'<a rel="nofollow" class="result__a" href="([^"]+)">(.*?)</a>', text, re.S):
         link, title = m.group(1), re.sub(r"<[^>]+>", "", m.group(2))
         link = urllib.parse.unquote(link.split("uddg=")[-1].split("&")[0]) if "uddg=" in link else link
         hits.append({"title": html.unescape(title).strip(), "url": link})

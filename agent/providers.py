@@ -17,6 +17,8 @@ from typing import Any, Awaitable, Callable
 
 import httpx
 
+from . import security
+
 ROOT = Path(os.environ.get("MIYORI_ROOT", Path.home() / "miyori"))
 
 PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
@@ -244,9 +246,9 @@ def upsert_provider(spec: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("provider id: 1-48 chars [A-Za-z0-9_-]")
 
     prev = st["providers"].get(pid) if isinstance(st["providers"].get(pid), dict) else {}
-    base = str(spec.get("base") if spec.get("base") is not None else (prev.get("base") or preset["base"])).strip().rstrip("/")
-    if not re.match(r"^https?://", base, flags=re.IGNORECASE):
-        raise ValueError("base URL must start with http:// or https://")
+    base = security.validate_provider_base_url(
+        str(spec.get("base") if spec.get("base") is not None else (prev.get("base") or preset["base"]))
+    )
 
     protocol = str(spec.get("protocol") or prev.get("protocol") or preset["protocol"]).strip().lower()
     if protocol not in ("openai", "anthropic"):
@@ -357,7 +359,7 @@ def resolve_model(model_id: str) -> dict[str, Any] | None:
 
 
 def _is_local_url(base: str) -> bool:
-    return bool(re.match(r"^https?://(127\.0\.0\.1|localhost|192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)", base, re.I))
+    return security.is_local_url(base)
 
 
 _ALWAYS_THINKING_RE = re.compile(

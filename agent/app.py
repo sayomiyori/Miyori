@@ -1296,12 +1296,24 @@ async def api_langfuse_status(user: str = Depends(auth)) -> JSONResponse:
 
 
 @app.post("/api/observability/langfuse/score")
-async def api_langfuse_score(request: Request, user: str = Depends(auth)) -> JSONResponse:
+async def api_langfuse_score(request: Request, info: dict[str, Any] = Depends(auth_info)) -> JSONResponse:
     check_csrf(request)
     body = await request.json()
+    trace_id = str(body.get("trace_id") or "").strip()
+    if info.get("role") != "admin":
+        if not trace_id:
+            raise HTTPException(400, "trace_id and name are required")
+        owns_trace = await asyncio.to_thread(
+            store.turn_exists_for_trace,
+            trace_id,
+            owner=info["username"],
+            allow_legacy=_allow_legacy(info["username"]),
+        )
+        if not owns_trace:
+            raise HTTPException(403, "trace does not belong to current user")
     res = await asyncio.to_thread(
         observability.langfuse_score,
-        str(body.get("trace_id") or ""),
+        trace_id,
         str(body.get("name") or ""),
         float(body.get("value") if body.get("value") is not None else 0.0),
         comment=str(body.get("comment") or ""),
@@ -1313,11 +1325,18 @@ async def api_langfuse_score(request: Request, user: str = Depends(auth)) -> JSO
 
 
 @app.get("/api/observability/langfuse/prompt/{name}")
-async def api_langfuse_prompt(name: str, label: str = "production", user: str = Depends(auth)) -> JSONResponse:
+async def api_langfuse_prompt(name: str, label: str = "production", info: dict[str, Any] = Depends(auth_info)) -> JSONResponse:
+    _require_admin(info)
     res = await asyncio.to_thread(observability.langfuse_get_prompt, name, label=label)
     if not res.get("ok"):
         err = str(res.get("error") or "prompt lookup failed")
-        raise HTTPException(503 if "not configured" in err else 404, err)
+        if "not configured" in err:
+            code = 503
+        elif "invalid" in err.lower() or "required" in err.lower():
+            code = 400
+        else:
+            code = 404
+        raise HTTPException(code, err)
     return JSONResponse(res)
 
 
@@ -2914,8 +2933,10 @@ def _hydrate_chat_image_url(raw: str, user: str) -> str:
     clean = (raw or "").strip()
     for prefix in ("/agent/api/media/file/", "api/media/file/"):
         if clean.startswith(prefix):
-            fname = clean[len(prefix):].split("?", 1)[0].strip("/")
-            media_dir = _user_media_dir(user)
+            fname = unquote(clean[len(prefix):].split("?", 1)[0]).strip("/")
+            if not fname or ".." in fname or "/" in fname or "\\" in fname or "\x00" in fname:
+                raise HTTPException(404, "media file not found")
+            media_dir = _user_media_dir(user).resolve()
             target = (media_dir / fname).resolve()
             if media_dir not in target.parents or not target.is_file():
                 raise HTTPException(404, "media file not found")
@@ -2929,6 +2950,8 @@ def _hydrate_chat_image_url(raw: str, user: str) -> str:
             }.get(ext) or (mimetypes.guess_type(target.name)[0] or "image/png")
             b64 = base64.b64encode(target.read_bytes()).decode("ascii")
             return f"data:{mime};base64,{b64}"
+    if not _DATA_IMAGE_RE.match(clean):
+        raise HTTPException(400, "only uploaded media files or data:image URIs are allowed")
     return clean
 
 

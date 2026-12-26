@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import html
+import ipaddress
 import json
 import re
+import socket
 from typing import Any
 from urllib.parse import quote_plus, urlsplit
 
@@ -778,6 +780,59 @@ def eis_moderate_product(
     return ok(moderated=data)
 
 
+def _is_public_ip(value: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+        addr = addr.ipv4_mapped
+    return addr.is_global and not (
+        addr.is_private
+        or addr.is_loopback
+        or addr.is_link_local
+        or addr.is_multicast
+        or addr.is_reserved
+        or addr.is_unspecified
+    )
+
+
+def _validate_public_media_url(raw: str) -> tuple[str, str | None]:
+    clean = (raw or "").strip()
+    if not clean:
+        return "", "URL is required"
+    try:
+        parts = urlsplit(clean)
+    except ValueError:
+        return "", "invalid URL"
+    if parts.scheme.lower() not in ("http", "https"):
+        return "", f"URL scheme not allowed: {parts.scheme or '(none)'}"
+    host = (parts.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return "", "URL must include a hostname"
+    try:
+        ipaddress.ip_address(host)
+        is_literal = True
+    except ValueError:
+        is_literal = False
+    if is_literal:
+        if not _is_public_ip(host):
+            return "", f"non-public destination blocked: {host}"
+        return clean, None
+    port = parts.port or (443 if parts.scheme.lower() == "https" else 80)
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        return "", f"cannot resolve host {host}: {exc}"
+    addresses = [info[4][0] for info in infos]
+    if not addresses:
+        return "", f"no addresses resolved for {host}"
+    for addr in addresses:
+        if not _is_public_ip(addr):
+            return "", f"destination resolves to non-public address: {host}"
+    return clean, None
+
+
 @mcp.tool()
 def eis_manage_media(
     action: str,
@@ -800,10 +855,11 @@ def eis_manage_media(
     if act == "attach_url":
         if not product_id or int(product_id) <= 0:
             return fail("product_id is required for attach_url")
-        if not (image_url or "").strip():
-            return fail("image_url is required for attach_url")
+        clean_url, url_err = _validate_public_media_url(image_url)
+        if url_err:
+            return fail(url_err)
         payload: dict[str, Any] = {
-            "url": image_url.strip(),
+            "url": clean_url,
             "remove_bg": bool(remove_bg),
         }
         if variant_id is not None:
@@ -814,9 +870,9 @@ def eis_manage_media(
     elif act == "attach_page_gallery":
         if not product_id or int(product_id) <= 0:
             return fail("product_id is required for attach_page_gallery")
-        target_page = (page_url or image_url or "").strip()
-        if not target_page:
-            return fail("page_url is required for attach_page_gallery")
+        target_page, page_err = _validate_public_media_url(page_url or image_url)
+        if page_err:
+            return fail(page_err)
         payload = {
             "page_url": target_page,
             "max_images": max(1, min(int(max_images or 10), 12)),

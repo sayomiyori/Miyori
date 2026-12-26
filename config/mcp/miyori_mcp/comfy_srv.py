@@ -582,6 +582,16 @@ def gen_video(
                 )
                 if not content_path:
                     return fail(f"router returned no video location: {json.dumps(body)[:400]}", model=chosen)
+                if (
+                    not isinstance(content_path, str)
+                    or not content_path.startswith("/")
+                    or content_path.startswith("//")
+                    or "://" in content_path
+                    or "\r" in content_path
+                    or "\n" in content_path
+                    or ".." in content_path.split("/")
+                ):
+                    return fail(f"router returned invalid video content_path: {content_path!r}", model=chosen)
                 vid_resp = client.get(f"{COMFY_URL}{content_path}", timeout=120)
                 vid_resp.raise_for_status()
                 blob = vid_resp.content

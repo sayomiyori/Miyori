@@ -201,7 +201,7 @@ def ip_is_public(value: str) -> bool:
         return False
     if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
         address = address.ipv4_mapped
-    return not (
+    return address.is_global and not (
         address.is_private
         or address.is_loopback
         or address.is_link_local
@@ -209,6 +209,64 @@ def ip_is_public(value: str) -> bool:
         or address.is_reserved
         or address.is_unspecified
     )
+
+
+_CLOUD_METADATA_HOSTS = frozenset({
+    "metadata.google.internal",
+    "metadata.goog",
+    "metadata",
+    "instance-data",
+})
+
+
+def is_local_url(url: str) -> bool:
+    """True when URL points to localhost, loopback, or RFC1918 private LAN space."""
+    try:
+        parts = urlsplit((url or "").strip())
+    except ValueError:
+        return False
+    if parts.scheme.lower() not in ("http", "https"):
+        return False
+    host = (parts.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return False
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+        addr = addr.ipv4_mapped
+    return bool(addr.is_loopback or (addr.is_private and not addr.is_link_local))
+
+
+def validate_provider_base_url(url: str) -> str:
+    """Validate an admin-configured provider base URL (blocks metadata/link-local/non-HTTP)."""
+    clean = (url or "").strip().rstrip("/")
+    try:
+        parts = urlsplit(clean)
+    except ValueError as exc:
+        raise ValueError("invalid base URL") from exc
+    if parts.scheme.lower() not in ("http", "https"):
+        raise ValueError("base URL must start with http:// or https://")
+    host = (parts.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        raise ValueError("base URL must include a hostname")
+    if host in _CLOUD_METADATA_HOSTS or host == "100.100.100.200":
+        raise ValueError(f"provider base host is not allowed: {host}")
+    if _is_literal_ip(host):
+        addr = ipaddress.ip_address(host)
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+            addr = addr.ipv4_mapped
+        if (
+            addr.is_link_local
+            or addr.is_multicast
+            or addr.is_unspecified
+            or str(addr) == "100.100.100.200"
+        ):
+            raise ValueError(f"provider base host is not allowed: {host}")
+    return clean
 
 
 def _allowlist() -> set[str]:

@@ -86,6 +86,7 @@ def test_langfuse_batch_redaction_and_endpoints(monkeypatch) -> None:
     assert observability.langfuse_status()["configured"] is False
 
     agent_app.app.dependency_overrides[agent_app.auth] = lambda: "qa_lf"
+    agent_app.app.dependency_overrides[agent_app.auth_info] = lambda: {"username": "qa_lf", "role": "admin"}
     try:
         client = TestClient(agent_app.app)
         unconf = client.post(
@@ -96,6 +97,7 @@ def test_langfuse_batch_redaction_and_endpoints(monkeypatch) -> None:
         assert unconf.status_code == 503
     finally:
         agent_app.app.dependency_overrides.pop(agent_app.auth, None)
+        agent_app.app.dependency_overrides.pop(agent_app.auth_info, None)
 
     monkeypatch.setenv("MIYORI_LANGFUSE_HOST", "http://127.0.0.1:3002")
     monkeypatch.setenv("MIYORI_LANGFUSE_PUBLIC_KEY", "pk-lf-test")
@@ -154,6 +156,7 @@ def test_langfuse_batch_redaction_and_endpoints(monkeypatch) -> None:
     assert "sk-secret-token-123456" not in json.dumps(batch)
 
     agent_app.app.dependency_overrides[agent_app.auth] = lambda: "qa_lf"
+    agent_app.app.dependency_overrides[agent_app.auth_info] = lambda: {"username": "qa_lf", "role": "admin"}
     try:
         client = TestClient(agent_app.app)
         st = client.get("/api/observability/langfuse")
@@ -170,6 +173,7 @@ def test_langfuse_batch_redaction_and_endpoints(monkeypatch) -> None:
         assert pr.status_code == 200 and pr.json()["prompt"]["prompt"] == "Be concise."
     finally:
         agent_app.app.dependency_overrides.pop(agent_app.auth, None)
+        agent_app.app.dependency_overrides.pop(agent_app.auth_info, None)
 
 
 def test_langfuse_compose_is_loopback_and_telemetry_off() -> None:
