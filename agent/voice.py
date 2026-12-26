@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import mimetypes
 import os
 import re
@@ -14,9 +15,9 @@ _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?…])\s+")
 
 
 def _is_local_url(url: str) -> bool:
-    from . import providers as _providers
+    from . import security
 
-    return _providers._is_local_url(url)
+    return security.is_local_url(url)
 
 
 def _timeout() -> float:
@@ -94,17 +95,24 @@ def transcribe_audio(
         data["language"] = language.strip()
 
     t0 = time.perf_counter()
-    with httpx.Client(timeout=_timeout(), trust_env=not _is_local_url(endpoint)) as client:
-        resp = client.post(
-            endpoint,
-            files={"file": (filename or "audio.webm", audio_bytes, mime)},
-            data=data,
-            headers=headers,
-        )
+    try:
+        with httpx.Client(timeout=_timeout(), trust_env=not _is_local_url(endpoint)) as client:
+            resp = client.post(
+                endpoint,
+                files={"file": (filename or "audio.webm", audio_bytes, mime)},
+                data=data,
+                headers=headers,
+            )
+    except httpx.HTTPError as exc:
+        asr_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        return {"ok": False, "error": f"ASR service unavailable: {type(exc).__name__}: {exc}", "asr_ms": asr_ms}
     asr_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     if resp.status_code >= 400:
         return {"ok": False, "error": f"ASR HTTP {resp.status_code}: {resp.text[:300]}", "asr_ms": asr_ms}
-    body = resp.json() if resp.content else {}
+    try:
+        body = resp.json() if resp.content else {}
+    except ValueError as exc:
+        return {"ok": False, "error": f"ASR returned invalid JSON: {exc}", "asr_ms": asr_ms}
     text = str(body.get("text") or "").strip() if isinstance(body, dict) else ""
     return {"ok": True, "text": text, "asr_ms": asr_ms, "model": model}
 
@@ -136,12 +144,20 @@ def synthesize_speech(
     headers = {"Content-Type": "application/json"}
     if key:
         headers["Authorization"] = f"Bearer {key}"
+    if isinstance(speed, bool):
+        return {"ok": False, "error": "invalid speed"}
+    try:
+        eff_speed = float(speed if speed is not None else 1.0)
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "invalid speed"}
+    if not math.isfinite(eff_speed):
+        return {"ok": False, "error": "invalid speed"}
     payload = {
         "model": model,
         "input": clean[:4000],
         "voice": eff_voice,
         "response_format": fmt,
-        "speed": max(0.25, min(4.0, float(speed or 1.0))),
+        "speed": max(0.25, min(4.0, eff_speed)),
     }
     mime_map = {
         "mp3": "audio/mpeg",
@@ -153,8 +169,12 @@ def synthesize_speech(
     }
 
     t0 = time.perf_counter()
-    with httpx.Client(timeout=_timeout(), trust_env=not _is_local_url(endpoint)) as client:
-        resp = client.post(endpoint, json=payload, headers=headers)
+    try:
+        with httpx.Client(timeout=_timeout(), trust_env=not _is_local_url(endpoint)) as client:
+            resp = client.post(endpoint, json=payload, headers=headers)
+    except httpx.HTTPError as exc:
+        tts_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        return {"ok": False, "error": f"TTS service unavailable: {type(exc).__name__}: {exc}", "tts_ms": tts_ms}
     tts_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     if resp.status_code >= 400:
         return {"ok": False, "error": f"TTS HTTP {resp.status_code}: {resp.text[:300]}", "tts_ms": tts_ms}

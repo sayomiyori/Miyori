@@ -156,7 +156,19 @@ _mcp_init_errors: list[str] = []
 _mcp_ready = False
 _mcp_init_lock = asyncio.Lock()
 _active_turns: dict[str, dict[str, Any]] = {}
+_active_compactions: set[str] = set()
 _pending_approvals: dict[str, dict[str, Any]] = {}
+
+
+def _pop_anthropic_thinking(calls: list[dict]) -> list[dict] | None:
+    """Extract and strip internal Anthropic signed thinking blocks attached to tool_calls."""
+    found: list[dict] | None = None
+    for tc in calls:
+        if isinstance(tc, dict) and "_anthropic_thinking" in tc:
+            val = tc.pop("_anthropic_thinking")
+            if found is None and isinstance(val, list) and val:
+                found = val
+    return found
 
 
 def _owner_matches(entry_owner: str, owner: str | None, allow_legacy: bool) -> bool:
@@ -494,15 +506,26 @@ async def cancel_all_active_turns(timeout: float = 3.0) -> int:
     return count
 
 
+def _registry_catalog_exists() -> bool:
+    if model_registry is None:
+        return False
+    cat_fn = getattr(model_registry, "_catalog_path", None)
+    cat_path = cat_fn() if callable(cat_fn) else getattr(model_registry, "CATALOG", None)
+    if isinstance(cat_path, Path):
+        return cat_path.is_file()
+    return True
+
+
 def default_model() -> str:
-    """The `agent` role from the catalog, falling back to the environment."""
+    """The `agent` role from the catalog, falling back to env only when no catalog exists."""
     if model_registry is not None:
         try:
             bound = model_registry.model_for_role("agent")
             if bound:
                 return bound
-        except model_registry.RegistryError:
-            pass
+        except model_registry.RegistryError as exc:
+            if _registry_catalog_exists():
+                raise RuntimeError(str(exc)) from exc
     return MODEL_NAME
 
 
@@ -523,14 +546,17 @@ def endpoint_info(model: str | None) -> tuple[str, str, str, str, int | None]:
     name = (model or "").strip() or default_model()
     if name.startswith("api:"):
         info = providers_mod.resolve_model(name)
-        assert info is not None
+        if info is None:
+            raise RuntimeError(f"unknown API model: {name}")
         return info["base"], info["remote_model"], info["api_key"], info["protocol"], info["context_max"]
     if model_registry is None:
         return MODEL_BASE, name, "", "local", None
     try:
         return model_registry.base_for(name), name, model_registry.token_for(name), "local", None
-    except model_registry.RegistryError:
-        return MODEL_BASE, name, "", "local", None
+    except model_registry.RegistryError as exc:
+        if not _registry_catalog_exists():
+            return MODEL_BASE, name, "", "local", None
+        raise RuntimeError(str(exc)) from exc
 
 
 def endpoint(model: str | None) -> tuple[str, str, str]:
@@ -828,15 +854,28 @@ class _InlineThinkSplitter:
     _OPEN = "<think>"
     _CLOSE = "</think>"
 
-    def __init__(self) -> None:
-        self._state = "start"  # "start" | "in_think" | "content"
+    def __init__(self, *, allow_unopened_close: bool = False) -> None:
+        self._state = "start"  # "start" | "in_think" | "unopened" | "content"
         self._buf = ""
+        self._allow_unopened_close = bool(allow_unopened_close)
 
     def feed(self, piece: str) -> tuple[str, str]:
         if not piece:
             return "", ""
         if self._state == "content":
             return "", piece
+        if self._state == "unopened":
+            prev_len = len(self._buf)
+            self._buf += piece
+            scan_from = max(0, prev_len - len(self._CLOSE) + 1)
+            end_idx = self._buf.find(self._CLOSE, scan_from)
+            if end_idx >= 0:
+                r_part = self._buf[:end_idx]
+                c_part = self._buf[end_idx + len(self._CLOSE):].lstrip("\r\n")
+                self._buf = ""
+                self._state = "content"
+                return r_part, c_part
+            return "", ""
         self._buf += piece
         if self._state == "start":
             stripped = self._buf.lstrip()
@@ -848,6 +887,16 @@ class _InlineThinkSplitter:
                 self._state = "in_think"
                 return self._drain_think()
             if self._OPEN.startswith(stripped):
+                return "", ""
+            if self._allow_unopened_close:
+                self._state = "unopened"
+                end_idx = self._buf.find(self._CLOSE)
+                if end_idx >= 0:
+                    r_part = self._buf[:end_idx]
+                    c_part = self._buf[end_idx + len(self._CLOSE):].lstrip("\r\n")
+                    self._buf = ""
+                    self._state = "content"
+                    return r_part, c_part
                 return "", ""
             out = self._buf
             self._buf = ""
@@ -970,9 +1019,13 @@ async def _chat_stream(messages: list[dict], schema: list[dict],
     eff_temp = TEMPERATURE if opt_temp is None else max(0.0, min(2.0, float(opt_temp)))
     eff_top_p = 0.95 if opt_top_p is None else max(0.05, min(1.0, float(opt_top_p)))
 
+    outbound_messages = [
+        ({k: v for k, v in m.items() if k != "thinking_blocks"} if isinstance(m, dict) and "thinking_blocks" in m else m)
+        for m in messages
+    ]
     body: dict[str, Any] = {
         "model": name,
-        "messages": messages,
+        "messages": outbound_messages,
         "stream": True,
         "temperature": eff_temp,
         "top_p": eff_top_p,
@@ -1009,6 +1062,11 @@ async def _chat_stream(messages: list[dict], schema: list[dict],
         ):
             prof = EFFORT_PROFILES.get(str(eff_effort).lower(), EFFORT_PROFILES["medium"])
             body["reasoning_effort"] = prof["reasoning_effort"]
+        if providers_mod.is_openai_reasoning_model(name) and not providers_mod._is_local_url(url):
+            body["max_completion_tokens"] = body.pop("max_tokens")
+            if body.get("reasoning_effort") != "none":
+                body.pop("temperature", None)
+                body.pop("top_p", None)
     if schema:
         body["tools"] = schema
         body["tool_choice"] = "auto"
@@ -1020,7 +1078,12 @@ async def _chat_stream(messages: list[dict], schema: list[dict],
     reasoning_buf: list[str] = []
     reasoning_buf_len = 0
     last_r_flush = time.perf_counter()
-    think_splitter = _InlineThinkSplitter()
+    allow_unopened = (
+        eff_protocol == "local"
+        and tmode != "none"
+        and (eff_thinking is True or tmode == "always")
+    )
+    think_splitter = _InlineThinkSplitter(allow_unopened_close=allow_unopened)
     saw_structured_think = False
     calls: list[dict] = []
     announced_tools: set[int] = set()
@@ -1113,9 +1176,12 @@ async def _chat_stream(messages: list[dict], schema: list[dict],
                                 first_chunk_t = time.perf_counter()
                             if think:
                                 saw_structured_think = True
+                                if think_splitter._state == "start" and not think_splitter._buf.strip():
+                                    think_splitter._buf = ""
+                                    think_splitter._state = "content"
                                 await _push_reasoning(think)
                             if piece:
-                                if saw_structured_think:
+                                if saw_structured_think and think_splitter._state == "start" and not think_splitter._buf:
                                     await _push_content(piece)
                                 else:
                                     r_split, c_split = think_splitter.feed(piece)
@@ -1123,15 +1189,41 @@ async def _chat_stream(messages: list[dict], schema: list[dict],
                                         await _push_reasoning(r_split)
                                     if c_split:
                                         await _push_content(c_split)
-                            for tc in delta.get("tool_calls") or []:
-                                idx = int(tc.get("index", 0))
+                            delta_tcs = delta.get("tool_calls") or []
+                            for tc in delta_tcs:
+                                fn = tc.get("function") or {}
+                                raw_idx = tc.get("index")
+                                if raw_idx is not None:
+                                    idx = max(0, int(raw_idx))
+                                else:
+                                    tc_id = str(tc.get("id") or "")
+                                    fn_name = str(fn.get("name") or "")
+                                    matched_idx = None
+                                    if tc_id:
+                                        for existing_i, existing_slot in enumerate(calls):
+                                            if existing_slot.get("id") == tc_id:
+                                                matched_idx = existing_i
+                                                break
+                                    if matched_idx is not None:
+                                        idx = matched_idx
+                                    elif not calls:
+                                        idx = 0
+                                    elif tc_id and (calls[-1].get("id") or calls[-1]["function"]["name"]):
+                                        idx = len(calls)
+                                    elif (
+                                        fn_name
+                                        and calls[-1]["function"]["name"]
+                                        and (calls[-1]["function"]["arguments"] or len(delta_tcs) > 1)
+                                    ):
+                                        idx = len(calls)
+                                    else:
+                                        idx = len(calls) - 1
                                 while len(calls) <= idx:
                                     calls.append({"id": "", "type": "function",
                                                   "function": {"name": "", "arguments": ""}})
                                 slot = calls[idx]
                                 if tc.get("id"):
                                     slot["id"] = tc["id"]
-                                fn = tc.get("function") or {}
                                 if fn.get("name"):
                                     slot["function"]["name"] += fn["name"]
                                 if fn.get("arguments"):
@@ -1145,7 +1237,10 @@ async def _chat_stream(messages: list[dict], schema: list[dict],
                                     announced_tools.add(idx)
                                     await eff_on_tool_prepare(slot["function"]["name"])
                     break
-    if not saw_structured_think:
+    for i, slot in enumerate(calls):
+        if not slot.get("id"):
+            slot["id"] = f"call_{i}"
+    if think_splitter._buf:
         r_tail, c_tail = think_splitter.flush()
         if r_tail:
             await _push_reasoning(r_tail)
@@ -1486,55 +1581,157 @@ async def _summarize_older(older: list[dict], base: str, model_name: str,
         {"role": "system", "content": COMPACT_SYSTEM_PROMPT},
         {"role": "user", "content": user_payload},
     ]
-    content, _, _, _ = await _chat_stream(prompt, [], base, model_name, token, max_tokens=1536)
+    cur_opts = _TURN_OPTS.get() or {}
+    isolated_opts: dict[str, Any] = {"thinking": False}
+    for key in ("session_id", "protocol", "api_ctx_max", "record_model_id", "cancel_event"):
+        if key in cur_opts:
+            isolated_opts[key] = cur_opts[key]
+    iso_tok = _TURN_OPTS.set(isolated_opts)
+    try:
+        content, _, _, _ = await _chat_stream(prompt, [], base, model_name, token, max_tokens=1536)
+    finally:
+        _TURN_OPTS.reset(iso_tok)
     return _parse_compaction_output(content or "")
+
+
+def has_active_turn_for_session(session_id: str) -> bool:
+    sid = (session_id or "").strip()
+    if not sid:
+        return False
+    return any(str(entry.get("session_id") or "") == sid for entry in list(_active_turns.values()))
+
+
+def has_active_compaction_for_session(session_id: str) -> bool:
+    sid = (session_id or "").strip()
+    return bool(sid) and sid in _active_compactions
+
+
+def _cap_tool_json(raw_json: str, limit: int, *, original_ok: bool = True) -> str:
+    """Bound oversized tool JSON cleanly without breaking JSON syntax or hiding truncation."""
+    if len(raw_json) <= limit:
+        return raw_json
+    eff_limit = max(256, int(limit))
+    notice = f"Tool output exceeded {limit} chars; explicit head and tail preview returned."
+
+    def _build(h_len: int, t_len: int, include_notice: bool = True) -> str:
+        payload: dict[str, Any] = {
+            "ok": bool(original_ok),
+            "truncated": True,
+            "original_chars": len(raw_json),
+        }
+        if include_notice:
+            payload["notice"] = notice
+        payload["head"] = raw_json[:h_len] if h_len > 0 else ""
+        payload["tail"] = raw_json[-t_len:] if t_len > 0 else ""
+        return json.dumps(payload, ensure_ascii=False)
+
+    base_overhead = len(_build(0, 0, True))
+    avail = max(0, eff_limit - base_overhead)
+    tail_len = min(600, avail // 5)
+    head_len = max(0, avail - tail_len)
+    out = _build(head_len, tail_len, True)
+    while len(out) > eff_limit and (head_len > 0 or tail_len > 0):
+        cur_content = max(1, len(out) - base_overhead)
+        ratio = (avail / cur_content) * 0.95
+        new_h = int(head_len * ratio)
+        new_t = int(tail_len * ratio)
+        if new_h == head_len and head_len > 0:
+            new_h -= 1
+        if new_t == tail_len and tail_len > 0:
+            new_t -= 1
+        head_len, tail_len = max(0, new_h), max(0, new_t)
+        out = _build(head_len, tail_len, True)
+    if len(out) > eff_limit:
+        out = _build(0, 0, False)
+    return out
+
+
+def _preview_session_state(sstate: dict[str, Any] | None, extracted: dict[str, list[str]]) -> dict[str, Any]:
+    base_state = dict(sstate) if isinstance(sstate, dict) else {}
+    return {
+        "goal": base_state.get("goal") or "",
+        "constraints": store._merge_state_list(
+            list(base_state.get("constraints") or []),
+            extracted["constraints"] or None,
+            20,
+        ),
+        "touched_files": list(base_state.get("touched_files") or []),
+    }
 
 
 async def compact_session(session_id: str, model: str | None = None, mode: str = "manual",
                           keep_tail: int = 4) -> dict[str, Any]:
     """Explicit /compact checkpoint with snapshot archive + durable memory extraction (never silent)."""
-    hist = store.history(session_id, limit=200)
-    older, tail = _split_preserving_tool_pairs(hist, keep_tail=keep_tail)
-    if not older:
-        return {"ok": True, "compacted": False, "before": len(hist), "after": len(hist), "saved_memories": []}
-    base, model_name, token = endpoint(model)
-    max_ctx = 524288
-    if model_registry is not None:
+    if has_active_turn_for_session(session_id):
+        raise RuntimeError("cannot compact session while a turn is active")
+    if has_active_compaction_for_session(session_id):
+        raise RuntimeError("compaction is already in progress for this session")
+    _active_compactions.add(session_id)
+    try:
+        snap_max_id = store.max_message_id(session_id)
+        hist = store.history(session_id, limit=100_000)
+        older, tail = _split_preserving_tool_pairs(hist, keep_tail=keep_tail)
+        if not older:
+            return {"ok": True, "compacted": False, "before": len(hist), "after": len(hist), "saved_memories": []}
+        eff_model_id = (model or "").strip() or default_model()
+        base, model_name, token, protocol, api_ctx_max = endpoint_info(eff_model_id)
+        max_ctx = int(api_ctx_max) if api_ctx_max is not None else 524288
+        if api_ctx_max is None and model_registry is not None:
+            try:
+                max_ctx = int(model_registry.context_limits(model_name)["max"])
+            except model_registry.RegistryError:
+                pass
+        before_tokens = estimate_tokens(hist)
+        sstate = store.get_session_state(session_id)
+        opts_tok = _TURN_OPTS.set({
+            "session_id": session_id,
+            "protocol": protocol,
+            "api_ctx_max": api_ctx_max,
+            "thinking": False,
+            "record_model_id": eff_model_id,
+        })
         try:
-            max_ctx = int(model_registry.context_limits(model_name)["max"])
-        except model_registry.RegistryError:
-            pass
-    before_tokens = estimate_tokens(hist)
-    sstate = store.get_session_state(session_id)
-    parsed_summary, candidates = await _summarize_older(older, base, model_name, token, max_ctx, session_state=sstate)
-    extracted = _extract_state_from_summary(parsed_summary)
-    updated_state = store.upsert_session_state(
-        session_id,
-        constraints=extracted["constraints"] or None,
-        next_steps=extracted["next_steps"] or None,
-        increment_compactions=True,
-    )
-    pinned_block = _format_pinned_state_block(updated_state)
-    summary = "[Manual /compact checkpoint]\n" + (pinned_block + "\n\n" if pinned_block else "") + (parsed_summary or "(empty summary)")
-    sess = store.get_session(session_id) or {}
-    scope = (sess.get("project_id") or "").strip() or "global"
-    sess_owner = str(sess.get("owner") or "")
-    sess_allow_leg = (not sess_owner) or (sess_owner == os.environ.get("MIYORI_USER", "miyori"))
-    saved_mems = [
-        m for f in candidates
-        if (m := store.add_memory_if_new(f, scope=scope, owner=sess_owner, allow_legacy=sess_allow_leg)) is not None
-    ]
-    after_tokens = estimate_tokens([{"role": "assistant", "content": summary}, *tail])
-    store.save_compaction_snapshot(session_id, mode, "summary", before_tokens, after_tokens, summary, older)
-    counts = store.replace_with_summary(
-        session_id, summary, keep_tail=len(tail),
-        extra_meta={"mode": mode, "tier": "summary", "before_tokens": before_tokens, "after_tokens": after_tokens},
-    )
-    return {
-        "ok": True, "compacted": True, "mode": mode, "tier": "summary",
-        "before_tokens": before_tokens, "after_tokens": after_tokens,
-        "saved_memories": saved_mems, "summary": summary, **counts,
-    }
+            parsed_summary, candidates = await _summarize_older(older, base, model_name, token, max_ctx, session_state=sstate)
+        finally:
+            _TURN_OPTS.reset(opts_tok)
+        extracted = _extract_state_from_summary(parsed_summary)
+        pinned_block = _format_pinned_state_block(_preview_session_state(sstate, extracted))
+        summary = "[Manual /compact checkpoint]\n" + (pinned_block + "\n\n" if pinned_block else "") + (parsed_summary or "(empty summary)")
+        after_tokens = estimate_tokens([{"role": "assistant", "content": summary}, *tail])
+        counts = store.replace_with_summary(
+            session_id, summary, keep_tail=len(tail),
+            extra_meta={"mode": mode, "tier": "summary", "before_tokens": before_tokens, "after_tokens": after_tokens},
+            max_id=snap_max_id,
+        )
+        did_compact = bool(counts.get("compacted", counts["after"] < counts["before"]))
+        if not did_compact:
+            return {
+                "ok": True, "compacted": False, "before": counts["before"], "after": counts["after"],
+                "saved_memories": [],
+            }
+        store.upsert_session_state(
+            session_id,
+            constraints=extracted["constraints"] or None,
+            next_steps=extracted["next_steps"] or None,
+            increment_compactions=True,
+        )
+        sess = store.get_session(session_id) or {}
+        scope = (sess.get("project_id") or "").strip() or "global"
+        sess_owner = str(sess.get("owner") or "")
+        sess_allow_leg = (not sess_owner) or (sess_owner == os.environ.get("MIYORI_USER", "miyori"))
+        saved_mems = [
+            m for f in candidates
+            if (m := store.add_memory_if_new(f, scope=scope, owner=sess_owner, allow_legacy=sess_allow_leg)) is not None
+        ]
+        store.save_compaction_snapshot(session_id, mode, "summary", before_tokens, after_tokens, summary, older)
+        return {
+            "ok": True, "compacted": True, "mode": mode, "tier": "summary",
+            "before_tokens": before_tokens, "after_tokens": after_tokens,
+            "saved_memories": saved_mems, "summary": summary,
+            "before": counts["before"], "after": counts["after"],
+        }
+    finally:
+        _active_compactions.discard(session_id)
 
 
 async def _auto_compress_if_needed(session_id: str, messages: list[dict], emit: Emit,
@@ -1582,6 +1779,7 @@ async def _auto_compress_if_needed(session_id: str, messages: list[dict], emit: 
     older, tail = _split_preserving_tool_pairs(masked_msgs[1:], keep_tail=AUTO_COMPACT_KEEP_TAIL)
     if len(older) < 2:
         return masked_msgs
+    snap_max_id = store.max_message_id(session_id) if stateful else None
     sstate = store.get_session_state(session_id) if stateful else None
     try:
         parsed_summary, candidates = await _summarize_older(
@@ -1594,22 +1792,8 @@ async def _auto_compress_if_needed(session_id: str, messages: list[dict], emit: 
 
     scope = (project_id or "").strip() or "global"
     saved_mems: list[dict[str, Any]] = []
-    if stateful and opts.get("auto_extract_memory", True):
-        for fact in candidates:
-            m = store.add_memory_if_new(fact, scope=scope, owner=owner, allow_legacy=allow_legacy)
-            if m is not None:
-                saved_mems.append(m)
-
-    pinned_block = ""
-    if stateful:
-        extracted = _extract_state_from_summary(parsed_summary)
-        updated_state = store.upsert_session_state(
-            session_id,
-            constraints=extracted["constraints"] or None,
-            next_steps=extracted["next_steps"] or None,
-            increment_compactions=True,
-        )
-        pinned_block = _format_pinned_state_block(updated_state)
+    extracted = _extract_state_from_summary(parsed_summary) if stateful else {"constraints": [], "next_steps": []}
+    pinned_block = _format_pinned_state_block(_preview_session_state(sstate, extracted)) if stateful else ""
 
     summary_block = (
         "[Auto-compact checkpoint · memory preserved]\n"
@@ -1619,14 +1803,27 @@ async def _auto_compress_if_needed(session_id: str, messages: list[dict], emit: 
     compacted_msgs = [messages[0], {"role": "assistant", "content": summary_block}, *tail]
     after_t2 = estimate_tokens(compacted_msgs)
     if stateful:
-        store.save_compaction_snapshot(
-            session_id, "reactive" if force else "auto", tier_override or "summary",
-            before_tokens, after_t2, summary_block, older,
-        )
-        store.replace_with_summary(
+        counts = store.replace_with_summary(
             session_id, summary_block, keep_tail=len(tail),
             extra_meta={"mode": "reactive" if force else "auto", "tier": tier_override or "summary", "before_tokens": before_tokens, "after_tokens": after_t2},
+            max_id=snap_max_id,
         )
+        if bool(counts.get("compacted", counts["after"] < counts["before"])):
+            store.upsert_session_state(
+                session_id,
+                constraints=extracted["constraints"] or None,
+                next_steps=extracted["next_steps"] or None,
+                increment_compactions=True,
+            )
+            if opts.get("auto_extract_memory", True):
+                for fact in candidates:
+                    m = store.add_memory_if_new(fact, scope=scope, owner=owner, allow_legacy=allow_legacy)
+                    if m is not None:
+                        saved_mems.append(m)
+            store.save_compaction_snapshot(
+                session_id, "reactive" if force else "auto", tier_override or "summary",
+                before_tokens, after_t2, summary_block, older,
+            )
     await emit({
         "type": "compacted",
         "mode": "reactive" if force else "auto",
@@ -2003,7 +2200,11 @@ async def _run_auto_review_pass(
                     "usage": total_usage,
                 }
 
-            rev_msgs.append({"role": "assistant", "content": rev_content, "tool_calls": rev_calls})
+            rev_thinking = _pop_anthropic_thinking(rev_calls)
+            rev_asst_msg: dict[str, Any] = {"role": "assistant", "content": rev_content, "tool_calls": rev_calls}
+            if rev_thinking:
+                rev_asst_msg["thinking_blocks"] = rev_thinking
+            rev_msgs.append(rev_asst_msg)
             for rc in rev_calls:
                 if eff_cancel.is_set():
                     raise asyncio.CancelledError()
@@ -2170,7 +2371,11 @@ async def _run_subagent_loop(
                         "usage": total_usage,
                     }
 
-                sub_msgs.append({"role": "assistant", "content": sub_content, "tool_calls": sub_calls})
+                sub_thinking = _pop_anthropic_thinking(sub_calls)
+                sub_asst_msg: dict[str, Any] = {"role": "assistant", "content": sub_content, "tool_calls": sub_calls}
+                if sub_thinking:
+                    sub_asst_msg["thinking_blocks"] = sub_thinking
+                sub_msgs.append(sub_asst_msg)
                 for sc in sub_calls:
                     if eff_cancel.is_set():
                         raise asyncio.CancelledError()
@@ -2210,7 +2415,8 @@ async def _run_subagent_loop(
                                 if sname in ("write_file", "edit_file") and sargs.get("path"):
                                     sub_touched.add(str(sargs["path"]))
                                 sres = await asyncio.to_thread(tools.call, sname, sargs)
-                    sres_json = json.dumps(json_safe(sres), ensure_ascii=False)[:16000]
+                    sres_ok = bool(sres.get("ok", True)) if isinstance(sres, dict) else True
+                    sres_json = _cap_tool_json(json.dumps(json_safe(sres), ensure_ascii=False), 16000, original_ok=sres_ok)
                     sub_msgs.append({
                         "role": "tool",
                         "tool_call_id": sc.get("id", ""),
@@ -2582,7 +2788,7 @@ async def _run_turn_inner(
             "status": "active",
         })
 
-    prior_history = list(history) if history is not None else ([] if ephemeral else store.history(session_id))
+    prior_history = list(history) if history is not None else ([] if ephemeral else store.history(session_id, limit=100_000))
     if not ephemeral:
         store.append(session_id, "user", text, user_extra)
         store.touch(session_id, text.strip().splitlines()[0][:90] if text.strip() else None)
@@ -2893,6 +3099,12 @@ async def _run_turn_inner(
                                 cur_opts.pop("desired_max_tokens", None)
                             else:
                                 cur_opts["desired_max_tokens"] = prev_desired
+                if not content.strip() and not calls and reasoning.strip():
+                    err_empty = (
+                        f"{model_name} exhausted max_tokens inside reasoning without producing an answer or tool call"
+                    )
+                    await emit({"type": "error", "text": err_empty})
+                    return "failed", err_empty
             except (httpx.HTTPError, RuntimeError) as exc:
                 err_msg = f"{model_name} did not answer: {exc}"
                 await emit({"type": "error", "text": err_msg})
@@ -3024,10 +3236,16 @@ async def _run_turn_inner(
                 })
                 return "completed", ""
 
-            assistant_msg = {"role": "assistant", "content": content, "tool_calls": calls}
+            thinking_blocks = _pop_anthropic_thinking(calls)
+            assistant_msg: dict[str, Any] = {"role": "assistant", "content": content, "tool_calls": calls}
+            if thinking_blocks:
+                assistant_msg["thinking_blocks"] = thinking_blocks
             messages.append(assistant_msg)
             if not ephemeral:
-                store.append(session_id, "assistant", content, {"tool_calls": calls, "usage": usage})
+                a_extra: dict[str, Any] = {"tool_calls": calls, "usage": usage}
+                if thinking_blocks:
+                    a_extra["thinking_blocks"] = thinking_blocks
+                store.append(session_id, "assistant", content, a_extra)
 
             responded_idx = -1
             try:
@@ -3181,7 +3399,8 @@ async def _run_turn_inner(
                             )
                             payload = full_payload
                     else:
-                        payload = full_payload[:24000]
+                        res_ok_flag = bool(result.get("ok", True)) if isinstance(result, dict) else True
+                        payload = _cap_tool_json(full_payload, 24000, original_ok=res_ok_flag)
                     messages.append({"role": "tool", "tool_call_id": call.get("id", ""),
                                      "name": name, "content": payload})
                     if not ephemeral:

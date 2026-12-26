@@ -1430,6 +1430,42 @@ async def api_voice_status(user: str = Depends(auth)) -> JSONResponse:
     return JSONResponse(voice_mod.voice_status())
 
 
+_MAX_VOICE_AUDIO_BYTES = 25 * 1024 * 1024
+_MAX_VOICE_AUDIO_B64_CHARS = 34 * 1024 * 1024
+
+
+def _voice_err_code(err: str) -> int:
+    low = (err or "").lower()
+    if "not configured" in low or "unavailable" in low:
+        return 503
+    if "http 5" in low:
+        return 502
+    return 400
+
+
+async def _parse_json_dict(request: Request) -> dict[str, Any]:
+    try:
+        body = await request.json()
+    except (ValueError, UnicodeDecodeError):
+        raise HTTPException(400, "invalid JSON body") from None
+    if not isinstance(body, dict):
+        raise HTTPException(400, "JSON object body is required")
+    return body
+
+
+def _decode_voice_b64(raw_val: Any) -> bytes:
+    raw_b64 = str(raw_val or "")
+    if len(raw_b64) > _MAX_VOICE_AUDIO_B64_CHARS:
+        raise HTTPException(413, "audio exceeds 25 MB limit")
+    try:
+        blob = base64.b64decode(raw_b64, validate=True)
+    except Exception:
+        raise HTTPException(400, "invalid audio_b64") from None
+    if len(blob) > _MAX_VOICE_AUDIO_BYTES:
+        raise HTTPException(413, "audio exceeds 25 MB limit")
+    return blob
+
+
 @app.post("/api/voice/transcribe")
 async def api_voice_transcribe(
     request: Request,
@@ -1440,17 +1476,14 @@ async def api_voice_transcribe(
     check_csrf(request)
     ctype = (request.headers.get("content-type") or "").lower()
     if "application/json" in ctype:
-        body = await request.json()
-        try:
-            raw = base64.b64decode(str(body.get("audio_b64") or ""), validate=True)
-        except Exception:
-            raise HTTPException(400, "invalid audio_b64") from None
+        body = await _parse_json_dict(request)
+        raw = _decode_voice_b64(body.get("audio_b64"))
         filename = str(body.get("filename") or filename or "audio.webm")
         language = str(body.get("language") or language or "")
     else:
         raw = await request.body()
-    if len(raw) > 25 * 1024 * 1024:
-        raise HTTPException(413, "audio exceeds 25 MB limit")
+        if len(raw) > _MAX_VOICE_AUDIO_BYTES:
+            raise HTTPException(413, "audio exceeds 25 MB limit")
     res = await asyncio.to_thread(
         voice_mod.transcribe_audio,
         raw,
@@ -1459,24 +1492,33 @@ async def api_voice_transcribe(
     )
     if not res.get("ok"):
         err = str(res.get("error") or "transcription failed")
-        raise HTTPException(503 if "not configured" in err else 400, err)
+        raise HTTPException(_voice_err_code(err), err)
     return JSONResponse(res)
 
 
 @app.post("/api/voice/speak")
 async def api_voice_speak(request: Request, user: str = Depends(auth)) -> Response:
     check_csrf(request)
-    body = await request.json()
+    body = await _parse_json_dict(request)
+    raw_speed = body.get("speed")
+    if isinstance(raw_speed, bool):
+        raise HTTPException(400, "invalid speed")
+    try:
+        speed = 1.0 if raw_speed is None else float(raw_speed)
+    except (TypeError, ValueError):
+        raise HTTPException(400, "invalid speed") from None
+    if not math.isfinite(speed):
+        raise HTTPException(400, "invalid speed")
     res = await asyncio.to_thread(
         voice_mod.synthesize_speech,
         str(body.get("text") or ""),
         voice=str(body.get("voice") or ""),
         response_format=str(body.get("format") or "mp3"),
-        speed=float(body.get("speed") or 1.0),
+        speed=speed,
     )
     if not res.get("ok"):
         err = str(res.get("error") or "speech synthesis failed")
-        raise HTTPException(503 if "not configured" in err else 400, err)
+        raise HTTPException(_voice_err_code(err), err)
     return Response(
         content=res["audio"],
         media_type=res["media_type"],
@@ -1487,15 +1529,12 @@ async def api_voice_speak(request: Request, user: str = Depends(auth)) -> Respon
 @app.post("/api/voice/turn")
 async def api_voice_turn(request: Request, user: str = Depends(auth)) -> JSONResponse:
     check_csrf(request)
-    body = await request.json()
+    body = await _parse_json_dict(request)
     t_total = time.perf_counter()
     asr_ms = 0.0
     transcript = str(body.get("text") or "").strip()
     if not transcript and body.get("audio_b64"):
-        try:
-            blob = base64.b64decode(str(body.get("audio_b64") or ""), validate=True)
-        except Exception:
-            raise HTTPException(400, "invalid audio_b64") from None
+        blob = _decode_voice_b64(body.get("audio_b64"))
         asr_res = await asyncio.to_thread(
             voice_mod.transcribe_audio,
             blob,
@@ -1504,7 +1543,7 @@ async def api_voice_turn(request: Request, user: str = Depends(auth)) -> JSONRes
         )
         if not asr_res.get("ok"):
             err = str(asr_res.get("error") or "transcription failed")
-            raise HTTPException(503 if "not configured" in err else 400, err)
+            raise HTTPException(_voice_err_code(err), err)
         transcript = str(asr_res.get("text") or "").strip()
         asr_ms = float(asr_res.get("asr_ms") or 0.0)
     if not transcript:
@@ -1519,26 +1558,34 @@ async def api_voice_turn(request: Request, user: str = Depends(auth)) -> JSONRes
             raise HTTPException(404, "session not found")
 
     chunks: list[str] = []
+    done_reply = ""
+    fallback_reply = ""
     err_text = ""
 
     async def _emit(ev: dict[str, Any]) -> None:
-        nonlocal err_text
+        nonlocal err_text, done_reply, fallback_reply
         et = ev.get("type")
-        if et == "delta" and ev.get("text"):
+        if et in ("assistant_delta", "delta") and ev.get("text"):
             chunks.append(str(ev["text"]))
+        elif et == "tool":
+            chunks.clear()
+        elif et == "done" and ev.get("text"):
+            done_reply = str(ev["text"])
+        elif et == "assistant" and ev.get("text"):
+            fallback_reply = str(ev["text"])
         elif et == "error" and ev.get("text"):
             err_text = str(ev["text"])
 
     t_agent = time.perf_counter()
     tok = ctx_index_mod.set_ctx_scope(session_id=sid, owner=user, allow_legacy=_allow_legacy(user))
     try:
-        await core.run_turn(sid, transcript, _emit, owner=user, allow_legacy=_allow_legacy(user))
+        await core.run_turn(sid, transcript, _emit, owner=user, admin_user=USER)
     finally:
         ctx_index_mod.reset_ctx_scope(tok)
     agent_ms = round((time.perf_counter() - t_agent) * 1000.0, 2)
     if err_text:
         raise HTTPException(502, err_text)
-    reply = "".join(chunks).strip()
+    reply = (done_reply or "".join(chunks) or fallback_reply).strip()
 
     tts_ms = 0.0
     audio_b64 = ""
@@ -1635,8 +1682,17 @@ async def api_patch_session(sid: str, body: SessionPatch, user: str = Depends(au
 async def api_compact_session(sid: str, model: str | None = None, user: str = Depends(auth)) -> JSONResponse:
     if not store.get_session(sid, owner=user, allow_legacy=_allow_legacy(user)):
         raise HTTPException(404, "session not found")
+    if core.has_active_turn_for_session(sid):
+        raise HTTPException(409, "cannot compact session while a turn is active")
+    if core.has_active_compaction_for_session(sid):
+        raise HTTPException(409, "compaction is already in progress for this session")
     try:
         res = await core.compact_session(sid, model=model)
+    except RuntimeError as exc:
+        low = str(exc).lower()
+        if "turn is active" in low or "already in progress" in low:
+            raise HTTPException(409, str(exc)) from exc
+        raise HTTPException(502, f"compact failed: {exc}") from exc
     except Exception as exc:
         raise HTTPException(502, f"compact failed: {exc}") from exc
     return JSONResponse(res)

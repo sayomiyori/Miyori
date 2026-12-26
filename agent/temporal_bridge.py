@@ -6,10 +6,24 @@ when ``MIYORI_TEMPORAL_ADDRESS`` is unset.
 
 from __future__ import annotations
 
+import asyncio
 from datetime import timedelta
 import importlib.util
 import os
 from typing import Any, Awaitable, Callable
+import weakref
+
+_CLIENT_CACHE: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[tuple[str, str], Any]] = (
+    weakref.WeakKeyDictionary()
+)
+_CLIENT_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = weakref.WeakKeyDictionary()
+_STEP_HANDLER: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None = None
+
+
+def set_step_handler(handler: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None) -> None:
+    """Register an async step executor for Temporal worker activities."""
+    global _STEP_HANDLER
+    _STEP_HANDLER = handler
 
 
 def _address() -> str:
@@ -47,11 +61,28 @@ async def _connect(client_factory: Callable[..., Awaitable[Any]] | None = None):
     ns = _namespace()
     if client_factory is not None:
         return await client_factory(addr, namespace=ns)
-    try:
-        from temporalio.client import Client  # type: ignore
-    except ImportError as exc:
-        raise RuntimeError("temporalio SDK is not installed") from exc
-    return await Client.connect(addr, namespace=ns)
+    loop = asyncio.get_running_loop()
+    loop_cache = _CLIENT_CACHE.setdefault(loop, {})
+    key = (addr, ns)
+    cached = loop_cache.get(key)
+    if cached is not None:
+        return cached
+    lock = _CLIENT_LOCKS.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _CLIENT_LOCKS[loop] = lock
+    async with lock:
+        loop_cache = _CLIENT_CACHE.setdefault(loop, {})
+        cached = loop_cache.get(key)
+        if cached is not None:
+            return cached
+        try:
+            from temporalio.client import Client  # type: ignore
+        except ImportError as exc:
+            raise RuntimeError("temporalio SDK is not installed") from exc
+        cli = await Client.connect(addr, namespace=ns)
+        loop_cache[key] = cli
+        return cli
 
 
 async def start_temporal_workflow(
@@ -137,9 +168,9 @@ if sdk_installed():
 
     @_t_activity.defn
     async def run_miyori_step(payload: dict[str, Any]) -> dict[str, Any]:
-        step_name = str(payload.get("name") or "step")
-        step_input = payload.get("input") or {}
-        return {"ok": True, "step": step_name, "input": step_input}
+        if _STEP_HANDLER is None:
+            raise RuntimeError("Temporal step handler is not configured; call temporal_bridge.set_step_handler()")
+        return await _STEP_HANDLER(payload)
 
     @_t_workflow.defn
     class MiyoriWorkflow:

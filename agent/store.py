@@ -580,6 +580,8 @@ def history(session_id: str, limit: int | None = None) -> list[dict]:
         msg = {"role": row["role"], "content": row["content"]}
         if extra.get("tool_calls"):
             msg["tool_calls"] = extra["tool_calls"]
+        if extra.get("thinking_blocks"):
+            msg["thinking_blocks"] = extra["thinking_blocks"]
         if extra.get("tool_call_id"):
             msg["tool_call_id"] = extra["tool_call_id"]
         if extra.get("name"):
@@ -624,38 +626,59 @@ def messages(session_id: str, limit: int = 200) -> list[dict]:
              "created": r["created"]} for r in rows]
 
 
+def max_message_id(session_id: str) -> int:
+    with closing(_con()) as con:
+        row = con.execute("select coalesce(max(id), 0) as mid from messages where session_id=?", (session_id,)).fetchone()
+    return int(row["mid"] or 0) if row else 0
+
+
 def replace_with_summary(session_id: str, summary_text: str, keep_tail: int = 4,
-                         extra_meta: dict[str, Any] | None = None) -> dict[str, int]:
+                         extra_meta: dict[str, Any] | None = None,
+                         max_id: int | None = None) -> dict[str, Any]:
     """Explicit /compact checkpoint: replace older messages cleanly without splitting tool pairs."""
     with closing(_con()) as con:
-        rows = con.execute(
-            "select id, role, content, extra, created from messages where session_id=? order by id asc",
-            (session_id,),
-        ).fetchall()
-        if len(rows) <= keep_tail + 1:
-            return {"before": len(rows), "after": len(rows)}
-        split = max(0, len(rows) - max(0, keep_tail))
-        while split > 0 and rows[split]["role"] == "tool":
-            split -= 1
-        if split <= 1:
-            return {"before": len(rows), "after": len(rows)}
-        tail = rows[split:]
-        con.execute("delete from messages where session_id=?", (session_id,))
-        now = time.time()
-        meta = {"compacted": True, **(extra_meta or {})}
-        con.execute(
-            "insert into messages(session_id, role, content, extra, created) values(?,?,?,?,?)",
-            (session_id, "assistant", summary_text, json.dumps(meta, ensure_ascii=False), now),
-        )
-        for r in tail:
+        con.execute("BEGIN IMMEDIATE")
+        try:
+            rows = con.execute(
+                "select id, role, content, extra, created from messages where session_id=? order by id asc",
+                (session_id,),
+            ).fetchall()
+            if max_id is not None and max_id > 0:
+                eligible = [r for r in rows if int(r["id"]) <= int(max_id)]
+                concurrent_tail = [r for r in rows if int(r["id"]) > int(max_id)]
+            else:
+                eligible = list(rows)
+                concurrent_tail = []
+            if len(eligible) <= keep_tail + 1:
+                con.rollback()
+                return {"before": len(rows), "after": len(rows), "compacted": False}
+            split = max(0, len(eligible) - max(0, keep_tail))
+            while split > 0 and eligible[split]["role"] == "tool":
+                split -= 1
+            if split <= 1:
+                con.rollback()
+                return {"before": len(rows), "after": len(rows), "compacted": False}
+            tail = eligible[split:]
+            con.execute("delete from messages where session_id=?", (session_id,))
+            now = time.time()
+            meta = {"compacted": True, **(extra_meta or {})}
             con.execute(
                 "insert into messages(session_id, role, content, extra, created) values(?,?,?,?,?)",
-                (session_id, r["role"], r["content"], r["extra"], r["created"]),
+                (session_id, "assistant", summary_text, json.dumps(meta, ensure_ascii=False), now),
             )
-        con.execute("update sessions set updated=? where id=?", (now, session_id))
-        con.commit()
-        after = len(tail) + 1
-    return {"before": len(rows), "after": after}
+            for r in (*tail, *concurrent_tail):
+                con.execute(
+                    "insert into messages(session_id, role, content, extra, created) values(?,?,?,?,?)",
+                    (session_id, r["role"], r["content"], r["extra"], r["created"]),
+                )
+            con.execute("update sessions set updated=? where id=?", (now, session_id))
+            con.commit()
+            after = len(tail) + len(concurrent_tail) + 1
+        except BaseException:
+            if con.in_transaction:
+                con.rollback()
+            raise
+    return {"before": len(rows), "after": after, "compacted": True}
 
 
 def save_compaction_snapshot(session_id: str, mode: str, tier: str,
@@ -738,45 +761,65 @@ def upsert_session_state(
     touched_files: list[str] | None = None,
     increment_compactions: bool = False,
 ) -> dict[str, Any]:
-    """Create or merge durable external state for long-horizon sessions."""
-    cur = get_session_state(session_id) or {
-        "session_id": session_id,
-        "goal": "",
-        "constraints": [],
-        "completed": [],
-        "next_steps": [],
-        "touched_files": [],
-        "compaction_count": 0,
-    }
-    eff_goal = cur["goal"]
-    if goal is not None and str(goal).strip() and not eff_goal:
-        eff_goal = str(goal).strip()[:500]
-    eff_constraints = _merge_state_list(cur["constraints"], constraints, 20)
-    eff_completed = _merge_state_list(cur["completed"], completed, 30)
-    eff_next = _merge_state_list([], next_steps, 15) if next_steps is not None else cur["next_steps"][:15]
-    eff_files = _merge_state_list(cur["touched_files"], touched_files, 50)
-    comp_count = int(cur["compaction_count"]) + (1 if increment_compactions else 0)
+    """Create or merge durable external state for long-horizon sessions atomically."""
     now = time.time()
     with closing(_con()) as con:
-        con.execute(
-            "insert into session_state(session_id, goal, constraints_json, completed_json, "
-            "next_steps_json, touched_files_json, compaction_count, updated) values(?,?,?,?,?,?,?,?) "
-            "on conflict(session_id) do update set goal=excluded.goal, "
-            "constraints_json=excluded.constraints_json, completed_json=excluded.completed_json, "
-            "next_steps_json=excluded.next_steps_json, touched_files_json=excluded.touched_files_json, "
-            "compaction_count=excluded.compaction_count, updated=excluded.updated",
-            (
-                session_id,
-                eff_goal,
-                json.dumps(eff_constraints, ensure_ascii=False),
-                json.dumps(eff_completed, ensure_ascii=False),
-                json.dumps(eff_next, ensure_ascii=False),
-                json.dumps(eff_files, ensure_ascii=False),
-                comp_count,
-                now,
-            ),
-        )
-        con.commit()
+        con.execute("BEGIN IMMEDIATE")
+        try:
+            row = con.execute(
+                "select session_id, goal, constraints_json, completed_json, next_steps_json, "
+                "touched_files_json, compaction_count, updated from session_state where session_id=?",
+                (session_id,),
+            ).fetchone()
+            if row:
+                cur = {
+                    "goal": row["goal"] or "",
+                    "constraints": json.loads(row["constraints_json"] or "[]"),
+                    "completed": json.loads(row["completed_json"] or "[]"),
+                    "next_steps": json.loads(row["next_steps_json"] or "[]"),
+                    "touched_files": json.loads(row["touched_files_json"] or "[]"),
+                    "compaction_count": int(row["compaction_count"] or 0),
+                }
+            else:
+                cur = {
+                    "goal": "",
+                    "constraints": [],
+                    "completed": [],
+                    "next_steps": [],
+                    "touched_files": [],
+                    "compaction_count": 0,
+                }
+            eff_goal = cur["goal"]
+            if goal is not None and str(goal).strip() and not eff_goal:
+                eff_goal = str(goal).strip()[:500]
+            eff_constraints = _merge_state_list(cur["constraints"], constraints, 20)
+            eff_completed = _merge_state_list(cur["completed"], completed, 30)
+            eff_next = _merge_state_list([], next_steps, 15) if next_steps is not None else cur["next_steps"][:15]
+            eff_files = _merge_state_list(cur["touched_files"], touched_files, 50)
+            comp_count = int(cur["compaction_count"]) + (1 if increment_compactions else 0)
+            con.execute(
+                "insert into session_state(session_id, goal, constraints_json, completed_json, "
+                "next_steps_json, touched_files_json, compaction_count, updated) values(?,?,?,?,?,?,?,?) "
+                "on conflict(session_id) do update set goal=excluded.goal, "
+                "constraints_json=excluded.constraints_json, completed_json=excluded.completed_json, "
+                "next_steps_json=excluded.next_steps_json, touched_files_json=excluded.touched_files_json, "
+                "compaction_count=excluded.compaction_count, updated=excluded.updated",
+                (
+                    session_id,
+                    eff_goal,
+                    json.dumps(eff_constraints, ensure_ascii=False),
+                    json.dumps(eff_completed, ensure_ascii=False),
+                    json.dumps(eff_next, ensure_ascii=False),
+                    json.dumps(eff_files, ensure_ascii=False),
+                    comp_count,
+                    now,
+                ),
+            )
+            con.commit()
+        except BaseException:
+            if con.in_transaction:
+                con.rollback()
+            raise
     return {
         "session_id": session_id,
         "goal": eff_goal,

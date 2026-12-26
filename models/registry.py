@@ -33,7 +33,9 @@ from urllib.parse import urlsplit
 
 ROOT = Path(os.environ.get("MIYORI_ROOT", Path.home() / "miyori"))
 MODELS_DIR = Path(os.environ.get("MIYORI_MODELS_DIR", ROOT / "models"))
-CATALOG = Path(os.environ.get("MIYORI_MODELS_FILE", MODELS_DIR / "profiles.json"))
+_DEFAULT_CATALOG = MODELS_DIR / "profiles.json"
+CATALOG = Path(os.environ.get("MIYORI_MODELS_FILE", _DEFAULT_CATALOG))
+_INITIAL_CATALOG = CATALOG
 STATE = Path(os.environ.get("MIYORI_MODELS_STATE", MODELS_DIR / "state.json"))
 LOCK = Path(os.environ.get("MIYORI_MODELS_LOCK", MODELS_DIR / "state.lock"))
 LOG_DIR = Path(os.environ.get("MIYORI_MODELS_LOG", ROOT / "logs"))
@@ -51,7 +53,7 @@ PLATFORM_CONTEXT_DEFAULT = int(os.environ.get("MIYORI_CONTEXT_DEFAULT", "524288"
 
 _VALID_THINKING_MODES = frozenset({"toggle", "always", "none"})
 _ALWAYS_THINKING_RE = re.compile(
-    r"(muse-glimmer|nemochonk|\bo1\b|\bo3\b|\bo4(?:-mini)?\b|deepseek-r1|reasoner|\bqwq\b|\br1\b|-thinking\b)",
+    r"(muse-glimmer|nemochonk|gemini-2\.5-pro|\bo1\b|\bo3\b|\bo4(?:-mini)?\b|deepseek-r1|reasoner|\bqwq\b|\br1\b|-thinking\b)",
     re.IGNORECASE,
 )
 _NO_THINKING_RE = re.compile(
@@ -142,10 +144,20 @@ def _lock() -> Iterator[None]:
 
 # ---------------------------------------------------------------- catalog
 
+def _catalog_path() -> Path:
+    if CATALOG != _INITIAL_CATALOG:
+        return CATALOG
+    env_file = (os.environ.get("MIYORI_MODELS_FILE") or "").strip()
+    if env_file:
+        return Path(env_file)
+    return _DEFAULT_CATALOG
+
+
 def catalog() -> dict:
-    data = _read_json(CATALOG, {"profiles": {}, "roles": {}, "defaults": {}, "policy": {}})
+    cat_path = _catalog_path()
+    data = _read_json(cat_path, {"profiles": {}, "roles": {}, "defaults": {}, "policy": {}})
     if "profiles" not in data or not isinstance(data["profiles"], dict):
-        raise RegistryError(f"{CATALOG} has no profiles section")
+        raise RegistryError(f"{cat_path} has no profiles section")
     data.setdefault("roles", {})
     data.setdefault("defaults", {})
     data.setdefault("policy", {})
@@ -207,7 +219,7 @@ def set_role(role: str, model: str) -> dict:
         cat = catalog()
         _profile(cat, model)
         cat["roles"][role] = model
-        _write_json(CATALOG, cat)
+        _write_json(_catalog_path(), cat)
     return {"role": role, "model": model}
 
 
@@ -252,7 +264,7 @@ def upsert_profile(model: str, spec: dict, *, from_http: bool = False) -> dict:
                     raise RegistryError("clear token_env before changing external base host")
         current.update(clean)
         cat["profiles"][model] = current
-        _write_json(CATALOG, cat)
+        _write_json(_catalog_path(), cat)
     return _merged(catalog(), model)
 
 
@@ -265,7 +277,7 @@ def drop_profile(model: str) -> dict:
             if bound == model:
                 raise RegistryError(f"model is bound to role {role} - rebind the role first")
         cat["profiles"].pop(model)
-        _write_json(CATALOG, cat)
+        _write_json(_catalog_path(), cat)
     return {"dropped": model}
 
 

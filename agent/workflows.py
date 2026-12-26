@@ -30,40 +30,44 @@ def _con() -> sqlite3.Connection:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     resolved = str(db_path.resolve())
     con = sqlite3.connect(db_path, timeout=15)
-    con.row_factory = sqlite3.Row
-    con.execute("PRAGMA journal_mode=WAL")
-    con.execute("PRAGMA busy_timeout=15000")
-    if resolved not in _INITIALIZED_DBS:
-        with _INIT_LOCK:
-            if resolved not in _INITIALIZED_DBS:
-                con.execute("""CREATE TABLE IF NOT EXISTS workflows(
-                    id TEXT PRIMARY KEY,
-                    owner TEXT NOT NULL DEFAULT '',
-                    session_id TEXT NOT NULL DEFAULT '',
-                    title TEXT NOT NULL DEFAULT '',
-                    status TEXT NOT NULL,
-                    state_json TEXT NOT NULL DEFAULT '{}',
-                    max_concurrency INTEGER NOT NULL DEFAULT 3,
-                    created REAL NOT NULL,
-                    updated REAL NOT NULL,
-                    error TEXT NOT NULL DEFAULT '')""")
-                con.execute("CREATE INDEX IF NOT EXISTS wf_owner_idx ON workflows(owner, status, updated)")
-                con.execute("""CREATE TABLE IF NOT EXISTS workflow_steps(
-                    id TEXT PRIMARY KEY,
-                    workflow_id TEXT NOT NULL,
-                    step_idx INTEGER NOT NULL,
-                    name TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    input_json TEXT NOT NULL DEFAULT '{}',
-                    output_json TEXT NOT NULL DEFAULT '{}',
-                    attempts INTEGER NOT NULL DEFAULT 0,
-                    max_attempts INTEGER NOT NULL DEFAULT 2,
-                    started_at REAL,
-                    finished_at REAL,
-                    error TEXT NOT NULL DEFAULT '')""")
-                con.execute("CREATE INDEX IF NOT EXISTS wf_steps_idx ON workflow_steps(workflow_id, step_idx)")
-                con.commit()
-                _INITIALIZED_DBS.add(resolved)
+    try:
+        con.row_factory = sqlite3.Row
+        con.execute("PRAGMA journal_mode=WAL")
+        con.execute("PRAGMA busy_timeout=15000")
+        if resolved not in _INITIALIZED_DBS:
+            with _INIT_LOCK:
+                if resolved not in _INITIALIZED_DBS:
+                    con.execute("""CREATE TABLE IF NOT EXISTS workflows(
+                        id TEXT PRIMARY KEY,
+                        owner TEXT NOT NULL DEFAULT '',
+                        session_id TEXT NOT NULL DEFAULT '',
+                        title TEXT NOT NULL DEFAULT '',
+                        status TEXT NOT NULL,
+                        state_json TEXT NOT NULL DEFAULT '{}',
+                        max_concurrency INTEGER NOT NULL DEFAULT 3,
+                        created REAL NOT NULL,
+                        updated REAL NOT NULL,
+                        error TEXT NOT NULL DEFAULT '')""")
+                    con.execute("CREATE INDEX IF NOT EXISTS wf_owner_idx ON workflows(owner, status, updated)")
+                    con.execute("""CREATE TABLE IF NOT EXISTS workflow_steps(
+                        id TEXT PRIMARY KEY,
+                        workflow_id TEXT NOT NULL,
+                        step_idx INTEGER NOT NULL,
+                        name TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        input_json TEXT NOT NULL DEFAULT '{}',
+                        output_json TEXT NOT NULL DEFAULT '{}',
+                        attempts INTEGER NOT NULL DEFAULT 0,
+                        max_attempts INTEGER NOT NULL DEFAULT 2,
+                        started_at REAL,
+                        finished_at REAL,
+                        error TEXT NOT NULL DEFAULT '')""")
+                    con.execute("CREATE INDEX IF NOT EXISTS wf_steps_idx ON workflow_steps(workflow_id, step_idx)")
+                    con.commit()
+                    _INITIALIZED_DBS.add(resolved)
+    except Exception:
+        con.close()
+        raise
     return con
 
 
@@ -278,7 +282,7 @@ def _update_step_status(
     error: str | None = None,
     started_at: float | None = None,
     finished_at: float | None = None,
-) -> None:
+) -> bool:
     sets = ["status=?"]
     vals: list[Any] = [status]
     if attempts is not None:
@@ -299,29 +303,49 @@ def _update_step_status(
     vals.append(step_id)
     with closing(_con()) as con:
         con.execute("BEGIN IMMEDIATE")
-        con.execute(f"UPDATE workflow_steps SET {', '.join(sets)} WHERE id=?", vals)
-        con.commit()
+        try:
+            cur = con.execute(
+                "SELECT s.status AS step_status, w.status AS wf_status "
+                "FROM workflow_steps s JOIN workflows w ON w.id = s.workflow_id "
+                "WHERE s.id=?",
+                (step_id,),
+            ).fetchone()
+            if cur is None or cur["step_status"] in ("cancelled", "completed") or cur["wf_status"] == "cancelled":
+                con.rollback()
+                return False
+            con.execute(f"UPDATE workflow_steps SET {', '.join(sets)} WHERE id=?", vals)
+            con.commit()
+            return True
+        except BaseException:
+            if con.in_transaction:
+                con.rollback()
+            raise
 
 
 def _set_workflow_status(wf_id: str, status: str, *, error: str = "", state: dict[str, Any] | None = None) -> None:
     now = time.time()
     with closing(_con()) as con:
         con.execute("BEGIN IMMEDIATE")
-        cur = con.execute("SELECT status FROM workflows WHERE id=?", (wf_id,)).fetchone()
-        if cur is not None and cur["status"] in TERMINAL_WORKFLOW_STATES:
-            con.rollback()
-            return
-        if state is not None:
-            con.execute(
-                "UPDATE workflows SET status=?, error=?, state_json=?, updated=? WHERE id=?",
-                (status, error[:500], json.dumps(state, ensure_ascii=False), now, wf_id),
-            )
-        else:
-            con.execute(
-                "UPDATE workflows SET status=?, error=?, updated=? WHERE id=?",
-                (status, error[:500], now, wf_id),
-            )
-        con.commit()
+        try:
+            cur = con.execute("SELECT status FROM workflows WHERE id=?", (wf_id,)).fetchone()
+            if cur is not None and cur["status"] in TERMINAL_WORKFLOW_STATES:
+                con.rollback()
+                return
+            if state is not None:
+                con.execute(
+                    "UPDATE workflows SET status=?, error=?, state_json=?, updated=? WHERE id=?",
+                    (status, error[:500], json.dumps(state, ensure_ascii=False), now, wf_id),
+                )
+            else:
+                con.execute(
+                    "UPDATE workflows SET status=?, error=?, updated=? WHERE id=?",
+                    (status, error[:500], now, wf_id),
+                )
+            con.commit()
+        except BaseException:
+            if con.in_transaction:
+                con.rollback()
+            raise
 
 
 async def resume_workflow(
@@ -343,17 +367,40 @@ async def resume_workflow(
         _set_workflow_status(wf_id, "pending", error="")
         with closing(_con()) as con:
             con.execute("BEGIN IMMEDIATE")
-            con.execute(
-                "UPDATE workflow_steps SET status='pending', error='' WHERE workflow_id=? AND status='paused'",
-                (wf_id,),
-            )
-            con.commit()
+            try:
+                con.execute(
+                    "UPDATE workflow_steps SET status='pending', error='' WHERE workflow_id=? AND status='paused'",
+                    (wf_id,),
+                )
+                con.commit()
+            except BaseException:
+                if con.in_transaction:
+                    con.rollback()
+                raise
         return get_workflow(wf_id, include_all=True)
 
-    _set_workflow_status(wf_id, "running", error="")
+    now = time.time()
+    with closing(_con()) as con:
+        con.execute("BEGIN IMMEDIATE")
+        try:
+            cur = con.execute(
+                "UPDATE workflows SET status='running', error='', updated=? "
+                "WHERE id=? AND status IN ('pending', 'paused')",
+                (now, wf_id),
+            )
+            con.commit()
+            acquired = int(cur.rowcount or 0) > 0
+        except BaseException:
+            if con.in_transaction:
+                con.rollback()
+            raise
+    if not acquired:
+        return get_workflow(wf_id, include_all=True)
+
     wf = get_workflow(wf_id, include_all=True)
     assert wf is not None
     sem = asyncio.Semaphore(max(1, min(16, int(wf["max_concurrency"] or 3))))
+    state_lock = asyncio.Lock()
     shared_state = dict(wf.get("state") or {})
     steps = list(wf.get("steps") or [])
 
@@ -363,16 +410,17 @@ async def resume_workflow(
         if step["status"] == "cancelled":
             return False, "cancelled"
         async with sem:
-            fresh = get_workflow(wf_id, include_all=True)
-            if fresh is None or fresh["status"] == "cancelled":
-                return False, "cancelled"
             attempts = int(step.get("attempts") or 0)
             max_attempts = max(1, int(step.get("max_attempts") or 2))
             last_err = ""
             while attempts < max_attempts:
+                fresh = get_workflow(wf_id, include_all=True)
+                if fresh is None or fresh["status"] == "cancelled":
+                    return False, "cancelled"
                 attempts += 1
                 t_start = time.time()
-                _update_step_status(step["id"], status="running", attempts=attempts, started_at=t_start, error="")
+                if not _update_step_status(step["id"], status="running", attempts=attempts, started_at=t_start, error=""):
+                    return False, "cancelled"
                 try:
                     out = await executor(step, shared_state)
                     t_end = time.time()
@@ -384,12 +432,14 @@ async def resume_workflow(
                         finished_at=t_end,
                         error="",
                     )
+                    async with state_lock:
+                        _set_workflow_status(wf_id, "running", error="", state=dict(shared_state))
                     return True, ""
                 except asyncio.CancelledError:
                     _update_step_status(
                         step["id"],
                         status="paused",
-                        attempts=attempts,
+                        attempts=max(0, attempts - 1),
                         finished_at=time.time(),
                         error="cancelled",
                     )
@@ -406,7 +456,18 @@ async def resume_workflow(
             return False, last_err or "step failed"
 
     pending_steps = [st for st in steps if st["status"] != "completed"]
-    results = await asyncio.gather(*(_run_step(st) for st in pending_steps), return_exceptions=False)
+    tasks = [asyncio.create_task(_run_step(st)) for st in pending_steps]
+    try:
+        results = await asyncio.gather(*tasks, return_exceptions=False)
+    except BaseException:
+        for t in tasks:
+            if not t.done():
+                t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        cur_wf = get_workflow(wf_id, include_all=True)
+        if cur_wf and cur_wf["status"] == "running":
+            _set_workflow_status(wf_id, "paused", error="interrupted", state=dict(shared_state))
+        raise
     fresh_after = get_workflow(wf_id, include_all=True)
     if fresh_after and fresh_after["status"] == "cancelled":
         return fresh_after
