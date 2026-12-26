@@ -1677,10 +1677,13 @@ async def api_compact_session(sid: str, model: str | None = None, user: str = De
         raise HTTPException(404, "session not found")
     if core.has_active_turn_for_session(sid):
         raise HTTPException(409, "cannot compact session while a turn is active")
+    if core.has_active_compaction_for_session(sid):
+        raise HTTPException(409, "compaction is already in progress for this session")
     try:
         res = await core.compact_session(sid, model=model)
     except RuntimeError as exc:
-        if "turn is active" in str(exc).lower():
+        low = str(exc).lower()
+        if "turn is active" in low or "already in progress" in low:
             raise HTTPException(409, str(exc)) from exc
         raise HTTPException(502, f"compact failed: {exc}") from exc
     except Exception as exc:

@@ -529,7 +529,10 @@ async def test_provider_connection(provider_id: str) -> dict[str, Any]:
 
 def _to_blocks(content: Any) -> list[dict]:
     if isinstance(content, list):
-        return [b for b in content if isinstance(b, dict)]
+        return [
+            b for b in content
+            if isinstance(b, dict) and not (b.get("type") == "text" and not str(b.get("text") or ""))
+        ]
     txt = str(content or "")
     return [{"type": "text", "text": txt}] if txt else []
 
@@ -537,6 +540,19 @@ def _to_blocks(content: Any) -> list[dict]:
 def _to_anthropic_payload(messages: list[dict], schema: list[dict]) -> tuple[str, list[dict], list[dict]]:
     sys_parts: list[str] = []
     out_msgs: list[dict] = []
+
+    def _starts_with_thinking(content: Any) -> bool:
+        return (
+            isinstance(content, list)
+            and bool(content)
+            and isinstance(content[0], dict)
+            and content[0].get("type") in ("thinking", "redacted_thinking")
+        )
+
+    def _is_empty_content(content: Any) -> bool:
+        if isinstance(content, list):
+            return len(content) == 0
+        return not str(content or "")
 
     def _conv_content(content: Any) -> Any:
         if isinstance(content, str):
@@ -548,7 +564,9 @@ def _to_anthropic_payload(messages: list[dict], schema: list[dict]) -> tuple[str
             if not isinstance(p, dict):
                 continue
             if p.get("type") == "text":
-                blocks.append({"type": "text", "text": str(p.get("text") or "")})
+                txt = str(p.get("text") or "")
+                if txt:
+                    blocks.append({"type": "text", "text": txt})
             elif p.get("type") == "image_url":
                 url = str((p.get("image_url") or {}).get("url") or "")
                 m = re.match(r"^data:(image/[a-zA-Z0-9.+-]+);base64,(.+)$", url, flags=re.DOTALL)
@@ -560,9 +578,16 @@ def _to_anthropic_payload(messages: list[dict], schema: list[dict]) -> tuple[str
         return blocks or ""
 
     def _append_msg(role: str, content: Any) -> None:
+        if _is_empty_content(content):
+            return
         if out_msgs and out_msgs[-1]["role"] == role:
+            if role == "assistant" and _starts_with_thinking(content):
+                # Keep signed thinking blocks at index 0 of their own assistant turn.
+                out_msgs.append({"role": "user", "content": "[Continue]"})
+                out_msgs.append({"role": role, "content": content})
+                return
             merged = _to_blocks(out_msgs[-1]["content"]) + _to_blocks(content)
-            out_msgs[-1]["content"] = merged or ""
+            out_msgs[-1]["content"] = merged or "(empty)"
         else:
             out_msgs.append({"role": role, "content": content})
 
@@ -617,7 +642,10 @@ def _to_anthropic_payload(messages: list[dict], schema: list[dict]) -> tuple[str
             _conv_content(msg.get("content")),
         )
 
-    # Anthropic requires the conversation to begin with a user turn.
+    # Anthropic requires the conversation to begin with a user turn and rejects empty content.
+    for m in out_msgs:
+        if _is_empty_content(m.get("content")):
+            m["content"] = "(empty)"
     if out_msgs and out_msgs[0]["role"] == "assistant":
         out_msgs.insert(0, {"role": "user", "content": "[Session resumed from compaction checkpoint]"})
 

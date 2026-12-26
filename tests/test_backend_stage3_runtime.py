@@ -455,3 +455,452 @@ def test_inline_think_splitter_ocr_error_cyrillic_kg_and_workflow_cancel(
     monkeypatch.setenv("MIYORI_TEMPORAL_ADDRESS", "127.0.0.1:7233")
     temporal_bridge._CLIENT_CACHE.clear()
     assert temporal_bridge._STEP_HANDLER is None
+
+
+def test_r1_think_splitter_streaming_isolation_and_tool_calls_without_index(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent import core
+
+    # 1. Prompt-opened reasoning >32KB must NOT flush into content mid-stream
+    sp_big = core._InlineThinkSplitter(allow_unopened_close=True)
+    r_acc: list[str] = []
+    c_acc: list[str] = []
+    for _ in range(40):
+        r_p, c_p = sp_big.feed("R" * 1024)
+        assert c_p == ""
+        r_acc.append(r_p)
+    r_p, c_p = sp_big.feed("</think>\nFinal Answer")
+    r_acc.append(r_p)
+    c_acc.append(c_p)
+    r_t, c_t = sp_big.flush()
+    r_acc.append(r_t)
+    c_acc.append(c_t)
+    assert "".join(r_acc) == "R" * (40 * 1024)
+    assert "".join(c_acc) == "Final Answer"
+
+    # 2. External gpt-5.4 with thinking=True must stream immediately (never buffer content),
+    #    local leading whitespace before reasoning_content must not stall content streaming,
+    #    and local always-thinking model still splits prompt-opened </think> even with thinking=False.
+    stream_scripts: list[list[str]] = []
+
+    class _StreamResp:
+        status_code = 200
+
+        def __init__(self, lines: list[str]):
+            self._lines = lines
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def aiter_lines(self):
+            for ln in self._lines:
+                yield ln
+
+    class _ScriptedCli:
+        def __init__(self, **kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        def stream(self, method: str, url: str, json: dict = None, **kw):
+            return _StreamResp(stream_scripts.pop(0))
+
+    monkeypatch.setattr(core.httpx, "AsyncClient", _ScriptedCli)
+
+    # 2a. External gpt-5.4 with thinking=True delivers content mid-stream immediately
+    stream_scripts.append([
+        'data: {"choices":[{"delta":{"content":"First chunk of answer that exceeds buffer threshold."}}]}',
+        'data: {"choices":[{"delta":{"content":" Second chunk."}}]}',
+        "data: [DONE]",
+    ])
+    live_chunks: list[str] = []
+
+    async def _on_c(chunk: str) -> None:
+        live_chunks.append(chunk)
+
+    c_ext, r_ext, _, _ = asyncio.run(
+        core._chat_stream(
+            [{"role": "user", "content": "hi"}],
+            [],
+            "https://api.openai.com/v1",
+            "gpt-5.4",
+            token="sk-x",
+            thinking=True,
+            protocol="openai",
+            on_content=_on_c,
+        )
+    )
+    assert len(live_chunks) >= 2
+    assert c_ext == "First chunk of answer that exceeds buffer threshold. Second chunk."
+    assert r_ext == ""
+
+    # 2b. Local model: leading whitespace in content then reasoning_content then content must stream live
+    stream_scripts.append([
+        'data: {"choices":[{"delta":{"content":"\\n  "}}]}',
+        'data: {"choices":[{"delta":{"reasoning_content":"step 1 reasoning"}}]}',
+        'data: {"choices":[{"delta":{"content":"Visible reply right after reasoning."}}]}',
+        "data: [DONE]",
+    ])
+    live_local: list[str] = []
+
+    async def _on_c_local(chunk: str) -> None:
+        live_local.append(chunk)
+
+    c_loc, r_loc, _, _ = asyncio.run(
+        core._chat_stream(
+            [{"role": "user", "content": "hi"}],
+            [],
+            "http://127.0.0.1:8081",
+            "qwen4-35b-a3b",
+            thinking=True,
+            protocol="local",
+            on_content=_on_c_local,
+        )
+    )
+    assert live_local and "Visible reply" in live_local[0]
+    assert c_loc == "Visible reply right after reasoning."
+    assert r_loc == "step 1 reasoning"
+
+    # 2c. Local always-thinking model splits prompt-opened </think> even when thinking=False
+    stream_scripts.append([
+        'data: {"choices":[{"delta":{"content":"hidden chain</think>\\nClean output"}}]}',
+        "data: [DONE]",
+    ])
+    c_alw, r_alw, _, _ = asyncio.run(
+        core._chat_stream(
+            [{"role": "user", "content": "hi"}],
+            [],
+            "http://127.0.0.1:8081",
+            "muse-glimmer-26b",
+            thinking=False,
+            protocol="local",
+        )
+    )
+    assert r_alw == "hidden chain"
+    assert c_alw == "Clean output"
+
+    # 3. Streaming tool_calls without index: repeated-id arg chunks, id-first then name-second, and parallel calls
+    stream_scripts.append([
+        'data: {"choices":[{"delta":{"tool_calls":[{"id":"tc_1","function":{"name":"read_file","arguments":"{\\"path\\":"}}]}}]}',
+        'data: {"choices":[{"delta":{"tool_calls":[{"id":"tc_1","function":{"arguments":"\\"a.txt\\"}"}}]}}]}',
+        'data: {"choices":[{"delta":{"tool_calls":[{"id":"tc_2","function":{}}]}}]}',
+        'data: {"choices":[{"delta":{"tool_calls":[{"function":{"name":"list_dir"}}]}}]}',
+        'data: {"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"{\\"path\\":\\".\\"}"}}]}}]}',
+        "data: [DONE]",
+    ])
+    _, _, tc_parsed, _ = asyncio.run(
+        core._chat_stream(
+            [{"role": "user", "content": "tools"}],
+            [],
+            "http://127.0.0.1:8081",
+            "qwen4-35b-a3b",
+            thinking=False,
+            protocol="local",
+        )
+    )
+    assert len(tc_parsed) == 2
+    assert tc_parsed[0]["id"] == "tc_1"
+    assert tc_parsed[0]["function"] == {"name": "read_file", "arguments": '{"path":"a.txt"}'}
+    assert tc_parsed[1]["id"] == "tc_2"
+    assert tc_parsed[1]["function"] == {"name": "list_dir", "arguments": '{"path":"."}'}
+
+    # 4. _summarize_older isolates _TURN_OPTS (thinking=False, omits stream callbacks) and restores token
+    seen_opts: list[dict] = []
+    leaked_callbacks: list[str] = []
+
+    async def _fake_sum_stream(messages, schema, base, name, token="", max_tokens=None, **kwargs):
+        seen_opts.append(dict(core._TURN_OPTS.get() or {}))
+        return "## Goal & Constraints\nSafe\n## Active Work & Next Steps\nDone", "", [], {}
+
+    monkeypatch.setattr(core, "_chat_stream", _fake_sum_stream)
+    cancel_ev = asyncio.Event()
+
+    async def _cb(x: str) -> None:
+        leaked_callbacks.append(x)
+
+    parent_opts = {
+        "session_id": "s_iso",
+        "protocol": "anthropic",
+        "api_ctx_max": 200000,
+        "record_model_id": "api:anth/claude-sonnet-4-6",
+        "cancel_event": cancel_ev,
+        "thinking": True,
+        "_on_content": _cb,
+        "_on_reasoning": _cb,
+        "_on_tool_prepare": _cb,
+    }
+    tok = core._TURN_OPTS.set(parent_opts)
+    try:
+        summary, _ = asyncio.run(
+            core._summarize_older([{"role": "user", "content": "hello"}], "http://x", "m", "", 32000)
+        )
+        assert "Safe" in summary
+        assert seen_opts and seen_opts[0]["thinking"] is False
+        assert seen_opts[0]["session_id"] == "s_iso"
+        assert seen_opts[0]["protocol"] == "anthropic"
+        assert seen_opts[0]["cancel_event"] is cancel_ev
+        assert "_on_content" not in seen_opts[0]
+        assert "_on_reasoning" not in seen_opts[0]
+        assert "_on_tool_prepare" not in seen_opts[0]
+        assert leaked_callbacks == []
+        # Parent context restored intact
+        assert core._TURN_OPTS.get() is parent_opts
+    finally:
+        core._TURN_OPTS.reset(tok)
+
+
+def test_r1_anthropic_sanitization_strip_thinking_blocks_and_pop_helper(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent import core, providers
+
+    # 1. Empty text parts skipped, empty messages never emitted, and post-compaction assistant
+    #    followed by assistant(tool_calls + signed thinking) gets bridged with user [Continue]
+    _, anth_msgs, _ = providers._to_anthropic_payload(
+        [
+            {"role": "user", "content": [{"type": "text", "text": ""}, {"type": "text", "text": "hello"}]},
+            {"role": "user", "content": ""},
+            {"role": "assistant", "content": "[Manual /compact checkpoint]\nSummary"},
+            {
+                "role": "assistant",
+                "content": "",
+                "thinking_blocks": [{"type": "thinking", "thinking": "plan", "signature": "sig_1"}],
+                "tool_calls": [{"id": "toolu_1", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}],
+            },
+            {"role": "tool", "tool_call_id": "toolu_1", "content": "ok"},
+        ],
+        [],
+    )
+    for m in anth_msgs:
+        c = m["content"]
+        assert c != "" and c != []
+        if isinstance(c, list):
+            for b in c:
+                if b.get("type") == "text":
+                    assert b.get("text")
+    # Ensure bridging user turn keeps thinking at block 0 of the tool_use assistant turn
+    tool_asst = [m for m in anth_msgs if m["role"] == "assistant" and isinstance(m["content"], list) and any(b.get("type") == "tool_use" for b in m["content"])]
+    assert len(tool_asst) == 1
+    assert tool_asst[0]["content"][0]["type"] == "thinking"
+    assert providers._anthropic_history_supports_thinking(anth_msgs) is True
+    assert any(m["role"] == "user" and m["content"] == "[Continue]" for m in anth_msgs)
+
+    # 2. _chat_stream strips thinking_blocks for non-Anthropic protocols without mutating caller messages
+    sent_bodies: list[dict] = []
+
+    class _OkResp:
+        status_code = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def aiter_lines(self):
+            yield 'data: {"choices":[{"delta":{"content":"ok"}}]}'
+            yield "data: [DONE]"
+
+    class _CapCli:
+        def __init__(self, **kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        def stream(self, method: str, url: str, json: dict = None, **kw):
+            sent_bodies.append(dict(json or {}))
+            return _OkResp()
+
+    monkeypatch.setattr(core.httpx, "AsyncClient", _CapCli)
+    orig_msgs = [
+        {"role": "user", "content": "hi"},
+        {
+            "role": "assistant",
+            "content": "",
+            "thinking_blocks": [{"type": "thinking", "thinking": "x", "signature": "s"}],
+            "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "list_dir", "arguments": "{}"}}],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": "[]"},
+    ]
+    asyncio.run(
+        core._chat_stream(orig_msgs, [], "https://api.openai.com/v1", "gpt-5.4", token="sk-1", protocol="openai")
+    )
+    assert all("thinking_blocks" not in m for m in sent_bodies[0]["messages"])
+    assert "thinking_blocks" in orig_msgs[1]
+
+    # 3. _pop_anthropic_thinking strips _anthropic_thinking in subagent and auto-review loops
+    monkeypatch.setattr(core, "endpoint_info", lambda mid="": ("https://api.anthropic.com/v1", "claude-sonnet-4-6", "sk-a", "anthropic", 200000))
+    monkeypatch.setattr(core.tools, "call", lambda name, args: {"ok": True, "files": []})
+    seen_sub_msgs: list[list[dict]] = []
+    sub_step = 0
+
+    async def _fake_loop_stream(messages, schema, base, name, token="", max_tokens=None, **kwargs):
+        nonlocal sub_step
+        sub_step += 1
+        seen_sub_msgs.append(json.loads(json.dumps(messages)))
+        if sub_step == 1:
+            return (
+                "",
+                "think",
+                [{
+                    "id": "toolu_9",
+                    "type": "function",
+                    "function": {"name": "list_dir", "arguments": "{}"},
+                    "_anthropic_thinking": [{"type": "thinking", "thinking": "t", "signature": "sig9"}],
+                }],
+                {},
+            )
+        return "VERDICT: APPROVE\nAll good.", "", [], {}
+
+    monkeypatch.setattr(core, "_chat_stream", _fake_loop_stream)
+
+    async def _noop_emit(_ev):
+        return None
+
+    res_sub = asyncio.run(
+        core._run_subagent_loop(
+            worker_id="api:anth/claude-sonnet-4-6",
+            orchestrator_id="orch",
+            role="Coder",
+            task="check",
+            context="",
+            max_steps=3,
+            active_ws=tmp_path,
+            parent_schema=[{"type": "function", "function": {"name": "list_dir", "parameters": {}}}],
+            eff_perm="auto",
+            disabled_set=set(),
+            eff_cancel=asyncio.Event(),
+            emit=_noop_emit,
+            turn_id="t1",
+            session_id="s1",
+            eff_owner="alice",
+        )
+    )
+    assert res_sub["ok"] is True
+    asst_sub = [m for m in seen_sub_msgs[1] if m["role"] == "assistant"][0]
+    assert "_anthropic_thinking" not in asst_sub["tool_calls"][0]
+    assert asst_sub["thinking_blocks"][0]["signature"] == "sig9"
+
+    sub_step = 0
+    seen_sub_msgs.clear()
+    res_rev = asyncio.run(
+        core._run_auto_review_pass(
+            review_id="api:anth/claude-sonnet-4-6",
+            review_round=1,
+            eff_trigger="auto",
+            user_request="check",
+            worker_model_name="m",
+            worker_content="done",
+            touched_files=set(),
+            mutated_in_turn=False,
+            action_log=[],
+            parent_schema=[{"type": "function", "function": {"name": "list_dir", "parameters": {}}}],
+            session_id="s1",
+            eff_cancel=asyncio.Event(),
+            emit=_noop_emit,
+        )
+    )
+    assert res_rev["ok"] is True and res_rev["verdict"] == "approve"
+    asst_rev = [m for m in seen_sub_msgs[1] if m["role"] == "assistant"][0]
+    assert "_anthropic_thinking" not in asst_rev["tool_calls"][0]
+    assert asst_rev["thinking_blocks"][0]["signature"] == "sig9"
+
+
+def test_r1_store_rollback_cap_tool_json_and_compact_concurrency_honesty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent import app as agent_app
+    from agent import core, store
+
+    monkeypatch.setattr(store, "DB", tmp_path / "r1_store.db")
+    monkeypatch.setattr(store, "_INITIALIZED_DBS", set())
+    monkeypatch.setattr(store, "_SQLITE_POOL_ENABLED", True)
+    store.close_thread_connections()
+
+    try:
+        sid = store.new_session("qwen4-35b-a3b", owner="alice")
+        for i in range(6):
+            store.append(sid, "user", f"u{i}")
+            store.append(sid, "assistant", f"a{i}")
+
+        # 1. Pooled connection rollback on exception inside BEGIN IMMEDIATE (replace_with_summary & upsert_session_state)
+        raw_con = store._con()
+        # Corrupt session_state JSON to trigger json.loads ValueError inside BEGIN IMMEDIATE
+        raw_con.execute(
+            "insert into session_state(session_id, goal, constraints_json, completed_json, next_steps_json, touched_files_json, compaction_count, updated) "
+            "values(?,?,?,?,?,?,?,?)",
+            (sid, "g", "{broken-json", "[]", "[]", "[]", 0, 1.0),
+        )
+        raw_con.commit()
+        with pytest.raises(ValueError):
+            store.upsert_session_state(sid, goal="new")
+        # Pooled connection must NOT be stuck in an open transaction
+        assert store._con().in_transaction is False
+        # Clean row and verify subsequent writes work cleanly
+        store._con().execute("delete from session_state where session_id=?", (sid,))
+        store._con().commit()
+        st_ok = store.upsert_session_state(sid, goal="clean")
+        assert st_ok["goal"] == "clean"
+
+        # Simulate exception during replace_with_summary
+        bad_meta = {"bad": object()}
+        with pytest.raises(TypeError):
+            store.replace_with_summary(sid, "summary", keep_tail=2, extra_meta=bad_meta)
+        assert store._con().in_transaction is False
+        # Follow-up write succeeds with no OperationalError
+        store.append(sid, "user", "after-rollback")
+
+        # 2. _cap_tool_json strictly guarantees len(out) <= limit even under JSON escape expansion & small limits
+        for raw, lim in (
+            ('"' * 20000, 16000),
+            ('"' * 5000, 512),
+            ("\x00" * 5000, 256),
+            (json.dumps({"ok": True, "blob": "\\\"\n" * 4000}), 1000),
+        ):
+            capped = core._cap_tool_json(raw, lim, original_ok=True)
+            assert len(capped) <= lim
+            parsed = json.loads(capped)
+            assert parsed["truncated"] is True and parsed["original_chars"] == len(raw)
+
+        # 3. Rollback honesty: when replace_with_summary is a no-op (e.g. only keep_tail+1 msgs),
+        #    compact_session returns compacted=False and writes ZERO snapshots / ZERO compaction_count bump
+        sid_small = store.new_session("qwen4-35b-a3b", owner="alice")
+        for i in range(5):
+            store.append(sid_small, "user" if i % 2 == 0 else "assistant", f"m{i}")
+        monkeypatch.setattr(core, "endpoint_info", lambda model="": ("http://127.0.0.1:1", "mock", "", "local", 32768))
+
+        async def _fake_sum(*a, **kw):
+            return "## Goal & Constraints\nKeep\n## Active Work & Next Steps\nNext", "", [], {}
+
+        monkeypatch.setattr(core, "_chat_stream", _fake_sum)
+        res_noop = asyncio.run(core.compact_session(sid_small, keep_tail=4))
+        assert res_noop["compacted"] is False
+        assert store.list_compactions(sid_small) == []
+        assert store.get_session_state(sid_small) is None
+
+        # 4. Concurrent /compact returns HTTP 409 and raises RuntimeError
+        core._active_compactions.add(sid)
+        agent_app.app.dependency_overrides[agent_app.auth] = lambda: "alice"
+        try:
+            cli = TestClient(agent_app.app)
+            r_409 = cli.post(f"/api/sessions/{sid}/compact", headers={"X-Miyori-Request": "1"})
+            assert r_409.status_code == 409
+            with pytest.raises(RuntimeError, match="already in progress"):
+                asyncio.run(core.compact_session(sid))
+        finally:
+            core._active_compactions.discard(sid)
+            agent_app.app.dependency_overrides.pop(agent_app.auth, None)
+    finally:
+        store.close_thread_connections()
