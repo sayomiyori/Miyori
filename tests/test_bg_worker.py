@@ -12,7 +12,7 @@ from unittest.mock import Mock
 import pytest
 
 np = pytest.importorskip("numpy")
-pytest.importorskip("PIL")
+pytest.importorskip("PIL.Image")
 from PIL import Image, ImageDraw
 
 

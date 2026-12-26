@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ast
 import json
+import re
 from pathlib import Path
 
 import yaml
@@ -145,6 +146,4 @@ def test_default_models_profiles_respect_gpu_isolation_and_512k_policy() -> None
 
 def test_agent_ui_sidebar_rows_do_not_shrink() -> None:
     ui_html = (HERE / "agent" / "ui.html").read_text(encoding="utf-8")
-    idx = ui_html.index("#list .s{")
-    block = ui_html[idx : ui_html.index("}", idx) + 1]
-    assert "flex-shrink:0" in block.replace(" ", "")
+    assert re.search(r"#list\s+\.s\s*\{[^}]*flex-shrink\s*:\s*0\b", ui_html)
