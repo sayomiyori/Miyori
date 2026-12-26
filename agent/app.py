@@ -450,9 +450,26 @@ def _verify_preview_token(scope_key: str, token: str) -> bool:
 
 
 def _user_media_dir(user: str) -> Path:
-    if user == USER or not user:
+    if user == USER or not user or (store.get_user_public(user, admin_user=USER) or {}).get("role") == "admin":
         return (core.WORKSPACE / "media").resolve()
     return (core.WORKSPACE / "users" / user / "media").resolve()
+
+
+async def _read_body_capped(request: Request, max_bytes: int, label: str = "payload") -> bytes:
+    """Read request body incrementally with early Content-Length and streaming size caps."""
+    raw_cl = (request.headers.get("content-length") or "").strip()
+    if raw_cl.isascii() and raw_cl.isdigit() and int(raw_cl) > max_bytes:
+        raise HTTPException(413, f"{label} exceeds {max_bytes // (1024 * 1024)} MB limit")
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(413, f"{label} exceeds {max_bytes // (1024 * 1024)} MB limit")
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def _attachment_disposition(fname: str) -> str:
@@ -774,6 +791,7 @@ async def v1_chat(request: Request) -> StreamingResponse:
                              "usage": _norm_usage(final_usage)})
 
     async def events():
+        nonlocal stream_open
         def chunk(delta: dict, finish: str | None = None) -> str:
             payload = {"id": cid, "object": "chat.completion.chunk", "created": created,
                        "model": AGENT_MODEL_ID,
@@ -823,6 +841,7 @@ async def v1_chat(request: Request) -> StreamingResponse:
             disconnected = True
             raise
         finally:
+            stream_open = False
             await _cleanup_stream_task()
         if not disconnected:
             yield chunk({}, "stop")
@@ -856,7 +875,9 @@ async def api_mcp(_: str = Depends(auth)) -> JSONResponse:
 
 
 @app.get("/api/mcp/status")
-async def api_mcp_status(probe: bool = False, _: str = Depends(auth)) -> JSONResponse:
+async def api_mcp_status(probe: bool = False, info: dict[str, Any] = Depends(auth_info)) -> JSONResponse:
+    if probe:
+        _require_admin(info)
     return JSONResponse(await core.mcp_status(probe=bool(probe)))
 
 
@@ -972,7 +993,7 @@ async def api_skills_rollback(
 
 # ---------------------------------------------------------------- device agents (T-5.1)
 
-def _auth_device(request: Request) -> dict[str, Any]:
+async def _auth_device(request: Request) -> dict[str, Any]:
     header = request.headers.get("authorization", "")
     if not header.lower().startswith("bearer "):
         rate_key = _token_rate_key("dev", "")
@@ -982,7 +1003,7 @@ def _auth_device(request: Request) -> dict[str, Any]:
     tok = header[7:].strip()
     rate_key = _token_rate_key("dev", tok)
     auth_limiter.check(request, rate_key)
-    dev = devices_mod.authenticate_token(tok)
+    dev = await asyncio.to_thread(devices_mod.authenticate_token, tok)
     if not dev:
         auth_limiter.record_failure(request, rate_key)
         raise HTTPException(401, "invalid or revoked device token")
@@ -1030,14 +1051,14 @@ async def api_devices_revoke(device_id: str, user: str = Depends(auth)) -> JSONR
 
 @app.get("/api/devices/poll")
 async def api_devices_poll(request: Request, timeout: float = 25.0) -> JSONResponse:
-    dev = _auth_device(request)
+    dev = await _auth_device(request)
     cmd = await devices_mod.poll_command(dev["id"], timeout=timeout)
     return JSONResponse({"command": cmd})
 
 
 @app.post("/api/devices/reply/{req_id}")
 async def api_devices_reply(request: Request, req_id: str, body: DeviceReplyIn) -> JSONResponse:
-    dev = _auth_device(request)
+    dev = await _auth_device(request)
     if not devices_mod.deliver_reply(dev["id"], req_id, body.model_dump()):
         raise HTTPException(404, "pending request not found")
     return JSONResponse({"ok": True})
@@ -1375,22 +1396,35 @@ async def api_langfuse_prompt(name: str, label: str = "production", info: dict[s
 
 @app.get("/api/ctx-stats")
 async def api_ctx_stats_account(user: str = Depends(auth)) -> JSONResponse:
-    return JSONResponse(ctx_index_mod.stats(owner=user, allow_legacy=_allow_legacy(user)))
+    res = await asyncio.to_thread(ctx_index_mod.stats, owner=user, allow_legacy=_allow_legacy(user))
+    return JSONResponse(res)
 
 
 @app.delete("/api/ctx-index")
 async def api_ctx_purge(user: str = Depends(auth)) -> JSONResponse:
-    purged = ctx_index_mod.purge(owner=user, allow_legacy=_allow_legacy(user))
+    purged = await asyncio.to_thread(ctx_index_mod.purge, owner=user, allow_legacy=_allow_legacy(user))
     return JSONResponse({"ok": True, "purged": purged})
 
 
 @app.post("/api/docs/ingest")
 async def api_docs_ingest(request: Request, user: str = Depends(auth)) -> JSONResponse:
     check_csrf(request)
-    body = await request.json()
+    body = await _parse_json_dict(request)
     rel_path = str(body.get("path") or "").strip()
     if not rel_path:
         raise HTTPException(400, "path is required")
+    req_sid = str(body.get("session_id") or "").strip()
+    if req_sid and not store.get_session(req_sid, owner=user, allow_legacy=_allow_legacy(user)):
+        raise HTTPException(404, "session not found")
+    try:
+        raw_ps = body.get("page_start")
+        raw_pe = body.get("page_end")
+        if isinstance(raw_ps, bool) or isinstance(raw_pe, bool):
+            raise ValueError("bool page index")
+        page_start = 1 if raw_ps is None or raw_ps == "" else int(raw_ps)
+        page_end = 0 if raw_pe is None or raw_pe == "" else int(raw_pe)
+    except (TypeError, ValueError):
+        raise HTTPException(400, "invalid page_start or page_end") from None
     project_id = str(body.get("project_id") or "").strip()
     if project_id:
         proj = store.get_project(project_id, owner=user, allow_legacy=_allow_legacy(user))
@@ -1413,9 +1447,9 @@ async def api_docs_ingest(request: Request, user: str = Depends(auth)) -> JSONRe
         target,
         label=str(body.get("label") or ""),
         ocr=str(body.get("ocr") or "auto"),
-        page_start=int(body.get("page_start") or 1),
-        page_end=int(body.get("page_end") or 0),
-        session_id=str(body.get("session_id") or ""),
+        page_start=page_start,
+        page_end=page_end,
+        session_id=req_sid,
         owner=user,
     )
     if not res.get("ok"):
@@ -1476,14 +1510,18 @@ async def api_voice_transcribe(
     check_csrf(request)
     ctype = (request.headers.get("content-type") or "").lower()
     if "application/json" in ctype:
-        body = await _parse_json_dict(request)
+        raw_json = await _read_body_capped(request, _MAX_VOICE_AUDIO_B64_CHARS + 1024 * 1024, label="audio JSON")
+        try:
+            body = json.loads(raw_json.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            raise HTTPException(400, "invalid JSON body") from None
+        if not isinstance(body, dict):
+            raise HTTPException(400, "JSON object body is required")
         raw = _decode_voice_b64(body.get("audio_b64"))
         filename = str(body.get("filename") or filename or "audio.webm")
         language = str(body.get("language") or language or "")
     else:
-        raw = await request.body()
-        if len(raw) > _MAX_VOICE_AUDIO_BYTES:
-            raise HTTPException(413, "audio exceeds 25 MB limit")
+        raw = await _read_body_capped(request, _MAX_VOICE_AUDIO_BYTES, label="audio")
     res = await asyncio.to_thread(
         voice_mod.transcribe_audio,
         raw,
@@ -1529,7 +1567,13 @@ async def api_voice_speak(request: Request, user: str = Depends(auth)) -> Respon
 @app.post("/api/voice/turn")
 async def api_voice_turn(request: Request, user: str = Depends(auth)) -> JSONResponse:
     check_csrf(request)
-    body = await _parse_json_dict(request)
+    raw_json = await _read_body_capped(request, _MAX_VOICE_AUDIO_B64_CHARS + 2 * 1024 * 1024, label="voice turn")
+    try:
+        body = json.loads(raw_json.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        raise HTTPException(400, "invalid JSON body") from None
+    if not isinstance(body, dict):
+        raise HTTPException(400, "JSON object body is required")
     t_total = time.perf_counter()
     asr_ms = 0.0
     transcript = str(body.get("text") or "").strip()
@@ -1716,7 +1760,8 @@ async def api_session_state(sid: str, user: str = Depends(auth)) -> JSONResponse
 async def api_session_ctx_stats(sid: str, user: str = Depends(auth)) -> JSONResponse:
     if not store.get_session(sid, owner=user, allow_legacy=_allow_legacy(user)):
         raise HTTPException(404, "session not found")
-    return JSONResponse(ctx_index_mod.stats(session_id=sid, owner=user, allow_legacy=_allow_legacy(user)))
+    res = await asyncio.to_thread(ctx_index_mod.stats, session_id=sid, owner=user, allow_legacy=_allow_legacy(user))
+    return JSONResponse(res)
 
 
 @app.delete("/api/sessions/{sid}")
@@ -2289,7 +2334,7 @@ async def api_set_review_model(body: ReviewModelIn, info: dict[str, Any] = Depen
 
 # ---------------------------------------------------------------- media & chat
 
-_ALLOWED_MEDIA_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".mp4", ".webm", ".mov", ".m4v", ".mp3", ".wav", ".ogg", ".m4a")
+_ALLOWED_MEDIA_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".mp4", ".webm", ".mov", ".m4v", ".mkv", ".avi", ".mp3", ".wav", ".ogg", ".m4a")
 _MAX_UPLOAD_FILE_BYTES = 60 * 1024 * 1024
 _VIDEO_UPLOAD_EXTS = frozenset({".mp4", ".webm", ".mov", ".m4v", ".mkv", ".avi"})
 _AUDIO_UPLOAD_EXTS = frozenset({".mp3", ".wav", ".ogg", ".m4a"})
@@ -2332,11 +2377,9 @@ async def api_ws_upload(
     user: str = Depends(auth),
 ) -> JSONResponse:
     display_name, safe_name = _sanitize_upload_filename(name or request.headers.get("x-file-name", ""))
-    blob = await request.body()
+    blob = await _read_body_capped(request, _MAX_UPLOAD_FILE_BYTES, label="upload")
     if not blob:
         raise HTTPException(400, "empty upload")
-    if len(blob) > _MAX_UPLOAD_FILE_BYTES:
-        raise HTTPException(413, f"file too large (max {_MAX_UPLOAD_FILE_BYTES // (1024 * 1024)} MB)")
 
     ext = Path(safe_name).suffix.lower()
     kind = _upload_kind(ext)
@@ -2428,7 +2471,7 @@ def _list_user_media(media_dir: Path, results_only: bool) -> list[dict[str, Any]
                 continue
             item = {
                 "name": p.name,
-                "kind": "video" if ext in _VIDEO_UPLOAD_EXTS else "image",
+                "kind": "video" if ext in _VIDEO_UPLOAD_EXTS else ("audio" if ext in _AUDIO_UPLOAD_EXTS else "image"),
                 "size": st.st_size,
                 "mtime": st.st_mtime,
                 "url": f"api/media/file/{quote(p.name, safe='')}",
@@ -2596,17 +2639,15 @@ async def api_media_remove_bg(
 ) -> Response:
     import httpx
 
-    raw = await request.body()
+    raw = await _read_body_capped(request, _MAX_UPLOAD_BYTES, label="image")
     if not raw:
         raise HTTPException(400, "empty image body")
-    if len(raw) > _MAX_UPLOAD_BYTES:
-        raise HTTPException(413, "image exceeds 15 MB limit")
 
     worker_base = (os.environ.get("MIYORI_BG_WORKER_URL") or "http://127.0.0.1:8189").strip().rstrip("/")
     clamped_ratio = max(0.0, min(float(pad_ratio), 0.25))
     target = f"{worker_base}/remove-bg?pad={1 if pad else 0}&pad_ratio={clamped_ratio:.4f}"
     try:
-        async with httpx.AsyncClient(timeout=60.0) as client:
+        async with httpx.AsyncClient(timeout=60.0, trust_env=False) as client:
             resp = await client.post(
                 target,
                 content=raw,
@@ -2860,13 +2901,16 @@ async def api_workflows_list(limit: int = 50, user: str = Depends(auth)) -> JSON
 
 @app.post("/api/workflows")
 async def api_workflows_create(body: WorkflowCreateIn, user: str = Depends(auth)) -> JSONResponse:
+    req_sid = (body.session_id or "").strip()
+    if req_sid and not store.get_session(req_sid, owner=user, allow_legacy=_allow_legacy(user)):
+        raise HTTPException(404, "session not found")
     try:
         wf = await asyncio.to_thread(
             workflows_mod.create_workflow,
             user,
             body.title,
             body.steps,
-            session_id=body.session_id,
+            session_id=req_sid,
             max_concurrency=body.max_concurrency,
             state=body.state,
         )
@@ -3237,6 +3281,7 @@ async def api_chat(request: Request, body: ChatIn, user: str = Depends(auth)) ->
     core.bind_turn_task(tid, task)
 
     async def events():
+        nonlocal stream_open
         disconnected = False
         poll_s = min(0.5, max(0.01, float(SSE_KEEPALIVE_S))) if SSE_KEEPALIVE_S > 0 else 0.5
         yield "data: " + json.dumps({"type": "session", "id": sid}, ensure_ascii=False) + "\n\n"

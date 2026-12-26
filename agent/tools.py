@@ -194,15 +194,19 @@ def shell(cmd: str, cwd: str | None = None, timeout: int | None = None) -> dict:
     """Run a shell command on the active local or remote workspace."""
     if _allowed_local_roots() is not None:
         return {"ok": False, "error": "host shell tool requires admin permission"}
+    try:
+        eff_timeout = max(1, min(600, int(SHELL_TIMEOUT if timeout is None else timeout)))
+    except (TypeError, ValueError):
+        eff_timeout = SHELL_TIMEOUT
     rc = _remote_ctx()
     if rc:
         host, rroot = rc
         rcwd = _resolve_remote_path(rroot, cwd) if cwd else rroot
         remote_cmd = f"mkdir -p -- {shlex.quote(rcwd)} && cd {shlex.quote(rcwd)} && {cmd}"
         try:
-            proc = _ssh_exec(host, f"bash -lc {shlex.quote(remote_cmd)}", timeout=timeout or SHELL_TIMEOUT)
+            proc = _ssh_exec(host, f"bash -lc {shlex.quote(remote_cmd)}", timeout=eff_timeout)
         except subprocess.TimeoutExpired as exc:
-            return {"ok": False, "error": f"timeout {timeout or SHELL_TIMEOUT}s",
+            return {"ok": False, "error": f"timeout {eff_timeout}s",
                     "stdout": _clip(exc.stdout or ""), "stderr": _clip(exc.stderr or "")}
         except OSError as exc:
             return {"ok": False, "error": str(exc)}
@@ -214,18 +218,18 @@ def shell(cmd: str, cwd: str | None = None, timeout: int | None = None) -> dict:
     try:
         proc = subprocess.run(
             ["bash", "-lc", cmd], cwd=str(workdir), capture_output=True,
-            text=True, timeout=timeout or SHELL_TIMEOUT, errors="replace",
+            text=True, timeout=eff_timeout, errors="replace",
         )
     except FileNotFoundError:
         if os.name == "nt":
             proc = subprocess.run(
                 ["powershell", "-NoProfile", "-Command", cmd], cwd=str(workdir),
-                capture_output=True, text=True, timeout=timeout or SHELL_TIMEOUT, errors="replace",
+                capture_output=True, text=True, timeout=eff_timeout, errors="replace",
             )
         else:
             return {"ok": False, "error": "bash not found"}
     except subprocess.TimeoutExpired as exc:
-        return {"ok": False, "error": f"timeout {timeout or SHELL_TIMEOUT}s",
+        return {"ok": False, "error": f"timeout {eff_timeout}s",
                 "stdout": _clip(exc.stdout or ""), "stderr": _clip(exc.stderr or "")}
     except OSError as exc:
         return {"ok": False, "error": str(exc)}
@@ -764,19 +768,23 @@ def device_exec(
     from . import devices as _devices_mod
 
     scope = _ctx_idx.current_ctx_scope()
+    try:
+        eff_timeout = max(1.0, min(300.0, float(30.0 if timeout is None else timeout)))
+    except (TypeError, ValueError):
+        eff_timeout = 30.0
     params: dict[str, Any] = {"path": path}
     if action == "write_file":
         params["content"] = content
     elif action == "run_shell":
         params["command"] = command
-        params["timeout"] = timeout
+        params["timeout"] = eff_timeout
     res = _devices_mod.dispatch_sync(
         device_id,
         action,
         params,
         owner=scope.get("owner") or None,
         allow_legacy=bool(scope.get("allow_legacy")),
-        timeout=max(5.0, float(timeout or 30.0)),
+        timeout=max(5.0, eff_timeout),
     )
     if res.get("ok") and isinstance(res.get("result"), dict):
         r = dict(res["result"])
@@ -988,7 +996,7 @@ def register_mcp(mcp_tools: dict[str, Callable[..., dict]]) -> None:
 
 
 def schemas() -> list[dict[str, Any]]:
-    return SCHEMA
+    return list(SCHEMA)
 
 
 def call(name: str, args: dict[str, Any]) -> dict:

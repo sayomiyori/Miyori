@@ -444,9 +444,11 @@ def _table_to_markdown(rows: list[list[Any]]) -> str:
 
 
 def _extract_docx_pages(raw: bytes) -> list[tuple[int, str]]:
+    from . import office_preview
+
     with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
-        xml_bytes = zf.read("word/document.xml")
-    root = ET.fromstring(xml_bytes)
+        xml_bytes = office_preview._read_zip_member(zf, "word/document.xml")
+    root = office_preview.parse_xml_bytes(xml_bytes, name="word/document.xml")
     body = root.find("w:body", _DOCX_NS)
     if body is None:
         return [(1, "")]

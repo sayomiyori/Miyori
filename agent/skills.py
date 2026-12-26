@@ -185,9 +185,10 @@ def set_plugin_enabled(plugin_id: str, enabled: bool) -> dict[str, object]:
 
 def list_plugins() -> list[dict[str, object]]:
     ensure()
+    cache = _cache
     dis = disabled_plugins()
     counts: dict[str, int] = {}
-    for v in _cache.values():
+    for v in cache.values():
         p = (v.get("plugin") or "").strip().lower()
         if p:
             counts[p] = counts.get(p, 0) + 1
@@ -229,31 +230,31 @@ def list_plugins() -> list[dict[str, object]]:
 
 
 def load() -> None:
-    global _loaded
-    _cache.clear()
+    global _cache, _loaded
+    new_cache: dict[str, dict[str, str]] = {}
+    if SKILLS_DIR.is_dir():
+        for path in SKILLS_DIR.rglob("SKILL.md"):
+            rel = path.relative_to(SKILLS_DIR)
+            try:
+                text = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            meta, body = _front_matter(text)
+            name = meta.get("name") or rel.parent.name or rel.stem
+            desc = meta.get("description") or ""
+            if not desc:
+                m = re.search(r"^#\s+(.+)$", body, re.M)
+                desc = m.group(1).strip() if m else ""
+            plugin = (meta.get("plugin") or meta.get("pack") or "").strip().lower()
+            new_cache[name] = {
+                "name": name,
+                "description": desc[:400],
+                "plugin": plugin,
+                "path": str(path),
+                "body": body[:MAX_BODY],
+            }
+    _cache = new_cache
     _loaded = True
-    if not SKILLS_DIR.is_dir():
-        return
-    for path in SKILLS_DIR.rglob("SKILL.md"):
-        rel = path.relative_to(SKILLS_DIR)
-        try:
-            text = path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        meta, body = _front_matter(text)
-        name = meta.get("name") or rel.parent.name or rel.stem
-        desc = meta.get("description") or ""
-        if not desc:
-            m = re.search(r"^#\s+(.+)$", body, re.M)
-            desc = m.group(1).strip() if m else ""
-        plugin = (meta.get("plugin") or meta.get("pack") or "").strip().lower()
-        _cache[name] = {
-            "name": name,
-            "description": desc[:400],
-            "plugin": plugin,
-            "path": str(path),
-            "body": body[:MAX_BODY],
-        }
 
 
 def ensure() -> None:
@@ -263,11 +264,12 @@ def ensure() -> None:
 
 def index(query: str = "", plugin: str = "") -> list[dict[str, str]]:
     ensure()
+    cache = _cache
     dis = disabled_plugins()
     q = (query or "").strip().lower()
     p_filter = (plugin or "").strip().lower()
     out: list[dict[str, str]] = []
-    for v in _cache.values():
+    for v in cache.values():
         vp = (v.get("plugin") or "").strip().lower()
         if vp and vp in dis:
             continue
@@ -287,10 +289,11 @@ def index(query: str = "", plugin: str = "") -> list[dict[str, str]]:
 
 def list_detailed() -> list[dict[str, object]]:
     load()
+    cache = _cache
     dis = disabled_plugins()
     root_resolved = SKILLS_DIR.resolve()
     items: list[dict[str, object]] = []
-    for v in _cache.values():
+    for v in cache.values():
         p = Path(v["path"]).resolve()
         editable = root_resolved in p.parents
         slug = p.parent.name if p.name == "SKILL.md" else p.stem
@@ -482,10 +485,11 @@ def import_subtree(prefix: str, repo_url: str, ref: str = "main", *, update: boo
 
 def read(name: str) -> str:
     ensure()
-    item = _cache.get(name)
+    cache = _cache
+    item = cache.get(name)
     if not item:
         low = name.lower()
-        for key, val in _cache.items():
+        for key, val in cache.items():
             if key.lower() == low:
                 item = val
                 break
@@ -539,8 +543,3 @@ def prompt_block(limit: int | None = None) -> str:
         summary = ", ".join(f"{k} ({v})" for k, v in sorted(pack_counts.items()))
         lines.append(f"Plugin packs: {summary}")
     return "\n".join(lines)
-
-
-def write_json(path: Path) -> None:
-    ensure()
-    path.write_text(json.dumps(index(), ensure_ascii=False, indent=2), encoding="utf-8")

@@ -154,9 +154,18 @@ def json_safe(value: Any) -> Any:
 _mcp_servers: list[mcp_mod.McpServer] = []
 _mcp_init_errors: list[str] = []
 _mcp_ready = False
-_mcp_init_lock = asyncio.Lock()
+_MCP_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = weakref.WeakKeyDictionary()
 _active_turns: dict[str, dict[str, Any]] = {}
 _active_compactions: set[str] = set()
+
+
+def _mcp_lock():
+    loop = asyncio.get_running_loop()
+    lock = _MCP_LOCKS.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _MCP_LOCKS[loop] = lock
+    return lock
 _pending_approvals: dict[str, dict[str, Any]] = {}
 
 
@@ -691,10 +700,10 @@ def _register_mcp_server_tools(srv: mcp_mod.McpServer, listed: list[dict[str, An
     return registered
 
 
-async def init_mcp() -> dict[str, Any]:
+async def init_mcp():
     """Start configured MCP servers once under a lock; retain failed servers for status & reset."""
     global _mcp_ready
-    async with _mcp_init_lock:
+    async with _mcp_lock():
         if _mcp_ready:
             names = sorted(n for n in tools.REGISTRY if n.startswith("mcp__"))
             return {
@@ -726,57 +735,69 @@ async def init_mcp() -> dict[str, Any]:
         }
 
 
-async def mcp_status(probe: bool = False) -> dict[str, Any]:
+async def mcp_status(probe: bool = False):
     """Return MCP server health snapshots, optionally probing active servers."""
-    init_info = await init_mcp()
-    if probe and _mcp_servers:
-        async def _probe_one(srv: mcp_mod.McpServer) -> dict[str, Any]:
+    await init_mcp()
+    async with _mcp_lock():
+        servers_snap = list(_mcp_servers)
+    if probe and servers_snap:
+        async def _probe_one(srv: mcp_mod.McpServer):
             was_init = srv._initialized
             snap = await asyncio.to_thread(srv.health_probe)
-            if not was_init and srv._initialized and srv._tools:
-                _register_mcp_server_tools(srv, srv._tools)
+            stale = False
+            async with _mcp_lock():
+                if srv not in _mcp_servers:
+                    stale = True
+                elif not was_init and srv._initialized and srv._tools:
+                    _register_mcp_server_tools(srv, srv._tools)
+            if stale:
+                await asyncio.to_thread(srv.stop)
             return snap
 
-        snaps = list(await asyncio.gather(*(_probe_one(srv) for srv in _mcp_servers)))
+        snaps = list(await asyncio.gather(*(_probe_one(srv) for srv in servers_snap)))
     else:
-        snaps = [srv.snapshot() for srv in _mcp_servers]
+        snaps = [srv.snapshot() for srv in servers_snap]
     healthy_names = {
         str(s.get("name") or "")
         for s in snaps
         if s.get("initialized") and (not probe or s.get("last_probe_ok") is not False)
     }
-    if healthy_names:
-        _mcp_init_errors[:] = [
-            e for e in _mcp_init_errors if e.split(":", 1)[0].strip() not in healthy_names
-        ]
-    return {"servers": snaps, "errors": list(_mcp_init_errors)}
+    async with _mcp_lock():
+        if healthy_names:
+            _mcp_init_errors[:] = [
+                e for e in _mcp_init_errors if e.split(":", 1)[0].strip() not in healthy_names
+            ]
+        errors_snap = list(_mcp_init_errors)
+    return {"servers": snaps, "errors": errors_snap}
 
 
-async def mcp_reset(name: str) -> dict[str, Any] | None:
+async def mcp_reset(name: str):
     """Reset the transport circuit breaker for MCP server `name`."""
     await init_mcp()
     target = (name or "").strip()
-    for srv in _mcp_servers:
+    async with _mcp_lock():
+        servers_snap = list(_mcp_servers)
+    for srv in servers_snap:
         if srv.name == target:
-            srv.reset_circuit()
+            await asyncio.to_thread(srv.reset_circuit)
             return {"ok": True, "server": srv.snapshot()}
     return None
 
 
-def mcp_logs(server: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+def mcp_logs(server: str | None = None, limit: int = 50):
     """Return recent secret-redacted MCP call logs."""
     return mcp_mod.recent_call_logs(server=server, limit=limit)
 
 
-def shutdown_mcp() -> None:
+def shutdown_mcp():
     for srv in _mcp_servers:
         srv.stop()
 
 
-async def reload_mcp() -> dict[str, Any]:
+async def reload_mcp():
     """Stop active MCP servers, clear mcp__* tools, and reload MCP_CONFIG live."""
     global _mcp_ready
-    async with _mcp_init_lock:
+    async with _mcp_lock():
         for srv in list(_mcp_servers):
             try:
                 await asyncio.to_thread(srv.stop)
@@ -3375,7 +3396,8 @@ async def _run_turn_inner(
                     full_payload = json.dumps(result, ensure_ascii=False)
                     if (not ephemeral) and len(full_payload) >= CTX_INDEX_MIN_CHARS and name not in ("ctx_search", "ctx_index", "ctx_stats"):
                         if len(full_payload) > eff_ext_chars:
-                            idx_info = ctx_index_mod.index_text(
+                            idx_info = await asyncio.to_thread(
+                                ctx_index_mod.index_text,
                                 full_payload,
                                 label=f"tool:{name}",
                                 session_id=session_id,
@@ -3390,7 +3412,8 @@ async def _run_turn_inner(
                                 + full_payload[-2000:]
                             )
                         else:
-                            ctx_index_mod.index_text(
+                            await asyncio.to_thread(
+                                ctx_index_mod.index_text,
                                 full_payload,
                                 label=f"tool:{name}",
                                 session_id=session_id,
