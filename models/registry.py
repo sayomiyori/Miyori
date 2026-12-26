@@ -123,23 +123,73 @@ def _write_json(path: Path, data: dict) -> None:
         raise RegistryError(f"cannot write {path}: {exc}") from exc
 
 
+_THREAD_LOCK = threading.RLock()
+_LOCK_DEPTH = threading.local()
+_LAUNCH_LOCKS_GUARD = threading.Lock()
+_LAUNCH_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _launch_lock(model: str) -> threading.Lock:
+    with _LAUNCH_LOCKS_GUARD:
+        lock = _LAUNCH_LOCKS.get(model)
+        if lock is None:
+            lock = threading.Lock()
+            _LAUNCH_LOCKS[model] = lock
+        return lock
+
+
 @contextlib.contextmanager
 def _lock() -> Iterator[None]:
-    LOCK.parent.mkdir(parents=True, exist_ok=True)
-    with open(LOCK, "a+", encoding="utf-8") as fh:
-        try:
-            import fcntl
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-        except ImportError:  # Windows dev machine: no flock, single writer assumed
-            pass
-        try:
-            yield
-        finally:
+    with _THREAD_LOCK:
+        depth = int(getattr(_LOCK_DEPTH, "depth", 0))
+        if depth > 0:
+            _LOCK_DEPTH.depth = depth + 1
             try:
-                import fcntl
-                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-            except ImportError:
-                pass
+                yield
+            finally:
+                _LOCK_DEPTH.depth = depth
+            return
+        LOCK.parent.mkdir(parents=True, exist_ok=True)
+        _LOCK_DEPTH.depth = 1
+        try:
+            with open(LOCK, "a+b") as fh:
+                if os.name == "nt":
+                    import msvcrt
+
+                    fh.seek(0, os.SEEK_END)
+                    if fh.tell() == 0:
+                        fh.write(b"0")
+                        fh.flush()
+                    fh.seek(0)
+                    deadline = time.monotonic() + 30.0
+                    locked = False
+                    while True:
+                        try:
+                            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                            locked = True
+                            break
+                        except OSError:
+                            if time.monotonic() >= deadline:
+                                raise RegistryError(f"timed out waiting for registry lock {LOCK}")
+                            time.sleep(0.02)
+                    try:
+                        yield
+                    finally:
+                        if locked:
+                            fh.seek(0)
+                            with contextlib.suppress(OSError):
+                                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+                    try:
+                        yield
+                    finally:
+                        with contextlib.suppress(OSError):
+                            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        finally:
+            _LOCK_DEPTH.depth = 0
 
 
 # ---------------------------------------------------------------- catalog
@@ -854,6 +904,28 @@ def _systemd_cmd(prof: dict, action: str) -> list[str] | None:
     return ["systemctl", "--user", action, unit]
 
 
+def _mark_running_state(model: str, expected_pid: int, new_state: str) -> None:
+    with _lock():
+        data = _prune(_state())
+        rec = data["running"].get(model)
+        if isinstance(rec, dict) and int(rec.get("pid") or 0) == int(expected_pid):
+            rec["state"] = new_state
+            _write_json(STATE, data)
+
+
+def _wait_for_existing_boot(model: str, pid: int, port: int, log: Path, budget: float) -> dict:
+    deadline = time.time() + budget
+    while time.time() < deadline:
+        if _health(port):
+            _mark_running_state(model, pid, "running")
+            return {"ok": True, "pid": pid, "cached": True}
+        if not _alive(pid):
+            _forget_pid(model, pid)
+            raise RegistryError(f"{model} died while loading (pid {pid}). Log {log}:\n{_tail(log)}")
+        time.sleep(0.25)
+    raise RegistryError(f"{model}: not up after {budget:g}s, log {log}:\n{_tail(log)}")
+
+
 def launch(model: str, evict: bool | None = None, wait: bool = True) -> dict:
     """Start a model. Returns {ok, base, port, gpus, pid, evicted}."""
     cat = catalog()
@@ -867,141 +939,174 @@ def launch(model: str, evict: bool | None = None, wait: bool = True) -> dict:
         evict = bool(cat["policy"].get("evict", True))
 
     port = int(prof["port"])
+    raw_bt = cat["policy"].get("boot_timeout")
+    budget = max(0.05, float(BOOT_TIMEOUT if raw_bt is None else raw_bt))
     sys_start = _systemd_cmd(prof, "start")
-    rec = running().get(model)
-    if (rec or sys_start) and _health(port):
-        return {"ok": True, "model": model, "base": base_for(model), "port": port,
-                "gpus": prof["gpus"], "pid": (rec or {}).get("pid"), "evicted": [], "cached": True}
 
-    if not sys_start:
-        binary, bin_env, bin_name = _binary_for(prof)
-        if not Path(binary).is_file() and not shutil.which(binary):
-            raise RegistryError(f"missing {bin_name}: {binary} ({bin_env})")
-
-    # Evict the neighbours on the same cards or port before measuring free VRAM:
-    # otherwise the switch fails on memory that eviction is about to release.
+    existing_boot: tuple[int, Path] | None = None
+    proc: subprocess.Popen[Any] | None = None
     evicted: list[str] = []
-    if evict:
-        want_gpus = {int(g) for g in prof["gpus"]}
-        candidates = set(running().keys())
-        for mid in cat["profiles"]:
-            if mid != model and mid not in candidates:
-                try:
-                    mprof = _merged(cat, mid)
-                except RegistryError:
-                    continue
-                if mprof.get("systemd_unit") and online(mid):
-                    candidates.add(mid)
-        for other in sorted(candidates):
-            if other == model:
-                continue
-            try:
-                oprof = _merged(cat, other)
-            except RegistryError:
-                continue
-            clash = int(oprof.get("port") or -1) == port or \
-                bool(want_gpus & {int(g) for g in oprof.get("gpus") or []})
-            if clash:
-                ev_res = stop(other)
-                if not ev_res.get("ok"):
-                    raise RegistryError(ev_res.get("error") or f"failed to evict {other}")
-                if ev_res.get("stopped"):
-                    evicted.append(other)
-        if evicted:
-            time.sleep(2.0)
-
-    memory = _vram_check(prof)
-    if not memory["ok"] and evicted:
-        for _ in range(16):
-            time.sleep(0.5)
-            memory = _vram_check(prof)
-            if memory["ok"]:
-                break
-    if not memory["ok"]:
-        raise RegistryError(memory["error"] +
-                            (f" (evicted: {', '.join(evicted)})" if evicted else ""))
-
-    if sys_start:
-        try:
-            res = subprocess.run(sys_start, capture_output=True, text=True, timeout=30,
-                                 env=_systemd_env(prof), check=False)
-        except OSError as exc:
-            raise RegistryError(f"systemctl start failed for {model}: {exc}") from exc
-        if res.returncode != 0:
-            detail = (res.stderr or res.stdout or "").strip()
-            raise RegistryError(f"systemctl start failed for {model}: {detail or res.returncode}")
-        if not wait:
-            return {"ok": True, "model": model, "base": base_for(model), "port": port,
-                    "gpus": prof["gpus"], "evicted": evicted, "loading": True}
-        raw_bt = cat["policy"].get("boot_timeout")
-        budget = max(0.05, float(BOOT_TIMEOUT if raw_bt is None else raw_bt))
-        deadline = time.time() + budget
-        while time.time() < deadline:
-            if _health(port):
-                return {"ok": True, "model": model, "base": base_for(model), "port": port,
-                        "gpus": prof["gpus"], "evicted": evicted}
-            time.sleep(1.5)
-        raise RegistryError(f"{model}: systemd unit did not become healthy after {budget:g}s")
-
-    cmd = _cmd(prof)
-    env = os.environ.copy()
-    if isinstance(prof.get("env"), dict):
-        for k, v in prof["env"].items():
-            env[str(k)] = str(_expand(str(v)) or v)
     gpu_ids = prof["gpus"]
-    if gpu_ids:
-        env["CUDA_VISIBLE_DEVICES"] = ",".join(str(int(g)) for g in gpu_ids)
-    env.setdefault("LLAMA_ARG_NO_WEBUI", "1")
     log = _logfile(model)
-    cwd = str(_expand(prof.get("cwd")) or ROOT)
-    if not Path(cwd).is_dir():
-        raise RegistryError(f"{prof['id']}: working directory missing: {cwd}")
-    with open(log, "ab") as fh:
-        fh.write(f"\n=== {time.strftime('%Y-%m-%d %H:%M:%S')} {model} gpus={gpu_ids} "
-                 f"port={port}\n{chr(10).join(cmd)}\n".encode())
-        fh.flush()
-        try:
-            proc = subprocess.Popen(cmd, stdout=fh, stderr=subprocess.STDOUT,
-                                    stdin=subprocess.DEVNULL, env=env,
-                                    cwd=cwd, **_spawn_kwargs())
-        except OSError as exc:
-            raise RegistryError(f"{binary} did not start: {exc}") from exc
 
-    with _lock():
-        data = _prune(_state())
-        data["running"][model] = {"pid": proc.pid, "port": port,
-                                  "gpus": [int(g) for g in gpu_ids],
-                                  "started": time.time(), "log": str(log),
-                                  "identity": _identity(proc.pid)}
-        _write_json(STATE, data)
+    with _launch_lock(model):
+        rec = running().get(model)
+        if (rec or sys_start) and _health(port):
+            if rec and rec.get("pid"):
+                _mark_running_state(model, int(rec["pid"]), "running")
+            return {"ok": True, "model": model, "base": base_for(model), "port": port,
+                    "gpus": prof["gpus"], "pid": (rec or {}).get("pid"), "evicted": [], "cached": True}
 
+        if rec and rec.get("pid") and _alive(int(rec["pid"])):
+            existing_pid = int(rec["pid"])
+            existing_log = Path(str(rec.get("log") or log))
+            if not wait:
+                return {"ok": True, "model": model, "base": base_for(model), "port": port,
+                        "gpus": prof["gpus"], "pid": existing_pid, "evicted": [], "loading": True, "cached": True}
+            existing_boot = (existing_pid, existing_log)
+        else:
+            if not sys_start:
+                binary, bin_env, bin_name = _binary_for(prof)
+                if not Path(binary).is_file() and not shutil.which(binary):
+                    raise RegistryError(f"missing {bin_name}: {binary} ({bin_env})")
+
+            # Evict the neighbours on the same cards or port before measuring free VRAM:
+            # otherwise the switch fails on memory that eviction is about to release.
+            if evict:
+                want_gpus = {int(g) for g in prof["gpus"]}
+                candidates = set(running().keys())
+                for mid in cat["profiles"]:
+                    if mid != model and mid not in candidates:
+                        try:
+                            mprof = _merged(cat, mid)
+                        except RegistryError:
+                            continue
+                        if mprof.get("systemd_unit") and online(mid):
+                            candidates.add(mid)
+                for other in sorted(candidates):
+                    if other == model:
+                        continue
+                    try:
+                        oprof = _merged(cat, other)
+                    except RegistryError:
+                        continue
+                    clash = int(oprof.get("port") or -1) == port or \
+                        bool(want_gpus & {int(g) for g in oprof.get("gpus") or []})
+                    if clash:
+                        ev_res = stop(other)
+                        if not ev_res.get("ok"):
+                            raise RegistryError(ev_res.get("error") or f"failed to evict {other}")
+                        if ev_res.get("stopped"):
+                            evicted.append(other)
+                if evicted:
+                    time.sleep(2.0)
+
+            memory = _vram_check(prof)
+            if not memory["ok"] and evicted:
+                for _ in range(16):
+                    time.sleep(0.5)
+                    memory = _vram_check(prof)
+                    if memory["ok"]:
+                        break
+            if not memory["ok"]:
+                raise RegistryError(memory["error"] +
+                                    (f" (evicted: {', '.join(evicted)})" if evicted else ""))
+
+            if sys_start:
+                try:
+                    res = subprocess.run(sys_start, capture_output=True, text=True, timeout=30,
+                                         env=_systemd_env(prof), check=False)
+                except OSError as exc:
+                    raise RegistryError(f"systemctl start failed for {model}: {exc}") from exc
+                if res.returncode != 0:
+                    detail = (res.stderr or res.stdout or "").strip()
+                    raise RegistryError(f"systemctl start failed for {model}: {detail or res.returncode}")
+                if not wait:
+                    return {"ok": True, "model": model, "base": base_for(model), "port": port,
+                            "gpus": prof["gpus"], "evicted": evicted, "loading": True}
+                deadline = time.time() + budget
+                while time.time() < deadline:
+                    if _health(port):
+                        return {"ok": True, "model": model, "base": base_for(model), "port": port,
+                                "gpus": prof["gpus"], "evicted": evicted}
+                    time.sleep(1.5)
+                raise RegistryError(f"{model}: systemd unit did not become healthy after {budget:g}s")
+
+            cmd = _cmd(prof)
+            env = os.environ.copy()
+            if isinstance(prof.get("env"), dict):
+                for k, v in prof["env"].items():
+                    env[str(k)] = str(_expand(str(v)) or v)
+            if gpu_ids:
+                env["CUDA_VISIBLE_DEVICES"] = ",".join(str(int(g)) for g in gpu_ids)
+            env.setdefault("LLAMA_ARG_NO_WEBUI", "1")
+            cwd = str(_expand(prof.get("cwd")) or ROOT)
+            if not Path(cwd).is_dir():
+                raise RegistryError(f"{prof['id']}: working directory missing: {cwd}")
+            with open(log, "ab") as fh:
+                fh.write(f"\n=== {time.strftime('%Y-%m-%d %H:%M:%S')} {model} gpus={gpu_ids} "
+                         f"port={port}\n{chr(10).join(cmd)}\n".encode())
+                fh.flush()
+                try:
+                    proc = subprocess.Popen(cmd, stdout=fh, stderr=subprocess.STDOUT,
+                                            stdin=subprocess.DEVNULL, env=env,
+                                            cwd=cwd, **_spawn_kwargs())
+                except OSError as exc:
+                    raise RegistryError(f"{binary} did not start: {exc}") from exc
+
+            with _lock():
+                data = _prune(_state())
+                data["running"][model] = {"pid": proc.pid, "port": port,
+                                          "gpus": [int(g) for g in gpu_ids],
+                                          "started": time.time(), "log": str(log),
+                                          "state": "booting",
+                                          "identity": _identity(proc.pid)}
+                _write_json(STATE, data)
+
+    if existing_boot is not None:
+        ex_pid, ex_log = existing_boot
+        _wait_for_existing_boot(model, ex_pid, port, ex_log, budget)
+        return {"ok": True, "model": model, "base": base_for(model), "port": port,
+                "gpus": gpu_ids, "pid": ex_pid, "evicted": [], "cached": True}
+
+    assert proc is not None
     if not wait:
         return {"ok": True, "model": model, "base": base_for(model), "port": port,
                 "gpus": gpu_ids, "pid": proc.pid, "evicted": evicted, "loading": True}
 
-    raw_bt = cat["policy"].get("boot_timeout")
-    budget = max(0.05, float(BOOT_TIMEOUT if raw_bt is None else raw_bt))
     deadline = time.time() + budget
     while time.time() < deadline:
         if proc.poll() is not None:
             tail = _tail(log)
-            _forget(model)
+            _forget_pid(model, proc.pid)
             raise RegistryError(f"{model} died while loading (code {proc.returncode}). "
                                 f"Log {log}:\n{tail}")
         if _health(port):
+            _mark_running_state(model, proc.pid, "running")
             return {"ok": True, "model": model, "base": base_for(model), "port": port,
                     "gpus": gpu_ids, "pid": proc.pid, "evicted": evicted}
         time.sleep(1.5)
     _terminate(proc.pid)
-    _forget(model)
+    _forget_pid(model, proc.pid)
     raise RegistryError(f"{model}: not up after {budget:g}s, log {log}:\n{_tail(log)}")
 
 
-def _forget(model: str) -> None:
+def _forget(model: str, expected_pid: int | None = None) -> None:
     with _lock():
         data = _prune(_state())
+        rec = data["running"].get(model)
+        if expected_pid is not None and isinstance(rec, dict):
+            if int(rec.get("pid") or 0) != int(expected_pid):
+                return
         data["running"].pop(model, None)
         _write_json(STATE, data)
+
+
+def _forget_pid(model: str, expected_pid: int) -> None:
+    try:
+        _forget(model, expected_pid=expected_pid)
+    except TypeError:
+        _forget(model)
 
 
 def _tail(log: Path, limit: int = 1200) -> str:
@@ -1092,16 +1197,16 @@ def stop(model: str) -> dict:
         return {"ok": True, "model": model, "stopped": False}
     pid = int(rec.get("pid") or 0)
     if not _alive(pid):
-        _forget(model)
+        _forget_pid(model, pid)
         return {"ok": True, "model": model, "stopped": False}
     if not _same_process(pid, rec.get("identity")):
-        _forget(model)
+        _forget_pid(model, pid)
         return {"ok": False, "model": model, "stopped": False,
                 "error": "refusing to stop: the recorded pid no longer belongs to this model"}
     if not _terminate(pid):
         return {"ok": False, "model": model, "stopped": False, "pid": pid,
                 "error": f"process {pid} did not exit within timeout"}
-    _forget(model)
+    _forget_pid(model, pid)
     return {"ok": True, "model": model, "stopped": True, "pid": pid}
 
 

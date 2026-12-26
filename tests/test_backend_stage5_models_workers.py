@@ -140,3 +140,102 @@ def test_hub_test_runs_bounded_and_excluded_gpu_locked_in_html(
     assert len(bounded) == 5
     assert "excluded_gpus" in hub_app.PAGE
     assert "(locked)" in hub_app.PAGE
+
+
+def test_registry_lock_reentrancy_concurrent_launch_single_spawn_and_expected_pid(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import socket
+    import threading
+    import time
+
+    models_dir = tmp_path / "models"
+    models_dir.mkdir()
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        free_port = int(s.getsockname()[1])
+
+    stub_script = tmp_path / "slow_boot_srv.py"
+    stub_script.write_text(
+        "from http.server import BaseHTTPRequestHandler, HTTPServer\n"
+        "import sys, time\n"
+        "port = int(sys.argv[1])\n"
+        "time.sleep(0.35)\n"
+        "class H(BaseHTTPRequestHandler):\n"
+        "    def log_message(self, *a): pass\n"
+        "    def do_GET(self):\n"
+        "        self.send_response(200); self.end_headers(); self.wfile.write(b'{\"status\":\"ok\"}')\n"
+        "HTTPServer(('127.0.0.1', port), H).serve_forever()\n",
+        encoding="utf-8",
+    )
+
+    cat_file = models_dir / "profiles.json"
+    cat_file.write_text(
+        json.dumps({
+            "policy": {"evict": False, "reserve_mib": 0, "boot_timeout": 10, "excluded_gpus": [1]},
+            "defaults": {},
+            "roles": {},
+            "profiles": {
+                "slow-cmd": {
+                    "backend": "command",
+                    "bin": sys.executable,
+                    "gpus": [0],
+                    "port": free_port,
+                    "args": [str(stub_script), str(free_port)],
+                }
+            },
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("MIYORI_EXCLUDED_GPUS", raising=False)
+    monkeypatch.setattr(registry, "CATALOG", cat_file)
+    monkeypatch.setattr(registry, "STATE", models_dir / "state.json")
+    monkeypatch.setattr(registry, "LOCK", models_dir / "state.lock")
+    monkeypatch.setattr(registry, "LOG_DIR", tmp_path / "logs")
+    monkeypatch.setattr(registry, "ROOT", tmp_path)
+
+    # 1. Nested _lock() in the same thread must be reentrant (no self-deadlock on Windows msvcrt)
+    with registry._lock():
+        with registry._lock():
+            assert registry.STATE.parent.is_dir()
+
+    # 2. Two concurrent launch() calls spawn only ONE subprocess and both succeed with same pid
+    spawns: list[int] = []
+    real_popen = registry.subprocess.Popen
+
+    def counting_popen(*args, **kwargs):
+        p = real_popen(*args, **kwargs)
+        spawns.append(p.pid)
+        return p
+
+    monkeypatch.setattr(registry.subprocess, "Popen", counting_popen)
+    results: list[dict] = []
+    errors: list[Exception] = []
+    barrier = threading.Barrier(2)
+
+    def _caller() -> None:
+        try:
+            barrier.wait(timeout=3.0)
+            results.append(registry.launch("slow-cmd", evict=False, wait=True))
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    t1 = threading.Thread(target=_caller)
+    t2 = threading.Thread(target=_caller)
+    t1.start()
+    t2.start()
+    t1.join(timeout=15.0)
+    t2.join(timeout=15.0)
+
+    try:
+        assert not errors, errors
+        assert len(results) == 2
+        assert len(spawns) == 1
+        assert results[0]["pid"] == spawns[0] and results[1]["pid"] == spawns[0]
+
+        # 3. _forget with wrong expected_pid must NOT wipe out live record
+        registry._forget("slow-cmd", expected_pid=spawns[0] + 99999)
+        assert "slow-cmd" in registry.running()
+    finally:
+        registry.stop("slow-cmd")
+        time.sleep(0.1)
