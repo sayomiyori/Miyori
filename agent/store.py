@@ -360,6 +360,15 @@ def set_user_prefs(username: str, prefs: dict[str, Any], role_hint: str = "membe
     return clean
 
 
+def user_has_password_hash(username: str) -> bool:
+    clean = (username or "").strip()
+    if not clean:
+        return False
+    with closing(_con()) as con:
+        row = con.execute("select pass_hash from users where username=?", (clean,)).fetchone()
+    return bool(row and row["pass_hash"])
+
+
 def verify_user_credentials(username: str, password: str,
                             admin_user: str = "", admin_pass: str = "") -> dict[str, Any] | None:
     clean = (username or "").strip()

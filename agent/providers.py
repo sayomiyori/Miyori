@@ -454,7 +454,7 @@ async def test_provider_connection(provider_id: str) -> dict[str, Any]:
     prov = st["providers"].get(provider_id)
     if not isinstance(prov, dict):
         raise RuntimeError(f"provider not found: {provider_id}")
-    base = str(prov.get("base") or "").rstrip("/")
+    base = security.validate_provider_base_url(str(prov.get("base") or ""))
     protocol = str(prov.get("protocol") or "openai")
     api_key = str(prov.get("api_key") or "")
 

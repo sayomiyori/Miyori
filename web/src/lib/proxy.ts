@@ -14,7 +14,23 @@ const PASSTHROUGH_HEADERS = [
   "if-modified-since",
 ];
 
-function checkOriginMatchesHost(req: Request): boolean {
+function isTrustProxy(): boolean {
+  return ["1", "true", "yes", "on"].includes(
+    (process.env.MIYORI_TRUST_PROXY || "").trim().toLowerCase(),
+  );
+}
+
+function rightmostCsvValue(raw: string | null): string {
+  return (
+    (raw || "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .pop() || ""
+  );
+}
+
+function checkOriginMatchesHost(req: Request, trustProxy: boolean): boolean {
   const origin = req.headers.get("origin");
   if (!origin) return true;
   const allow = (process.env.MIYORI_ALLOWED_ORIGINS || "")
@@ -22,10 +38,11 @@ function checkOriginMatchesHost(req: Request): boolean {
     .map((s) => s.trim().replace(/\/$/, ""))
     .filter(Boolean);
   if (allow.includes(origin.replace(/\/$/, ""))) return true;
-  const host = (req.headers.get("x-forwarded-host") || req.headers.get("host") || "")
-    .split(",")[0]
-    .trim()
-    .toLowerCase();
+  const rawHost = trustProxy
+    ? rightmostCsvValue(req.headers.get("x-forwarded-host")) ||
+      rightmostCsvValue(req.headers.get("host"))
+    : rightmostCsvValue(req.headers.get("host"));
+  const host = rawHost.toLowerCase();
   if (!host) return false;
   try {
     return new URL(origin).host.toLowerCase() === host;
@@ -40,8 +57,30 @@ export async function proxyToUpstream(
   fallback: string,
   pathParts: string[],
 ): Promise<Response> {
-  if (!checkOriginMatchesHost(req)) {
+  const trustProxy = isTrustProxy();
+  if (!checkOriginMatchesHost(req, trustProxy)) {
     return Response.json({ detail: "origin not allowed" }, { status: 403 });
+  }
+
+  for (const seg of pathParts) {
+    let decoded = seg;
+    try {
+      decoded = decodeURIComponent(seg);
+    } catch {
+      return Response.json({ detail: "invalid path segment" }, { status: 400 });
+    }
+    if (
+      seg === "." ||
+      seg === ".." ||
+      seg.includes("/") ||
+      seg.includes("\\") ||
+      decoded === "." ||
+      decoded === ".." ||
+      decoded.includes("/") ||
+      decoded.includes("\\")
+    ) {
+      return Response.json({ detail: "invalid path segment" }, { status: 400 });
+    }
   }
 
   const base = (process.env[envKey] || fallback).replace(/\/$/, "");
@@ -54,16 +93,18 @@ export async function proxyToUpstream(
     const val = req.headers.get(name);
     if (val) headers.set(name, val);
   }
-  if (process.env.MIYORI_TRUST_PROXY === "1") {
+  if (trustProxy) {
     const xff = req.headers.get("x-forwarded-for");
     if (xff) headers.set("x-forwarded-for", xff);
   }
-  const rawProto = (req.headers.get("x-forwarded-proto") || "").split(",")[0].trim().toLowerCase();
-  if (incomingUrl.protocol === "https:") {
-    headers.set("x-forwarded-proto", "https");
-  } else if (rawProto === "https" || rawProto === "http") {
-    headers.set("x-forwarded-proto", rawProto);
+  let forwardedProto = incomingUrl.protocol === "https:" ? "https" : "http";
+  if (trustProxy) {
+    const rawProto = rightmostCsvValue(req.headers.get("x-forwarded-proto")).toLowerCase();
+    if (rawProto === "https" || rawProto === "http") {
+      forwardedProto = rawProto;
+    }
   }
+  headers.set("x-forwarded-proto", forwardedProto);
   if (req.headers.get("origin")) {
     headers.set("origin", new URL(base).origin);
   }

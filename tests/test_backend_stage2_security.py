@@ -23,25 +23,58 @@ def test_gateway_blocks_bare_lf_cl_te_and_fake_ws_pipeline(monkeypatch: pytest.M
     assert gateway.rewrite(
         b"POST /agent/api/auth/login HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n"
     ) is None
+    # Non-ASCII superscript digit in Content-Length rejected cleanly (no ValueError)
+    assert gateway.rewrite(b"POST /agent/ping HTTP/1.1\r\nHost: x\r\nContent-Length: \xb2\r\n\r\n") is None
+    # WebSocket upgrade with Content-Length or Transfer-Encoding rejected
+    assert gateway.rewrite(
+        b"GET /agent/ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nContent-Length: 0\r\n\r\n"
+    ) is None
+    assert gateway.rewrite(
+        b"GET /agent/ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nTransfer-Encoding: chunked\r\n\r\n"
+    ) is None
     # Non-GET Upgrade: websocket does not bypass Connection: close
     post_ws = gateway.rewrite(b"POST /agent/ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n\r\n")
     assert post_ws is not None and b"Connection: close" in post_ws[0]
 
-    # TRUST_PROXY preserves rightmost valid XFF and X-Forwarded-Proto only from loopback peer
+    # TRUST_PROXY=False strips X-Forwarded-Proto and X-Forwarded-Host even from loopback peer
+    monkeypatch.setattr(gateway, "TRUST_PROXY", False)
+    req_untrusted = (
+        b"GET /agent/api/auth/me HTTP/1.1\r\nHost: studio.hard-pro.ru\r\n"
+        b"X-Forwarded-Host: evil.example\r\nX-Forwarded-Proto: https\r\n\r\n"
+    )
+    rew_untrusted, _ = gateway.rewrite(req_untrusted, client_ip="127.0.0.1")
+    assert b"X-Forwarded-Host:" not in rew_untrusted
+    assert b"X-Forwarded-Proto:" not in rew_untrusted
+
+    # TRUST_PROXY preserves rightmost valid XFF/X-Forwarded-Proto and X-Forwarded-Host only from loopback peer
     monkeypatch.setattr(gateway, "TRUST_PROXY", True)
     req = (
         b"GET /agent/api/auth/me HTTP/1.1\r\nHost: studio.hard-pro.ru\r\n"
-        b"X-Forwarded-For: 1.1.1.1, 203.0.113.77\r\nX-Forwarded-Proto: https\r\n\r\n"
+        b"X-Forwarded-Host: studio.hard-pro.ru\r\n"
+        b"X-Forwarded-For: 1.1.1.1, 203.0.113.77\r\n"
+        b"X-Forwarded-Proto: https\r\nX-Forwarded-Proto: http, https\r\n\r\n"
     )
     rew, _ = gateway.rewrite(req, client_ip="127.0.0.1")
     assert b"X-Forwarded-For: 203.0.113.77" in rew
     assert b"X-Forwarded-Proto: https" in rew
+    assert b"X-Forwarded-Host: studio.hard-pro.ru" in rew
+
+    # IPv4-mapped loopback ::ffff:127.0.0.1 is recognized as loopback and rightmost proto wins
+    req_multi_proto = (
+        b"GET /agent/api/auth/me HTTP/1.1\r\nHost: studio.hard-pro.ru\r\n"
+        b"X-Forwarded-Proto: https\r\nX-Forwarded-Proto: http\r\n\r\n"
+    )
+    rew_v6_lb, _ = gateway.rewrite(req_multi_proto, client_ip="::ffff:127.0.0.1")
+    assert b"X-Forwarded-Proto: http" in rew_v6_lb
+    assert b"X-Forwarded-Proto: https" not in rew_v6_lb
 
     rew_non_lb, _ = gateway.rewrite(req, client_ip="198.51.100.9")
     assert b"X-Forwarded-For: 198.51.100.9" in rew_non_lb
     assert b"X-Forwarded-Proto: https" not in rew_non_lb
+    assert b"X-Forwarded-Host:" not in rew_non_lb
 
     # Live fake Upgrade: websocket on a 200 OK upstream must NOT pipeline a second request
+    # and non-101 chunked / close-delimited responses must stream their full body.
     async def _scenario() -> None:
         seen_requests: list[bytes] = []
 
@@ -52,6 +85,17 @@ def test_gateway_blocks_bare_lf_cl_te_and_fake_ws_pipeline(monkeypatch: pytest.M
                 except (asyncio.IncompleteReadError, asyncio.TimeoutError, ConnectionError):
                     break
                 seen_requests.append(hdr)
+                if b"GET /chunked " in hdr:
+                    writer.write(
+                        b"HTTP/1.1 403 Forbidden\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                        b"6\r\ndenied\r\n0\r\n\r\n"
+                    )
+                    await writer.drain()
+                    break
+                if b"GET /eofbody " in hdr:
+                    writer.write(b"HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\nno-access")
+                    await writer.drain()
+                    break
                 writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok")
                 await writer.drain()
             writer.close()
@@ -77,6 +121,24 @@ def test_gateway_blocks_bare_lf_cl_te_and_fake_ws_pipeline(monkeypatch: pytest.M
             assert b"Connection: close" in resp
             assert len(seen_requests) == 1
             assert b"/smuggled" not in seen_requests[0]
+
+            # Non-101 chunked response streams body instead of truncating at headers
+            r2, w2 = await asyncio.open_connection("127.0.0.1", gw_port)
+            w2.write(b"GET /agent/chunked HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n\r\n")
+            await w2.drain()
+            resp2 = await asyncio.wait_for(r2.read(), timeout=3.0)
+            w2.close()
+            assert resp2.startswith(b"HTTP/1.1 403 Forbidden")
+            assert b"denied" in resp2
+
+            # Non-101 close-delimited response (no Content-Length) streams body to EOF
+            r3, w3 = await asyncio.open_connection("127.0.0.1", gw_port)
+            w3.write(b"GET /agent/eofbody HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n\r\n")
+            await w3.drain()
+            resp3 = await asyncio.wait_for(r3.read(), timeout=3.0)
+            w3.close()
+            assert resp3.startswith(b"HTTP/1.1 401 Unauthorized")
+            assert resp3.endswith(b"no-access")
         finally:
             gw_srv.close()
             await gw_srv.wait_closed()
@@ -104,10 +166,10 @@ def test_agent_security_headers_and_secure_cookie_flag(
     core._mcp_ready = True
     core._mcp_servers = []
 
-    with TestClient(agent_app.app) as cli:
+    with TestClient(agent_app.app, client=("127.0.0.1", 50000)) as cli:
         r_login = cli.post(
             "/api/auth/login",
-            headers={"X-Miyori-Request": "1", "X-Forwarded-Proto": "https"},
+            headers={"X-Miyori-Request": "1", "X-Forwarded-Proto": "http, https"},
             json={"username": "admin", "password": "StrongAdminPass!2026"},
         )
         assert r_login.status_code == 200
@@ -117,26 +179,52 @@ def test_agent_security_headers_and_secure_cookie_flag(
         assert r_login.headers.get("referrer-policy") == "same-origin"
         assert r_login.headers.get("x-frame-options") == "SAMEORIGIN"
 
+        # Rightmost X-Forwarded-Proto wins on loopback peer
+        r_http = cli.post(
+            "/api/auth/login",
+            headers={"X-Miyori-Request": "1", "X-Forwarded-Proto": "https, http"},
+            json={"username": "admin", "password": "StrongAdminPass!2026"},
+        )
+        assert r_http.status_code == 200
+        assert "secure" not in r_http.headers.get("set-cookie", "").lower()
+
+    # Non-loopback peer cannot spoof X-Forwarded-Proto: https
+    with TestClient(agent_app.app, client=("198.51.100.5", 50000)) as cli_ext:
+        r_spoof = cli_ext.post(
+            "/api/auth/login",
+            headers={"X-Miyori-Request": "1", "X-Forwarded-Proto": "https"},
+            json={"username": "admin", "password": "StrongAdminPass!2026"},
+        )
+        assert r_spoof.status_code == 200
+        assert "secure" not in r_spoof.headers.get("set-cookie", "").lower()
+
 
 def test_rate_limiter_rightmost_xff_bounded_buckets_and_global_user_cap(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from types import SimpleNamespace
     from fastapi import HTTPException
+    from starlette.datastructures import Headers
     from agent import security
 
     monkeypatch.setenv("MIYORI_AUTH_MAX_FAILURES", "2")
     monkeypatch.setenv("MIYORI_AUTH_WINDOW_S", "60")
     limiter = security.AuthRateLimiter()
 
-    def _req(xff: str) -> SimpleNamespace:
+    def _req(xff: str, peer: str | None = "127.0.0.1") -> SimpleNamespace:
         return SimpleNamespace(
-            client=SimpleNamespace(host="127.0.0.1"),
+            client=SimpleNamespace(host=peer),
             headers={"x-forwarded-for": xff},
         )
 
-    # Rightmost XFF wins over attacker-prepended spoofed IPs
+    # Rightmost XFF wins over attacker-prepended spoofed IPs (including duplicate headers and ::ffff:127.0.0.1)
     assert security._client_ip(_req("10.0.0.1, 203.0.113.50")) == "203.0.113.50"
+    assert security._client_ip(_req("10.0.0.1, 203.0.113.51", peer="::ffff:127.0.0.1")) == "203.0.113.51"
+    dup_hdrs = Headers(raw=[(b"x-forwarded-for", b"1.1.1.1"), (b"x-forwarded-for", b"203.0.113.99")])
+    assert security._client_ip(SimpleNamespace(client=SimpleNamespace(host="127.0.0.1"), headers=dup_hdrs)) == "203.0.113.99"
+    # None client or None host does not crash
+    assert security._client_ip(SimpleNamespace(client=None, headers={})) == "local"
+    assert security._client_ip(SimpleNamespace(client=SimpleNamespace(host=None), headers={})) == "local"
 
     # Global per-username bucket triggers even when source IP rotates across every attempt
     for i in range(8):
@@ -145,11 +233,28 @@ def test_rate_limiter_rightmost_xff_bounded_buckets_and_global_user_cap(
         limiter.check(_req("198.51.100.200"), "victim")
     assert exc.value.status_code == 429
 
-    # FIFO cap bounds _buckets memory under high-cardinality floods
+    # Flood with low-count buckets MUST NOT evict the locked ug:victim bucket
     limiter.MAX_BUCKETS = 32
     for i in range(60):
         limiter.record_failure(_req(f"192.0.2.{(i % 250) + 1}"), f"u{i}")
-    assert len(limiter._buckets) <= 35
+    assert len(limiter._buckets) <= 32
+    with pytest.raises(HTTPException) as exc_still:
+        limiter.check(_req("198.51.100.201"), "victim")
+    assert exc_still.value.status_code == 429
+
+    # When every slot is occupied by locked buckets, fail closed without dropping locked buckets
+    monkeypatch.setenv("MIYORI_AUTH_MAX_FAILURES", "1")
+    sat = security.AuthRateLimiter()
+    sat.MAX_BUCKETS = 2
+    sat.record_failure(_req("198.51.100.1"), "tok:a")
+    sat.record_failure(_req("198.51.100.1"), "tok:a")
+    assert len(sat._buckets) == 2
+    # Both u: and ip: buckets are now locked (>= cap). Recording a new client must not evict them.
+    sat.record_failure(_req("198.51.100.2"), "tok:b")
+    assert "u:198.51.100.1:tok:a" in sat._buckets
+    with pytest.raises(HTTPException) as exc_sat:
+        sat.check(_req("198.51.100.99"), "tok:fresh")
+    assert exc_sat.value.status_code == 429
 
 
 def test_password_rotation_revokes_sessions_blocks_old_env_pass_and_rate_limits(
@@ -172,19 +277,34 @@ def test_password_rotation_revokes_sessions_blocks_old_env_pass_and_rate_limits(
     core._mcp_servers = []
     hdr = {"X-Miyori-Request": "1"}
 
-    # Bootstrap admin saves prefs (inserts row with empty pass_hash), then rotates password in DB
+    # Bootstrap admin saves prefs (inserts row with empty pass_hash), still blocked from /api/auth/password until DB hash exists
     store.set_user_prefs("admin", {"lang": "ru"}, role_hint="admin")
+    with TestClient(agent_app.app) as cli_pre:
+        r_pre_pw = cli_pre.post(
+            "/api/auth/password",
+            auth=("admin", "EnvBootstrapPass!1"),
+            headers=hdr,
+            json={"current_password": "EnvBootstrapPass!1", "new_password": "NewAdminPass!2026"},
+        )
+        assert r_pre_pw.status_code == 400
     assert store.update_user_password("admin", "NewAdminPass!2026") is True
-    # Old env MIYORI_PASS must no longer authenticate once DB hash exists
+    # Old env MIYORI_PASS must no longer authenticate once DB hash exists (Basic, login, AND Bearer on /v1 and Prometheus)
     assert store.verify_user_credentials("admin", "EnvBootstrapPass!1", admin_user="admin", admin_pass="EnvBootstrapPass!1") is None
     assert store.verify_user_credentials("admin", "NewAdminPass!2026", admin_user="admin", admin_pass="EnvBootstrapPass!1") is not None
 
-    # Create user, issue two session cookies, rotate password -> old stolen cookie is revoked
+    # Create user, issue two session cookies, rotate password: old stolen cookie is revoked
     store.create_user("carol", "CarolOldPass!1", role="member")
     stolen_tok = store.issue_auth_token("carol")
     assert store.resolve_auth_token(stolen_tok) == "carol"
 
     with TestClient(agent_app.app) as cli:
+        # Old env PASS rejected as Bearer on /v1/models and /api/telemetry/prometheus after admin rotation
+        assert cli.get("/v1/models", headers={"Authorization": "Bearer EnvBootstrapPass!1"}).status_code == 401
+        assert cli.get("/api/telemetry/prometheus", headers={"Authorization": "Bearer EnvBootstrapPass!1"}).status_code == 401
+        # Malformed Basic auth uses tok:basic:malformed (no shared ug:basic global bucket)
+        assert cli.get("/v1/models", headers={"Authorization": "Basic !!!invalid!!!"}).status_code == 401
+        assert not any(k == "ug:basic" for k in security.auth_limiter._buckets)
+        assert not any(k == "ug:bearer" for k in security.auth_limiter._buckets)
         # Short HTTP password rejected
         r_short = cli.post(
             "/api/users",
@@ -226,31 +346,64 @@ def test_ssrf_ip_global_local_url_and_provider_validation(tmp_path, monkeypatch)
     from agent import providers as providers_mod
     from agent import security, tools
 
-    # CGNAT (100.64/10 incl. Alibaba metadata 100.100.100.200) and benchmark ranges are non-global
+    # CGNAT, benchmark, NAT64, 6to4, Teredo, and AWS IPv6 IMDS ranges are non-public
     assert security.ip_is_public("100.100.100.200") is False
     assert security.ip_is_public("100.64.0.1") is False
     assert security.ip_is_public("198.18.0.1") is False
+    assert security.ip_is_public("64:ff9b::169.254.169.254") is False
+    assert security.ip_is_public("64:ff9b:1::127.0.0.1") is False
+    assert security.ip_is_public("2002:a9fe:a9fe::1") is False
+    assert security.ip_is_public("2001:0:c000:201::5601:5601") is False
+    assert security.ip_is_public("fd00:ec2::254") is False
     assert security.ip_is_public("93.184.216.34") is True
 
-    # is_local_url must not be tricked by prefix-spoofed domains or cloud link-local metadata
-    assert security.is_local_url("http://127.0.0.1.evil.com/v1") is False
-    assert security.is_local_url("http://localhost.evil.com/v1") is False
-    assert security.is_local_url("http://169.254.169.254/latest/meta-data") is False
-    assert security.is_local_url("http://127.0.0.1:11434/v1") is True
-    assert security.is_local_url("http://[::1]:8080/v1") is True
-    assert security.is_local_url("http://192.168.1.50:8000/v1") is True
+    # is_local_url (shared by agent and hub) rejects spoofed prefixes and cloud link-local metadata
+    from hub import app as hub_app
 
-    # Provider base URL validation blocks metadata & non-HTTP schemes, allows LAN/local/public
+    for fn in (security.is_local_url, hub_app._is_local_url):
+        assert fn("http://127.0.0.1.evil.com/v1") is False
+        assert fn("http://localhost.evil.com/v1") is False
+        assert fn("http://10.0.0.1.evil.com/v1") is False
+        assert fn("http://169.254.169.254/latest/meta-data") is False
+        assert fn("http://127.0.0.1:11434/v1") is True
+        assert fn("http://[::1]:8080/v1") is True
+        assert fn("http://192.168.1.50:8000/v1") is True
+
+    # Provider base URL validation blocks metadata, NAT64, IPv6 IMDS, bad port, non-canonical IPv4, and DNS to metadata
     monkeypatch.setenv("MIYORI_PROVIDERS_FILE", str(tmp_path / "providers.json"))
     for bad in (
         "http://169.254.169.254/latest/meta-data",
         "http://metadata.google.internal/computeMetadata/v1",
         "http://100.100.100.200/latest",
+        "http://[fd00:ec2::254]/latest",
+        "http://[64:ff9b::a9fe:a9fe]/latest",
         "http://0.0.0.0:8080/v1",
+        "http://2852039166/latest",
+        "http://0xa9fea9fe/latest",
+        "http://0251.0376.0251.0376/latest",
+        "http://0/latest",
+        "http://example.com:99999/v1",
         "file:///etc/passwd",
     ):
         with pytest.raises(ValueError):
             providers_mod.upsert_provider({"id": "badprov", "base": bad})
+
+    orig_getaddrinfo = security.socket.getaddrinfo
+    monkeypatch.setattr(
+        security.socket,
+        "getaddrinfo",
+        lambda host, port, *a, **kw: [(security.socket.AF_INET, security.socket.SOCK_STREAM, 6, "", ("169.254.169.254", port))]
+        if host == "imds-rebind.example"
+        else orig_getaddrinfo(host, port, *a, **kw),
+    )
+    with pytest.raises(ValueError):
+        providers_mod.upsert_provider({"id": "badrebind", "base": "http://imds-rebind.example/v1"})
+
+    # guarded_get returns clean error on malformed URL / invalid port instead of unhandled ValueError
+    bad_port_res = security.guarded_get("http://example.com:99999/test")
+    assert bad_port_res["ok"] is False and "invalid" in bad_port_res["error"].lower()
+    bad_v6_res = security.guarded_get("http://[::1/test")
+    assert bad_v6_res["ok"] is False and "invalid" in bad_v6_res["error"].lower()
 
     ok_local = providers_mod.upsert_provider({"id": "local_ol", "base": "http://127.0.0.1:11434/v1"})
     assert ok_local["base"] == "http://127.0.0.1:11434/v1"
@@ -288,7 +441,7 @@ def test_chat_image_hydration_and_langfuse_rbac_and_traversal(tmp_path, monkeypa
     monkeypatch.setattr(store, "DB", tmp_path / "lf.db")
     monkeypatch.setattr(store, "_INITIALIZED_DBS", set())
 
-    # _hydrate_chat_image_url rejects external URLs and encoded traversal
+    # _hydrate_chat_image_url rejects external URLs, encoded traversal, non-image media files, and oversized payloads
     with pytest.raises(HTTPException) as ei_url:
         agent_app._hydrate_chat_image_url("http://169.254.169.254/latest", "alice")
     assert ei_url.value.status_code == 400
@@ -296,6 +449,24 @@ def test_chat_image_hydration_and_langfuse_rbac_and_traversal(tmp_path, monkeypa
     with pytest.raises(HTTPException) as ei_trav:
         agent_app._hydrate_chat_image_url("api/media/file/%2e%2e%2fsecret.txt", "alice")
     assert ei_trav.value.status_code == 404
+
+    alice_media = ws / "users" / "alice" / "media"
+    alice_media.mkdir(parents=True, exist_ok=True)
+    (alice_media / "clip.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42")
+    with pytest.raises(HTTPException) as ei_ext:
+        agent_app._hydrate_chat_image_url("api/media/file/clip.mp4", "alice")
+    assert ei_ext.value.status_code == 400
+
+    monkeypatch.setattr(agent_app, "_MAX_UPLOAD_BYTES", 64)
+    monkeypatch.setattr(agent_app, "_MAX_DATA_IMAGE_URI_CHARS", 128)
+    (alice_media / "big.png").write_bytes(b"X" * 100)
+    with pytest.raises(HTTPException) as ei_big:
+        agent_app._hydrate_chat_image_url("api/media/file/big.png", "alice")
+    assert ei_big.value.status_code == 413
+
+    with pytest.raises(HTTPException) as ei_data_big:
+        agent_app._hydrate_chat_image_url("data:image/png;base64," + ("A" * 200), "alice")
+    assert ei_data_big.value.status_code == 413
 
     valid_data = "data:image/png;base64,iVBORw0KGgo="
     assert agent_app._hydrate_chat_image_url(valid_data, "alice") == valid_data
@@ -344,9 +515,44 @@ def test_chat_image_hydration_and_langfuse_rbac_and_traversal(tmp_path, monkeypa
 
     hdr = {"X-Miyori-Request": "1"}
     with TestClient(agent_app.app) as cli:
+        # /v1/chat/completions rejects external SSRF image_url through _hydrate_chat_image_url
+        r_v1_img = cli.post(
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer AdminPass!1"},
+            json={
+                "model": "miyori-agent",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "describe"},
+                            {"type": "image_url", "image_url": {"url": "http://169.254.169.254/latest"}},
+                        ],
+                    }
+                ],
+            },
+        )
+        assert r_v1_img.status_code == 400
+
         # Member cannot read Langfuse prompts
         r_pr = cli.get("/api/observability/langfuse/prompt/system_default", auth=("alice", "AlicePass!1"))
         assert r_pr.status_code == 403
+
+        # Malformed JSON or non-numeric score value returns 400 instead of 500
+        r_bad_json = cli.post(
+            "/api/observability/langfuse/score",
+            auth=("alice", "AlicePass!1"),
+            headers={**hdr, "Content-Type": "application/json"},
+            content=b"{not-json",
+        )
+        assert r_bad_json.status_code == 400
+        r_bad_val = cli.post(
+            "/api/observability/langfuse/score",
+            auth=("alice", "AlicePass!1"),
+            headers=hdr,
+            json={"trace_id": "trace_alice_1", "name": "quality", "value": "not-a-number"},
+        )
+        assert r_bad_val.status_code == 400
 
         # Member cannot score another user's trace
         r_forbid = cli.post(

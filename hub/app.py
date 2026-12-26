@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from contextlib import closing
 import hmac
+import ipaddress
 import json
 import os
 import sqlite3
@@ -35,10 +36,31 @@ except ImportError:  # running as a script, outside the package
     import model_tests  # type: ignore[no-redef]
 
 try:
-    from agent.security import auth_limiter, check_csrf
+    from agent.security import auth_limiter, check_csrf, is_local_url as _is_local_url
 except ImportError:  # running as a script from hub/, not as a module
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from agent.security import auth_limiter, check_csrf  # type: ignore[no-redef]
+    try:
+        from agent.security import auth_limiter, check_csrf, is_local_url as _is_local_url  # type: ignore[no-redef]
+    except ImportError:
+        from agent.security import auth_limiter, check_csrf  # type: ignore[no-redef]
+
+        def _is_local_url(url: str) -> bool:
+            try:
+                parts = urlsplit((url or "").strip())
+            except ValueError:
+                return False
+            if parts.scheme.lower() not in ("http", "https"):
+                return False
+            host = (parts.hostname or "").strip().lower().rstrip(".")
+            if host == "localhost" or host.endswith(".localhost"):
+                return True
+            try:
+                addr = ipaddress.ip_address(host)
+            except ValueError:
+                return False
+            if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+                addr = addr.ipv4_mapped
+            return bool(addr.is_loopback or (addr.is_private and not addr.is_link_local))
 
 ROOT = Path(os.environ.get("MIYORI_ROOT", Path.home() / "miyori"))
 HUB = Path(os.environ.get("MIYORI_HUB_DIR", ROOT / "hub"))
@@ -63,11 +85,6 @@ DEFAULT_TARGETS = [
         "bench": True,
     },
 ]
-
-
-def _is_local_url(url: str) -> bool:
-    host = (urlsplit(url).hostname or "").lower()
-    return host in ("127.0.0.1", "localhost", "::1") or host.startswith(("192.168.", "10."))
 
 
 def _load_targets() -> list[dict]:

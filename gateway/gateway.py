@@ -58,9 +58,25 @@ def _is_websocket_upgrade(raw_headers: bytes, method: str = "GET") -> bool:
 
 def _parse_valid_ip(raw: str) -> str:
     try:
-        return str(ipaddress.ip_address(raw.strip()))
+        addr = ipaddress.ip_address(raw.strip())
     except ValueError:
         return ""
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return str(addr)
+
+
+def _is_loopback_ip(raw: str) -> bool:
+    clean = (raw or "").strip()
+    if not clean:
+        return False
+    try:
+        addr = ipaddress.ip_address(clean)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return bool(addr.is_loopback)
 
 
 def rewrite(header: bytes, client_ip: str = "") -> tuple[bytes, tuple[str, int]] | None:
@@ -84,8 +100,9 @@ def rewrite(header: bytes, client_ip: str = "") -> tuple[bytes, tuple[str, int]]
     cl_value: int | None = None
     trusted_xff = ""
     trusted_proto = ""
-    clean_ip = (client_ip or "").strip()
-    is_loopback_peer = clean_ip in ("127.0.0.1", "::1")
+    clean_ip = _parse_valid_ip(client_ip) or (client_ip or "").strip()
+    is_loopback_peer = _is_loopback_ip(clean_ip)
+    trust_forwarded = is_loopback_peer and TRUST_PROXY
 
     for line in raw_lines[1:]:
         if not line:
@@ -98,24 +115,26 @@ def rewrite(header: bytes, client_ip: str = "") -> tuple[bytes, tuple[str, int]]
             seen_te = True
         elif lname == b"content-length":
             val_str = raw_val.strip().decode("latin-1")
-            if not val_str.isdigit():
+            if not (val_str.isascii() and val_str.isdigit()):
                 return None
             parsed_cl = int(val_str)
             if cl_value is not None and cl_value != parsed_cl:
                 return None
             cl_value = parsed_cl
-        if is_loopback_peer:
+        if trust_forwarded:
             if lname == b"x-forwarded-proto":
-                proto_val = raw_val.strip().decode("latin-1").split(",")[0].strip().lower()
-                if proto_val in ("https", "http"):
-                    trusted_proto = proto_val
-            elif TRUST_PROXY and lname == b"x-forwarded-for":
+                for part in reversed(raw_val.decode("latin-1").split(",")):
+                    proto_val = part.strip().lower()
+                    if proto_val in ("https", "http"):
+                        trusted_proto = proto_val
+                        break
+            elif lname == b"x-forwarded-for":
                 for part in reversed(raw_val.decode("latin-1").split(",")):
                     cand = _parse_valid_ip(part)
                     if cand:
                         trusted_xff = cand
                         break
-            elif TRUST_PROXY and lname == b"x-real-ip" and not trusted_xff:
+            elif lname == b"x-real-ip" and not trusted_xff:
                 cand = _parse_valid_ip(raw_val.decode("latin-1"))
                 if cand:
                     trusted_xff = cand
@@ -137,10 +156,14 @@ def rewrite(header: bytes, client_ip: str = "") -> tuple[bytes, tuple[str, int]]
     # A WebSocket handshake must keep its Connection/Upgrade pair: uvicorn
     # answers 400 if the pair is broken.
     if _is_websocket_upgrade(rest, method=method):
+        if seen_te or cl_value is not None:
+            return None
         for lname, _, line in hdr_lines:
             if eff_ip and lname in (b"x-forwarded-for", b"x-real-ip"):
                 continue
             if lname == b"x-forwarded-proto":
+                continue
+            if lname == b"x-forwarded-host" and not trust_forwarded:
                 continue
             lines.append(line)
         if eff_ip:
@@ -151,6 +174,8 @@ def rewrite(header: bytes, client_ip: str = "") -> tuple[bytes, tuple[str, int]]
 
     for lname, _, line in hdr_lines:
         if lname in (b"connection", b"keep-alive", b"proxy-connection", b"x-forwarded-proto"):
+            continue
+        if lname == b"x-forwarded-host" and not trust_forwarded:
             continue
         if eff_ip and lname in (b"x-forwarded-for", b"x-real-ip"):
             continue
@@ -250,21 +275,33 @@ async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> 
                     task.cancel()
                 await asyncio.gather(*pending, return_exceptions=True)
             else:
+                orig_lines = [ln for ln in resp_header[:-4].split(b"\r\n") if ln]
                 out_lines = [
-                    ln for ln in resp_header[:-4].split(b"\r\n")
-                    if ln and ln.split(b":", 1)[0].strip().lower() not in (b"connection", b"keep-alive")
+                    ln for ln in orig_lines
+                    if ln.split(b":", 1)[0].strip().lower() not in (b"connection", b"keep-alive")
                 ]
                 out_lines.append(b"Connection: close")
                 writer.write(b"\r\n".join(out_lines) + b"\r\n\r\n")
                 await writer.drain()
+                status_parts = resp_first.split(b" ")
+                status_code = status_parts[1] if len(status_parts) >= 2 else b""
                 cl_val: int | None = None
+                has_te = False
                 for ln in out_lines[1:]:
                     k, _, v = ln.partition(b":")
-                    if k.strip().lower() == b"content-length":
-                        with contextlib.suppress(ValueError):
-                            cl_val = max(0, int(v.strip()))
-                        break
-                if cl_val is not None:
+                    lk = k.strip().lower()
+                    if lk == b"content-length":
+                        v_str = v.strip().decode("latin-1")
+                        if v_str.isascii() and v_str.isdigit():
+                            cl_val = max(0, int(v_str))
+                    elif lk == b"transfer-encoding":
+                        has_te = True
+                if status_code in (b"204", b"304"):
+                    pass
+                elif has_te or cl_val is None:
+                    with contextlib.suppress(asyncio.TimeoutError):
+                        await asyncio.wait_for(pump(up_reader, writer), timeout=10.0)
+                else:
                     rem = cl_val
                     while rem > 0:
                         chunk = await asyncio.wait_for(up_reader.read(min(65536, rem)), timeout=10.0)
