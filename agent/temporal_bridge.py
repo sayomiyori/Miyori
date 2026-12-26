@@ -11,9 +11,12 @@ from datetime import timedelta
 import importlib.util
 import os
 from typing import Any, Awaitable, Callable
+import weakref
 
-_CLIENT_CACHE: dict[tuple[str, str], Any] = {}
-_CLIENT_LOCK: asyncio.Lock | None = None
+_CLIENT_CACHE: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[tuple[str, str], Any]] = (
+    weakref.WeakKeyDictionary()
+)
+_CLIENT_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = weakref.WeakKeyDictionary()
 _STEP_HANDLER: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None = None
 
 
@@ -52,21 +55,25 @@ def temporal_status() -> dict[str, Any]:
 
 
 async def _connect(client_factory: Callable[..., Awaitable[Any]] | None = None):
-    global _CLIENT_LOCK
     addr = _address()
     if not addr:
         raise RuntimeError("MIYORI_TEMPORAL_ADDRESS is not configured")
     ns = _namespace()
     if client_factory is not None:
         return await client_factory(addr, namespace=ns)
+    loop = asyncio.get_running_loop()
+    loop_cache = _CLIENT_CACHE.setdefault(loop, {})
     key = (addr, ns)
-    cached = _CLIENT_CACHE.get(key)
+    cached = loop_cache.get(key)
     if cached is not None:
         return cached
-    if _CLIENT_LOCK is None:
-        _CLIENT_LOCK = asyncio.Lock()
-    async with _CLIENT_LOCK:
-        cached = _CLIENT_CACHE.get(key)
+    lock = _CLIENT_LOCKS.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _CLIENT_LOCKS[loop] = lock
+    async with lock:
+        loop_cache = _CLIENT_CACHE.setdefault(loop, {})
+        cached = loop_cache.get(key)
         if cached is not None:
             return cached
         try:
@@ -74,7 +81,7 @@ async def _connect(client_factory: Callable[..., Awaitable[Any]] | None = None):
         except ImportError as exc:
             raise RuntimeError("temporalio SDK is not installed") from exc
         cli = await Client.connect(addr, namespace=ns)
-        _CLIENT_CACHE[key] = cli
+        loop_cache[key] = cli
         return cli
 
 

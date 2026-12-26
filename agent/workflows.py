@@ -282,7 +282,7 @@ def _update_step_status(
     error: str | None = None,
     started_at: float | None = None,
     finished_at: float | None = None,
-) -> None:
+) -> bool:
     sets = ["status=?"]
     vals: list[Any] = [status]
     if attempts is not None:
@@ -303,29 +303,49 @@ def _update_step_status(
     vals.append(step_id)
     with closing(_con()) as con:
         con.execute("BEGIN IMMEDIATE")
-        con.execute(f"UPDATE workflow_steps SET {', '.join(sets)} WHERE id=?", vals)
-        con.commit()
+        try:
+            cur = con.execute(
+                "SELECT s.status AS step_status, w.status AS wf_status "
+                "FROM workflow_steps s JOIN workflows w ON w.id = s.workflow_id "
+                "WHERE s.id=?",
+                (step_id,),
+            ).fetchone()
+            if cur is None or cur["step_status"] in ("cancelled", "completed") or cur["wf_status"] == "cancelled":
+                con.rollback()
+                return False
+            con.execute(f"UPDATE workflow_steps SET {', '.join(sets)} WHERE id=?", vals)
+            con.commit()
+            return True
+        except BaseException:
+            if con.in_transaction:
+                con.rollback()
+            raise
 
 
 def _set_workflow_status(wf_id: str, status: str, *, error: str = "", state: dict[str, Any] | None = None) -> None:
     now = time.time()
     with closing(_con()) as con:
         con.execute("BEGIN IMMEDIATE")
-        cur = con.execute("SELECT status FROM workflows WHERE id=?", (wf_id,)).fetchone()
-        if cur is not None and cur["status"] in TERMINAL_WORKFLOW_STATES:
-            con.rollback()
-            return
-        if state is not None:
-            con.execute(
-                "UPDATE workflows SET status=?, error=?, state_json=?, updated=? WHERE id=?",
-                (status, error[:500], json.dumps(state, ensure_ascii=False), now, wf_id),
-            )
-        else:
-            con.execute(
-                "UPDATE workflows SET status=?, error=?, updated=? WHERE id=?",
-                (status, error[:500], now, wf_id),
-            )
-        con.commit()
+        try:
+            cur = con.execute("SELECT status FROM workflows WHERE id=?", (wf_id,)).fetchone()
+            if cur is not None and cur["status"] in TERMINAL_WORKFLOW_STATES:
+                con.rollback()
+                return
+            if state is not None:
+                con.execute(
+                    "UPDATE workflows SET status=?, error=?, state_json=?, updated=? WHERE id=?",
+                    (status, error[:500], json.dumps(state, ensure_ascii=False), now, wf_id),
+                )
+            else:
+                con.execute(
+                    "UPDATE workflows SET status=?, error=?, updated=? WHERE id=?",
+                    (status, error[:500], now, wf_id),
+                )
+            con.commit()
+        except BaseException:
+            if con.in_transaction:
+                con.rollback()
+            raise
 
 
 async def resume_workflow(
@@ -347,14 +367,36 @@ async def resume_workflow(
         _set_workflow_status(wf_id, "pending", error="")
         with closing(_con()) as con:
             con.execute("BEGIN IMMEDIATE")
-            con.execute(
-                "UPDATE workflow_steps SET status='pending', error='' WHERE workflow_id=? AND status='paused'",
-                (wf_id,),
-            )
-            con.commit()
+            try:
+                con.execute(
+                    "UPDATE workflow_steps SET status='pending', error='' WHERE workflow_id=? AND status='paused'",
+                    (wf_id,),
+                )
+                con.commit()
+            except BaseException:
+                if con.in_transaction:
+                    con.rollback()
+                raise
         return get_workflow(wf_id, include_all=True)
 
-    _set_workflow_status(wf_id, "running", error="")
+    now = time.time()
+    with closing(_con()) as con:
+        con.execute("BEGIN IMMEDIATE")
+        try:
+            cur = con.execute(
+                "UPDATE workflows SET status='running', error='', updated=? "
+                "WHERE id=? AND status IN ('pending', 'paused')",
+                (now, wf_id),
+            )
+            con.commit()
+            acquired = int(cur.rowcount or 0) > 0
+        except BaseException:
+            if con.in_transaction:
+                con.rollback()
+            raise
+    if not acquired:
+        return get_workflow(wf_id, include_all=True)
+
     wf = get_workflow(wf_id, include_all=True)
     assert wf is not None
     sem = asyncio.Semaphore(max(1, min(16, int(wf["max_concurrency"] or 3))))
@@ -368,16 +410,17 @@ async def resume_workflow(
         if step["status"] == "cancelled":
             return False, "cancelled"
         async with sem:
-            fresh = get_workflow(wf_id, include_all=True)
-            if fresh is None or fresh["status"] == "cancelled":
-                return False, "cancelled"
             attempts = int(step.get("attempts") or 0)
             max_attempts = max(1, int(step.get("max_attempts") or 2))
             last_err = ""
             while attempts < max_attempts:
+                fresh = get_workflow(wf_id, include_all=True)
+                if fresh is None or fresh["status"] == "cancelled":
+                    return False, "cancelled"
                 attempts += 1
                 t_start = time.time()
-                _update_step_status(step["id"], status="running", attempts=attempts, started_at=t_start, error="")
+                if not _update_step_status(step["id"], status="running", attempts=attempts, started_at=t_start, error=""):
+                    return False, "cancelled"
                 try:
                     out = await executor(step, shared_state)
                     t_end = time.time()
@@ -396,7 +439,7 @@ async def resume_workflow(
                     _update_step_status(
                         step["id"],
                         status="paused",
-                        attempts=attempts,
+                        attempts=max(0, attempts - 1),
                         finished_at=time.time(),
                         error="cancelled",
                     )

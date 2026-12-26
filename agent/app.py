@@ -1501,6 +1501,8 @@ async def api_voice_speak(request: Request, user: str = Depends(auth)) -> Respon
     check_csrf(request)
     body = await _parse_json_dict(request)
     raw_speed = body.get("speed")
+    if isinstance(raw_speed, bool):
+        raise HTTPException(400, "invalid speed")
     try:
         speed = 1.0 if raw_speed is None else float(raw_speed)
     except (TypeError, ValueError):
@@ -1556,15 +1558,20 @@ async def api_voice_turn(request: Request, user: str = Depends(auth)) -> JSONRes
             raise HTTPException(404, "session not found")
 
     chunks: list[str] = []
+    done_reply = ""
     fallback_reply = ""
     err_text = ""
 
     async def _emit(ev: dict[str, Any]) -> None:
-        nonlocal err_text, fallback_reply
+        nonlocal err_text, done_reply, fallback_reply
         et = ev.get("type")
         if et in ("assistant_delta", "delta") and ev.get("text"):
             chunks.append(str(ev["text"]))
-        elif et in ("assistant", "done") and ev.get("text"):
+        elif et == "tool":
+            chunks.clear()
+        elif et == "done" and ev.get("text"):
+            done_reply = str(ev["text"])
+        elif et == "assistant" and ev.get("text"):
             fallback_reply = str(ev["text"])
         elif et == "error" and ev.get("text"):
             err_text = str(ev["text"])
@@ -1578,7 +1585,7 @@ async def api_voice_turn(request: Request, user: str = Depends(auth)) -> JSONRes
     agent_ms = round((time.perf_counter() - t_agent) * 1000.0, 2)
     if err_text:
         raise HTTPException(502, err_text)
-    reply = ("".join(chunks) or fallback_reply).strip()
+    reply = (done_reply or "".join(chunks) or fallback_reply).strip()
 
     tts_ms = 0.0
     audio_b64 = ""

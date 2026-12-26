@@ -35,6 +35,7 @@ ROOT = Path(os.environ.get("MIYORI_ROOT", Path.home() / "miyori"))
 MODELS_DIR = Path(os.environ.get("MIYORI_MODELS_DIR", ROOT / "models"))
 _DEFAULT_CATALOG = MODELS_DIR / "profiles.json"
 CATALOG = Path(os.environ.get("MIYORI_MODELS_FILE", _DEFAULT_CATALOG))
+_INITIAL_CATALOG = CATALOG
 STATE = Path(os.environ.get("MIYORI_MODELS_STATE", MODELS_DIR / "state.json"))
 LOCK = Path(os.environ.get("MIYORI_MODELS_LOCK", MODELS_DIR / "state.lock"))
 LOG_DIR = Path(os.environ.get("MIYORI_MODELS_LOG", ROOT / "logs"))
@@ -144,12 +145,12 @@ def _lock() -> Iterator[None]:
 # ---------------------------------------------------------------- catalog
 
 def _catalog_path() -> Path:
-    if CATALOG != _DEFAULT_CATALOG:
+    if CATALOG != _INITIAL_CATALOG:
         return CATALOG
     env_file = (os.environ.get("MIYORI_MODELS_FILE") or "").strip()
     if env_file:
         return Path(env_file)
-    return CATALOG
+    return _DEFAULT_CATALOG
 
 
 def catalog() -> dict:

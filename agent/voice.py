@@ -144,6 +144,8 @@ def synthesize_speech(
     headers = {"Content-Type": "application/json"}
     if key:
         headers["Authorization"] = f"Bearer {key}"
+    if isinstance(speed, bool):
+        return {"ok": False, "error": "invalid speed"}
     try:
         eff_speed = float(speed if speed is not None else 1.0)
     except (TypeError, ValueError):

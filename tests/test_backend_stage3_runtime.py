@@ -904,3 +904,289 @@ def test_r1_store_rollback_cap_tool_json_and_compact_concurrency_honesty(
             agent_app.app.dependency_overrides.pop(agent_app.auth, None)
     finally:
         store.close_thread_connections()
+
+
+def test_r1_workflows_cancel_race_retry_preservation_and_concurrent_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent import store, workflows
+
+    monkeypatch.setattr(store, "DB", tmp_path / "wf_r1.db")
+    monkeypatch.setattr(store, "_INITIALIZED_DBS", set())
+    monkeypatch.setattr(workflows, "_INITIALIZED_DBS", set())
+
+    # 1. _update_step_status refuses to overwrite cancelled/completed step or step under cancelled workflow
+    wf_c = workflows.create_workflow("alice", "Cancel Race", [{"name": "s1", "max_attempts": 3}])
+    st_id = wf_c["steps"][0]["id"]
+    workflows.cancel_workflow(wf_c["id"], include_all=True)
+    assert workflows._update_step_status(st_id, status="completed", output={"ok": True}) is False
+    wf_c_after = workflows.get_workflow(wf_c["id"], include_all=True)
+    assert wf_c_after is not None and wf_c_after["steps"][0]["status"] == "cancelled"
+
+    # Cancellation during retry loop aborts before next retry attempt
+    wf_retry = workflows.create_workflow("alice", "Cancel Mid-Retry", [{"name": "flaky", "max_attempts": 3}])
+    retry_calls = 0
+
+    async def _fail_and_cancel(step: dict, st: dict) -> dict:
+        nonlocal retry_calls
+        retry_calls += 1
+        workflows.cancel_workflow(wf_retry["id"], include_all=True)
+        raise RuntimeError("boom")
+
+    res_cancelled = asyncio.run(workflows.resume_workflow(wf_retry["id"], _fail_and_cancel))
+    assert retry_calls == 1
+    assert res_cancelled is not None and res_cancelled["status"] == "cancelled"
+    assert res_cancelled["steps"][0]["status"] == "cancelled"
+
+    # 2. Interrupting a step on its last attempt (max_attempts=1) does NOT burn the attempt
+    wf_int = workflows.create_workflow("alice", "Interrupt Retry", [{"name": "single", "max_attempts": 1}])
+
+    async def _interrupt_then_resume() -> dict:
+        started = asyncio.Event()
+
+        async def _slow_exec(step: dict, st: dict) -> dict:
+            started.set()
+            await asyncio.sleep(5)
+            return {"ok": True}
+
+        task = asyncio.create_task(workflows.resume_workflow(wf_int["id"], _slow_exec))
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        mid = workflows.get_workflow(wf_int["id"], include_all=True)
+        assert mid is not None and mid["status"] == "paused"
+        assert mid["steps"][0]["status"] == "paused"
+        assert mid["steps"][0]["attempts"] == 0
+
+        ran = 0
+
+        async def _ok_exec(step: dict, st: dict) -> dict:
+            nonlocal ran
+            ran += 1
+            return {"done": True}
+
+        done_wf = await workflows.resume_workflow(wf_int["id"], _ok_exec)
+        assert ran == 1
+        assert done_wf is not None
+        return done_wf
+
+    wf_done = asyncio.run(_interrupt_then_resume())
+    assert wf_done["status"] == "completed"
+    assert wf_done["steps"][0]["status"] == "completed"
+
+    # 3. Concurrent resume_workflow spawns steps only once
+    wf_conc = workflows.create_workflow("alice", "Concurrent Resume", [{"name": "only_once"}])
+    exec_count = 0
+
+    async def _conc_scenario() -> None:
+        gate = asyncio.Event()
+
+        async def _exec(step: dict, st: dict) -> dict:
+            nonlocal exec_count
+            exec_count += 1
+            await asyncio.sleep(0.05)
+            gate.set()
+            return {"ok": True}
+
+        r1, r2 = await asyncio.gather(
+            workflows.resume_workflow(wf_conc["id"], _exec),
+            workflows.resume_workflow(wf_conc["id"], _exec),
+        )
+        assert r1 is not None and r2 is not None
+
+    asyncio.run(_conc_scenario())
+    assert exec_count == 1
+    wf_conc_final = workflows.get_workflow(wf_conc["id"], include_all=True)
+    assert wf_conc_final is not None and wf_conc_final["status"] == "completed"
+
+
+def test_r1_temporal_bridge_event_loop_scoped_cache_and_locks(monkeypatch: pytest.MonkeyPatch) -> None:
+    import types
+    from agent import temporal_bridge
+
+    monkeypatch.setenv("MIYORI_TEMPORAL_ADDRESS", "127.0.0.1:7233")
+    monkeypatch.setenv("MIYORI_TEMPORAL_NAMESPACE", "default")
+    temporal_bridge._CLIENT_CACHE.clear()
+    temporal_bridge._CLIENT_LOCKS.clear()
+
+    connect_calls: list[int] = []
+
+    class _FakeClient:
+        @classmethod
+        async def connect(cls, addr: str, namespace: str = "default"):
+            await asyncio.sleep(0.01)
+            obj = object()
+            connect_calls.append(id(obj))
+            return obj
+
+    fake_client_mod = types.ModuleType("temporalio.client")
+    fake_client_mod.Client = _FakeClient  # type: ignore[attr-defined]
+    fake_root_mod = types.ModuleType("temporalio")
+    fake_root_mod.client = fake_client_mod  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "temporalio", fake_root_mod)
+    monkeypatch.setitem(sys.modules, "temporalio.client", fake_client_mod)
+
+    async def _run_two_concurrent():
+        c1, c2 = await asyncio.gather(temporal_bridge._connect(), temporal_bridge._connect())
+        assert c1 is c2
+        return c1
+
+    cli_loop1 = asyncio.run(_run_two_concurrent())
+    cli_loop2 = asyncio.run(_run_two_concurrent())
+    assert cli_loop1 is not cli_loop2
+    assert len(connect_calls) == 2
+
+
+def test_r1_doc_ingest_pdf_ocr_preservation_fail_closed_and_mime_sniffing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent import doc_ingest
+
+    pdf = tmp_path / "sample.pdf"
+    pdf.write_bytes(b"%PDF-1.4\n%%EOF\n")
+    monkeypatch.setattr(doc_ingest, "_call_external_parser", lambda *a, **kw: None)
+    monkeypatch.setattr(doc_ingest, "_render_pdf_page_png", lambda *a, **kw: None)
+
+    # 1. Preserves partial PDF text when OCR fails (ocr_backend == "none")
+    monkeypatch.setattr(doc_ingest, "_extract_pdf_pages", lambda *a, **kw: ([(1, "Real short text", b"\x89PNG\r\n")], "pypdf"))
+    res_keep = doc_ingest.ingest_document(
+        pdf,
+        ocr="auto",
+        ocr_fn=lambda blob, mime, pno: ("[OCR unavailable on page 1: down]", "none"),
+    )
+    assert res_keep["ok"] is True
+    assert "Real short text" in res_keep["text"]
+    assert "[OCR unavailable" not in res_keep["text"]
+
+    # 2. ocr="force" with pages_ocr == 0 (even when blob is None / no renderer) returns ok=False
+    monkeypatch.setattr(doc_ingest, "_extract_pdf_pages", lambda *a, **kw: ([(1, "Has text", None)], "pdftotext"))
+    res_force = doc_ingest.ingest_document(pdf, ocr="force")
+    assert res_force["ok"] is False
+
+    # 3. ocr="auto" with all empty pages before OCR and OCR failure returns ok=False
+    monkeypatch.setattr(doc_ingest, "_extract_pdf_pages", lambda *a, **kw: ([(1, "", b"\x89PNG\r\n")], "pypdf"))
+    res_scan_fail = doc_ingest.ingest_document(
+        pdf,
+        ocr="auto",
+        ocr_fn=lambda blob, mime, pno: ("[OCR unavailable on page 1: no backend]", "none"),
+    )
+    assert res_scan_fail["ok"] is False and "OCR unavailable" in res_scan_fail["error"]
+
+    # 4. Sniffs JPEG and WebP magic headers instead of hardcoding image/png
+    seen_mimes: list[str] = []
+
+    def _capture_ocr(blob: bytes, mime: str, pno: int) -> tuple[str, str]:
+        seen_mimes.append(mime)
+        return (f"Page {pno} text", "vision-ocr")
+
+    monkeypatch.setattr(
+        doc_ingest,
+        "_extract_pdf_pages",
+        lambda *a, **kw: (
+            [(1, "", b"\xff\xd8\xff\xe0jpeg"), (2, "", b"RIFF\x00\x00\x00\x00WEBPVP8 "), (3, "", b"\x89PNG\r\n\x1a\n")],
+            "pypdf",
+        ),
+    )
+    res_mimes = doc_ingest.ingest_document(pdf, ocr="auto", ocr_fn=_capture_ocr)
+    assert res_mimes["ok"] is True and res_mimes["pages_ocr"] == 3
+    assert seen_mimes == ["image/jpeg", "image/webp", "image/png"]
+
+
+def test_r1_voice_final_reply_bool_speed_registry_catalog_and_tools_hardening(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shlex
+    from agent import app as agent_app
+    from agent import core, store, tools, voice
+    from models import registry
+
+    # 1. voice.synthesize_speech and /api/voice/speak reject bool speed
+    monkeypatch.setenv("MIYORI_TTS_BASE", "http://127.0.0.1:8191")
+    assert voice.synthesize_speech("hello", speed=True)["ok"] is False
+    assert voice.synthesize_speech("hello", speed=False)["ok"] is False
+
+    # 2. /api/voice/turn returns final done_reply cleanly across multi-step tool + revision events
+    monkeypatch.setattr(store, "DB", tmp_path / "voice_r1.db")
+    monkeypatch.setattr(store, "_INITIALIZED_DBS", set())
+
+    async def _fake_multistep_turn(sid, prompt, emit, **kw):
+        await emit({"type": "assistant_delta", "text": "Draft before tool..."})
+        await emit({"type": "tool", "name": "read_file", "args": {"path": "a.txt"}})
+        await emit({"type": "assistant_delta", "text": "Draft before auto-review."})
+        await emit({"type": "done", "text": "Final reviewed answer."})
+
+    monkeypatch.setattr(core, "run_turn", _fake_multistep_turn)
+    agent_app.app.dependency_overrides[agent_app.auth] = lambda: "v_user"
+    try:
+        cli = TestClient(agent_app.app)
+        hdr = {"X-Miyori-Request": "1"}
+        r_bool_t = cli.post("/api/voice/speak", json={"text": "hi", "speed": True}, headers=hdr)
+        assert r_bool_t.status_code == 400
+        r_bool_f = cli.post("/api/voice/speak", json={"text": "hi", "speed": False}, headers=hdr)
+        assert r_bool_f.status_code == 400
+        r_turn = cli.post("/api/voice/turn", json={"text": "check", "speak": False}, headers=hdr)
+        assert r_turn.status_code == 200
+        assert r_turn.json()["reply"] == "Final reviewed answer."
+    finally:
+        agent_app.app.dependency_overrides.pop(agent_app.auth, None)
+
+    # 3. registry._catalog_path() reads MIYORI_MODELS_FILE dynamically even if pre-set at import time
+    cat_a = tmp_path / "cat_a.json"
+    cat_b = tmp_path / "cat_b.json"
+    cat_c = tmp_path / "cat_c.json"
+    monkeypatch.setattr(registry, "CATALOG", cat_a)
+    monkeypatch.setattr(registry, "_INITIAL_CATALOG", cat_a)
+    monkeypatch.setenv("MIYORI_MODELS_FILE", str(cat_b))
+    assert registry._catalog_path() == cat_b
+    monkeypatch.delenv("MIYORI_MODELS_FILE", raising=False)
+    assert registry._catalog_path() == registry._DEFAULT_CATALOG
+    monkeypatch.setattr(registry, "CATALOG", cat_c)
+    assert registry._catalog_path() == cat_c
+
+    # 4. tools.grep inserts "--" before pattern (local rg, local grep fallback, and remote SSH),
+    #    remote read_file specifies encoding='utf-8', and remote list_workspace_files checks symlink containment
+    seen_cmds: list[list[str]] = []
+    real_run = subprocess.run
+
+    def _fake_run(args, **kw):
+        seen_cmds.append(list(args))
+        if args[0] == "rg":
+            raise FileNotFoundError("no rg")
+        return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(tools, "WORKSPACE", tmp_path)
+    monkeypatch.setattr(tools.subprocess, "run", _fake_run)
+    tools.grep("--pre=echo pwned", ".")
+    monkeypatch.setattr(tools.subprocess, "run", real_run)
+    assert len(seen_cmds) == 2
+    assert "--" in seen_cmds[0] and seen_cmds[0][seen_cmds[0].index("--") + 1] == "--pre=echo pwned"
+    assert "--" in seen_cmds[1] and seen_cmds[1][seen_cmds[1].index("--") + 1] == "--pre=echo pwned"
+
+    remote_cmds: list[str] = []
+
+    def _capture_ssh(_host: str, remote_cmd: str, *, timeout: int = 30, input_text: str | None = None):
+        remote_cmds.append(remote_cmd)
+        if remote_cmd.startswith("python3 "):
+            argv = shlex.split(remote_cmd)
+            argv[0] = sys.executable
+            return real_run(argv, input=input_text, capture_output=True, text=True, timeout=timeout, errors="replace")
+        return subprocess.CompletedProcess(["ssh"], 0, stdout="", stderr="")
+
+    monkeypatch.setattr(tools, "_ssh_exec", _capture_ssh)
+    r_ws = tmp_path / "rws"
+    r_ws.mkdir()
+    (r_ws / "ru.txt").write_text("Привет мир\n", encoding="utf-8")
+    tok = tools.set_project_context({"kind": "remote", "ssh_host": "host1", "workspace_path": str(r_ws)})
+    try:
+        tools.grep("--pre=id", ".")
+        assert remote_cmds[-1].count(f" -- {shlex.quote('--pre=id')} ") == 2
+        r_res = tools.read_file("ru.txt")
+        assert r_res["ok"] is True and "Привет мир" in r_res["content"]
+        assert "encoding='utf-8'" in shlex.split(remote_cmds[-1])[2]
+        lw_res = tools.list_workspace_files(str(r_ws), kind="remote", ssh_host="host1")
+        assert lw_res["ok"] is True and any(f["path"] == "ru.txt" for f in lw_res["files"])
+        assert "is_relative_to(base_r)" in shlex.split(remote_cmds[-1])[2]
+    finally:
+        tools.reset_project_context(tok)

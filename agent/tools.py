@@ -242,7 +242,7 @@ def read_file(path: str, offset: int = 0, limit: int = 400) -> dict:
             "import json, pathlib, sys; p = pathlib.Path(sys.argv[1]); "
             "off, lim = int(sys.argv[2]), int(sys.argv[3]); "
             "print(json.dumps({'ok': False, 'error': f'no such file: {p}'} if not p.is_file() else "
-            "{'ok': True, 'path': str(p), 'total_lines': len(ls := p.read_text(errors='replace').splitlines()), "
+            "{'ok': True, 'path': str(p), 'total_lines': len(ls := p.read_text(encoding='utf-8', errors='replace').splitlines()), "
             "'content': '\\n'.join(f'{off+i+1}: {ln}' for i, ln in enumerate(ls[off:off+lim]))}))"
         )
         proc = _ssh_exec(host, f"python3 -c {shlex.quote(py)} {shlex.quote(rpath)} {int(offset)} {int(limit)}")
@@ -392,19 +392,18 @@ def grep(pattern: str, path: str = ".", glob: str = "*", limit: int = 120) -> di
     if rc:
         host, rroot = rc
         rpath = _resolve_remote_path(rroot, path)
-        cmd = f"rg -n --no-heading --color=never -g {shlex.quote(glob)} -m {int(limit)} {shlex.quote(pattern)} {shlex.quote(rpath)} || grep -rn --include {shlex.quote(glob)} {shlex.quote(pattern)} {shlex.quote(rpath)}"
+        cmd = f"rg -n --no-heading --color=never -g {shlex.quote(glob)} -m {int(limit)} -- {shlex.quote(pattern)} {shlex.quote(rpath)} || grep -rn --include {shlex.quote(glob)} -- {shlex.quote(pattern)} {shlex.quote(rpath)}"
         proc = _ssh_exec(host, cmd, timeout=60)
         lines = proc.stdout.splitlines()[:limit]
         return {"ok": True, "matches": len(lines), "content": _clip("\n".join(lines))}
 
     base = _resolve(path)
     args = ["rg", "-n", "--no-heading", "--color=never", "-g", glob,
-            "-m", str(limit), pattern, str(base)]
+            "-m", str(limit), "--", pattern, str(base)]
     try:
         proc = subprocess.run(args, capture_output=True, text=True, timeout=60, errors="replace")
     except FileNotFoundError:
-        args[0] = "grep"
-        args = ["grep", "-rn", "--include", glob, pattern, str(base)]
+        args = ["grep", "-rn", "--include", glob, "--", pattern, str(base)]
         proc = subprocess.run(args, capture_output=True, text=True, timeout=60, errors="replace")
     except (OSError, subprocess.SubprocessError) as exc:
         return {"ok": False, "error": str(exc)}
@@ -1027,7 +1026,7 @@ def list_workspace_files(root: Path | str, kind: str = "local", ssh_host: str = 
     if kind == "remote" and ssh_host:
         py = (
             "import json, os, pathlib, sys\n"
-            "base = pathlib.Path(sys.argv[1])\n"
+            "base = pathlib.Path(sys.argv[1]); base_r = base.resolve()\n"
             "skip = {'.git','node_modules','__pycache__','.venv','venv','.cache'}; items = []\n"
             "if base.is_dir():\n"
             "  for cur, dirs, files in os.walk(base):\n"
@@ -1036,7 +1035,10 @@ def list_workspace_files(root: Path | str, kind: str = "local", ssh_host: str = 
             "    for fn in sorted(files):\n"
             "      fp = pathlib.Path(cur)/fn\n"
             "      rel = (rel_dir / fn).as_posix() if str(rel_dir) != '.' else fn\n"
-            "      try: st = fp.stat(); items.append({'path': rel, 'size': st.st_size, 'mtime': st.st_mtime})\n"
+            "      try:\n"
+            "        rfp = fp.resolve()\n"
+            "        if not rfp.is_relative_to(base_r): continue\n"
+            "        st = rfp.stat(); items.append({'path': rel, 'size': st.st_size, 'mtime': st.st_mtime})\n"
             "      except OSError: pass\n"
             "      if len(items) >= 400: break\n"
             "    if len(items) >= 400: break\n"

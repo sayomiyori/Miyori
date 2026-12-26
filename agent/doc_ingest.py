@@ -46,6 +46,16 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+def _sniff_image_mime(blob: bytes) -> str:
+    if blob.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if blob.startswith(b"\x89PNG"):
+        return "image/png"
+    if len(blob) >= 12 and blob[:4] == b"RIFF" and blob[8:12] == b"WEBP":
+        return "image/webp"
+    return "image/png"
+
+
 def _is_local_url(url: str) -> bool:
     from . import security
 
@@ -624,24 +634,32 @@ def ingest_document(
             backend = pdf_backend
             min_chars = _env_int("MIYORI_OCR_MIN_CHARS", 40)
             ocr_failures: list[str] = []
+            all_empty_before_ocr = bool(raw_pdf_pages) and all(not (t or "").strip() for _, t, _ in raw_pdf_pages)
             for pno, txt, img_blob in raw_pdf_pages:
                 needs_ocr = (ocr_mode == "force") or (ocr_mode == "auto" and len(txt.strip()) < min_chars)
                 if needs_ocr:
                     blob = img_blob if img_blob is not None else _render_pdf_page_png(target, pno)
                     if blob is not None:
-                        ocr_txt, ocr_backend = _run_ocr(blob, "image/png", pno)
+                        ocr_txt, ocr_backend = _run_ocr(blob, _sniff_image_mime(blob), pno)
                         if ocr_backend != "none":
                             pages_ocr += 1
                             backend = f"{pdf_backend}+{ocr_backend}" if ocr_backend not in backend else backend
-                        elif ocr_txt.startswith("[OCR unavailable"):
-                            ocr_failures.append(ocr_txt)
-                        txt = f"{txt}\n\n{ocr_txt}".strip() if txt and ocr_txt and not ocr_txt.startswith("[OCR ") else (ocr_txt or txt)
-                    elif not txt:
-                        txt = f"[OCR skipped on page {pno}: no PDF page renderer installed]"
+                            txt = f"{txt}\n\n{ocr_txt}".strip() if txt and ocr_txt else (ocr_txt or txt)
+                        else:
+                            ocr_failures.append(ocr_txt or f"OCR unavailable on page {pno}")
+                            txt = txt or ocr_txt
+                    else:
+                        msg = f"[OCR skipped on page {pno}: no PDF page renderer installed]"
+                        ocr_failures.append(msg)
+                        if not txt:
+                            txt = msg
                 elif ocr_mode == "off" and not txt:
                     txt = f"[OCR skipped on page {pno} (ocr=off)]"
                 pages_out.append((pno, txt))
-            if ocr_mode == "force" and pages_ocr == 0 and ocr_failures:
+            if ocr_mode == "force" and pages_ocr == 0:
+                err_msg = ocr_failures[0] if ocr_failures else "OCR unavailable: no pages were OCR-processed"
+                return {"ok": False, "error": err_msg, "path": str(target)}
+            if ocr_mode == "auto" and all_empty_before_ocr and pages_ocr == 0 and ocr_failures:
                 return {"ok": False, "error": ocr_failures[0], "path": str(target)}
         elif ext in OFFICE_EXTS:
             all_pages, backend = _extract_office_pages(target)
