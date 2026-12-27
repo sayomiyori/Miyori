@@ -73,8 +73,10 @@ import { ImageAnnotatorModal } from "./ImageAnnotatorModal";
 import { MarkdownView } from "./MarkdownView";
 import { McpWidgetRenderer, extractMcpWidgetsFromText } from "./McpWidgetRenderer";
 import { ModelPicker } from "./ModelPicker";
+import { CatalogFilters, CatalogStatus, RequestStage } from "./CatalogStatus";
 
 interface ChatViewProps {
+  catalogUrl?: string;
   sessionKey: string;
   lang: UiLang;
   messages: UiChatMessage[];
@@ -734,6 +736,7 @@ function MiyoriAssistantMessage({
         </div>
       )}
 
+      {msg.catalog?.filters && <CatalogFilters result={msg.catalog} ru={ru} />}
       {msg.text.trim() ? (
         <div className="miyori-assistant-card px-1 py-1">
           <MessagePrimitive.Parts
@@ -833,7 +836,10 @@ function MiyoriAssistantMessage({
         </button>
       )}
 
-      {isStreaming && !msg.error && !hasAnswerText && (
+      {msg.traceId && (
+        <RequestStage traceId={msg.traceId} stage={isStreaming && !msg.error ? msg.stage : undefined} ru={ru} />
+      )}
+      {isStreaming && !msg.error && !hasAnswerText && !msg.stage && (
         <div className="flex items-center gap-2.5 px-2 py-1 text-xs">
           <span className="miyori-breathe-dot" aria-hidden="true" />
           <span className="miyori-shimmer-text font-mono text-[12px] font-medium">
@@ -2002,6 +2008,9 @@ export function ChatView(props: ChatViewProps) {
           )}
 
           <div className="relative mx-auto w-full" style={{ maxWidth: `${chatWidth}px` }}>
+            {props.catalogUrl && (
+              <CatalogStatus key={selectedModel} model={selectedModel} url={props.catalogUrl} ru={ru} />
+            )}
             {/* Queued follow-up pill */}
             {queuedFollowUp && (
               <div className="mb-2 flex items-center justify-between gap-2 rounded-xl border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3 py-1.5 text-xs">

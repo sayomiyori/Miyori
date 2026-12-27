@@ -272,6 +272,7 @@ def record_turn_span(
     started_epoch: float | None = None,
     trace_ctx: dict[str, str] | None = None,
     async_otlp: bool = True,
+    catalog_stages: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     ctx = dict(trace_ctx or current_trace_context() or {})
     trace_id = ctx.get("trace_id") or new_trace_id()
@@ -298,6 +299,25 @@ def record_turn_span(
         "total_tokens": int(u.get("total_tokens") or 0),
         "error": redact_text(error)[:500],
     }
+    if catalog_stages is not None:
+        # Reader traces carry correlation IDs and bounded timings only. Remove
+        # identity and free-form fields before any configured log or exporter.
+        for key in ("owner", "session_id", "turn_id", "model", "error"):
+            span.pop(key)
+        safe_stages = []
+        for timing in catalog_stages:
+            stage, tool, ms = timing.get("stage"), timing.get("tool", ""), timing.get("ms")
+            if stage not in ("status", "rules", "model", "tool", "eis", "render"):
+                continue
+            if type(ms) not in (int, float) or not 0 <= ms < 86_400_000:
+                continue
+            item = {"stage": stage, "ms": round(ms, 2)}
+            if stage in ("tool", "eis"):
+                if tool not in ("eis_search_products", "eis_get_product"):
+                    continue
+                item["tool"] = tool
+            safe_stages.append(item)
+        span["stages"] = safe_stages
 
     log_target = (os.environ.get("MIYORI_TURN_LOG") or "").strip()
     if log_target:

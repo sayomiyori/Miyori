@@ -936,6 +936,17 @@ def messages(session_id: str, limit: int = 200) -> list[dict]:
              "created": r["created"]} for r in rows]
 
 
+def last_catalog_reply(session_id: str, owner: str) -> dict:
+    """Only a saved assistant reply can advance the catalog dialogue."""
+    with closing(_con()) as con:
+        row = con.execute(
+            "select m.extra from messages m join sessions s on s.id=m.session_id "
+            "where s.id=? and s.owner=? and m.role='assistant' order by m.id desc limit 1",
+            (session_id, owner),
+        ).fetchone()
+    return (_parse_extra(row["extra"]).get("catalog") or {}) if row else {}
+
+
 def max_message_id(session_id: str) -> int:
     with closing(_con()) as con:
         row = con.execute("select coalesce(max(id), 0) as mid from messages where session_id=?", (session_id,)).fetchone()

@@ -2,7 +2,7 @@
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Check, ChevronDown, ChevronUp, Loader2 } from "lucide-react";
-import { humanToolName } from "@/lib/i18n";
+import { catalogStageLabel, humanToolName } from "@/lib/i18n";
 import type { UiChatMessage, UiLang } from "@/lib/types";
 import { useBrand, type BrandConfig } from "./BrandProvider";
 
@@ -1307,6 +1307,8 @@ export function resolveOrbMode(
     return "idle";
   }
   const statusNote = activeMsg?.statusNote || "";
+  if (activeMsg?.stage === "eis") return "searching";
+  if (activeMsg?.stage === "tool") return "working";
   if (/подтвержд|approval/i.test(statusNote)) return "breathing";
   const tools = activeMsg?.tools || [];
   const runningTool = [...tools].reverse().find((t) => t.resultText === undefined);
@@ -1359,6 +1361,7 @@ export function computeHoloProgress({
       ? activeMsg.statusNote
       : undefined;
 
+  const catalogStage = isRunning && catalogStageLabel(activeMsg?.stage, ru);
   const modeLabel =
     orbMode === "listening"
       ? ru
@@ -1453,8 +1456,10 @@ export function computeHoloProgress({
     isDone,
     isErr,
     pct,
-    modeLabel,
-    subtitle,
+    modeLabel: catalogStage || modeLabel,
+    subtitle: catalogStage && activeMsg?.traceId
+      ? `${ru ? "ID запроса" : "Request ID"} ${activeMsg.traceId}`
+      : subtitle,
     tools,
     completedTools,
     totalTools: tools.length,

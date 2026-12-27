@@ -3,6 +3,17 @@
 One bounded task at a time. A task is done when its check is demonstrated, not when
 the code exists.
 
+## M1 — Miyori Web (isolated fixtures only)
+
+| Day | Verified on 2026-12-27 |
+|---|---|
+| 05 | Separate model and photo worker outages, working catalog and recovery without reload in desktop and mobile Chromium. See `tests/test_eis_status.py`. |
+| 09 | Seven matching chat/card pairs. Missing size clarified, concurrent identities isolated, foreign source and write requests denied. See `tests/test_eis_catalog.py` and `tests/test_eis_mcp.py`. |
+| 13 | First SHOP run scored rules 21/22 and local Llama 3.2 20/22. Corrected offline output and lost budgets. Same cases then scored 22/22 for both, including three model runs. See `tests/test_catalog_filters.py`. |
+| 17 | Separate 2 s model and EIS delays traced by ID. An old request finished after its successor without replacing it. Verified Stop and reload in Chromium. See `tests/test_eis_catalog.py`. |
+
+The [reader contract](docs/miyori-web-eis.md) describes the isolated configuration and the EIS prerequisites. Live employee access and stock calculations remain unverified.
+
 ## Studio workspace
 
 | Task | Acceptance check |

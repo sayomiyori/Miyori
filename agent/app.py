@@ -35,6 +35,7 @@ from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel, Field
 
 from . import core, ctx_index as ctx_index_mod, devices as devices_mod, doc_ingest as doc_ingest_mod, mcp as mcp_mod, memory_graph as memory_graph_mod, observability, office_preview, prompts as prompts_mod, providers as providers_mod, security as security_mod, status_report, store, telemetry as telemetry_mod, temporal_bridge, voice as voice_mod, workflows as workflows_mod
+from . import eis_catalog
 from .security import auth_limiter, check_csrf
 
 try:
@@ -139,8 +140,15 @@ def auth_info(request: Request, cred: HTTPBasicCredentials | None = Depends(secu
     raise _unauthorized(request)
 
 
+def _require_reader(user: str) -> None:
+    if eis_catalog.enabled() and not eis_catalog.reader_token(user):
+        raise HTTPException(403, "EIS employee authorization required")
+
+
 def auth(info: dict[str, Any] = Depends(auth_info)) -> str:
-    return str(info["username"])
+    user = str(info["username"])
+    _require_reader(user)
+    return user
 
 
 def _is_admin(info: dict[str, Any]) -> bool:
@@ -495,7 +503,28 @@ async def healthz() -> dict:
     return {"ok": True, "model": core.default_model()}
 
 
+def _bg_worker_base() -> str:
+    return (os.environ.get("MIYORI_BG_WORKER_URL") or "http://127.0.0.1:8189").strip().rstrip("/")
+
+
+@app.get("/api/eis/status")
+async def api_eis_status(model: str = "", _user: str = Depends(auth)) -> JSONResponse:
+    """Read-only readiness for the selected local model and the photo worker."""
+    model_ok, photo = await asyncio.gather(
+        eis_catalog.model_ready(model), eis_catalog.probe(_bg_worker_base(), "/health"),
+    )
+    # The worker loads weights on demand. A cold worker can still accept work.
+    return JSONResponse({"model": model_ok, "photos": None if photo is None else photo.get("ok") is True},
+                        headers={"Cache-Control": "no-store"})
+
+
 # ---------------------------------------------------------------- auth & users
+
+def _web_user(info: dict[str, Any]) -> dict[str, Any]:
+    if eis_catalog.enabled() and eis_catalog.reader_token(info["username"]):
+        return {**info, "eis_catalog": eis_catalog.catalog_url()}
+    return info
+
 
 @app.post("/api/auth/login")
 async def api_login(body: LoginIn, request: Request, response: Response) -> JSONResponse:
@@ -509,7 +538,7 @@ async def api_login(body: LoginIn, request: Request, response: Response) -> JSON
         raise HTTPException(401, "invalid username or password")
     auth_limiter.record_success(request, body.username)
     tok = store.issue_auth_token(str(user_obj["username"]))
-    resp = JSONResponse({"ok": True, "user": user_obj})
+    resp = JSONResponse({"ok": True, "user": _web_user(user_obj)})
     resp.set_cookie(
         key=COOKIE_NAME,
         value=tok,
@@ -535,7 +564,7 @@ async def api_logout(request: Request) -> JSONResponse:
 
 @app.get("/api/auth/me")
 async def api_me(info: dict[str, Any] = Depends(auth_info)) -> JSONResponse:
-    return JSONResponse({"user": info})
+    return JSONResponse({"user": _web_user(info)})
 
 
 @app.put("/api/auth/prefs")
@@ -673,6 +702,7 @@ async def v1_chat(request: Request) -> StreamingResponse:
     if body.get("model") == status_report.MODEL_ID:
         return await status_report.completion(bool(body.get("stream")))
     owner = "" if caller == "api" else caller
+    _require_reader(owner)
     allow_leg = True if caller == "api" else _allow_legacy(caller)
     messages = body.get("messages") or []
     history: list[dict] = []
@@ -1783,6 +1813,9 @@ async def api_msgs(sid: str, user: str = Depends(auth)) -> JSONResponse:
     for row in store.list_turns(session_id=sid, owner=user, allow_legacy=allow_leg, limit=5):
         if row.get("status") in ("working", "running") and row.get("id") in core._active_turns:
             active_turn = row
+            stage = core._active_turns[row["id"]].get("catalog_stage")
+            if stage:
+                active_turn["stage"] = stage
             break
     return JSONResponse({"messages": store.messages(sid), "active_turn": active_turn})
 
@@ -2644,7 +2677,7 @@ async def api_media_remove_bg(
     if not raw:
         raise HTTPException(400, "empty image body")
 
-    worker_base = (os.environ.get("MIYORI_BG_WORKER_URL") or "http://127.0.0.1:8189").strip().rstrip("/")
+    worker_base = _bg_worker_base()
     clamped_ratio = max(0.0, min(float(pad_ratio), 0.25))
     target = f"{worker_base}/remove-bg?pad={1 if pad else 0}&pad_ratio={clamped_ratio:.4f}"
     try:
@@ -3106,6 +3139,8 @@ def _hydrate_chat_image_url(raw: str, user: str) -> str:
 
 @app.post("/api/chat")
 async def api_chat(request: Request, body: ChatIn, user: str = Depends(auth)) -> StreamingResponse:
+    if eis_catalog.enabled() and (body.images or body.attachments):
+        raise HTTPException(422, "Catalog checks require text")
     pid = (body.project_id or "").strip()
     if pid and not store.get_project(pid, owner=user, allow_legacy=_allow_legacy(user)):
         raise HTTPException(404, "project not found")

@@ -27,6 +27,7 @@ export interface AgentTraits {
 
 export interface AuthUser {
   username: string;
+  eis_catalog?: string;
   role: "admin" | "member" | string;
   display_name: string;
   prefs: Record<string, unknown>;
@@ -256,6 +257,19 @@ export interface ChatAttachment {
   preview_url?: string;
 }
 
+export interface CatalogReply {
+  trace_id: string;
+  extractor: "rules" | "model";
+  filters?: {
+    city?: "simferopol" | "sevastopol";
+    model?: string;
+    oz?: number;
+    max_rub?: number;
+    weight_kg?: number;
+    usage?: "bag";
+  };
+}
+
 export interface UiChatMessage {
   id: string;
   role: "user" | "assistant" | "system";
@@ -273,6 +287,9 @@ export interface UiChatMessage {
   error?: string;
   stepLimitReached?: boolean;
   statusNote?: string;
+  traceId?: string;
+  stage?: string;
+  catalog?: CatalogReply;
   turnStep?: { current: number; limit: number };
 }
 

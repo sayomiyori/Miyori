@@ -72,6 +72,10 @@ async function reqJson<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  eisStatus: (model: string, signal: AbortSignal) =>
+    reqJson<{ model: boolean | null; photos: boolean | null }>(
+      `/agent/api/eis/status?model=${encodeURIComponent(model)}`, { cache: "no-store", signal },
+    ),
   // Auth & accounts
   getMe: () => reqJson<{ user: AuthUser }>("/agent/api/auth/me"),
   login: (username: string, password: string) =>
@@ -133,7 +137,7 @@ export const api = {
   getMessages: (sid: string) =>
     reqJson<{
       messages: { role: string; content: string; extra: Record<string, unknown>; created: number }[];
-      active_turn?: { id: string; status: string; steps?: number; started?: number } | null;
+      active_turn?: { id: string; status: string; steps?: number; started?: number; trace_id?: string; stage?: string } | null;
     }>(
       `/agent/api/sessions/${encodeURIComponent(sid)}/messages`,
     ),

@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from functools import wraps
 import html
 import ipaddress
 import json
+import logging
 import re
 import socket
+import time
 from typing import Any
 from urllib.parse import quote_plus, urlsplit
 
@@ -241,6 +246,15 @@ def _parse_int(
     return parsed, None
 
 
+def _request_headers():
+    # FastMCP binds the HTTP request to each call. Credentials must never be
+    # tool arguments, shared client defaults or process-wide mutable state.
+    try:
+        return mcp.get_context().request_context.request.headers
+    except (AttributeError, LookupError, ValueError):
+        return {}
+
+
 def _call_eis(
     method: str,
     path: str,
@@ -248,16 +262,35 @@ def _call_eis(
     params: dict[str, Any] | None = None,
     payload: dict[str, Any] | None = None,
     timeout: float | None = None,
+    reader_only: bool = False,
 ) -> tuple[bool, Any]:
     base = _base_url()
-    tok = _token()
+    incoming = _request_headers()
+    reader = incoming.get("x-eis-reader-token")
+    if reader_only or reader is not None:
+        if not reader or not reader_only or method != "GET":
+            return False, "Employee authorization required"
+        try:
+            target = urlsplit(base)
+            local = target.hostname in {"localhost", "127.0.0.1", "::1"}
+            if (not target.hostname or target.username or target.password or target.query or target.fragment
+                    or (target.scheme != "https" and not (local and target.scheme == "http"))):
+                return False, "Invalid employee API origin"
+        except ValueError:
+            return False, "Invalid employee API origin"
+        tok = reader
+    else:
+        tok = _token()
     if not base or not tok:
         return False, "EIS MCP is not configured (set EIS_BASE_URL and EIS_AGENT_API_TOKEN)"
     url = f"{base}/api/v1/agent/eis/{path.lstrip('/')}"
     headers = {
-        "X-EIS-Agent-Token": tok,
+        ("X-EIS-Reader-Token" if reader_only else "X-EIS-Agent-Token"): tok,
         "Accept": "application/json",
     }
+    trace = incoming.get("traceparent", "")
+    if re.fullmatch(r"00-(?!0{32}-)[0-9a-f]{32}-(?!0{16}-)[0-9a-f]{16}-[0-9a-f]{2}", trace):
+        headers["traceparent"] = trace
     clean_params = {k: v for k, v in (params or {}).items() if v is not None and v != ""}
     status_code = 0
     raw_text = ""
@@ -312,6 +345,8 @@ def _call_eis(
             data = {"raw": clip(raw_text, 4000)}
 
     if not 200 <= status_code < 300:
+        if reader_only:
+            return False, "access_denied" if status_code in (401, 403, 404) else "eis_unavailable"
         detail = data.get("detail") if isinstance(data, dict) else None
         return False, f"EIS HTTP {status_code}: {detail or str(data)[:400]}"
     return True, data
@@ -643,7 +678,43 @@ def eis_diagnostics(limit: int = 20) -> str:
     return ok(diagnostics=data)
 
 
-@mcp.tool()
+_CITIES = {"simferopol", "sevastopol"}
+_ITEM_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_#.-]{0,95}")
+_REASONS = {"out_of_stock", "reserved", "unlinked", "stale", "no_photo", "mismatch", "ok"}
+
+
+def _reader_get(path: str, params: dict) -> tuple[bool, Any, float]:
+    # This is the nested HTTP duration, excluding MCP setup, transport and decoding.
+    start = time.perf_counter()
+    success, data = _call_eis("GET", path, reader_only=True, params=params)
+    return success, data, round((time.perf_counter() - start) * 1000, 2)
+
+
+def _reader_item(row: dict) -> dict:
+    """Project only catalog labels and identifiers, never the full employee card."""
+    if not isinstance(row, dict):
+        raise ValueError
+    pid, size = row.get("product_id"), row.get("size_oz")
+    variant, model = row.get("variant_id"), row.get("model")
+    if (type(pid) is not int or pid <= 0 or type(size) is not int or not 1 <= size <= 100
+            or not isinstance(variant, str) or not _ITEM_ID.fullmatch(variant)
+            or not isinstance(model, str) or not re.fullmatch(r"[\w .-]{1,80}", model) or not model.strip()):
+        raise ValueError
+    return {"product_id": pid, "variant_id": variant, "size_oz": size, "model": model}
+
+
+def _catalog_tool(fn):
+    # FastMCP calls a sync tool on its event loop. A cancelled read can still
+    # be in flight, so isolate the blocking HTTP call with its request context.
+    @wraps(fn)
+    async def invoke(**kwargs):
+        return await asyncio.to_thread(fn, **kwargs)
+
+    mcp.tool()(invoke)
+    return fn
+
+
+@_catalog_tool
 def eis_search_products(
     q: str = "",
     state: str = "all",
@@ -653,8 +724,41 @@ def eis_search_products(
     content_conflict: bool = False,
     limit: int = 20,
     offset: int = 0,
+    city: str = "",
+    size_oz: int | None = None,
+    max_rub: int | None = None,
+    for_check: bool = False,
 ) -> str:
-    """Search and filter EIS site catalog products by query (name/article/barcode), moderation state (all|draft|adopted|approved|unpublished), stock, media presence, or content conflicts."""
+    """Search EIS products. Employee selection requires a city, optional model q, size_oz and inclusive max_rub. Use for_check only to inspect a specific variant, including unavailable stock."""
+    if city or size_oz is not None or max_rub is not None or for_check:
+        if city not in _CITIES or any(v is not None and (type(v) is not int or v < 1) for v in (size_oz, max_rub)):
+            return fail("invalid_filters")
+        success, data, eis_ms = _reader_get("/selection", {
+            "city": city, "q": q, "size_oz": size_oz, "max_rub": max_rub,
+            "for_check": str(for_check).lower(), "limit": 20,
+        })
+        if not success:
+            return fail(str(data), eis_ms=eis_ms)
+        if not isinstance(data, dict) or data.get("unknown") is True:
+            return fail("eis_unavailable", eis_ms=eis_ms)
+        rows = data.get("items")
+        if not isinstance(rows, list) or len(rows) > 20:
+            return fail("invalid_selection", eis_ms=eis_ms)
+        try:
+            items = []
+            for row in rows:
+                item = _reader_item(row)
+                price = row.get("price")
+                if (type(price) is not int or price < 0 or row.get("city") != city
+                        or (not for_check and row.get("available") is not True)
+                        or (size_oz and item["size_oz"] != size_oz)
+                        or (max_rub and price > max_rub)
+                        or (q and item["model"].casefold() != q.casefold())):
+                    return fail("invalid_selection", eis_ms=eis_ms)
+                items.append({**item, "price": price})
+            return ok(items=items, eis_ms=eis_ms)
+        except ValueError:
+            return fail("invalid_selection", eis_ms=eis_ms)
     st = (state or "all").strip().lower()
     if st not in _VALID_STATES:
         return fail(f"invalid state '{state}'; expected one of: {', '.join(sorted(_VALID_STATES))}")
@@ -674,12 +778,34 @@ def eis_search_products(
     return ok(result=data)
 
 
-@mcp.tool()
-def eis_get_product(product_id: int) -> str:
-    """Get full EIS product card by product_id: 1C fields, site title/description overrides, variants (barcodes, sizes, colors, retail prices, Sevastopol/Simferopol ATP stock), EIS media, MODX site gallery, publication blockers, and content conflict warning."""
+@_catalog_tool
+def eis_get_product(product_id: int, city: str = "", variant_id: str = "") -> str:
+    """Read an EIS card. For an employee check pass both city and variant_id from selection. Return EIS's reason, check time and source. Clarify ambiguous sizes first. The legacy service call without selectors reads the full card."""
     pid, err = _parse_int(product_id, "product_id", minimum=1)
     if err or pid is None:
         return fail(err or "product_id must be a positive integer")
+    if city or variant_id:
+        if city not in _CITIES or not _ITEM_ID.fullmatch(variant_id):
+            return fail("city_and_variant_required")
+        success, data, eis_ms = _reader_get(f"/products/{pid}/availability",
+                                           {"city": city, "variant_id": variant_id})
+        if not success:
+            return fail(str(data), eis_ms=eis_ms)
+        try:
+            item = _reader_item(data)
+            reason, available = data["reason"], data["available"]
+            checked_at = datetime.fromisoformat(data["checked_at"])
+            if (item["product_id"] != pid or item["variant_id"] != variant_id or data["city"] != city
+                    or not _ITEM_ID.fullmatch(data["source_id"]) or checked_at.tzinfo is None
+                    or reason not in _REASONS or (available is not None and type(available) is not bool)
+                    or (reason in ("stale", "unlinked", "mismatch") and available is not None)
+                    or (reason == "ok" and available is not True)
+                    or (reason in ("out_of_stock", "reserved", "no_photo") and available is not False)):
+                return fail("invalid_check", eis_ms=eis_ms)
+        except (KeyError, ValueError, TypeError):
+            return fail("invalid_check", eis_ms=eis_ms)
+        return ok(eis_ms=eis_ms, check={**item, "city": city, "reason": reason, "available": available,
+                         "checked_at": data["checked_at"], "source_id": data["source_id"]})
     success, data = _call_eis("GET", f"/products/{pid}")
     if not success:
         return fail(str(data))
@@ -1169,4 +1295,6 @@ def eis_manage_media(
 
 
 if __name__ == "__main__":
+    # httpx INFO messages include the full selection URL and search terms.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
     mcp.run(transport="streamable-http")

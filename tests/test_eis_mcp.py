@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextvars
 import importlib
+import inspect
 import json
 from pathlib import Path
 import sys
+import threading
 import types
 
 import pytest
@@ -26,9 +30,11 @@ def eis_srv_mod(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
         def __init__(self, name: str, **kwargs) -> None:
             self.name = name
             self.kwargs = kwargs
+            self.tools = {}
 
         def tool(self):
             def _dec(fn):
+                self.tools[fn.__name__] = fn
                 return fn
             return _dec
 
@@ -49,6 +55,36 @@ def eis_srv_mod(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
 
     importlib.reload(eis_srv)
     return eis_srv
+
+
+def test_catalog_http_does_not_block_the_mcp_event_loop(monkeypatch, eis_srv_mod):
+    srv = eis_srv_mod
+    loop_thread = threading.get_ident()
+    scoped = contextvars.ContextVar("reader_scope")
+    seen = []
+
+    def call(*args, **kwargs):
+        seen.append((threading.get_ident(), scoped.get()))
+        return False, "access_denied"
+
+    monkeypatch.setattr(srv, "_call_eis", call)
+
+    async def invoke(name, marker, **kwargs):
+        scoped.set(marker)
+        tool = srv.mcp.tools[name]
+        assert inspect.iscoroutinefunction(tool)
+        assert inspect.signature(tool) == inspect.signature(getattr(srv, name))
+        assert json.loads(await tool(**kwargs))["error"] == "access_denied"
+
+    async def run():
+        await asyncio.gather(
+            invoke("eis_get_product", "a", product_id=12, city="simferopol", variant_id="A16"),
+            invoke("eis_search_products", "b", city="simferopol"),
+        )
+
+    asyncio.run(run())
+    assert sorted(owner for _, owner in seen) == ["a", "b"]
+    assert all(thread != loop_thread for thread, _ in seen)
 
 
 def test_eis_srv_read_and_write_gates(monkeypatch: pytest.MonkeyPatch, eis_srv_mod) -> None:
@@ -135,6 +171,82 @@ def test_eis_srv_read_and_write_gates(monkeypatch: pytest.MonkeyPatch, eis_srv_m
     assert res_rmbg["ok"] is True
     assert calls[-1]["method"] == "POST"
     assert calls[-1]["url"].endswith("/media/77/remove-bg")
+
+
+def test_eis_employee_reads_are_scoped_and_never_use_the_service_token(monkeypatch, eis_srv_mod):
+    import secrets
+
+    srv = eis_srv_mod
+    reader = secrets.token_urlsafe()
+    trace = "00-" + "a" * 32 + "-" + "b" * 16 + "-01"
+    headers = {"traceparent": trace}
+    request = types.SimpleNamespace(headers=headers)
+    ctx = types.SimpleNamespace(request_context=types.SimpleNamespace(request=request))
+    monkeypatch.setattr(srv.mcp, "get_context", lambda: ctx, raising=False)
+    record = dict(product_id=12, variant_id="A16", city="simferopol", model="BGV1", size_oz=16,
+                  reason="reserved", available=False, checked_at="2026-12-27T09:00:00+03:00", source_id="R-2")
+    seen = []
+
+    def handle(req):
+        seen.append(req)
+        assert req.method == "GET"
+        assert "X-EIS-Agent-Token" not in req.headers
+        assert req.headers["X-EIS-Reader-Token"] == reader
+        assert req.headers["traceparent"] == trace
+        if req.url.path.endswith("/selection"):
+            return srv.httpx.Response(200, json={"items": [{**record, "price": 8900, "available": True,
+                                                           "private": "hidden"}]})
+        if req.url.path.endswith("/products/12/availability"):
+            return srv.httpx.Response(200, json={**record, "private": "hidden"})
+        return srv.httpx.Response(403, json={"detail": "hidden"})
+
+    client = srv.httpx.Client
+    monkeypatch.setattr(srv.httpx, "Client", lambda **kw: client(transport=srv.httpx.MockTransport(handle), **kw))
+    assert not json.loads(srv.eis_get_product(12, city="simferopol", variant_id="A16"))["ok"]
+    assert not seen
+    headers["x-eis-reader-token"] = reader
+    result = srv.eis_get_product(12, city="simferopol", variant_id="A16")
+    parsed = json.loads(result)
+    assert parsed.pop("eis_ms") >= 0
+    assert parsed == {"ok": True, "check": record}
+    assert seen[-1].url.params["variant_id"] == "A16"
+    assert seen[-1].url.params["city"] == "simferopol"
+    selection = srv.eis_search_products(city="simferopol", size_oz=16, max_rub=8900)
+    assert "hidden" not in selection and json.loads(selection)["items"][0]["variant_id"] == "A16"
+    assert json.loads(selection)["eis_ms"] >= 0
+    denied = srv.eis_get_product(13, city="simferopol", variant_id="A16")
+    assert not json.loads(denied)["ok"] and "hidden" not in denied
+    assert json.loads(denied)["eis_ms"] >= 0
+    assert reader not in result + denied
+    monkeypatch.setenv("EIS_ALLOW_WRITE", "1")
+    assert not json.loads(srv.eis_update_product(12, site_title="blocked"))["ok"]
+    assert not json.loads(srv.eis_get_product(12))["ok"]
+    assert len(seen) == 3
+
+
+def test_employee_selection_requires_current_explicit_city_and_stock(monkeypatch, eis_srv_mod):
+    srv = eis_srv_mod
+    item = dict(product_id=12, variant_id="A16", city="simferopol", model="BGV1",
+                size_oz=16, price=8900, available=True)
+    for bad in ({"available": None}, {"available": False}, {"available": 1}, {"city": "sevastopol"},
+                {"price": -1}, {"size_oz": 14}, {"model": "BGV2"}, {"price": 9000}):
+        monkeypatch.setattr(srv, "_call_eis", lambda *a, **kw: (True, {"items": [{**item, **bad}]}))
+        assert not json.loads(srv.eis_search_products(q="BGV1", city="simferopol", size_oz=16, max_rub=8900))["ok"]
+    monkeypatch.setattr(srv, "_call_eis", lambda *a, **kw: (True, {"items": [{**item, "available": None}]}))
+    assert json.loads(srv.eis_search_products(city="simferopol", for_check=True))["ok"]
+
+
+def test_eis_check_refuses_mismatched_card_and_unsafe_source(monkeypatch, eis_srv_mod):
+    srv = eis_srv_mod
+    card = dict(product_id=12, variant_id="A16", city="simferopol", model="BGV1", size_oz=16,
+                reason="stale", available=None, checked_at="2026-12-27T09:00:00+03:00", source_id="X-1")
+    for bad in ({"product_id": 13}, {"variant_id": "A14"}, {"city": "sevastopol"},
+                {"source_id": "https://example.org"}, {"checked_at": "yesterday"}, {"available": True},
+                {"reason": "guess"}, {"model": "[link](http://example.org)"}, {"size_oz": True}):
+        monkeypatch.setattr(srv, "_call_eis", lambda *a, **kw: (True, {**card, **bad}))
+        assert not json.loads(srv.eis_get_product(12, city="simferopol", variant_id="A16"))["ok"]
+    monkeypatch.setattr(srv, "_call_eis", lambda *a, **kw: (True, card))
+    assert json.loads(srv.eis_get_product(12, city="simferopol", variant_id="A16"))["check"]["available"] is None
 
 
 def test_eis_srv_search_images_filters_stock_and_falls_back(monkeypatch: pytest.MonkeyPatch, eis_srv_mod) -> None:

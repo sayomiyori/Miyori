@@ -7,6 +7,7 @@ from __future__ import annotations
 import base64
 from collections import deque
 import contextlib
+import contextvars
 import copy
 import json
 import os
@@ -25,6 +26,9 @@ from typing import Any
 import httpx
 
 from . import observability, security
+
+# Only the bounded catalog turn sets this, never browser fields or tool JSON.
+eis_reader = contextvars.ContextVar("eis_reader", default="")
 
 _MAX_HTTP_RESPONSE_BYTES = 4 * 1024 * 1024
 
@@ -290,9 +294,11 @@ def record_call_log(
         "ok": bool(ok),
         "status": str(status),
         "latency_ms": round(float(latency_ms), 2),
-        "error": clean_err,
-        "args": _redact_args(args),
+        "error": "" if server == "eis" else clean_err,
+        "args": {} if server == "eis" else _redact_args(args),
     }
+    if server == "eis":
+        entry["trace_id"] = observability.current_trace_id()
     with _CALL_LOG_LOCK:
         _CALL_LOG.append(entry)
 
@@ -879,6 +885,11 @@ class McpServer:
         tp = observability.current_traceparent()
         if tp:
             hdrs["traceparent"] = tp
+        if self.name == "eis" and eis_reader.get():
+            if not security._is_loopback_host(urlsplit(self._effective_url or "").hostname):
+                raise McpRpcError("Employee checks require a loopback EIS sidecar")
+            hdrs = {k: v for k, v in hdrs.items() if k.lower() not in ("x-eis-reader-token", "x-eis-agent-token")}
+            hdrs["X-EIS-Reader-Token"] = eis_reader.get()
         return hdrs
 
     def _parse_sse_result(self, text: str, rid: int) -> dict[str, Any]:
@@ -1228,6 +1239,9 @@ class McpServer:
         return snap
 
     def call(self, tool: str, arguments: dict[str, Any], timeout: float | None = None):
+        if eis_reader.get() and (self.name != "eis" or not self._effective_url
+                                or tool not in {"eis_search_products", "eis_get_product"}):
+            raise McpRpcError("Tool unavailable for catalog readers")
         eff_timeout = max(self.timeout, 120.0) if timeout is None else float(timeout)
         t0 = time.perf_counter()
 

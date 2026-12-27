@@ -1,5 +1,18 @@
 import type { EffortLevel, TonePreset, UiLang } from "./types";
 
+const catalogStages: Record<string, [string, string]> = {
+  status: ["Проверка модели", "Checking model"],
+  rules: ["Разбор условий", "Reading filters"],
+  model: ["Ожидание модели", "Waiting for model"],
+  tool: ["Вызов инструмента", "Calling tool"],
+  eis: ["Проверка в ЕИС", "Checking EIS"],
+  render: ["Подготовка ответа", "Preparing reply"],
+};
+
+export function catalogStageLabel(stage: string | undefined, ru: boolean) {
+  return stage ? catalogStages[stage]?.[ru ? 0 : 1] : undefined;
+}
+
 const RU = {
   appName: "Miyori Studio",
   newChat: "Новый чат",

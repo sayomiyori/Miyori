@@ -130,6 +130,7 @@ function mapStoredMessages(
       });
     } else if (r.role === "assistant") {
       const usage = extra.usage as UiChatMessage["usage"] | undefined;
+      const catalog = extra.catalog as UiChatMessage["catalog"];
       const compaction = extra.compacted
         ? {
             mode: String(extra.mode || "manual"),
@@ -152,6 +153,8 @@ function mapStoredMessages(
           id: `db_a_${i}_${r.created}`,
           role: "assistant",
           text: r.content,
+          catalog,
+          traceId: catalog?.trace_id,
           usage,
           orchestrator: typeof extra.orchestrator === "string" ? extra.orchestrator : undefined,
           compaction,
@@ -263,16 +266,19 @@ export function AppShell() {
   const restoredSidRef = useRef(false);
 
   const applyBackgroundStatus = useCallback(
-    (mapped: UiChatMessage[], activeTurn?: { id: string } | null): UiChatMessage[] => {
+    (mapped: UiChatMessage[], activeTurn?: { id: string; trace_id?: string; stage?: string } | null): UiChatMessage[] => {
       if (!activeTurn?.id) return mapped;
       const note = ru
         ? "Агент продолжает работу в фоне…"
         : "Agent is still working in background…";
       const last = mapped[mapped.length - 1];
-      if (last && last.role === "assistant") {
+      if (last && last.role === "assistant" && (!activeTurn.stage || last.traceId === activeTurn.trace_id)) {
         return [...mapped.slice(0, -1), { ...last, statusNote: note }];
       }
-      return [...mapped, { id: `bg_${activeTurn.id}`, role: "assistant", text: "", statusNote: note }];
+      return [...mapped, {
+        id: `bg_${activeTurn.id}`, role: "assistant", text: "",
+        statusNote: activeTurn.stage ? undefined : note, traceId: activeTurn.trace_id, stage: activeTurn.stage,
+      }];
     },
     [ru],
   );
@@ -1014,6 +1020,7 @@ export function AppShell() {
       let buf = "";
 
       const processSseFrame = (frame: string) => {
+        if (runIdRef.current !== myRun || ac.signal.aborted) return;
         for (const line of frame.split(/\r?\n/)) {
           if (!line.startsWith("data:")) continue;
           const raw = line.slice(5).trim();
@@ -1030,6 +1037,13 @@ export function AppShell() {
               if (runIdRef.current === myRun && !isEphem) setSid(ev.id);
             } else if (kind === "turn" && typeof ev.id === "string") {
               if (runIdRef.current === myRun) activeTurnIdRef.current = ev.id;
+              if (typeof ev.trace_id === "string") {
+                patchAssistant((cur) => ({ ...cur, traceId: String(ev.trace_id) }));
+              }
+            } else if (kind === "stage") {
+              patchAssistant((cur) => ({ ...cur, stage: String(ev.stage), statusNote: undefined }));
+            } else if (kind === "catalog") {
+              patchAssistant((cur) => ({ ...cur, catalog: ev.catalog as UiChatMessage["catalog"] }));
             } else if (kind === "approval_required" && typeof ev.id === "string") {
               if (runIdRef.current === myRun) {
                 const approval: PendingApproval = {
@@ -2403,6 +2417,7 @@ export function AppShell() {
           <div className="min-w-0 flex-1 overflow-hidden">
             {tab === "chat" && (
               <ChatView
+                catalogUrl={user?.eis_catalog}
                 sessionKey={sid || `proj:${effectiveProjectId || "root"}`}
                 lang={prefs.lang}
                 messages={messages}

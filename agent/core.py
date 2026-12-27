@@ -25,6 +25,7 @@ import anyio
 import httpx
 
 from . import ctx_index as ctx_index_mod
+from . import eis_catalog
 from . import mcp as mcp_mod
 from . import observability
 from . import prompts as prompts_mod
@@ -1064,6 +1065,8 @@ async def _chat_stream(messages: list[dict], schema: list[dict],
     }
     tmode = _model_thinking_mode(eff_record_id or name, eff_protocol)
     if eff_protocol == "local":
+        if opts.get("response_format"):
+            body["response_format"] = opts["response_format"]
         body["cache_prompt"] = True if opt_cache is None else bool(opt_cache)
         if tmode == "always":
             # Never contradict always-thinking Jinja templates with enable_thinking=False.
@@ -2759,7 +2762,8 @@ async def run_turn(session_id: str, text: str, emit: Emit, model: str | None = N
     auto_review_enabled = False
     eff_review_id = ""
 
-    if mode_norm == "direct":
+    catalog_mode = eis_catalog.enabled()
+    if catalog_mode or mode_norm == "direct":
         worker_id = req_model or default_model()
         active_id = worker_id
         orchestrating = False
@@ -2791,6 +2795,12 @@ async def run_turn(session_id: str, text: str, emit: Emit, model: str | None = N
 
     trace_ctx = observability.current_trace_context()
     eff_trace_id = (trace_id or "").strip() or trace_ctx.get("trace_id") or observability.new_trace_id()
+    trace_guard = None
+    if catalog_mode and trace_ctx.get("trace_id") != eff_trace_id:
+        trace_guard, trace_ctx = observability.set_trace_context(
+            f"00-{eff_trace_id}-{observability.new_span_id()}-01"
+        )
+        eff_trace_id = trace_ctx["trace_id"]
     eff_owner: str | None = owner.strip() if owner else None
     tid = (turn_id or "").strip() or f"turn_{uuid.uuid4().hex[:12]}"
     active_entry = _active_turns.get(tid)
@@ -2834,6 +2844,7 @@ async def run_turn(session_id: str, text: str, emit: Emit, model: str | None = N
             error=err_val,
             started_epoch=metrics_box["started_epoch"],
             trace_ctx={**trace_ctx, "trace_id": eff_trace_id},
+            catalog_stages=metrics_box.get("stages", []) if catalog_mode else None,
         )
 
     try:
@@ -2844,7 +2855,7 @@ async def run_turn(session_id: str, text: str, emit: Emit, model: str | None = N
             if raw_profile not in ("", "auto")
             else str(stored_prefs.get("accountProfile") or "auto").strip().lower() or "auto"
         )
-        eis_chat = (not ephemeral) and (eff_account_profile == "eis")
+        eis_chat = (not ephemeral) and (eff_account_profile == "eis" or catalog_mode)
         if not ephemeral:
             # A cancelled to_thread keeps running. Wait for creation before marking
             # the row cancelled so it cannot appear as working after cancellation.
@@ -2875,6 +2886,15 @@ async def run_turn(session_id: str, text: str, emit: Emit, model: str | None = N
         if mode_err:
             await emit({"type": "error", "text": mode_err})
             final_status, final_error = "failed", mode_err
+        elif catalog_mode:
+            # A dedicated reader deployment cannot opt back into the general tool
+            # loop via profile, permission mode, orchestrator or model arguments.
+            final_status, final_error = await eis_catalog.run(
+                session_id, text, emit, owner=eff_owner or "", model=active_id,
+                tid=tid, cancel=eff_cancel, ephemeral=ephemeral, metrics=metrics_box,
+                disabled=set(disabled_tools or []),
+            )
+            steps_box[0] = sum(s["stage"] == "tool" for s in metrics_box.get("stages", []))
         else:
             final_status, final_error = await _run_turn_inner(
                 session_id, text, emit, worker_id=worker_id, active_id=active_id,
@@ -2979,22 +2999,28 @@ async def run_turn(session_id: str, text: str, emit: Emit, model: str | None = N
         raise
     except Exception as exc:
         wall_ms_val = round((time.perf_counter() - metrics_box["started_perf"]) * 1000.0, 2)
+        failure = "catalog_error" if catalog_mode else f"{type(exc).__name__}: {exc}"
         if not ephemeral:
             await asyncio.to_thread(
                 store.update_turn,
                 tid,
                 status="failed",
                 steps=steps_box[0],
-                error=f"{type(exc).__name__}: {exc}",
+                error=failure,
                 finished=time.time(),
                 trace_id=eff_trace_id,
                 ttft_ms=metrics_box.get("ttft_ms"),
                 decode_tok_s=metrics_box.get("decode_tok_s"),
                 wall_ms=wall_ms_val,
             )
-        _finish_span("failed", f"{type(exc).__name__}: {exc}", wall_ms_val)
+        _finish_span("failed", failure, wall_ms_val)
+        if catalog_mode:
+            await emit({"type": "error", "text": "Не удалось выполнить проверку каталога."})
+            return
         raise
     finally:
+        if trace_guard is not None:
+            observability.reset_trace_context(trace_guard)
         if held_chat_lock is not None:
             held_chat_lock.release()
         cancel_approvals_for_turn(tid)
