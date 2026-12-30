@@ -246,6 +246,7 @@ function extractWorkspaceMedia(
     if (!clean || seen.has(clean)) return;
     const name = clean.split("/").pop() || clean;
     if (!name || skipMediaNames.has(name)) return;
+    const mediaMatch = clean.match(/^(?:users\/[^/]+\/)?media\/([^/]+)$/);
     const enc = encodeURIComponent(clean);
     const base = activeProjectId
       ? `/agent/api/projects/${encodeURIComponent(activeProjectId)}/file?path=${enc}`
@@ -253,8 +254,10 @@ function extractWorkspaceMedia(
     const item = {
       name,
       path: clean,
-      url: `${base}&inline=1`,
-      downloadUrl: `${base}&download=1`,
+      url: mediaMatch ? `/agent/api/media/file/${encodeURIComponent(mediaMatch[1])}` : `${base}&inline=1`,
+      downloadUrl: mediaMatch
+        ? `/agent/api/media/file/${encodeURIComponent(mediaMatch[1])}?download=1`
+        : `${base}&download=1`,
       kind: (/\.(mp4|webm|mov)$/i.test(name) ? "video" : "image") as "image" | "video",
     };
     const existingIdx = seenByName.get(name);
@@ -323,7 +326,7 @@ function extractSavedMedia(raw?: string): { name: string; url: string; kind: "im
   const seen = new Set<string>();
   const out: { name: string; url: string; kind: "image" | "video" }[] = [];
   const patterns = [
-    /(?:image|video)\s+saved:\s*(?:media\/)?([A-Za-z0-9._-]+\.(?:png|jpe?g|webp|gif|mp4|webm|mov))/gi,
+    /(?:image|video)\s+saved:\s*(?:(?:users\/[A-Za-z0-9._-]+\/)?media\/)?([A-Za-z0-9._-]+\.(?:png|jpe?g|webp|gif|mp4|webm|mov))/gi,
     /media\/([A-Za-z0-9._-]+\.(?:png|jpe?g|webp|gif|mp4|webm|mov))/gi,
   ];
   for (const re of patterns) {

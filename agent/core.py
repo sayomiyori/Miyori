@@ -591,6 +591,31 @@ def cancel_owner_turns(owner: str | None = None, allow_legacy: bool = False) -> 
     )
 
 
+async def cancel_owner_turns_and_wait(
+    owner: str | None = None,
+    allow_legacy: bool = False,
+    timeout: float = 5.0,
+) -> int:
+    """Cancel active turns belonging to `owner` and await their task cleanup before deletion."""
+    matched: list[tuple[str, asyncio.Task[Any] | None]] = []
+    # Cancel every matching entry synchronously before yielding to any await point.
+    for tid, entry in list(_active_turns.items()):
+        if not _owner_matches(str(entry.get("owner") or ""), owner, allow_legacy):
+            continue
+        _cancel_active_entry(entry, shutdown=False)
+        task = entry.get("task")
+        matched.append((tid, task if (task is not None and not task.done()) else None))
+    now = time.time()
+    for tid, _ in matched:
+        await asyncio.to_thread(
+            store.update_turn, tid, status="cancelled", error="user deleted", finished=now
+        )
+    tasks = [task for _, task in matched if task is not None and not task.done()]
+    if tasks:
+        await asyncio.wait(tasks, timeout=timeout)
+    return len(matched)
+
+
 async def cancel_all_active_turns(timeout: float = 3.0) -> int:
     """Cooperatively interrupt all active turns on agent shutdown and await completion."""
     count = 0
@@ -2993,7 +3018,7 @@ async def run_turn(session_id: str, text: str, emit: Emit, model: str | None = N
                    review_model: str | None = None,
                    auto_review_trigger: str = "after_edits",
                    auto_review_max_rounds: int = 2,
-                   owner: str = "",
+                   owner: str | None = None,
                    admin_user: str = "",
                    about_user: str = "",
                    memory_enabled: bool = True,
@@ -3058,7 +3083,7 @@ async def run_turn(session_id: str, text: str, emit: Emit, model: str | None = N
             f"00-{eff_trace_id}-{observability.new_span_id()}-01"
         )
         eff_trace_id = trace_ctx["trace_id"]
-    eff_owner: str | None = owner.strip() if owner else None
+    eff_owner: str | None = owner.strip() if owner is not None else None
     tid = (turn_id or "").strip() or f"turn_{uuid.uuid4().hex[:12]}"
     active_entry = _active_turns.get(tid)
     self_registered = False
@@ -3535,7 +3560,7 @@ async def _run_turn_inner(
         "cancel_event": eff_cancel,
     })
     proj_tok = tools.set_project_context(eff_proj_ctx)
-    ctx_tok = ctx_index_mod.set_ctx_scope(session_id=session_id, owner=eff_owner or "", allow_legacy=allow_legacy)
+    ctx_tok = ctx_index_mod.set_ctx_scope(session_id=session_id, owner=eff_owner, allow_legacy=allow_legacy)
     mutated_in_turn = False
     touched_files: set[str] = set()
     action_log: list[str] = []

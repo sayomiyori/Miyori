@@ -478,10 +478,11 @@ async def test_provider_connection(provider_id: str) -> dict[str, Any]:
         prov = st["providers"].get(provider_id)
         if not isinstance(prov, dict):
             raise RuntimeError(f"provider not found: {provider_id}")
-        base = security.validate_provider_base_url(str(prov.get("base") or ""))
+        raw_base = str(prov.get("base") or "")
         protocol = str(prov.get("protocol") or "openai")
         api_key = str(prov.get("api_key") or "")
         initial_models = list(prov.get("models") or [])
+    base = await asyncio.to_thread(security.validate_provider_base_url, raw_base)
 
     def _persist_models(discovered: list[str]) -> list[str]:
         if not discovered:

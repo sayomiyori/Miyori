@@ -217,6 +217,28 @@ def _init_schema(con: sqlite3.Connection) -> None:
     con.commit()
 
 
+def _ensure_private_db_file(db_path: Path) -> None:
+    """Pre-create SQLite file with mode 0600 on POSIX to avoid a 0644 umask window."""
+    if os.name == "nt":
+        return
+    if not db_path.exists():
+        try:
+            fd = os.open(str(db_path), os.O_CREAT | os.O_WRONLY, 0o600)
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _chmod_private_db(db_path: Path) -> None:
+    """Restrict SQLite DB/WAL/SHM files to owner-only (0600) on POSIX hosts."""
+    if os.name == "nt":
+        return
+    for cand in (db_path, Path(f"{db_path}-wal"), Path(f"{db_path}-shm")):
+        if cand.exists():
+            with suppress(OSError):
+                os.chmod(cand, 0o600)
+
+
 def _con() -> sqlite3.Connection | _PooledConn:
     DB.parent.mkdir(parents=True, exist_ok=True)
     db_key = str(DB.resolve())
@@ -227,14 +249,12 @@ def _con() -> sqlite3.Connection | _PooledConn:
         if pooled is not None:
             close_thread_connections()
 
+    need_init = db_key not in _INITIALIZED_DBS or not DB.exists()
+    _ensure_private_db_file(DB)
     con = sqlite3.connect(DB, timeout=15)
     try:
         con.row_factory = sqlite3.Row
         _apply_fast_pragmas(con)
-        need_init = db_key not in _INITIALIZED_DBS or not DB.exists()
-        if not need_init and not _SQLITE_POOL_ENABLED:
-            # Skip sqlite_master query once initialized unless DB file disappeared
-            pass
         if need_init:
             with _SCHEMA_LOCK:
                 has_turns = con.execute(
@@ -243,6 +263,7 @@ def _con() -> sqlite3.Connection | _PooledConn:
                 if has_turns is None or db_key not in _INITIALIZED_DBS:
                     _init_schema(con)
                     _INITIALIZED_DBS.add(db_key)
+                _chmod_private_db(DB)
         if _SQLITE_POOL_ENABLED:
             _TLS.con = con
             _TLS.db_key = db_key
@@ -325,13 +346,31 @@ def update_user_password(username: str, new_password: str) -> bool:
         return cur.rowcount > 0
 
 
-def delete_user(username: str) -> bool:
+def revoke_user_account(username: str) -> bool:
+    """Atomically remove user credentials, sessions, and pairing codes to block new turns/pairings."""
     with closing(_con()) as con:
         con.execute("BEGIN IMMEDIATE")
         cur = con.execute("delete from users where username=?", (username,))
         if cur.rowcount <= 0:
             con.rollback()
             return False
+        con.execute("delete from auth_sessions where username=?", (username,))
+        for opt_sql in (
+            "delete from device_pairings where owner=?",
+            "update devices set revoked=1, status='revoked' where owner=?",
+        ):
+            try:
+                con.execute(opt_sql, (username,))
+            except sqlite3.OperationalError:
+                pass
+        con.commit()
+        return True
+
+
+def purge_owner_data(username: str) -> None:
+    """Purge sessions, messages, turns, memories, projects, KG, and workflows for a deleted user."""
+    with closing(_con()) as con:
+        con.execute("BEGIN IMMEDIATE")
         con.execute("delete from auth_sessions where username=?", (username,))
         con.execute("delete from memories where owner=?", (username,))
         con.execute("delete from projects where owner=?", (username,))
@@ -355,7 +394,13 @@ def delete_user(username: str) -> bool:
             except sqlite3.OperationalError:
                 pass
         con.commit()
-        return True
+
+
+def delete_user(username: str) -> bool:
+    if not revoke_user_account(username):
+        return False
+    purge_owner_data(username)
+    return True
 
 
 def get_user_prefs(username: str) -> dict[str, Any]:
@@ -1432,7 +1477,7 @@ def add_memory_if_new(content: str, scope: str = "global",
     if not cleaned:
         return None
     eff_scope = (scope or "global").strip() or "global"
-    clause, oparams = _owner_clause(owner if owner else None, allow_legacy)
+    clause, oparams = _owner_clause(owner, allow_legacy)
     owner_sql = f"and {clause}" if clause else ""
     with closing(_con()) as con:
         existing = con.execute(

@@ -151,6 +151,12 @@ def auth(request: Request, cred: HTTPBasicCredentials | None = Depends(security)
 def db() -> sqlite3.Connection:
     DB.parent.mkdir(parents=True, exist_ok=True)
     db_key = str(DB.resolve())
+    if os.name != "nt" and not DB.exists():
+        try:
+            fd = os.open(str(DB), os.O_CREAT | os.O_WRONLY, 0o600)
+            os.close(fd)
+        except OSError:
+            pass
     con = sqlite3.connect(DB, timeout=10)
     try:
         con.execute("PRAGMA busy_timeout=10000")
@@ -182,6 +188,13 @@ def db() -> sqlite3.Connection:
                     con.execute(f"PRAGMA user_version = {HUB_SCHEMA_VERSION}")
                     con.commit()
                     _INITIALIZED_DBS.add(db_key)
+                if os.name != "nt":
+                    for cand in (DB, Path(f"{DB}-wal"), Path(f"{DB}-shm")):
+                        if cand.exists():
+                            try:
+                                os.chmod(cand, 0o600)
+                            except OSError:
+                                pass
         return con
     except Exception:
         con.close()

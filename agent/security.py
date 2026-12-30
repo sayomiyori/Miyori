@@ -160,8 +160,9 @@ class AuthRateLimiter:
     @staticmethod
     def _ip_cap(ip: str, uname: str, max_fail: int) -> int:
         # Shared loopback tunnels multiplex multiple users; keep per-username buckets strict
-        # while giving the shared loopback IP bucket headroom when a username is supplied.
-        if uname and (_is_loopback_host(ip) or ip in _LOOPBACK_HOSTS):
+        # while giving the shared loopback IP bucket consistent headroom matching _bucket_cap.
+        _ = uname
+        if _is_loopback_host(ip) or ip in _LOOPBACK_HOSTS:
             return max_fail * 8
         return max_fail * 2
 
@@ -169,6 +170,9 @@ class AuthRateLimiter:
         if key.startswith("ug:"):
             return max_fail * 4
         if key.startswith("ip:"):
+            ip_part = key[3:]
+            if _is_loopback_host(ip_part) or ip_part in _LOOPBACK_HOSTS:
+                return max_fail * 8
             return max_fail * 2
         return max_fail
 

@@ -402,7 +402,7 @@ def _read_cached_telemetry(fn_key: tuple[int, int, int], ttl: float) -> tuple[di
     return None
 
 
-def collect_telemetry(owner: str = "", allow_legacy: bool = False) -> dict[str, Any]:
+def collect_telemetry(owner: str | None = None, allow_legacy: bool = False) -> dict[str, Any]:
     ttl = max(0.0, float(os.environ.get("MIYORI_TELEMETRY_CACHE_TTL", "2.0")))
     fn_key = (id(_probe_engine), id(_read_gpus_nvidia_smi), id(_read_system_info))
     cached = _read_cached_telemetry(fn_key, ttl)
@@ -439,7 +439,7 @@ def collect_telemetry(owner: str = "", allow_legacy: bool = False) -> dict[str, 
                             "system": system,
                         })
 
-    ctx_vault = ctx_index_mod.stats(owner=owner or None, allow_legacy=allow_legacy)
+    ctx_vault = ctx_index_mod.stats(owner=owner, allow_legacy=allow_legacy)
     lr = engine.get("last_request") or {}
     decode_tps = float(lr.get("decode_tok_s") or 0.0)
     gen_tokens = int(lr.get("generated_tokens") or 0)

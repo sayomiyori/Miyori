@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 from pathlib import Path
 
 WORKSPACE = Path(os.environ.get("MIYORI_WORKSPACE", Path.home() / "miyori" / "workspace"))
@@ -44,6 +45,7 @@ _REF_RE = re.compile(r"^[A-Za-z0-9._/-]{1,80}$")
 
 _cache: dict[str, dict[str, str]] = {}
 _loaded = False
+_SKILLS_LOCK = threading.RLock()
 
 
 def _git_enabled() -> bool:
@@ -231,30 +233,38 @@ def list_plugins() -> list[dict[str, object]]:
 
 def load() -> None:
     global _cache, _loaded
-    new_cache: dict[str, dict[str, str]] = {}
-    if SKILLS_DIR.is_dir():
-        for path in SKILLS_DIR.rglob("SKILL.md"):
-            rel = path.relative_to(SKILLS_DIR)
-            try:
-                text = path.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                continue
-            meta, body = _front_matter(text)
-            name = meta.get("name") or rel.parent.name or rel.stem
-            desc = meta.get("description") or ""
-            if not desc:
-                m = re.search(r"^#\s+(.+)$", body, re.M)
-                desc = m.group(1).strip() if m else ""
-            plugin = (meta.get("plugin") or meta.get("pack") or "").strip().lower()
-            new_cache[name] = {
-                "name": name,
-                "description": desc[:400],
-                "plugin": plugin,
-                "path": str(path),
-                "body": body[:MAX_BODY],
-            }
-    _cache = new_cache
-    _loaded = True
+    with _SKILLS_LOCK:
+        new_cache: dict[str, dict[str, str]] = {}
+        if SKILLS_DIR.is_dir():
+            root_resolved = SKILLS_DIR.resolve()
+            for path in SKILLS_DIR.rglob("SKILL.md"):
+                try:
+                    resolved = path.resolve()
+                except OSError:
+                    continue
+                if not resolved.is_file() or not resolved.is_relative_to(root_resolved):
+                    continue
+                rel = path.relative_to(SKILLS_DIR)
+                try:
+                    text = resolved.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                meta, body = _front_matter(text)
+                name = meta.get("name") or rel.parent.name or rel.stem
+                desc = meta.get("description") or ""
+                if not desc:
+                    m = re.search(r"^#\s+(.+)$", body, re.M)
+                    desc = m.group(1).strip() if m else ""
+                plugin = (meta.get("plugin") or meta.get("pack") or "").strip().lower()
+                new_cache[name] = {
+                    "name": name,
+                    "description": desc[:400],
+                    "plugin": plugin,
+                    "path": str(resolved),
+                    "body": body[:MAX_BODY],
+                }
+        _cache = new_cache
+        _loaded = True
 
 
 def ensure() -> None:
@@ -295,7 +305,7 @@ def list_detailed() -> list[dict[str, object]]:
     items: list[dict[str, object]] = []
     for v in cache.values():
         p = Path(v["path"]).resolve()
-        editable = root_resolved in p.parents
+        editable = (p.parent == root_resolved) or (root_resolved in p.parents and p.parent.parent == root_resolved)
         slug = p.parent.name if p.name == "SKILL.md" else p.stem
         vp = (v.get("plugin") or "").strip().lower()
         items.append({
@@ -319,21 +329,32 @@ def save_skill(name: str, description: str, body: str) -> dict[str, object]:
     if not clean_body:
         raise ValueError("skill body cannot be empty")
     clean_desc = " ".join((description or "").split())[:400] or slug
-    root_resolved = SKILLS_DIR.resolve()
-    skill_dir = (root_resolved / slug).resolve()
-    if skill_dir.parent != root_resolved:
-        raise ValueError("invalid skill path")
-    skill_dir.mkdir(parents=True, exist_ok=True)
-    md = (
-        f"---\n"
-        f"name: {slug}\n"
-        f"description: {json.dumps(clean_desc, ensure_ascii=False)}\n"
-        f"---\n\n"
-        f"{clean_body}\n"
-    )
-    (skill_dir / "SKILL.md").write_text(md, encoding="utf-8")
-    commit_sha = _git_commit_skill(f"skills: save {slug}")
-    load()
+    with _SKILLS_LOCK:
+        root_resolved = SKILLS_DIR.resolve()
+        raw_dir = root_resolved / slug
+        if raw_dir.is_symlink():
+            raise ValueError("invalid skill path")
+        skill_dir = raw_dir.resolve()
+        if skill_dir.parent != root_resolved:
+            raise ValueError("invalid skill path")
+        skill_dir.mkdir(parents=True, exist_ok=True)
+        target_md = skill_dir / "SKILL.md"
+        if target_md.is_symlink():
+            raise ValueError("invalid skill path")
+        if target_md.exists() and target_md.resolve().parent != skill_dir:
+            raise ValueError("invalid skill path")
+        md = (
+            f"---\n"
+            f"name: {slug}\n"
+            f"description: {json.dumps(clean_desc, ensure_ascii=False)}\n"
+            f"---\n\n"
+            f"{clean_body}\n"
+        )
+        tmp_md = skill_dir / ".SKILL.md.tmp"
+        tmp_md.write_text(md, encoding="utf-8")
+        os.replace(tmp_md, target_md)
+        commit_sha = _git_commit_skill(f"skills: save {slug}")
+        load()
     out: dict[str, object] = {
         "name": slug,
         "slug": slug,
@@ -347,32 +368,33 @@ def save_skill(name: str, description: str, body: str) -> dict[str, object]:
 
 
 def delete_skill(name: str) -> bool:
-    load()
-    target_key = (name or "").strip()
-    if not target_key:
-        return False
-    item = _cache.get(target_key)
-    if not item:
-        low = target_key.lower()
-        for key, val in _cache.items():
-            if key.lower() == low or Path(val["path"]).parent.name.lower() == low:
-                item = val
-                break
-    if not item:
-        return False
-    root_resolved = SKILLS_DIR.resolve()
-    p = Path(item["path"]).resolve()
-    if p.parent == root_resolved:
-        p.unlink(missing_ok=True)
-        slug = p.stem
-    elif root_resolved in p.parents and p.parent.parent == root_resolved:
-        slug = p.parent.name
-        shutil.rmtree(p.parent, ignore_errors=False)
-    else:
-        return False
-    _git_commit_skill(f"skills: delete {slug}")
-    load()
-    return True
+    with _SKILLS_LOCK:
+        load()
+        target_key = (name or "").strip()
+        if not target_key:
+            return False
+        item = _cache.get(target_key)
+        if not item:
+            low = target_key.lower()
+            for key, val in _cache.items():
+                if key.lower() == low or Path(val["path"]).parent.name.lower() == low:
+                    item = val
+                    break
+        if not item:
+            return False
+        root_resolved = SKILLS_DIR.resolve()
+        p = Path(item["path"]).resolve()
+        if p.parent == root_resolved:
+            p.unlink(missing_ok=True)
+            slug = p.stem
+        elif root_resolved in p.parents and p.parent.parent == root_resolved:
+            slug = p.parent.name
+            shutil.rmtree(p.parent, ignore_errors=False)
+        else:
+            return False
+        _git_commit_skill(f"skills: delete {slug}")
+        load()
+        return True
 
 
 def skill_history(name: str = "", limit: int = 20) -> list[dict[str, str]]:
@@ -406,25 +428,26 @@ def rollback_skill(name: str, rev: str) -> dict[str, object]:
     clean_rev = (rev or "").strip().lower()
     if not _REV_RE.fullmatch(clean_rev):
         raise ValueError("revision must be a 7-40 hex commit SHA")
-    root = SKILLS_DIR.resolve()
-    if not (root / ".git").exists():
-        raise FileNotFoundError("skills git history is not initialized")
-    rel_file = f"{slug}/SKILL.md"
-    chk = _run_git(["cat-file", "-e", f"{clean_rev}:{rel_file}"], cwd=root)
-    if chk is None or chk.returncode != 0:
-        raise FileNotFoundError(f"skill {slug!r} not found at revision {clean_rev}")
-    co = _run_git(["checkout", clean_rev, "--", rel_file], cwd=root)
-    if co is None or co.returncode != 0:
-        err = (co.stderr if co else "") or "git checkout failed"
-        raise RuntimeError(err.strip())
-    commit_sha = _git_commit_skill(f"skills: rollback {slug} to {clean_rev[:7]}")
-    load()
-    item = _cache.get(slug)
-    if not item:
-        for val in _cache.values():
-            if Path(val["path"]).parent.name == slug:
-                item = val
-                break
+    with _SKILLS_LOCK:
+        root = SKILLS_DIR.resolve()
+        if not (root / ".git").exists():
+            raise FileNotFoundError("skills git history is not initialized")
+        rel_file = f"{slug}/SKILL.md"
+        chk = _run_git(["cat-file", "-e", f"{clean_rev}:{rel_file}"], cwd=root)
+        if chk is None or chk.returncode != 0:
+            raise FileNotFoundError(f"skill {slug!r} not found at revision {clean_rev}")
+        co = _run_git(["checkout", clean_rev, "--", rel_file], cwd=root)
+        if co is None or co.returncode != 0:
+            err = (co.stderr if co else "") or "git checkout failed"
+            raise RuntimeError(err.strip())
+        commit_sha = _git_commit_skill(f"skills: rollback {slug} to {clean_rev[:7]}")
+        load()
+        item = _cache.get(slug)
+        if not item:
+            for val in _cache.values():
+                if Path(val["path"]).parent.name == slug:
+                    item = val
+                    break
     out: dict[str, object] = {
         "name": item["name"] if item else slug,
         "slug": slug,
@@ -460,27 +483,28 @@ def import_subtree(prefix: str, repo_url: str, ref: str = "main", *, update: boo
     if clean_ref.startswith("-") or not _REF_RE.fullmatch(clean_ref):
         raise ValueError("invalid git ref")
     clean_url = _validate_subtree_url(repo_url)
-    if not ensure_git_repo():
-        raise RuntimeError("git is unavailable or MIYORI_SKILLS_GIT is disabled")
-    root = SKILLS_DIR.resolve()
-    action = "pull" if update else "add"
-    res = _run_git(
-        ["subtree", action, f"--prefix={slug}", clean_url, clean_ref, "--squash"],
-        cwd=root,
-    )
-    if res is None or res.returncode != 0:
-        err = (res.stderr or res.stdout or "").strip() if res else "git subtree failed"
-        raise RuntimeError(err)
-    head = _run_git(["rev-parse", "HEAD"], cwd=root)
-    load()
-    return {
-        "ok": True,
-        "action": action,
-        "prefix": slug,
-        "ref": clean_ref,
-        "commit": head.stdout.strip() if head and head.returncode == 0 else "",
-        "skills": index(),
-    }
+    with _SKILLS_LOCK:
+        if not ensure_git_repo():
+            raise RuntimeError("git is unavailable or MIYORI_SKILLS_GIT is disabled")
+        root = SKILLS_DIR.resolve()
+        action = "pull" if update else "add"
+        res = _run_git(
+            ["subtree", action, f"--prefix={slug}", clean_url, clean_ref, "--squash"],
+            cwd=root,
+        )
+        if res is None or res.returncode != 0:
+            err = (res.stderr or res.stdout or "").strip() if res else "git subtree failed"
+            raise RuntimeError(err)
+        head = _run_git(["rev-parse", "HEAD"], cwd=root)
+        load()
+        return {
+            "ok": True,
+            "action": action,
+            "prefix": slug,
+            "ref": clean_ref,
+            "commit": head.stdout.strip() if head and head.returncode == 0 else "",
+            "skills": index(),
+        }
 
 
 def read(name: str) -> str:
