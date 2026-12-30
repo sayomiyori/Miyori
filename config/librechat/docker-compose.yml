@@ -66,7 +66,7 @@ services:
     restart: unless-stopped
     environment:
       MEILI_NO_ANALYTICS: 'true'
-      MEILI_MASTER_KEY: ${MEILI_MASTER_KEY}
+      MEILI_MASTER_KEY: ${MEILI_MASTER_KEY:?set MEILI_MASTER_KEY in .env}
     volumes:
       - ./data/meili:/meili_data
 
@@ -80,6 +80,8 @@ services:
     command: ['--config', '/app/config.yaml', '--port', '4000', '--num_workers', '2']
     env_file:
       - .env
+    environment:
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:?set LITELLM_MASTER_KEY in .env}
     volumes:
       - ../litellm/litellm.yaml:/app/config.yaml:ro
     healthcheck:

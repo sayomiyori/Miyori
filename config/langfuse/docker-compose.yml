@@ -38,5 +38,7 @@ services:
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER:-langfuse}:${POSTGRES_PASSWORD}@langfuse-db:5432/${POSTGRES_DB:-langfuse}
       NEXTAUTH_URL: ${NEXTAUTH_URL:-http://127.0.0.1:3002}
+      NEXTAUTH_SECRET: ${NEXTAUTH_SECRET:?set NEXTAUTH_SECRET in .env}
+      SALT: ${SALT:?set SALT in .env}
       TELEMETRY_ENABLED: 'false'
       LANGFUSE_ENABLE_EXPERIMENTAL_FEATURES: 'false'
