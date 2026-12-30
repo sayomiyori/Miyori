@@ -964,6 +964,7 @@ const MiyoriAssistantMessage = React.memo(function MiyoriAssistantMessage({
 
       {msg.error && (
         <div
+          role="alert"
           className={
             msg.stepLimitReached
               ? "flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3.5 py-2.5 text-sm text-[var(--text)]"
@@ -2040,10 +2041,41 @@ export function ChatView(props: ChatViewProps) {
     [holoImpulse, composerFocused, draft, listening, isDragging, uploadingCount, aimOffset],
   );
 
+  const hadActiveRunRef = useRef(false);
+  const liveSessionKeyRef = useRef(sessionKey);
+  if (liveSessionKeyRef.current !== sessionKey) {
+    liveSessionKeyRef.current = sessionKey;
+    hadActiveRunRef.current = isRunning;
+  } else if (isRunning) {
+    hadActiveRunRef.current = true;
+  }
+
+  const livePhaseAnnouncement = useMemo(() => {
+    const last = messages.length > 0 ? messages[messages.length - 1] : null;
+    if (!last || last.role !== "assistant") return "";
+    if (!isRunning) {
+      if (!hadActiveRunRef.current) return "";
+      if (last.error) return ru ? "Завершено с ошибкой." : "Response finished with error.";
+      return last.text.trim() ? (ru ? "Ответ готов." : "Response ready.") : "";
+    }
+    const activeTool = (last.tools || []).find((tool) => tool.resultText === undefined);
+    if (activeTool) {
+      const label = humanToolName(activeTool.name, lang);
+      return ru ? `Выполняется инструмент: ${label}.` : `Running tool: ${label}.`;
+    }
+    if (last.text.trim()) return ru ? "Генерируется ответ." : "Generating response.";
+    if (last.reasoning) return ru ? "Модель размышляет." : "Model is thinking.";
+    if (last.stage) return last.stage;
+    return ru ? "Подключение к модели." : "Connecting to model.";
+  }, [messages, isRunning, lang, ru, sessionKey]);
+
   return (
     <AssistantRuntimeProvider runtime={runtime}>
       <ChatMsgStoreContext.Provider value={msgStoreRef.current}>
       <ChatStableContext.Provider value={chatStableCtxValue}>
+      <div className="sr-only" aria-live="polite" aria-atomic="true">
+        {livePhaseAnnouncement}
+      </div>
       <ThreadPrimitive.Root
         className="relative flex h-full min-h-0 flex-col bg-transparent"
         onDragEnter={(e) => {
@@ -2212,7 +2244,7 @@ export function ChatView(props: ChatViewProps) {
               <div
                 role="listbox"
                 aria-label={ru ? "Слэш-команды" : "Slash commands"}
-                className="miyori-pop-up-left absolute bottom-full left-0 right-0 z-30 mb-2 overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] shadow-xl"
+                className="absolute bottom-full left-0 right-0 z-30 mb-2 overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] shadow-xl"
               >
                 {filteredSlash.map((item, idx) => (
                   <button
@@ -2643,6 +2675,7 @@ export function ChatView(props: ChatViewProps) {
                 onBlur={() => setComposerFocused(false)}
                 onChange={(e) => updateDraft(e.target.value)}
                 onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                   if (filteredSlash.length > 0) {
                     if (e.key === "ArrowDown") {
                       e.preventDefault();
@@ -2878,7 +2911,7 @@ export function ChatView(props: ChatViewProps) {
                                 updateDraft("");
                                 onSendNow(txt);
                               }}
-                              className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg bg-[var(--accent)] px-2 text-xs font-medium text-[var(--on-accent)] hover:bg-[var(--accent-hover)] @sm:px-2.5"
+                              className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg bg-[var(--accent)] px-2 text-xs font-medium text-[var(--on-accent)] transition-transform duration-100 hover:bg-[var(--accent-hover)] active:scale-[0.97] @sm:px-2.5"
                             >
                               <Zap className="h-3.5 w-3.5" />
                               <span className="hidden @sm:inline">{ru ? "Сейчас" : "Now"}</span>
@@ -2890,7 +2923,7 @@ export function ChatView(props: ChatViewProps) {
                         type="button"
                         aria-label={String(t.stopBtn)}
                         onClick={onCancelRun}
-                        className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg bg-[var(--accent)] px-2.5 text-xs font-medium text-[var(--on-accent)] hover:bg-[var(--accent-hover)] @sm:px-3"
+                        className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg bg-[var(--accent)] px-2.5 text-xs font-medium text-[var(--on-accent)] transition-transform duration-100 hover:bg-[var(--accent-hover)] active:scale-[0.97] @sm:px-3"
                       >
                         <Square className="h-3.5 w-3.5 fill-current" />
                         <span className="hidden @sm:inline">{t.stopBtn}</span>
@@ -2905,7 +2938,7 @@ export function ChatView(props: ChatViewProps) {
                         (!draft.trim() && pendingImages.length === 0 && pendingAttachments.length === 0)
                       }
                       onClick={() => void triggerSend()}
-                      className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg bg-[var(--accent)] px-2.5 text-xs font-medium text-[var(--on-accent)] hover:bg-[var(--accent-hover)] disabled:opacity-45 @sm:px-3.5"
+                      className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg bg-[var(--accent)] px-2.5 text-xs font-medium text-[var(--on-accent)] transition-transform duration-100 hover:bg-[var(--accent-hover)] active:scale-[0.97] disabled:opacity-45 disabled:active:scale-100 @sm:px-3.5"
                     >
                       <Send className="h-3.5 w-3.5" />
                       <span className="hidden @sm:inline">{t.sendBtn}</span>

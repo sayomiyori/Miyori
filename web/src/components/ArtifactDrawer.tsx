@@ -33,6 +33,8 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "@/lib/api";
+import { useFocusTrap } from "@/lib/use-focus-trap";
+import { usePrefsStore } from "@/store/prefs";
 import type { ArtifactItem, ProjectItem, UiLang, WorkspaceFileEntry } from "@/lib/types";
 import { MarkdownView } from "./MarkdownView";
 
@@ -166,13 +168,52 @@ export function ArtifactDrawer({
     setImageZoom("fit");
   }, [selectedPath]);
 
+  const zenMode = usePrefsStore((s) => s.zenMode);
+  const asideRef = useRef<HTMLElement>(null);
+  const [isNarrowViewport, setIsNarrowViewport] = useState(false);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const syncNarrow = () => setIsNarrowViewport(window.innerWidth < 1024);
+    syncNarrow();
+    window.addEventListener("resize", syncNarrow);
+    return () => window.removeEventListener("resize", syncNarrow);
+  }, []);
+
+  useFocusTrap(asideRef, open && (isMaximized || isNarrowViewport));
+
+  const getMaxDrawerWidth = useCallback(() => {
+    if (typeof window === "undefined") return 960;
+    const sidebarW = !zenMode && window.innerWidth >= 1024 ? 272 : 0;
+    return Math.min(1320, Math.max(360, window.innerWidth - sidebarW - 180));
+  }, [zenMode]);
+
+  const applyDrawerWidth = useCallback(
+    (nextRaw: number) => {
+      const clamped = Math.max(360, Math.min(getMaxDrawerWidth(), Math.round(nextRaw)));
+      setDrawerWidth(clamped);
+      try {
+        localStorage.setItem("miyori-drawer-width", String(clamped));
+      } catch {
+        // ignore storage errors
+      }
+    },
+    [getMaxDrawerWidth],
+  );
+
+  const cycleDrawerPreset = useCallback(() => {
+    const presets = [480, 640, 860];
+    const next = presets.find((p) => p > drawerWidth + 24) ?? presets[0];
+    applyDrawerWidth(next);
+  }, [drawerWidth, applyDrawerWidth]);
+
   const startResize = useCallback((e: React.PointerEvent) => {
     e.preventDefault();
     resizeCleanupRef.current?.();
     setResizing(true);
     let latestWidth = drawerWidth;
     const onMove = (ev: PointerEvent) => {
-      const maxW = Math.min(1320, Math.max(420, window.innerWidth - 180));
+      const maxW = getMaxDrawerWidth();
       const next = Math.max(360, Math.min(maxW, Math.round(window.innerWidth - ev.clientX)));
       latestWidth = next;
       setDrawerWidth(next);
@@ -195,7 +236,7 @@ export function ArtifactDrawer({
     window.addEventListener("pointerup", cleanup);
     window.addEventListener("pointercancel", cleanup);
     window.addEventListener("blur", cleanup);
-  }, [drawerWidth]);
+  }, [drawerWidth, getMaxDrawerWidth]);
 
   useEffect(() => {
     setSelectedPath("");
@@ -427,6 +468,10 @@ export function ArtifactDrawer({
     <>
       {resizing && <div className="fixed inset-0 z-50 cursor-col-resize select-none" />}
       <aside
+        ref={asideRef}
+        role={isMaximized || isNarrowViewport ? "dialog" : "complementary"}
+        aria-modal={isMaximized || isNarrowViewport ? true : undefined}
+        aria-label={ru ? "Панель файлов и холста" : "Project files and canvas drawer"}
         style={!isMaximized ? ({ "--drawer-w": `${drawerWidth}px` } as React.CSSProperties) : undefined}
         className={
           isMaximized
@@ -437,21 +482,36 @@ export function ArtifactDrawer({
         {!isMaximized && (
           <div
             role="separator"
+            tabIndex={0}
             aria-orientation="vertical"
-            aria-label={ru ? "Изменить ширину панели" : "Resize panel"}
-            title={ru ? "Потяните для изменения ширины (двойной клик — сброс)" : "Drag to resize (double-click to reset)"}
+            aria-valuemin={360}
+            aria-valuemax={1320}
+            aria-valuenow={drawerWidth}
+            aria-label={ru ? "Изменить ширину панели (стрелки влево/вправо)" : "Resize panel (Left/Right arrow keys)"}
+            title={ru ? "Потяните или используйте клавиши курсора (двойной клик — сброс)" : "Drag or use arrow keys to resize (double-click to reset)"}
             onPointerDown={startResize}
-            onDoubleClick={() => {
-              setDrawerWidth(600);
-              try {
-                localStorage.setItem("miyori-drawer-width", "600");
-              } catch {
-                // ignore
+            onKeyDown={(e) => {
+              if (e.key === "ArrowLeft") {
+                e.preventDefault();
+                applyDrawerWidth(drawerWidth + (e.shiftKey ? 100 : 40));
+              } else if (e.key === "ArrowRight") {
+                e.preventDefault();
+                applyDrawerWidth(drawerWidth - (e.shiftKey ? 100 : 40));
+              } else if (e.key === "Home") {
+                e.preventDefault();
+                applyDrawerWidth(360);
+              } else if (e.key === "End") {
+                e.preventDefault();
+                applyDrawerWidth(getMaxDrawerWidth());
+              } else if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                cycleDrawerPreset();
               }
             }}
+            onDoubleClick={() => applyDrawerWidth(600)}
             className="hidden lg:flex absolute left-0 top-0 bottom-0 w-2 -ml-1 cursor-col-resize z-30 items-center justify-center group"
           >
-            <span className="h-12 w-0.5 rounded-full bg-transparent transition-colors group-hover:bg-[var(--accent)]" />
+            <span className="h-12 w-0.5 rounded-full bg-transparent transition-colors group-hover:bg-[var(--accent)] group-focus-visible:bg-[var(--accent)]" />
           </div>
         )}
         {/* Header */}
@@ -481,6 +541,17 @@ export function ArtifactDrawer({
           </div>
 
           <div className="flex items-center gap-1">
+            {!isMaximized && (
+              <button
+                type="button"
+                onClick={cycleDrawerPreset}
+                aria-label={ru ? "Переключить ширину панели" : "Cycle panel width"}
+                title={ru ? "Переключить ширину панели (480 / 640 / 860 px)" : "Cycle panel width (480 / 640 / 860 px)"}
+                className="hidden lg:inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-1 font-mono text-[11px] text-[var(--muted)] hover:bg-[var(--surface-2)] hover:text-[var(--text)]"
+              >
+                <span>{drawerWidth}px</span>
+              </button>
+            )}
             {mode === "files" && files.length > 0 && (
               <button
                 type="button"

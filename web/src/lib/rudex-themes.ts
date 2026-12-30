@@ -455,7 +455,7 @@ export function applyRudexDomTheme(input: RudexDomInput, resolvedNextTheme?: str
   root.style.setProperty("--accent-border", vars.accentBorder);
   root.style.setProperty("--on-accent", onAccentColor(vars.accent));
   root.style.setProperty("--ok", vars.isDark ? "#4ade80" : "#1f7a53");
-  root.style.setProperty("--warn", vars.isDark ? "#f59e0b" : "#a66914");
+  root.style.setProperty("--warn", vars.isDark ? "#f59e0b" : "#8f5608");
   root.style.setProperty("--danger", vars.isDark ? "#f87171" : "#b91c1c");
 
   root.style.setProperty("--miyori-radius", `${input.cornerRadius}px`);

@@ -11,13 +11,9 @@ from typing import Any
 
 import httpx
 
+from .security import is_local_url as _is_local_url
+
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?…])\s+")
-
-
-def _is_local_url(url: str) -> bool:
-    from . import security
-
-    return security.is_local_url(url)
 
 
 def _timeout() -> float:

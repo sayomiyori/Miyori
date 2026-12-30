@@ -466,6 +466,8 @@ export function TelemetryView({
             <iframe
               title="External Telemetry Embed"
               src={safeGrafanaUrl}
+              sandbox="allow-scripts allow-same-origin allow-forms"
+              referrerPolicy="same-origin"
               className="mt-3 h-[440px] w-full rounded-xl border border-[var(--border)] bg-white"
             />
           )}

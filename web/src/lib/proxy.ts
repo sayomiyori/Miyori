@@ -1,5 +1,51 @@
 export const dynamic = "force-dynamic";
 
+const PROXY_HEADERS_TIMEOUT_MS = 600_000;
+const UNDICI_GLOBAL_DISPATCHER_SYM = Symbol.for("undici.globalDispatcher.1");
+let proxyDispatcherPromise: Promise<unknown> | null = null;
+
+const PROXY_ERROR_HEADERS: Record<string, string> = {
+  "X-Frame-Options": "SAMEORIGIN",
+  "Content-Security-Policy": "frame-ancestors 'self'",
+  "X-Content-Type-Options": "nosniff",
+  "Referrer-Policy": "same-origin",
+  "Cache-Control": "no-store",
+};
+
+function proxyErrorJson(detail: string, status: number): Response {
+  return Response.json({ detail }, { status, headers: PROXY_ERROR_HEADERS });
+}
+
+function getProxyDispatcher(): Promise<unknown> {
+  if (proxyDispatcherPromise) return proxyDispatcherPromise;
+  proxyDispatcherPromise = (async () => {
+    const g = globalThis as Record<symbol, unknown>;
+    if (!g[UNDICI_GLOBAL_DISPATCHER_SYM]) {
+      try {
+        await fetch("data:text/plain,");
+      } catch {
+        // ignore bootstrap error
+      }
+    }
+    const baseDispatcher = g[UNDICI_GLOBAL_DISPATCHER_SYM] as
+      | { constructor?: new (opts: Record<string, unknown>) => unknown }
+      | undefined;
+    const AgentCtor = baseDispatcher?.constructor;
+    if (typeof AgentCtor === "function") {
+      try {
+        return new AgentCtor({
+          headersTimeout: PROXY_HEADERS_TIMEOUT_MS,
+          bodyTimeout: 0,
+        });
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  })();
+  return proxyDispatcherPromise;
+}
+
 const PASSTHROUGH_HEADERS = [
   "authorization",
   "x-miyori-request",
@@ -59,7 +105,7 @@ export async function proxyToUpstream(
 ): Promise<Response> {
   const trustProxy = isTrustProxy();
   if (!checkOriginMatchesHost(req, trustProxy)) {
-    return Response.json({ detail: "origin not allowed" }, { status: 403 });
+    return proxyErrorJson("origin not allowed", 403);
   }
 
   for (const seg of pathParts) {
@@ -67,7 +113,7 @@ export async function proxyToUpstream(
     try {
       decoded = decodeURIComponent(seg);
     } catch {
-      return Response.json({ detail: "invalid path segment" }, { status: 400 });
+      return proxyErrorJson("invalid path segment", 400);
     }
     if (
       seg === "." ||
@@ -79,7 +125,7 @@ export async function proxyToUpstream(
       decoded.includes("/") ||
       decoded.includes("\\")
     ) {
-      return Response.json({ detail: "invalid path segment" }, { status: 400 });
+      return proxyErrorJson("invalid path segment", 400);
     }
   }
 
@@ -110,12 +156,16 @@ export async function proxyToUpstream(
   }
 
   const hasBody = req.method !== "GET" && req.method !== "HEAD";
-  const init: RequestInit & { duplex?: "half" } = {
+  const dispatcher = await getProxyDispatcher();
+  const init: RequestInit & { duplex?: "half"; dispatcher?: unknown } = {
     method: req.method,
     headers,
     redirect: "manual",
     signal: req.signal,
   };
+  if (dispatcher) {
+    init.dispatcher = dispatcher;
+  }
   if (hasBody && req.body) {
     init.body = req.body;
     init.duplex = "half";
@@ -126,7 +176,7 @@ export async function proxyToUpstream(
     upstream = await fetch(target, init);
   } catch (err) {
     const msg = err instanceof Error ? err.message : "upstream unreachable";
-    return Response.json({ detail: `proxy error: ${msg}` }, { status: 502 });
+    return proxyErrorJson(`proxy error: ${msg}`, 502);
   }
 
   const outHeaders = new Headers();
@@ -145,6 +195,7 @@ export async function proxyToUpstream(
     "x-content-type-options",
     "x-frame-options",
     "referrer-policy",
+    "permissions-policy",
     "x-accel-buffering",
     "retry-after",
   ]) {

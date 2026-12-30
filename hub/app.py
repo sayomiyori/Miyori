@@ -119,6 +119,19 @@ app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 security = HTTPBasic(auto_error=False)
 
 
+@app.middleware("http")
+async def _security_headers_middleware(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+    response.headers.setdefault("Content-Security-Policy", "frame-ancestors 'self'")
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "same-origin")
+    response.headers.setdefault("Permissions-Policy", "camera=(), geolocation=(), payment=(), usb=()")
+    if (request.url.path or "").startswith("/api/"):
+        response.headers.setdefault("Cache-Control", "no-store")
+    return response
+
+
 def auth(request: Request, cred: HTTPBasicCredentials | None = Depends(security)) -> str:
     if not PASS:
         raise HTTPException(503, "hub password not configured")
@@ -485,12 +498,13 @@ PAGE = """<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Miyori - models</title><link rel="stylesheet" href="app.css"></head>
 <body>
+<a class="skip-link" href="#main-content">Skip to main content</a>
 <header>
   <div class="brand"><span class="logo">MI</span> Miyori <b>hub</b></div>
   <div class="sub">models, GPUs, benchmarks - self-hosted</div>
-  <nav><a href="/hub/">board</a><a href="/agent/">agent</a><a href="/">chat</a></nav>
+  <nav aria-label="Primary navigation"><a href="/hub/">board</a><a href="/agent/">agent</a><a href="/">chat</a></nav>
 </header>
-<main>
+<main id="main-content" tabindex="-1">
 <section class="panel">
   <div class="phead"><h2>Models and GPUs</h2>
     <div class="tools"><button id="checkbtn" class="ghost">check catalog</button>
@@ -506,7 +520,7 @@ PAGE = """<!doctype html>
 <section class="panel">
   <div class="phead"><h2>Model tests</h2>
     <div class="tools">
-      <select id="testmodel"></select>
+      <select id="testmodel" aria-label="Model under test"></select>
       <button id="runall" class="primary">run all</button>
       <span id="tmsg" class="dim"></span>
     </div></div>
@@ -617,12 +631,12 @@ function modelOptions(current){
 function renderRoles(){
   const rows = Object.entries(M.roles||{}).map(([role, model]) =>
     `<div class="rrow"><b>${esc(role)}</b>
-      <select data-role="${esc(role)}">${modelOptions(model)}</select>
+      <select data-role="${esc(role)}" aria-label="Model for role ${esc(role)}">${modelOptions(model)}</select>
       <button class="primary" data-goswitch="${esc(role)}">switch</button></div>`).join('') || '';
   $('roles').innerHTML = rows + `
     <div class="rrow"><b>＋</b>
-      <input id="newrole" placeholder="role name">
-      <select id="newrolemodel">${modelOptions('')}</select>
+      <input id="newrole" aria-label="New role name" placeholder="role name">
+      <select id="newrolemodel" aria-label="Model for new role">${modelOptions('')}</select>
       <button class="ghost" id="addrole">add</button></div>`;
 
   document.querySelectorAll('button[data-goswitch]').forEach(btn => {
@@ -703,7 +717,7 @@ function renderProfileCardHtml(m){
   const isSeppia = m.backend === 'seppia';
   const existsWarn = (isLlama || m.backend === 'vllm' || m.backend === 'command') && m.model_exists === false ? '<span class="bad">model file missing</span>' : '';
   return `<article class="mcard ${m.online?'on':(m.running?'load':'off')}" data-id="${esc(m.id)}">
-    <div class="mttl"><div class="mtop"><input class="f-label" value="${esc(m.label)}">${status}</div>
+    <div class="mttl"><div class="mtop"><input class="f-label" aria-label="Display label for ${esc(m.id)}" value="${esc(m.label)}">${status}</div>
       <div class="mid">${esc(m.id)} · ${esc(m.backend)} ${existsWarn}</div></div>
     ${!isExternal ? `
       <div class="frow"><span class="flab">GPUs</span>${gpuBoxes}</div>
@@ -722,7 +736,7 @@ function renderProfileCardHtml(m){
       ${isSeppia ? `<label class="wide">weights dir (cwd)<input class="f-cwd" value="${esc(m.cwd||'')}" spellcheck="false"></label>` : ''}
       <label class="wide">model file${isSeppia ? ' (optional)' : ''}<input class="f-path" value="${esc(m.model_path||'')}" spellcheck="false"></label>
       ${(isLlama || isSeppia) ? `<label class="wide">mmproj<input class="f-mmproj" value="${esc(m.mmproj||'')}" spellcheck="false"></label>` : ''}
-      <div class="frow"><span class="flab">flags</span><textarea class="f-args" rows="2" spellcheck="false">${esc((m.args||[]).join(' '))}</textarea></div>
+      <div class="frow"><span class="flab">flags</span><textarea class="f-args" aria-label="Launch flags for ${esc(m.id)}" rows="2" spellcheck="false">${esc((m.args||[]).join(' '))}</textarea></div>
       <label class="chk"><input type="checkbox" class="f-auto" ${m.autostart?'checked':''}> start with the server</label>
     ` : `
       <div class="frow"><span class="flab">GPUs</span>${(m.gpus||[]).length
