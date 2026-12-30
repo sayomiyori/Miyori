@@ -372,8 +372,7 @@ def resolve_model(model_id: str) -> dict[str, Any] | None:
     }
 
 
-def _is_local_url(base: str) -> bool:
-    return security.is_local_url(base)
+_is_local_url = security.is_local_url
 
 
 try:

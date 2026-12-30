@@ -27,6 +27,14 @@ services:
       - no-new-privileges:true
     tmpfs:
       - /tmp:rw,nosuid,noexec,size=256m
+    mem_limit: 1g
+    pids_limit: 256
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os,socket; s=socket.create_connection(('127.0.0.1', int(os.environ.get('DOCS_PORT', 9101))), 2); s.close()"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
     command: ['python', '-m', 'miyori_mcp.docs_srv']
     ports:
       - '127.0.0.1:9101:9101'
@@ -52,6 +60,14 @@ services:
       - no-new-privileges:true
     tmpfs:
       - /tmp:rw,nosuid,noexec,size=256m
+    mem_limit: 1g
+    pids_limit: 256
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os,socket; s=socket.create_connection(('127.0.0.1', int(os.environ.get('COMFY_PORT', 9102))), 2); s.close()"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
     command: ['python', '-m', 'miyori_mcp.comfy_srv']
     # Host network avoids Linux UFW drops on bridge->host-gateway and reaches
     # ComfyUI bound strictly to 127.0.0.1; MCP_HOST keeps :9102 loopback-only.
@@ -82,6 +98,14 @@ services:
       - no-new-privileges:true
     tmpfs:
       - /tmp:rw,nosuid,noexec,size=256m
+    mem_limit: 512m
+    pids_limit: 128
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os,socket; s=socket.create_connection(('127.0.0.1', int(os.environ.get('ONEC_PORT', 9103))), 2); s.close()"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
     command: ['python', '-m', 'miyori_mcp.onec_srv']
     network_mode: host
     env_file:
@@ -111,6 +135,14 @@ services:
       - no-new-privileges:true
     tmpfs:
       - /tmp:rw,nosuid,noexec,size=256m
+    mem_limit: 1g
+    pids_limit: 256
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os,socket; s=socket.create_connection(('127.0.0.1', int(os.environ.get('MEDIA_PORT', 9104))), 2); s.close()"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
     command: ['python', '-m', 'miyori_mcp.media_srv']
     network_mode: host
     env_file:
@@ -135,6 +167,14 @@ services:
       - no-new-privileges:true
     tmpfs:
       - /tmp:rw,nosuid,size=256m
+    mem_limit: 512m
+    pids_limit: 128
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os,socket; s=socket.create_connection(('127.0.0.1', int(os.environ.get('SHELL_PORT', 9105))), 2); s.close()"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
     command: ['python', '-m', 'miyori_mcp.shell_srv']
     ports:
       - '127.0.0.1:9105:9105'
@@ -162,6 +202,8 @@ services:
       - no-new-privileges:true
     tmpfs:
       - /tmp:rw,nosuid,noexec,size=256m
+    mem_limit: 512m
+    pids_limit: 128
     ports:
       - '127.0.0.1:9100:3000'
     command:
@@ -192,6 +234,14 @@ services:
       - no-new-privileges:true
     tmpfs:
       - /tmp:rw,nosuid,noexec,size=256m
+    mem_limit: 1g
+    pids_limit: 256
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os,socket; s=socket.create_connection(('127.0.0.1', int(os.environ.get('EIS_MCP_PORT', 9106))), 2); s.close()"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
     command: ['python', '-m', 'miyori_mcp.eis_srv']
     network_mode: host
     env_file:

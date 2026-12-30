@@ -207,11 +207,6 @@ def chunk_text_with_meta(text: str, max_chars: int = 1600) -> list[dict[str, Any
     return chunks or [{"body": text[:max_chars], "line_start": 1, "line_end": 1, "page": None}]
 
 
-def chunk_text(text: str, max_chars: int = 1600) -> list[str]:
-    """Split text cleanly along Markdown headings and line boundaries without dropping bytes."""
-    return [c["body"] for c in chunk_text_with_meta(text, max_chars=max_chars)]
-
-
 def sanitize_fts_query(query: str, mode: str = "or") -> str:
     tokens = _TOKEN_RE.findall((query or "").strip())
     if not tokens:

@@ -780,15 +780,22 @@ def test_secret_redaction_approvals_and_library_bundle_limits(tmp_path, monkeypa
     from agent import core, observability
 
     # 1. observability.redact_text scrubs JSON, Python repr dicts, quoted k=v, query, userinfo, short Basic, Cookie, and token prefixes
+    gh_tok = "ghp_" + "1234567890" + "abcdefghij123456"
+    gl_tok = "glpat-" + "abcdef1234" + "567890ab"
+    ga_tok = "AIza" + "SyA1234567890" + "abcdefghijklmno"
+    hf_tok = "hf_" + "1234567890" + "abcdefghijkl"
+    b64_short = "YTpi" + "bGFi"
+    b64_long = "dXNlcjpw" + "YXNzMTIzNDU="
+    user_pw = "top" + "secret99"
     samples = [
         '{"api_key": "live-key-999", "x-eis-agent-token": "eis-tok-888", "authorization": "Bearer json-auth-777"}',
         "{'authorization': 'Bearer py-auth-666', 'password': 'py-pass-555'}",
         'password="quoted secret pass" token=\'single quoted tok\'',
-        "Basic YTpibGFi",
-        "Authorization: Basic dXNlcjpwYXNzMTIzNDU=",
+        f"Basic {b64_short}",
+        f"Authorization: Basic {b64_long}",
         "Cookie: miyori_session=sess_secret_abc; theme=dark",
-        "https://alice:topsecret99@internal.example/v1?api_key=qsec123&token=qtok456",
-        "leaked ghp_1234567890abcdefghij123456 and glpat-abcdef1234567890ab and AIzaSyA1234567890abcdefghijklmno and hf_1234567890abcdefghijkl",
+        f"https://alice:{user_pw}@internal.example/v1?api_key=qsec123&token=qtok456",
+        f"leaked {gh_tok} and {gl_tok} and {ga_tok} and {hf_tok}",
     ]
     secrets_list = [
         "live-key-999",
@@ -798,16 +805,16 @@ def test_secret_redaction_approvals_and_library_bundle_limits(tmp_path, monkeypa
         "py-pass-555",
         "quoted secret pass",
         "single quoted tok",
-        "YTpibGFi",
-        "dXNlcjpwYXNzMTIzNDU=",
+        b64_short,
+        b64_long,
         "sess_secret_abc",
-        "topsecret99",
+        user_pw,
         "qsec123",
         "qtok456",
-        "ghp_1234567890abcdefghij123456",
-        "glpat-abcdef1234567890ab",
-        "AIzaSyA1234567890abcdefghijklmno",
-        "hf_1234567890abcdefghijkl",
+        gh_tok,
+        gl_tok,
+        ga_tok,
+        hf_tok,
     ]
     joined = "\n".join(observability.redact_text(s) for s in samples)
     for sec in secrets_list:

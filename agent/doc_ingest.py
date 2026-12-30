@@ -56,10 +56,7 @@ def _sniff_image_mime(blob: bytes) -> str:
     return "image/png"
 
 
-def _is_local_url(url: str) -> bool:
-    from . import security
-
-    return security.is_local_url(url)
+from .security import is_local_url as _is_local_url
 
 
 def _normalize_ocr_response(data: Any) -> str:

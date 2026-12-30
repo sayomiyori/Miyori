@@ -1,4 +1,4 @@
-﻿"""MCP client supporting stdio and Streamable-HTTP (JSON-RPC 2025-06-18).
+"""MCP client supporting stdio and Streamable-HTTP (JSON-RPC 2025-06-18).
 
 Sync on purpose; the agent calls it through asyncio.to_thread.
 """
@@ -1068,43 +1068,6 @@ class McpServer:
             hdrs = {k: v for k, v in hdrs.items() if k.lower() not in ("x-eis-reader-token", "x-eis-agent-token")}
             hdrs["X-EIS-Reader-Token"] = eis_reader.get()
         return hdrs
-
-    def _parse_sse_result(self, text: str, rid: int) -> dict[str, Any]:
-        buf: list[str] = []
-        last_msg: dict[str, Any] | None = None
-        for raw_line in text.splitlines():
-            line = raw_line.rstrip("\r")
-            if not line:
-                if buf:
-                    payload = "\n".join(buf)
-                    buf.clear()
-                    try:
-                        msg = json.loads(payload)
-                    except ValueError:
-                        continue
-                    if isinstance(msg, dict):
-                        last_msg = msg
-                        if msg.get("id") == rid:
-                            if "error" in msg:
-                                raise McpRpcError(f"{self.name}: {msg['error'].get('message', 'rpc error')}")
-                            return msg.get("result") or {}
-                continue
-            if line.startswith("data:"):
-                buf.append(line[5:].lstrip())
-        if buf:
-            try:
-                msg = json.loads("\n".join(buf))
-                if isinstance(msg, dict):
-                    last_msg = msg
-                    if msg.get("id") == rid:
-                        if "error" in msg:
-                            raise McpRpcError(f"{self.name}: {msg['error'].get('message', 'rpc error')}")
-                        return msg.get("result") or {}
-            except ValueError:
-                pass
-        if last_msg and "error" in last_msg:
-            raise McpRpcError(f"{self.name}: {last_msg['error'].get('message', 'rpc error')}")
-        raise McpTransportError(f"{self.name}: missing SSE result for id {rid}")
 
     def _read_http_body_capped(
         self,

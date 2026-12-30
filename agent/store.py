@@ -49,9 +49,6 @@ class _PooledConn:
         except sqlite3.Error:
             self._evict()
 
-    def real_close(self):
-        self._evict()
-
     def __enter__(self):
         return self._raw.__enter__()
 
