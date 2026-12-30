@@ -28,6 +28,8 @@ FRONTEND = ("127.0.0.1", int(os.environ.get("MIYORI_GW_FRONTEND_PORT", "8080")))
 GRAFANA = ("127.0.0.1", int(os.environ.get("MIYORI_GW_GRAFANA_PORT", "3001")))
 HEADER_TIMEOUT = float(os.environ.get("MIYORI_GW_HEADER_TIMEOUT", "30"))
 IDLE_TIMEOUT = float(os.environ.get("MIYORI_GW_IDLE_TIMEOUT", "600"))
+WRITE_TIMEOUT = max(0.05, float(os.environ.get("MIYORI_GW_WRITE_TIMEOUT", "30")))
+ERROR_WRITE_TIMEOUT = min(5.0, WRITE_TIMEOUT)
 MAX_CONNS = max(1, int(os.environ.get("MIYORI_GW_MAX_CONNS", "256")))
 WS_CLOSE_DRAIN_S = float(os.environ.get("MIYORI_GW_WS_CLOSE_DRAIN", "2.0"))
 TRUST_PROXY = os.environ.get("MIYORI_GW_TRUST_PROXY", "0").strip().lower() in {"1", "true", "yes", "on"}
@@ -222,6 +224,11 @@ async def _close_writer(w: asyncio.StreamWriter) -> None:
         await w.wait_closed()
 
 
+async def _drain_with_timeout(writer: asyncio.StreamWriter, timeout: float | None = None) -> None:
+    eff = WRITE_TIMEOUT if timeout is None else max(0.05, float(timeout))
+    await asyncio.wait_for(writer.drain(), timeout=eff)
+
+
 async def pump(
     src: asyncio.StreamReader,
     dst: asyncio.StreamWriter,
@@ -256,7 +263,7 @@ async def pump(
             if last_active is not None:
                 last_active[0] = loop.time()
             dst.write(chunk)
-            await dst.drain()
+            await _drain_with_timeout(dst)
             if last_active is not None:
                 last_active[0] = loop.time()
     except (ConnectionError, asyncio.CancelledError, asyncio.TimeoutError, OSError):
@@ -269,10 +276,10 @@ async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> 
         await asyncio.wait_for(sem.acquire(), timeout=15.0)
     except asyncio.TimeoutError:
         body = b"gateway overloaded"
-        with contextlib.suppress(OSError):
+        with contextlib.suppress(OSError, asyncio.TimeoutError):
             writer.write(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: " +
                          str(len(body)).encode() + b"\r\n\r\n" + body)
-            await writer.drain()
+            await _drain_with_timeout(writer, ERROR_WRITE_TIMEOUT)
         await _close_writer(writer)
         return
     try:
@@ -298,9 +305,9 @@ async def _handle_acquired(reader: asyncio.StreamReader, writer: asyncio.StreamW
     peer_ip = peer[0] if isinstance(peer, tuple) and peer else ""
     prepared = rewrite(header, client_ip=peer_ip)
     if prepared is None:
-        with contextlib.suppress(OSError):
+        with contextlib.suppress(OSError, asyncio.TimeoutError):
             writer.write(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
-            await writer.drain()
+            await _drain_with_timeout(writer, ERROR_WRITE_TIMEOUT)
         await _close_writer(writer)
         return
     new_header, backend = prepared
@@ -312,10 +319,10 @@ async def _handle_acquired(reader: asyncio.StreamReader, writer: asyncio.StreamW
         up_reader, up_writer = await asyncio.wait_for(asyncio.open_connection(*backend), timeout=10)
     except (OSError, asyncio.TimeoutError):
         body = b"backend not running"
-        with contextlib.suppress(OSError):
+        with contextlib.suppress(OSError, asyncio.TimeoutError):
             writer.write(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: " +
                          str(len(body)).encode() + b"\r\n\r\n" + body)
-            await writer.drain()
+            await _drain_with_timeout(writer, ERROR_WRITE_TIMEOUT)
         await _close_writer(writer)
         return
 
@@ -323,7 +330,7 @@ async def _handle_acquired(reader: asyncio.StreamReader, writer: asyncio.StreamW
     t_res: asyncio.Task[None] | None = None
     try:
         up_writer.write(new_header)
-        await up_writer.drain()
+        await _drain_with_timeout(up_writer)
         if is_ws:
             try:
                 resp_header = await asyncio.wait_for(up_reader.readuntil(b"\r\n\r\n"), timeout=HEADER_TIMEOUT)
@@ -338,7 +345,7 @@ async def _handle_acquired(reader: asyncio.StreamReader, writer: asyncio.StreamW
             resp_first = resp_header.split(b"\r\n", 1)[0]
             if resp_first.startswith((b"HTTP/1.1 101 ", b"HTTP/1.1 101\r", b"HTTP/1.0 101 ")):
                 writer.write(resp_header)
-                await writer.drain()
+                await _drain_with_timeout(writer)
                 last_active = [asyncio.get_running_loop().time()]
                 t_req = asyncio.create_task(pump(reader, up_writer, last_active=last_active))
                 t_res = asyncio.create_task(pump(up_reader, writer, last_active=last_active))
@@ -357,7 +364,7 @@ async def _handle_acquired(reader: asyncio.StreamReader, writer: asyncio.StreamW
                 ]
                 out_lines.append(b"Connection: close")
                 writer.write(b"\r\n".join(out_lines) + b"\r\n\r\n")
-                await writer.drain()
+                await _drain_with_timeout(writer)
                 status_parts = resp_first.split(b" ")
                 status_code = status_parts[1] if len(status_parts) >= 2 else b""
                 cl_val: int | None = None
@@ -383,7 +390,7 @@ async def _handle_acquired(reader: asyncio.StreamReader, writer: asyncio.StreamW
                         if not chunk:
                             break
                         writer.write(chunk)
-                        await writer.drain()
+                        await _drain_with_timeout(writer)
                         rem -= len(chunk)
         else:
             t_req = asyncio.create_task(pump(reader, up_writer))

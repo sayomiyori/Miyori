@@ -814,11 +814,15 @@ def _make_handler(engine: _StudioFlowEngine) -> type[BaseHTTPRequestHandler]:
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
-        def _send_json(self, status: int, payload: dict[str, Any]) -> None:
+        def _send_json(self, status: int, payload: dict[str, Any], *, close: bool = False) -> None:
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            if close:
+                self.close_connection = True
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
+            if close:
+                self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(body)
 
@@ -830,18 +834,18 @@ def _make_handler(engine: _StudioFlowEngine) -> type[BaseHTTPRequestHandler]:
 
         def do_POST(self) -> None:  # noqa: N802
             if urlsplit(self.path).path != "/process":
-                self._send_json(404, {"ok": False, "error": "Not found"})
+                self._send_json(404, {"ok": False, "error": "Not found"}, close=True)
                 return
             try:
                 content_len = int(self.headers.get("Content-Length") or "0")
             except ValueError:
-                self._send_json(400, {"ok": False, "error": "Invalid Content-Length"})
+                self._send_json(400, {"ok": False, "error": "Invalid Content-Length"}, close=True)
                 return
             if content_len <= 0:
-                self._send_json(400, {"ok": False, "error": "Empty request body"})
+                self._send_json(400, {"ok": False, "error": "Empty request body"}, close=True)
                 return
             if content_len > _MAX_BODY_BYTES:
-                self._send_json(413, {"ok": False, "error": "Payload exceeds limit"})
+                self._send_json(413, {"ok": False, "error": "Payload exceeds limit"}, close=True)
                 return
 
             try:
@@ -944,6 +948,7 @@ def main() -> None:
 
     threading.Thread(target=_watchdog, daemon=True, name="studioflow-idle-watchdog").start()
     server = ThreadingHTTPServer((args.host, args.port), _make_handler(engine))
+    server.daemon_threads = True
     try:
         server.serve_forever()
     except KeyboardInterrupt:

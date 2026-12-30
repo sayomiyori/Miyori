@@ -85,6 +85,7 @@ def _validate_hf_revision(revision: str, *, default_sha: str, label: str = "BiRe
 
 DEFAULT_MODEL_ID = _env("MIYORI_BG_MODEL", "ZhengPeng7/BiRefNet")
 DEFAULT_MODEL_REVISION = _env("MIYORI_BG_REVISION", _env("HF_HUB_REVISION", PINNED_BIREFNET_REVISION))
+DEFAULT_GPU = _env("MIYORI_BG_GPU", "2")
 DEFAULT_IDLE_SECONDS = max(30, _env_int("MIYORI_BG_IDLE_SECONDS", 300))
 DEFAULT_MIN_FREE_MIB = max(512, _env_int("MIYORI_BG_MIN_FREE_MIB", 2500))
 
@@ -98,12 +99,14 @@ class _BgEngine:
         idle_seconds: int,
         min_free_mib: int,
         revision: str = "",
+        preferred_gpu: str = "",
     ) -> None:
         self.model_id = model_id
         eff_rev = (revision or "").strip() or _env(
             "MIYORI_BG_REVISION", _env("HF_HUB_REVISION", PINNED_BIREFNET_REVISION)
         )
         self.revision = _validate_hf_revision(eff_rev, default_sha=PINNED_BIREFNET_REVISION, label="BiRefNet")
+        self.preferred_gpu = (preferred_gpu or "").strip() or _env("MIYORI_BG_GPU", "2")
         self.idle_seconds = idle_seconds
         self.min_free_mib = min_free_mib
         self._lock = threading.Lock()
@@ -119,6 +122,7 @@ class _BgEngine:
                 "model": self.model_id,
                 "loaded": self._model is not None,
                 "device": self._device,
+                "preferred_gpu": self.preferred_gpu,
                 "idle_seconds": self.idle_seconds,
             }
 
@@ -132,15 +136,46 @@ class _BgEngine:
         return self._local_dir
 
     @staticmethod
-    def _pick_device(torch: Any, min_free_mib: int) -> str:
+    def _pick_device(torch: Any, min_free_mib: int, preferred_gpu: str = "2") -> str:
         if not torch.cuda.is_available():
             return "cpu"
+        pref = (preferred_gpu or "2").strip().lower()
+        if pref == "cpu":
+            return "cpu"
+        allow_gpu0 = _env("MIYORI_BG_ALLOW_GPU0", "") == "1"
         allow_gpu1 = _env("MIYORI_BG_ALLOW_GPU1", "") == "1"
         visible_ids = _visible_physical_gpu_ids()
+        count = int(torch.cuda.device_count())
+        if count <= 0:
+            return "cpu"
         min_bytes = min_free_mib * 1024 * 1024
+
+        if pref != "auto":
+            try:
+                want_phys = int(pref)
+            except ValueError:
+                return "cpu"
+            if want_phys == 1 and not allow_gpu1:
+                return "cpu"
+            if want_phys == 0 and not allow_gpu0:
+                return "cpu"
+            if visible_ids is not None:
+                if want_phys not in visible_ids:
+                    return "cpu"
+                logical_idx = visible_ids.index(want_phys)
+            else:
+                logical_idx = want_phys
+            if not (0 <= logical_idx < count):
+                return "cpu"
+            try:
+                free_b, _total_b = torch.cuda.mem_get_info(logical_idx)
+            except Exception:
+                return "cpu"
+            return f"cuda:{logical_idx}" if free_b >= min_bytes else "cpu"
+
         best_idx = -1
         best_free = 0
-        for idx in range(torch.cuda.device_count()):
+        for idx in range(count):
             if visible_ids is not None:
                 if idx >= len(visible_ids):
                     continue
@@ -148,6 +183,8 @@ class _BgEngine:
             else:
                 phys = idx
             if phys == 1 and not allow_gpu1:
+                continue
+            if phys == 0 and not allow_gpu0:
                 continue
             try:
                 free_b, _total_b = torch.cuda.mem_get_info(idx)
@@ -199,7 +236,7 @@ class _BgEngine:
             return self._model, self._device, torch
 
         local_dir = self._ensure_snapshot()
-        device = self._pick_device(torch, self.min_free_mib)
+        device = self._pick_device(torch, self.min_free_mib, self.preferred_gpu)
         model: Any = None
         try:
             from transformers import AutoModelForImageSegmentation
@@ -447,11 +484,15 @@ def _make_handler(engine: _BgEngine) -> type[BaseHTTPRequestHandler]:
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
-        def _send_json(self, status: int, payload: dict[str, Any]) -> None:
+        def _send_json(self, status: int, payload: dict[str, Any], *, close: bool = False) -> None:
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            if close:
+                self.close_connection = True
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
+            if close:
+                self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(body)
 
@@ -465,18 +506,18 @@ def _make_handler(engine: _BgEngine) -> type[BaseHTTPRequestHandler]:
         def do_POST(self) -> None:  # noqa: N802
             parsed = urlsplit(self.path)
             if parsed.path != "/remove-bg":
-                self._send_json(404, {"error": "Not found"})
+                self._send_json(404, {"error": "Not found"}, close=True)
                 return
             try:
                 content_len = int(self.headers.get("Content-Length") or "0")
             except ValueError:
-                self._send_json(400, {"error": "Invalid Content-Length"})
+                self._send_json(400, {"error": "Invalid Content-Length"}, close=True)
                 return
             if content_len <= 0:
-                self._send_json(400, {"error": "Empty request body"})
+                self._send_json(400, {"error": "Empty request body"}, close=True)
                 return
             if content_len > _MAX_BODY_BYTES:
-                self._send_json(413, {"error": "Image too large"})
+                self._send_json(413, {"error": "Image too large"}, close=True)
                 return
             raw = self.rfile.read(content_len)
             qs = parse_qs(parsed.query)
@@ -516,6 +557,7 @@ def main() -> None:
     parser.add_argument("--host", default=_env("MIYORI_BG_HOST", "127.0.0.1"))
     parser.add_argument("--port", type=int, default=_env_int("MIYORI_BG_PORT", 8189))
     parser.add_argument("--model", default=DEFAULT_MODEL_ID)
+    parser.add_argument("--gpu", default=_env("MIYORI_BG_GPU", "2"))
     parser.add_argument("--idle-seconds", type=int, default=DEFAULT_IDLE_SECONDS)
     parser.add_argument("--min-free-mib", type=int, default=DEFAULT_MIN_FREE_MIB)
     args = parser.parse_args()
@@ -524,6 +566,7 @@ def main() -> None:
         model_id=args.model,
         idle_seconds=max(30, args.idle_seconds),
         min_free_mib=max(512, args.min_free_mib),
+        preferred_gpu=args.gpu,
     )
 
     stop_event = threading.Event()
@@ -534,6 +577,7 @@ def main() -> None:
 
     threading.Thread(target=_watchdog, daemon=True, name="bg-idle-watchdog").start()
     server = ThreadingHTTPServer((args.host, args.port), _make_handler(engine))
+    server.daemon_threads = True
     try:
         server.serve_forever()
     except KeyboardInterrupt:
