@@ -38,6 +38,9 @@ CATALOG = Path(os.environ.get("MIYORI_MODELS_FILE", _DEFAULT_CATALOG))
 _INITIAL_CATALOG = CATALOG
 STATE = Path(os.environ.get("MIYORI_MODELS_STATE", MODELS_DIR / "state.json"))
 LOCK = Path(os.environ.get("MIYORI_MODELS_LOCK", MODELS_DIR / "state.lock"))
+SWITCH_LOCK_FILE = Path(os.environ.get("MIYORI_MODELS_SWITCH_LOCK", MODELS_DIR / "switch.lock"))
+_INITIAL_SWITCH_LOCK_FILE = SWITCH_LOCK_FILE
+SWITCH_LOCK_TIMEOUT = max(1.0, float(os.environ.get("MIYORI_MODELS_SWITCH_LOCK_TIMEOUT", "120")))
 LOG_DIR = Path(os.environ.get("MIYORI_MODELS_LOG", ROOT / "logs"))
 LLAMA = os.environ.get("MIYORI_LLAMA_BIN", str(ROOT / "bin" / "llama-server"))
 VLLM = os.environ.get("MIYORI_VLLM_BIN", str(Path.home() / ".local/share/miyori/vllm/bin/vllm"))
@@ -126,8 +129,67 @@ def _write_json(path: Path, data: dict) -> None:
 _THREAD_LOCK = threading.RLock()
 _LOCK_DEPTH = threading.local()
 _SWITCH_LOCK = threading.RLock()
+_SWITCH_LOCK_DEPTH = threading.local()
 _BOOT_PIDS_LOCK = threading.Lock()
 _MANAGED_BOOT_PIDS: set[int] = set()
+
+
+def _switch_lock_path() -> Path:
+    if SWITCH_LOCK_FILE != _INITIAL_SWITCH_LOCK_FILE:
+        return SWITCH_LOCK_FILE
+    return LOCK.parent / "switch.lock"
+
+
+@contextlib.contextmanager
+def _acquire_file_lock(lock_path: Path, timeout: float = 30.0) -> Iterator[None]:
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "a+b") as fh:
+        if os.name == "nt":
+            import msvcrt
+
+            fh.seek(0, os.SEEK_END)
+            if fh.tell() == 0:
+                fh.write(b"0")
+                fh.flush()
+            fh.seek(0)
+            deadline = time.monotonic() + max(0.05, float(timeout))
+            locked = False
+            while True:
+                try:
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    locked = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise RegistryError(f"timed out waiting for registry lock {lock_path}")
+                    time.sleep(0.02)
+            try:
+                yield
+            finally:
+                if locked:
+                    fh.seek(0)
+                    with contextlib.suppress(OSError):
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            deadline = time.monotonic() + max(0.05, float(timeout))
+            locked = False
+            while True:
+                try:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked = True
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise RegistryError(f"timed out waiting for registry lock {lock_path}")
+                    time.sleep(0.02)
+            try:
+                yield
+            finally:
+                if locked:
+                    with contextlib.suppress(OSError):
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
 @contextlib.contextmanager
@@ -141,47 +203,31 @@ def _lock() -> Iterator[None]:
             finally:
                 _LOCK_DEPTH.depth = depth
             return
-        LOCK.parent.mkdir(parents=True, exist_ok=True)
         _LOCK_DEPTH.depth = 1
         try:
-            with open(LOCK, "a+b") as fh:
-                if os.name == "nt":
-                    import msvcrt
-
-                    fh.seek(0, os.SEEK_END)
-                    if fh.tell() == 0:
-                        fh.write(b"0")
-                        fh.flush()
-                    fh.seek(0)
-                    deadline = time.monotonic() + 30.0
-                    locked = False
-                    while True:
-                        try:
-                            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
-                            locked = True
-                            break
-                        except OSError:
-                            if time.monotonic() >= deadline:
-                                raise RegistryError(f"timed out waiting for registry lock {LOCK}")
-                            time.sleep(0.02)
-                    try:
-                        yield
-                    finally:
-                        if locked:
-                            fh.seek(0)
-                            with contextlib.suppress(OSError):
-                                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
-                else:
-                    import fcntl
-
-                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-                    try:
-                        yield
-                    finally:
-                        with contextlib.suppress(OSError):
-                            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            with _acquire_file_lock(LOCK, timeout=30.0):
+                yield
         finally:
             _LOCK_DEPTH.depth = 0
+
+
+@contextlib.contextmanager
+def _switch_lock() -> Iterator[None]:
+    with _SWITCH_LOCK:
+        depth = int(getattr(_SWITCH_LOCK_DEPTH, "depth", 0))
+        if depth > 0:
+            _SWITCH_LOCK_DEPTH.depth = depth + 1
+            try:
+                yield
+            finally:
+                _SWITCH_LOCK_DEPTH.depth = depth
+            return
+        _SWITCH_LOCK_DEPTH.depth = 1
+        try:
+            with _acquire_file_lock(_switch_lock_path(), timeout=SWITCH_LOCK_TIMEOUT):
+                yield
+        finally:
+            _SWITCH_LOCK_DEPTH.depth = 0
 
 
 # ---------------------------------------------------------------- catalog
@@ -921,6 +967,26 @@ def _systemd_cmd(prof: dict, action: str) -> list[str] | None:
     return ["systemctl", "--user", action, unit]
 
 
+def _systemd_unit_active(prof: dict) -> bool:
+    """Return True if a systemd-managed model unit is active, activating, or reloading."""
+    cmd = _systemd_cmd(prof, "is-active")
+    if not cmd:
+        return False
+    try:
+        res = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            env=_systemd_env(prof),
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    state = (res.stdout or "").strip().lower()
+    return state in ("active", "activating", "reloading")
+
+
 def _mark_running_state(model: str, expected_pid: int, new_state: str) -> None:
     with _lock():
         data = _prune(_state())
@@ -971,7 +1037,7 @@ def launch(model: str, evict: bool | None = None, wait: bool = True) -> dict:
     gpu_ids = prof["gpus"]
     log = _logfile(model)
 
-    with _SWITCH_LOCK:
+    with _switch_lock():
         rec = running().get(model)
         if (rec or sys_start) and _health(port):
             if rec and rec.get("pid"):
@@ -1003,7 +1069,7 @@ def launch(model: str, evict: bool | None = None, wait: bool = True) -> dict:
                             mprof = _merged(cat, mid)
                         except RegistryError:
                             continue
-                        if mprof.get("systemd_unit") and online(mid):
+                        if mprof.get("systemd_unit") and (online(mid) or _systemd_unit_active(mprof)):
                             candidates.add(mid)
                 for other in sorted(candidates):
                     if other == model:
@@ -1095,6 +1161,8 @@ def launch(model: str, evict: bool | None = None, wait: bool = True) -> dict:
                 return {"ok": True, "model": model, "base": base_for(model), "port": port,
                         "gpus": gpu_ids, "evicted": evicted}
             time.sleep(1.5)
+        with contextlib.suppress(Exception):
+            stop(model)
         raise RegistryError(f"{model}: systemd unit did not become healthy after {budget:g}s")
 
     if existing_boot is not None:
@@ -1121,9 +1189,13 @@ def launch(model: str, evict: bool | None = None, wait: bool = True) -> dict:
                 return {"ok": True, "model": model, "base": base_for(model), "port": port,
                         "gpus": gpu_ids, "pid": proc.pid, "evicted": evicted}
             time.sleep(1.5)
-        _terminate(proc.pid)
-        _forget_pid(model, proc.pid)
-        raise RegistryError(f"{model}: not up after {budget:g}s, log {log}:\n{_tail(log)}")
+        if _terminate(proc.pid):
+            _forget_pid(model, proc.pid)
+            raise RegistryError(f"{model}: not up after {budget:g}s, log {log}:\n{_tail(log)}")
+        _mark_running_state(model, proc.pid, "wedged")
+        raise RegistryError(
+            f"{model}: not up after {budget:g}s and pid {proc.pid} did not terminate (marked wedged), log {log}:\n{_tail(log)}"
+        )
     finally:
         with _BOOT_PIDS_LOCK:
             _MANAGED_BOOT_PIDS.discard(int(proc.pid))
@@ -1206,7 +1278,7 @@ def stop(model: str) -> dict:
     for a process-group signal, so this narrows the race instead of eliminating
     it; when identity cannot be read, the call refuses rather than guessing.
     """
-    with _SWITCH_LOCK:
+    with _switch_lock():
         try:
             prof = _merged(catalog(), model)
         except RegistryError:
@@ -1214,7 +1286,7 @@ def stop(model: str) -> dict:
         sys_stop = _systemd_cmd(prof, "stop") if prof else None
         if sys_stop:
             port = int(prof.get("port") or 0)
-            was_up = _health(port) if port else False
+            was_up = (_health(port) if port else False) or _systemd_unit_active(prof)
             try:
                 res = subprocess.run(sys_stop, capture_output=True, text=True, timeout=20,
                                      env=_systemd_env(prof), check=False)
@@ -1251,27 +1323,31 @@ def stop(model: str) -> dict:
 
 def restart(model: str) -> dict:
     """Stop and start again: applies edited profile fields to the live process."""
-    res = stop(model)
-    if not res.get("ok"):
-        raise RegistryError(res.get("error") or f"failed to stop {model}")
-    return launch(model)
+    with _switch_lock():
+        res = stop(model)
+        if not res.get("ok"):
+            raise RegistryError(res.get("error") or f"failed to stop {model}")
+        return launch(model)
 
 
 def switch(role: str, model: str, start: bool = True) -> dict:
     """Bind a role to a model and, by default, start it on its cards."""
     if not role or not model:
         raise RegistryError("role and model are required")
-    cat = catalog()
-    prof = _merged(cat, model)
-    # VRAM is checked by launch, after evicting the neighbours on those cards
-    set_role(role, model)
-    out: dict[str, Any] = {"ok": True, "role": role, "model": model, "base": base_for(model),
-                           "gpus": prof["gpus"], "port": prof.get("port")}
-    if not start:
+    with _switch_lock():
+        cat = catalog()
+        prof = _merged(cat, model)
+        out: dict[str, Any] = {"ok": True, "role": role, "model": model, "base": base_for(model),
+                               "gpus": prof["gpus"], "port": prof.get("port")}
+        if start:
+            # Start the model before persisting the role so a failed launch leaves the prior role intact.
+            launch_res = launch(model)
+            set_role(role, model)
+            out.update(launch_res)
+            out["role"] = role
+            return out
+        set_role(role, model)
         return out
-    out.update(launch(model))
-    out["role"] = role
-    return out
 
 
 def status() -> dict:
