@@ -244,13 +244,7 @@ async def probe(target: dict) -> dict:
 
 
 async def bench(target: dict) -> dict:
-    payload = {
-        "model": target["model"],
-        "messages": [{"role": "user", "content": BENCH_PROMPT}],
-        "max_tokens": 160,
-        "temperature": 0.0,
-        "stream": True,
-    }
+    model_name = str(target.get("model") or "").strip()
     headers = _target_headers(target)
     base = str(target["base"]).rstrip("/")
     started = time.perf_counter()
@@ -259,39 +253,49 @@ async def bench(target: dict) -> dict:
     text = 0
     prompt_tps = None
     err = ""
-    try:
-        async with httpx.AsyncClient(
-            timeout=httpx.Timeout(10, read=240),
-            trust_env=not _is_local_url(base),
-        ) as cli:
-            async with cli.stream("POST", f"{base}/v1/chat/completions",
-                                  json=payload, headers=headers) as resp:
-                if resp.status_code != 200:
-                    body = (await resp.aread())[:200].decode("utf-8", "replace")
-                    raise RuntimeError(f"HTTP {resp.status_code}: {body}")
-                async for line in resp.aiter_lines():
-                    if not line or not line.startswith("data:"):
-                        continue
-                    data = line[5:].strip()
-                    if data == "[DONE]":
-                        break
-                    try:
-                        obj = json.loads(data)
-                    except ValueError:
-                        continue
-                    tim = obj.get("timings") or {}
-                    if tim.get("prompt_per_second"):
-                        prompt_tps = round(float(tim["prompt_per_second"]), 2)
-                    for ch in obj.get("choices", []):
-                        d = ch.get("delta") or {}
-                        piece = (d.get("content") or "") + (d.get("reasoning_content") or "")
-                        if piece:
-                            if ttft is None:
-                                ttft = (time.perf_counter() - started) * 1000
-                            text += len(piece)
-                            chunks += 1
-    except (httpx.HTTPError, RuntimeError, ValueError) as exc:
-        err = f"{type(exc).__name__}: {exc}"[:300]
+    if not model_name:
+        err = "target has no model configured"
+    else:
+        payload = {
+            "model": model_name,
+            "messages": [{"role": "user", "content": BENCH_PROMPT}],
+            "max_tokens": 160,
+            "temperature": 0.0,
+            "stream": True,
+        }
+        try:
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(10, read=240),
+                trust_env=not _is_local_url(base),
+            ) as cli:
+                async with cli.stream("POST", f"{base}/v1/chat/completions",
+                                      json=payload, headers=headers) as resp:
+                    if resp.status_code != 200:
+                        body = (await resp.aread())[:200].decode("utf-8", "replace")
+                        raise RuntimeError(f"HTTP {resp.status_code}: {body}")
+                    async for line in resp.aiter_lines():
+                        if not line or not line.startswith("data:"):
+                            continue
+                        data = line[5:].strip()
+                        if data == "[DONE]":
+                            break
+                        try:
+                            obj = json.loads(data)
+                        except ValueError:
+                            continue
+                        tim = obj.get("timings") or {}
+                        if tim.get("prompt_per_second"):
+                            prompt_tps = round(float(tim["prompt_per_second"]), 2)
+                        for ch in obj.get("choices", []):
+                            d = ch.get("delta") or {}
+                            piece = (d.get("content") or "") + (d.get("reasoning_content") or "")
+                            if piece:
+                                if ttft is None:
+                                    ttft = (time.perf_counter() - started) * 1000
+                                text += len(piece)
+                                chunks += 1
+        except (httpx.HTTPError, RuntimeError, ValueError) as exc:
+            err = f"{type(exc).__name__}: {exc}"[:300]
     elapsed = time.perf_counter() - started
     gen_tps = round(chunks / elapsed, 2) if chunks and elapsed > 0 else None
     if ttft and elapsed > (ttft / 1000):
@@ -299,7 +303,7 @@ async def bench(target: dict) -> dict:
     with closing(db()) as con:
         con.execute(
             "insert into runs values(?,?,?,?,?,?,?,?,?)",
-            (time.time(), target["id"], target["model"], prompt_tps, gen_tps,
+            (time.time(), target["id"], model_name, prompt_tps, gen_tps,
              ttft, chunks, 0 if err else 1, err or None),
         )
         con.execute(
@@ -342,6 +346,8 @@ async def api_bench(target_id: str, _: str = Depends(auth)) -> JSONResponse:
     target = next((t for t in TARGETS if t["id"] == target_id), None)
     if target is None or not bool(target.get("bench")):
         raise HTTPException(404, "unknown target")
+    if not str(target.get("model") or "").strip():
+        raise HTTPException(400, "target has no model configured")
     return JSONResponse(await bench(target))
 
 
@@ -349,7 +355,7 @@ async def api_bench(target_id: str, _: str = Depends(auth)) -> JSONResponse:
 async def api_bench_all(_: str = Depends(auth)) -> JSONResponse:
     out = []
     for t in TARGETS:
-        if t.get("bench"):
+        if t.get("bench") and str(t.get("model") or "").strip():
             out.append(await bench(t))
     return JSONResponse({"runs": out})
 
@@ -535,23 +541,41 @@ function mmsg(text, bad){
   el.classList.toggle('bad', !!bad);
 }
 
-let modelsDirty = false, rolesDirty = false;
+const dirtyModelIds = new Set();
+let rolesDirty = false;
 function isEditingIn(root){
   const a = document.activeElement;
   return Boolean(a && root && root.contains(a) && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName));
 }
+function activeCardId(){
+  const a = document.activeElement;
+  const card = a && a.closest ? a.closest('.mcard[data-id]') : null;
+  return card ? card.getAttribute('data-id') : null;
+}
 ['input', 'change'].forEach(ev => {
-  $('models').addEventListener(ev, () => { modelsDirty = true; });
+  $('models').addEventListener(ev, (e) => {
+    const card = e.target && e.target.closest ? e.target.closest('.mcard[data-id]') : null;
+    if (card) dirtyModelIds.add(card.getAttribute('data-id'));
+  });
   $('roles').addEventListener(ev, () => { rolesDirty = true; });
 });
 
-async function loadModels(fromTimer){
+async function loadModels(opts){
+  const o = typeof opts === 'boolean' ? {fromTimer: opts} : (opts || {});
+  const fromTimer = Boolean(o.fromTimer);
+  const forceAll = Boolean(o.forceAll);
   try {
     M = await call('api/models', undefined, 'GET');
-    if (!fromTimer) { modelsDirty = false; rolesDirty = false; }
-    renderSwitch(Boolean(fromTimer));
+    if (forceAll) {
+      dirtyModelIds.clear();
+      rolesDirty = false;
+    } else {
+      if (o.clearCardId) dirtyModelIds.delete(o.clearCardId);
+      if (o.clearRoles) rolesDirty = false;
+    }
+    renderSwitch({preserveDirty: !forceAll, forceRoles: Boolean(forceAll || o.clearRoles)});
     syncTestModels(); loadTestState();
-    if (!fromTimer) mmsg('');
+    if (forceAll && !fromTimer) mmsg('');
   }
   catch(e){
     if (!fromTimer) $('models').innerHTML = '<div class="dim">catalog is not answering: '+esc(e.message||e)+'</div>';
@@ -563,11 +587,13 @@ function gpuName(i){
   return g ? g.name.replace('NVIDIA ','') : 'GPU ' + i;
 }
 
-function renderSwitch(fromTimer){
+function renderSwitch(opts){
   if (!M) return;
+  const preserveDirty = Boolean(opts && opts.preserveDirty);
+  const forceRoles = Boolean(opts && opts.forceRoles);
   renderGpus();
-  if (!fromTimer || (!rolesDirty && !isEditingIn($('roles')))) renderRoles();
-  if (!fromTimer || (!modelsDirty && !isEditingIn($('models')))) renderProfiles();
+  if (forceRoles || !preserveDirty || (!rolesDirty && !isEditingIn($('roles')))) renderRoles();
+  renderProfiles(preserveDirty);
 }
 
 function renderGpus(){
@@ -612,7 +638,7 @@ function renderRoles(){
           (d.evicted && d.evicted.length ? ' · evicted: ' + d.evicted.join(', ') : ''));
       } catch(e){ mmsg('error: ' + (e.message||e), true); }
       btn.disabled = false;
-      loadModels();
+      loadModels({clearRoles: true});
     };
   });
   $('addrole').onclick = async () => {
@@ -620,7 +646,7 @@ function renderRoles(){
     if (!role) return mmsg('role name is empty', true);
     try { await call('api/models/role', {role, model}); mmsg('role ' + role + ': ' + model); }
     catch(e){ return mmsg('error: ' + (e.message||e), true); }
-    loadModels();
+    loadModels({clearRoles: true});
   };
 }
 
@@ -660,102 +686,157 @@ function collectCard(card, m){
   return spec;
 }
 
-function renderProfiles(){
-  $('models').innerHTML = (M.models||[]).map(m => {
-    const status = m.online ? '<span class="chip ok">online</span>'
-      : (m.running ? '<span class="chip warn">alive</span>' : '<span class="chip off">stopped</span>');
-    const rolesChips = (m.roles||[]).map(r => `<span class="pin on">${esc(r)}</span>`).join('')
-      || '<span class="dim">no role bound</span>';
-    const excludedGpus = new Set((M.excluded_gpus || (M.policy && M.policy.excluded_gpus) || [1]).map(Number));
-    const gpuBoxes = (M.gpu||[]).map(g => {
-      const idx = Number(g.index);
-      const locked = excludedGpus.has(idx);
-      return `<label class="gbox"${locked?' title="Excluded by policy (ADR-0009)"':''}><input type="checkbox" data-gpu="${esc(g.index)}" ${!locked && (m.gpus||[]).includes(g.index)?'checked':''}${locked?' disabled':''}> GPU ${esc(g.index)}${locked?' (locked)':''}</label>`;
-    }).join('')
-      || '<span class="dim">no GPUs declared</span>';
-    const isExternal = m.backend === 'external';
-    const isLlama = m.backend === 'llamacpp';
-    const isSeppia = m.backend === 'seppia';
-    const existsWarn = (isLlama || m.backend === 'vllm' || m.backend === 'command') && m.model_exists === false ? '<span class="bad">model file missing</span>' : '';
-    return `<article class="mcard ${m.online?'on':(m.running?'load':'off')}" data-id="${esc(m.id)}">
-      <div class="mttl"><div class="mtop"><input class="f-label" value="${esc(m.label)}">${status}</div>
-        <div class="mid">${esc(m.id)} · ${esc(m.backend)} ${existsWarn}</div></div>
-      ${!isExternal ? `
-        <div class="frow"><span class="flab">GPUs</span>${gpuBoxes}</div>
-        <div class="fgrid">
-          <label>port<input class="f-port" type="number" value="${esc(m.port||'')}"></label>
-          <label>context<input class="f-ctx" type="number" value="${esc(m.n_ctx||'')}"></label>
-          ${isLlama ? `<label>GPU layers<input class="f-ngl" value="${esc(m.n_gpu_layers==null?'':m.n_gpu_layers)}" placeholder="empty = auto (--fit)"></label>` : ''}
-          <label>VRAM, MiB<input class="f-vram" type="number" value="${esc(m.vram_mib||0)}"></label>
-        </div>
-        ${isLlama ? `
-        <div class="fgrid">
-          <label>tensor-split<input class="f-tsplit" value="${esc(m.tensor_split||'')}" placeholder="e.g. 3,1 - card shares"></label>
-          <label class="chkbox"><input type="checkbox" class="f-kvoff" ${m.kv_offload!==false?'checked':''}> KV cache in VRAM</label>
-        </div>
-        <div class="hint">context: 16-32k fits one card · 100k+ needs both cards (leave GPU layers empty for --fit) or uncheck "KV cache in VRAM" to keep the cache in RAM · after editing: save then restart</div>` : ''}
-        ${isSeppia ? `<label class="wide">weights dir (cwd)<input class="f-cwd" value="${esc(m.cwd||'')}" spellcheck="false"></label>` : ''}
-        <label class="wide">model file${isSeppia ? ' (optional)' : ''}<input class="f-path" value="${esc(m.model_path||'')}" spellcheck="false"></label>
-        ${(isLlama || isSeppia) ? `<label class="wide">mmproj<input class="f-mmproj" value="${esc(m.mmproj||'')}" spellcheck="false"></label>` : ''}
-        <div class="frow"><span class="flab">flags</span><textarea class="f-args" rows="2" spellcheck="false">${esc((m.args||[]).join(' '))}</textarea></div>
-        <label class="chk"><input type="checkbox" class="f-auto" ${m.autostart?'checked':''}> start with the server</label>
-      ` : `
-        <div class="frow"><span class="flab">GPUs</span>${(m.gpus||[]).length
-          ? (m.gpus||[]).map(g=>`<span class="pin">GPU ${esc(g)}</span>`).join('')
-          : '<span class="dim">—</span>'}</div>
-        <div class="fgrid">
-          <label class="wide">base<input class="f-base" value="${esc(m.base||'')}" spellcheck="false"></label>
-          <label>token_env<input class="f-token" value="${esc(m.token_env||'')}" spellcheck="false"></label>
-        </div>`}
-      <label class="wide">note<input class="f-note" value="${esc(m.note||'')}"></label>
-      <div class="mroles">${rolesChips}</div>
-      <div class="mbtns">
-        <button class="primary" data-save="${esc(m.id)}">save</button>
-        ${!isExternal ? (m.running
-          ? `<button class="ghost" data-restart="${esc(m.id)}">restart</button>
-             <button class="ghost" data-stop="${esc(m.id)}">stop</button>`
-          : `<button class="primary2" data-start="${esc(m.id)}">start</button>`) : ''}
-        <button class="ghost danger" data-del="${esc(m.id)}">delete</button>
+function renderProfileCardHtml(m){
+  const status = m.online ? '<span class="chip ok">online</span>'
+    : (m.running ? '<span class="chip warn">alive</span>' : '<span class="chip off">stopped</span>');
+  const rolesChips = (m.roles||[]).map(r => `<span class="pin on">${esc(r)}</span>`).join('')
+    || '<span class="dim">no role bound</span>';
+  const excludedGpus = new Set((M.excluded_gpus || (M.policy && M.policy.excluded_gpus) || [1]).map(Number));
+  const gpuBoxes = (M.gpu||[]).map(g => {
+    const idx = Number(g.index);
+    const locked = excludedGpus.has(idx);
+    return `<label class="gbox"${locked?' title="Excluded by policy (ADR-0009)"':''}><input type="checkbox" data-gpu="${esc(g.index)}" ${!locked && (m.gpus||[]).includes(g.index)?'checked':''}${locked?' disabled':''}> GPU ${esc(g.index)}${locked?' (locked)':''}</label>`;
+  }).join('')
+    || '<span class="dim">no GPUs declared</span>';
+  const isExternal = m.backend === 'external';
+  const isLlama = m.backend === 'llamacpp';
+  const isSeppia = m.backend === 'seppia';
+  const existsWarn = (isLlama || m.backend === 'vllm' || m.backend === 'command') && m.model_exists === false ? '<span class="bad">model file missing</span>' : '';
+  return `<article class="mcard ${m.online?'on':(m.running?'load':'off')}" data-id="${esc(m.id)}">
+    <div class="mttl"><div class="mtop"><input class="f-label" value="${esc(m.label)}">${status}</div>
+      <div class="mid">${esc(m.id)} · ${esc(m.backend)} ${existsWarn}</div></div>
+    ${!isExternal ? `
+      <div class="frow"><span class="flab">GPUs</span>${gpuBoxes}</div>
+      <div class="fgrid">
+        <label>port<input class="f-port" type="number" value="${esc(m.port||'')}"></label>
+        <label>context<input class="f-ctx" type="number" value="${esc(m.n_ctx||'')}"></label>
+        ${isLlama ? `<label>GPU layers<input class="f-ngl" value="${esc(m.n_gpu_layers==null?'':m.n_gpu_layers)}" placeholder="empty = auto (--fit)"></label>` : ''}
+        <label>VRAM, MiB<input class="f-vram" type="number" value="${esc(m.vram_mib||0)}"></label>
       </div>
-    </article>`;
-  }).join('');
+      ${isLlama ? `
+      <div class="fgrid">
+        <label>tensor-split<input class="f-tsplit" value="${esc(m.tensor_split||'')}" placeholder="e.g. 3,1 - card shares"></label>
+        <label class="chkbox"><input type="checkbox" class="f-kvoff" ${m.kv_offload!==false?'checked':''}> KV cache in VRAM</label>
+      </div>
+      <div class="hint">context: 16-32k fits one card · 100k+ needs both cards (leave GPU layers empty for --fit) or uncheck "KV cache in VRAM" to keep the cache in RAM · after editing: save then restart</div>` : ''}
+      ${isSeppia ? `<label class="wide">weights dir (cwd)<input class="f-cwd" value="${esc(m.cwd||'')}" spellcheck="false"></label>` : ''}
+      <label class="wide">model file${isSeppia ? ' (optional)' : ''}<input class="f-path" value="${esc(m.model_path||'')}" spellcheck="false"></label>
+      ${(isLlama || isSeppia) ? `<label class="wide">mmproj<input class="f-mmproj" value="${esc(m.mmproj||'')}" spellcheck="false"></label>` : ''}
+      <div class="frow"><span class="flab">flags</span><textarea class="f-args" rows="2" spellcheck="false">${esc((m.args||[]).join(' '))}</textarea></div>
+      <label class="chk"><input type="checkbox" class="f-auto" ${m.autostart?'checked':''}> start with the server</label>
+    ` : `
+      <div class="frow"><span class="flab">GPUs</span>${(m.gpus||[]).length
+        ? (m.gpus||[]).map(g=>`<span class="pin">GPU ${esc(g)}</span>`).join('')
+        : '<span class="dim">—</span>'}</div>
+      <div class="fgrid">
+        <label class="wide">base<input class="f-base" value="${esc(m.base||'')}" spellcheck="false"></label>
+        <label>token_env<input class="f-token" value="${esc(m.token_env||'')}" spellcheck="false"></label>
+      </div>`}
+    <label class="wide">note<input class="f-note" value="${esc(m.note||'')}"></label>
+    <div class="mroles">${rolesChips}</div>
+    <div class="mbtns">
+      <button class="primary" data-save="${esc(m.id)}">save</button>
+      ${!isExternal ? (m.running
+        ? `<button class="ghost" data-restart="${esc(m.id)}">restart</button>
+           <button class="ghost" data-stop="${esc(m.id)}">stop</button>`
+        : `<button class="primary2" data-start="${esc(m.id)}">start</button>`) : ''}
+      <button class="ghost danger" data-del="${esc(m.id)}">delete</button>
+    </div>
+  </article>`;
+}
 
-  document.querySelectorAll('.mcard').forEach(card => {
-    const id = card.getAttribute('data-id');
-    const m = (M.models||[]).find(x => x.id === id);
-    const busy = async (btn, fn) => {
-      btn.disabled = true;
-      mmsg(id + ': …');
-      try { const d = await fn(); mmsg(id + ': ok'); loadModels(); return d; }
-      catch(e){ mmsg(id + ': ' + (e.message||e), true); }
-      finally { btn.disabled = false; }
-    };
-    const save = card.querySelector('[data-save]');
-    if (save) save.onclick = () => busy(save, async () => {
-      await call('api/models/profile', {model: id, spec: collectCard(card, m)});
-      if (m.running) mmsg(id + ': saved - restart to apply');
-    });
-    const start = card.querySelector('[data-start]');
-    if (start) start.onclick = () => busy(start, async () => {
-      const d = await call('api/models/launch', {model: id});
-      mmsg(id + ': started on GPU ' + (d.gpus||[]).join(',') + ' · port ' + d.port);
-    });
-    const stop = card.querySelector('[data-stop]');
-    if (stop) stop.onclick = () => busy(stop, async () => {
-      const d = await call('api/models/stop', {model: id});
-      mmsg(id + ': stopped');
-    });
-    const restart = card.querySelector('[data-restart]');
-    if (restart) restart.onclick = () => busy(restart, async () => {
-      const d = await call('api/models/restart', {model: id});
-      mmsg(id + ': restarted on GPU ' + (d.gpus||[]).join(',') + ' · port ' + d.port);
-    });
-    const del = card.querySelector('[data-del]');
-    if (del) del.onclick = () => busy(del, async () => {
-      if (!confirm('Remove profile ' + id + ' from the catalog?')) return;
-      await call('api/models/profile/' + encodeURIComponent(id), undefined, 'DELETE');
-      mmsg(id + ': profile removed');
-    });
+function bindCardHandlers(card){
+  const id = card.getAttribute('data-id');
+  const getModel = () => (M && M.models || []).find(x => x.id === id);
+  const busy = async (btn, fn) => {
+    btn.disabled = true;
+    mmsg(id + ': …');
+    try {
+      const d = await fn();
+      if (d === false) { mmsg(''); return false; }
+      await loadModels({clearCardId: id});
+      return d;
+    }
+    catch(e){ mmsg(id + ': ' + (e.message||e), true); }
+    finally { btn.disabled = false; }
+  };
+  const save = card.querySelector('[data-save]');
+  if (save) save.onclick = () => busy(save, async () => {
+    const m = getModel();
+    await call('api/models/profile', {model: id, spec: collectCard(card, m)});
+    mmsg(m && m.running ? (id + ': saved - restart to apply') : (id + ': saved'));
+  });
+  const start = card.querySelector('[data-start]');
+  if (start) start.onclick = () => busy(start, async () => {
+    const d = await call('api/models/launch', {model: id});
+    mmsg(id + ': started on GPU ' + (d.gpus||[]).join(',') + ' · port ' + d.port);
+  });
+  const stop = card.querySelector('[data-stop]');
+  if (stop) stop.onclick = () => busy(stop, async () => {
+    await call('api/models/stop', {model: id});
+    mmsg(id + ': stopped');
+  });
+  const restart = card.querySelector('[data-restart]');
+  if (restart) restart.onclick = () => busy(restart, async () => {
+    const d = await call('api/models/restart', {model: id});
+    mmsg(id + ': restarted on GPU ' + (d.gpus||[]).join(',') + ' · port ' + d.port);
+  });
+  const del = card.querySelector('[data-del]');
+  if (del) del.onclick = () => busy(del, async () => {
+    if (!confirm('Remove profile ' + id + ' from the catalog?')) return false;
+    await call('api/models/profile/' + encodeURIComponent(id), undefined, 'DELETE');
+    mmsg(id + ': profile removed');
+  });
+}
+
+function renderProfiles(preserveDirty){
+  const root = $('models');
+  const modelsList = M.models || [];
+  const keepIds = new Set();
+  if (preserveDirty) {
+    dirtyModelIds.forEach(id => keepIds.add(id));
+    const focused = activeCardId();
+    if (focused) keepIds.add(focused);
+  }
+  if (!preserveDirty || keepIds.size === 0) {
+    root.innerHTML = modelsList.map(renderProfileCardHtml).join('');
+    root.querySelectorAll('.mcard').forEach(bindCardHandlers);
+    return;
+  }
+  const existingById = new Map();
+  root.querySelectorAll('.mcard[data-id]').forEach(el => {
+    existingById.set(el.getAttribute('data-id'), el);
+  });
+  const validIds = new Set(modelsList.map(m => m.id));
+  existingById.forEach((el, id) => {
+    if (!validIds.has(id)) {
+      el.remove();
+      dirtyModelIds.delete(id);
+      existingById.delete(id);
+    }
+  });
+  const tmp = document.createElement('div');
+  modelsList.forEach((m, idx) => {
+    const existing = existingById.get(m.id);
+    let node;
+    if (existing && keepIds.has(m.id)) {
+      node = existing;
+    } else {
+      tmp.innerHTML = renderProfileCardHtml(m);
+      node = tmp.firstElementChild;
+      bindCardHandlers(node);
+      if (existing) {
+        existing.replaceWith(node);
+      } else {
+        const refNode = root.children[idx] || null;
+        root.insertBefore(node, refNode);
+      }
+      return;
+    }
+    const refNode = root.children[idx] || null;
+    if (refNode !== node) {
+      root.insertBefore(node, refNode);
+    }
   });
 }
 
@@ -885,7 +966,7 @@ $('testmodel').onchange = () => {
   T = null; $('tsum').innerHTML = ''; $('tests').innerHTML = ''; loadTestState();
 };
 
-$('refresh').onclick = () => loadModels(false);
+$('refresh').onclick = () => loadModels({forceAll: true});
 $('checkbtn').onclick = async (e) => {
   e.target.disabled = true;
   $('checkmsg').textContent = 'checking…';
@@ -927,7 +1008,7 @@ $('bench').onclick = async () => {
   }
 };
 
-loadModels(false);
-setInterval(() => loadModels(true), 30000);
+loadModels({forceAll: true});
+setInterval(() => loadModels({fromTimer: true}), 30000);
 </script></body></html>
 """
