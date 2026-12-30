@@ -475,9 +475,6 @@ def build_system_prompt(
             f"Project instructions ({project.get('name', project.get('id', 'project'))}):\n"
             f"{project['instructions'][:4000]}"
         )
-    if memories:
-        mem_lines = "\n".join(f"- [{m['scope']}] {m['content']}" for m in memories)
-        parts.append("User memory (explicit facts enabled by the operator):\n" + mem_lines)
 
     proj_agents = None
     if project and project.get("workspace_path") and project.get("kind") != "remote":
@@ -498,4 +495,9 @@ def build_system_prompt(
 
     if skills_block:
         parts.append(skills_block)
+
+    # Keep dynamic user memories at the very end so the static system prefix stays KV-cacheable.
+    if memories:
+        mem_lines = "\n".join(f"- [{m['scope']}] {m['content']}" for m in memories)
+        parts.append("User memory (explicit facts enabled by the operator):\n" + mem_lines)
     return "\n\n".join(parts)

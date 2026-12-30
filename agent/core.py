@@ -23,7 +23,7 @@ import uuid
 import weakref
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Iterable
 
 import anyio
 import httpx
@@ -1409,6 +1409,7 @@ AUTO_START = os.environ.get("MIYORI_AUTO_START", "1") not in ("0", "false", "no"
 # Rough prompt size estimate: characters per token. Deliberately pessimistic so
 # the platform policy trips before the engine rejects the request.
 CHARS_PER_TOKEN = float(os.environ.get("MIYORI_CHARS_PER_TOKEN", "3.5"))
+NON_ASCII_CHARS_PER_TOKEN = float(os.environ.get("MIYORI_NON_ASCII_CHARS_PER_TOKEN", "1.6"))
 AUTO_COMPACT_ENABLED = os.environ.get("MIYORI_AUTO_COMPACT", "1") not in ("0", "false", "no")
 AUTO_COMPACT_THRESHOLD = min(0.95, max(0.5, float(os.environ.get("MIYORI_AUTO_COMPACT_THRESHOLD", "0.85"))))
 AUTO_COMPACT_KEEP_TAIL = max(2, int(os.environ.get("MIYORI_AUTO_COMPACT_KEEP_TAIL", "6")))
@@ -1432,13 +1433,25 @@ Optionally, ONLY if the turns establish up to 3 durable cross-session preference
 </durable_memories>"""
 
 
-def estimate_tokens(messages: list[dict]) -> int:
+def _estimate_text_tokens(text: str) -> float:
+    """Estimate token count with separate ASCII and non-ASCII/Cyrillic densities."""
+    if not text:
+        return 0.0
+    ascii_chars = len(text.encode("ascii", "ignore"))
+    non_ascii_chars = max(0, len(text) - ascii_chars)
+    return (
+        ascii_chars / max(CHARS_PER_TOKEN, 1.0)
+        + non_ascii_chars / max(NON_ASCII_CHARS_PER_TOKEN, 0.5)
+    )
+
+
+def estimate_tokens(messages: list[dict], schema: list[dict] | None = None) -> int:
     """Conservative prompt size estimate, used for the context policy only."""
-    chars = 0
+    tok_est = 0.0
     images = 0
     for msg in messages:
         if not isinstance(msg, dict):
-            chars += len(json.dumps(msg, ensure_ascii=False))
+            tok_est += _estimate_text_tokens(json.dumps(msg, ensure_ascii=False))
             continue
         content = msg.get("content")
         if isinstance(content, list):
@@ -1446,12 +1459,14 @@ def estimate_tokens(messages: list[dict]) -> int:
                 if isinstance(part, dict) and part.get("type") == "image_url":
                     images += 1
                 else:
-                    chars += len(json.dumps(part, ensure_ascii=False))
+                    tok_est += _estimate_text_tokens(json.dumps(part, ensure_ascii=False))
             rest = {k: v for k, v in msg.items() if k != "content"}
-            chars += len(json.dumps(rest, ensure_ascii=False)) + 16
+            tok_est += _estimate_text_tokens(json.dumps(rest, ensure_ascii=False)) + (16.0 / max(CHARS_PER_TOKEN, 1.0))
         else:
-            chars += len(json.dumps(msg, ensure_ascii=False))
-    return int(chars / max(CHARS_PER_TOKEN, 1.0)) + images * IMAGE_TOKENS_ESTIMATE + 16
+            tok_est += _estimate_text_tokens(json.dumps(msg, ensure_ascii=False))
+    if schema:
+        tok_est += _estimate_text_tokens(json.dumps(schema, ensure_ascii=False))
+    return int(tok_est) + images * IMAGE_TOKENS_ESTIMATE + 16
 
 
 def _context_max_for(model: str, api_ctx_max: int | None = None) -> int | None:
@@ -1480,7 +1495,8 @@ def _working_context_for(model: str, api_ctx_max: int | None = None) -> int:
 
 def _context_budget(model: str, messages: list[dict],
                     desired_max_tokens: int | None = None,
-                    api_ctx_max: int | None = None) -> tuple[int, str | None]:
+                    api_ctx_max: int | None = None,
+                    schema: list[dict] | None = None) -> tuple[int, str | None]:
     """Return (max_tokens_we_may_ask_for, error). Enforces the 512K platform policy.
 
     A model's capacity can be higher or lower than the normal working window.
@@ -1490,9 +1506,10 @@ def _context_budget(model: str, messages: list[dict],
     opts = _TURN_OPTS.get()
     eff_desired = opts.get("desired_max_tokens") if desired_max_tokens is None else desired_max_tokens
     eff_api_ctx = opts.get("api_ctx_max") if api_ctx_max is None else api_ctx_max
+    eff_schema = opts.get("schema") if schema is None else schema
     eff_max = MAX_TOKENS if eff_desired is None else int(eff_desired)
     ctx_max = _working_context_for(model, api_ctx_max=eff_api_ctx)
-    prompt = estimate_tokens(messages)
+    prompt = estimate_tokens(messages, schema=eff_schema) if eff_schema else estimate_tokens(messages)
     available = ctx_max - prompt
     if available < 256:
         return 0, (f"context_exceeds_model_limit: prompt about {prompt} tokens, "
@@ -1529,6 +1546,9 @@ def _split_preserving_tool_pairs(items: list[dict], keep_tail: int) -> tuple[lis
     return items[:split], items[split:]
 
 
+_CTX_SOURCE_ID_RE = re.compile(r"source_id=['\"](ctx_[A-Za-z0-9_-]+)['\"]")
+
+
 def _mask_old_tool_observations(messages: list[dict], keep_tail: int) -> tuple[list[dict], int]:
     """Tier 1 (JetBrains Observation Masking): compact stale bulky tool outputs with zero extra LLM calls."""
     n = len(messages)
@@ -1547,7 +1567,13 @@ def _mask_old_tool_observations(messages: list[dict], keep_tail: int) -> tuple[l
             out.append(msg)
             continue
         tname = msg.get("name") or "tool"
-        stub = f"[Observation masked: tool={tname}, original={len(content)} chars; head={content[:220]!r}...]"
+        src_match = _CTX_SOURCE_ID_RE.search(content)
+        src_note = (
+            f"; source_id='{src_match.group(1)}' (call ctx_search to read)"
+            if src_match
+            else ""
+        )
+        stub = f"[Observation masked: tool={tname}, original={len(content)} chars{src_note}; head={content[:220]!r}...]"
         out.append({**msg, "content": stub})
         masked += 1
     return out, masked
@@ -1570,9 +1596,14 @@ def _parse_compaction_output(raw: str) -> tuple[str, list[str]]:
     return summary, memories
 
 
-def _effective_prompt_tokens(messages: list[dict], last_prompt_tokens: int, last_est_tokens: int) -> int:
+def _effective_prompt_tokens(
+    messages: list[dict],
+    last_prompt_tokens: int,
+    last_est_tokens: int,
+    schema: list[dict] | None = None,
+) -> int:
     """Calibrate char-based token estimate using the latest engine-reported prompt_tokens."""
-    est = estimate_tokens(messages)
+    est = estimate_tokens(messages, schema=schema)
     if last_prompt_tokens > 0 and last_est_tokens > 0:
         return max(est, last_prompt_tokens + max(0, est - last_est_tokens))
     return est
@@ -1656,6 +1687,24 @@ def _extract_state_from_summary(parsed_summary: str) -> dict[str, list[str]]:
     return {"constraints": constraints, "next_steps": next_steps}
 
 
+def _format_tool_calls_brief(tool_calls: Any) -> str:
+    if not isinstance(tool_calls, list) or not tool_calls:
+        return ""
+    items: list[str] = []
+    for tc in tool_calls[:8]:
+        if not isinstance(tc, dict):
+            continue
+        fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+        tname = str(fn.get("name") or tc.get("name") or "tool").strip()
+        raw_args = fn.get("arguments")
+        arg_str = raw_args if isinstance(raw_args, str) else json.dumps(raw_args or {}, ensure_ascii=False)
+        arg_snip = arg_str.replace("\n", " ").strip()[:100]
+        items.append(f"{tname}({arg_snip})")
+    if not items:
+        return ""
+    return "[tool_calls: " + "; ".join(items)[:400] + "]"
+
+
 async def _summarize_older(older: list[dict], base: str, model_name: str,
                            token: str, max_ctx: int,
                            session_state: dict[str, Any] | None = None) -> tuple[str, list[str]]:
@@ -1664,7 +1713,11 @@ async def _summarize_older(older: list[dict], base: str, model_name: str,
     for m in older:
         raw_c = m.get("content")
         c_str = raw_c if isinstance(raw_c, str) else json.dumps(raw_c, ensure_ascii=False)
-        formatted.append(f"{m.get('role')}: {c_str[:1500]}")
+        tc_brief = _format_tool_calls_brief(m.get("tool_calls"))
+        entry = c_str[:1500]
+        if tc_brief:
+            entry = f"{entry} {tc_brief}".strip() if entry else tc_brief
+        formatted.append(f"{m.get('role')}: {entry}")
     pinned_prefix = _format_pinned_state_block(session_state)
     avail_chars = max(2_000, max_chars - (len(pinned_prefix) + 2 if pinned_prefix else 0))
     total_chars = sum(len(x) + 1 for x in formatted)
@@ -1871,20 +1924,30 @@ async def _auto_compress_if_needed(session_id: str, messages: list[dict], emit: 
                                     api_ctx_max: int | None = None,
                                     effective_tokens: int | None = None,
                                     force: bool = False,
-                                    tier_override: str | None = None) -> list[dict]:
+                                    tier_override: str | None = None,
+                                    schema: list[dict] | None = None,
+                                    extra_touched_files: Iterable[str] | None = None,
+                                    compact_state: dict[str, int] | None = None) -> list[dict]:
     """Multi-tier non-silent auto-compression above threshold; never alters index-0 system prompt."""
     if not AUTO_COMPACT_ENABLED or len(messages) < 3:
         return messages
     max_ctx = _working_context_for(model_name, api_ctx_max=api_ctx_max)
     if max_ctx is None:
         return messages
-    est_tokens = estimate_tokens(messages)
+    est_tokens = estimate_tokens(messages, schema=schema)
     before_tokens = max(est_tokens, int(effective_tokens or 0))
     opts = _TURN_OPTS.get()
     opt_thresh = opts.get("auto_compact_threshold")
     eff_thresh = AUTO_COMPACT_THRESHOLD if opt_thresh is None else min(0.95, max(0.5, float(opt_thresh)))
     trigger = int(max_ctx * eff_thresh)
     if (not force) and before_tokens < trigger and (max_ctx - before_tokens) >= 256:
+        return messages
+    if (
+        not force
+        and isinstance(compact_state, dict)
+        and compact_state.get("min_next_tokens", 0) > before_tokens
+        and (max_ctx - before_tokens) >= 256
+    ):
         return messages
 
     # Tier 1: Zero-cost observation masking on stale tool outputs (persisted to SQLite when stateful)
@@ -1894,9 +1957,11 @@ async def _auto_compress_if_needed(session_id: str, messages: list[dict], emit: 
     preserve_transcript = opts.get("preserve_eis_transcript", False)
     if masked_count > 0 and stateful and not preserve_transcript:
         store.mask_stored_tool_outputs(session_id, keep_tail=AUTO_COMPACT_KEEP_TAIL, min_chars=MASK_TOOL_MIN_CHARS)
-    after_t1 = estimate_tokens(masked_msgs)
+    after_t1 = estimate_tokens(masked_msgs, schema=schema)
     t1_shrank_enough = (after_t1 < trigger and (max_ctx - after_t1) >= 256) if not force else ((est_tokens - after_t1) >= 256 and after_t1 < trigger)
     if masked_count > 0 and t1_shrank_enough:
+        if isinstance(compact_state, dict):
+            compact_state.pop("min_next_tokens", None)
         await emit({
             "type": "compacted",
             "mode": "reactive" if force else "auto",
@@ -1914,6 +1979,12 @@ async def _auto_compress_if_needed(session_id: str, messages: list[dict], emit: 
         return masked_msgs
     snap_max_id = store.max_message_id(session_id) if stateful else None
     sstate = store.get_session_state(session_id) if stateful else None
+    merged_touched = sorted({
+        *(str(f).strip() for f in ((sstate or {}).get("touched_files") or []) if str(f).strip()),
+        *(str(f).strip() for f in (extra_touched_files or []) if str(f).strip()),
+    })
+    if merged_touched:
+        sstate = {**(sstate or {}), "touched_files": merged_touched}
     try:
         parsed_summary, candidates = await _summarize_older(
             older, base, model_name, token, max_ctx, session_state=sstate,
@@ -1926,7 +1997,7 @@ async def _auto_compress_if_needed(session_id: str, messages: list[dict], emit: 
     scope = (project_id or "").strip() or "global"
     saved_mems: list[dict[str, Any]] = []
     extracted = _extract_state_from_summary(parsed_summary) if stateful else {"constraints": [], "next_steps": []}
-    pinned_block = _format_pinned_state_block(_preview_session_state(sstate, extracted)) if stateful else ""
+    pinned_block = _format_pinned_state_block(_preview_session_state(sstate, extracted)) if (stateful or merged_touched) else ""
 
     summary_block = (
         "[Auto-compact checkpoint · memory preserved]\n"
@@ -1934,7 +2005,12 @@ async def _auto_compress_if_needed(session_id: str, messages: list[dict], emit: 
         + parsed_summary
     )
     compacted_msgs = [messages[0], {"role": "assistant", "content": summary_block}, *tail]
-    after_t2 = estimate_tokens(compacted_msgs)
+    after_t2 = estimate_tokens(compacted_msgs, schema=schema)
+    if isinstance(compact_state, dict):
+        if after_t2 >= int(before_tokens * 0.90):
+            compact_state["min_next_tokens"] = after_t2 + max(512, int(max_ctx * 0.05))
+        else:
+            compact_state.pop("min_next_tokens", None)
     if stateful:
         if not preserve_transcript:
             counts = store.replace_with_summary(
@@ -1953,6 +2029,7 @@ async def _auto_compress_if_needed(session_id: str, messages: list[dict], emit: 
                 session_id,
                 constraints=extracted["constraints"] or None,
                 next_steps=extracted["next_steps"] or None,
+                touched_files=merged_touched or None,
                 increment_compactions=True,
             )
             if opts.get("auto_extract_memory", True):
@@ -3421,6 +3498,7 @@ async def _run_turn_inner(
         "protocol": protocol,
         "desired_max_tokens": desired_tok,
         "api_ctx_max": api_ctx_max,
+        "schema": schema,
         "temperature": temperature,
         "top_p": top_p,
         "cache_prompt": cache_prompt,
@@ -3442,6 +3520,7 @@ async def _run_turn_inner(
         store.upsert_session_state(session_id, goal=text[:400])
     last_prompt_tokens = 0
     last_est_tokens = 0
+    compact_state: dict[str, int] = {}
     soft_warned = False
     recent_call_sigs: dict[str, int] = {}
     recent_fail_sigs: dict[str, int] = {}
@@ -3457,14 +3536,17 @@ async def _run_turn_inner(
                 store.update_turn(tid, steps=steps_box[0])
             if auto_compact:
                 prev_len = len(messages)
-                prev_est = estimate_tokens(messages)
+                prev_est = estimate_tokens(messages, schema=schema)
                 messages = await _auto_compress_if_needed(
                     session_id, messages, emit, model_name, base, token, eff_project_id, stateful,
                     owner=eff_owner or "", allow_legacy=allow_legacy,
                     api_ctx_max=api_ctx_max,
-                    effective_tokens=_effective_prompt_tokens(messages, last_prompt_tokens, last_est_tokens),
+                    effective_tokens=_effective_prompt_tokens(messages, last_prompt_tokens, last_est_tokens, schema=schema),
+                    schema=schema,
+                    extra_touched_files=touched_files,
+                    compact_state=compact_state,
                 )
-                if len(messages) != prev_len or estimate_tokens(messages) < prev_est:
+                if len(messages) != prev_len or estimate_tokens(messages, schema=schema) < prev_est:
                     last_prompt_tokens = 0
                     last_est_tokens = 0
             if max_steps >= 4 and step == max_steps - 2 and not soft_warned:
@@ -3519,7 +3601,7 @@ async def _run_turn_inner(
                     )
                 except (httpx.HTTPError, RuntimeError) as exc:
                     if auto_compact and _is_context_overflow_error(exc):
-                        pre_react_est = estimate_tokens(messages)
+                        pre_react_est = estimate_tokens(messages, schema=schema)
                         compacted = await _auto_compress_if_needed(
                             session_id, messages, emit, model_name, base, token, eff_project_id, stateful,
                             owner=eff_owner or "", allow_legacy=allow_legacy,
@@ -3527,8 +3609,11 @@ async def _run_turn_inner(
                             effective_tokens=pre_react_est,
                             force=True,
                             tier_override="reactive",
+                            schema=schema,
+                            extra_touched_files=touched_files,
+                            compact_state=compact_state,
                         )
-                        if len(compacted) < len(messages) or estimate_tokens(compacted) < pre_react_est:
+                        if len(compacted) < len(messages) or estimate_tokens(compacted, schema=schema) < pre_react_est:
                             messages = compacted
                             last_prompt_tokens = 0
                             last_est_tokens = 0
