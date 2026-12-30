@@ -141,6 +141,7 @@ def db() -> sqlite3.Connection:
     con = sqlite3.connect(DB, timeout=10)
     try:
         con.execute("PRAGMA busy_timeout=10000")
+        con.execute("PRAGMA journal_size_limit=16777216")
         need_init = db_key not in _INITIALIZED_DBS
         if not need_init:
             ver = int(con.execute("PRAGMA user_version").fetchone()[0] or 0)
@@ -296,6 +297,12 @@ async def bench(target: dict) -> dict:
             (time.time(), target["id"], target["model"], prompt_tps, gen_tps,
              ttft, chunks, 0 if err else 1, err or None),
         )
+        con.execute(
+            "delete from runs where target=? and rowid not in ("
+            "  select rowid from runs where target=? order by ts desc, rowid desc limit 500"
+            ")",
+            (target["id"], target["id"]),
+        )
         con.commit()
     return {"target": target["id"], "ok": not err, "error": err, "prompt_tps": prompt_tps,
             "gen_tps": gen_tps, "ttft_ms": round(ttft, 1) if ttft else None,
@@ -371,6 +378,14 @@ def store_tests(model: str, results: list[dict]) -> None:
               (r.get("detail") or "")[:500], (r.get("answer") or "")[:1200])
              for r in results],
         )
+        test_ids = sorted({str(r.get("id") or "") for r in results if r.get("id")})
+        for tid in test_ids:
+            con.execute(
+                "delete from tests where model=? and test=? and rowid not in ("
+                "  select rowid from tests where model=? and test=? order by ts desc, rowid desc limit 20"
+                ")",
+                (model, tid, model, tid),
+            )
         con.commit()
 
 

@@ -87,6 +87,7 @@ def _apply_fast_pragmas(con: sqlite3.Connection) -> None:
     con.execute("PRAGMA synchronous=NORMAL")
     con.execute("PRAGMA cache_size=-64000")
     con.execute("PRAGMA temp_store=MEMORY")
+    con.execute("PRAGMA journal_size_limit=67108864")
 
 
 def _init_schema(con: sqlite3.Connection) -> None:
@@ -1153,6 +1154,9 @@ def upsert_session_state(
     }
 
 
+_CTX_SOURCE_ID_RE = re.compile(r"source_id=['\"](ctx_[A-Za-z0-9_-]+)['\"]")
+
+
 def mask_stored_tool_outputs(session_id: str, keep_tail: int, min_chars: int) -> int:
     """Persist Tier 1 observation masking in SQLite so masked outputs stay masked across turns."""
     with closing(_con()) as con:
@@ -1170,7 +1174,13 @@ def mask_stored_tool_outputs(session_id: str, keep_tail: int, min_chars: int) ->
                 continue
             extra = _parse_extra(row["extra"])
             tname = extra.get("name") or "tool"
-            stub = f"[Observation masked: tool={tname}, original={len(content)} chars; head={content[:220]!r}...]"
+            src_match = _CTX_SOURCE_ID_RE.search(content)
+            src_note = (
+                f"; source_id='{src_match.group(1)}' (call ctx_search to read)"
+                if src_match
+                else ""
+            )
+            stub = f"[Observation masked: tool={tname}, original={len(content)} chars{src_note}; head={content[:220]!r}...]"
             extra["masked"] = True
             con.execute(
                 "update messages set content=?, extra=? where id=?",
@@ -1377,7 +1387,7 @@ def active_memories(project_id: str = "", owner: str | None = None, allow_legacy
         q = (
             f"select id, scope, content, enabled, owner, category, created, updated from memories "
             f"where enabled=1 and scope in ({','.join('?' for _ in scopes)}) {owner_sql} "
-            f"order by updated desc limit 40"
+            f"order by created asc, id asc limit 40"
         )
         rows = con.execute(q, args).fetchall()
     return [{**dict(r), "enabled": True} for r in rows]
@@ -1622,3 +1632,51 @@ def recover_interrupted_turns(reason: str = "agent process restarted while turn 
         )
         con.commit()
         return int(cur.rowcount or 0)
+
+
+def prune_old_records(retention_days: int | None = None) -> dict[str, int]:
+    """Prune old service tables (compaction_snapshots, terminal turns/workflows) while never deleting messages/memories."""
+    if retention_days is None:
+        raw_env = (os.environ.get("MIYORI_RETENTION_DAYS") or "90").strip()
+        try:
+            eff_days = int(raw_env)
+        except ValueError:
+            eff_days = 90
+    else:
+        eff_days = int(retention_days)
+    counts = {"compaction_snapshots": 0, "turns": 0, "workflows": 0, "workflow_steps": 0}
+    if eff_days <= 0:
+        return counts
+    cutoff = time.time() - (eff_days * 86400.0)
+    with closing(_con()) as con:
+        con.execute("BEGIN IMMEDIATE")
+        cur_snap = con.execute("delete from compaction_snapshots where created < ?", (cutoff,))
+        counts["compaction_snapshots"] = max(0, int(cur_snap.rowcount or 0))
+        cur_turns = con.execute(
+            "delete from turns where status != 'working' and coalesce(finished, updated, started) < ?",
+            (cutoff,),
+        )
+        counts["turns"] = max(0, int(cur_turns.rowcount or 0))
+        has_wf = con.execute(
+            "select 1 from sqlite_master where type='table' and name='workflows'"
+        ).fetchone()
+        if has_wf:
+            old_wf_rows = con.execute(
+                "select id from workflows where status in ('completed', 'failed', 'cancelled') and updated < ?",
+                (cutoff,),
+            ).fetchall()
+            old_wf_ids = [str(r["id"]) for r in old_wf_rows]
+            if old_wf_ids:
+                ph = ",".join("?" for _ in old_wf_ids)
+                has_steps = con.execute(
+                    "select 1 from sqlite_master where type='table' and name='workflow_steps'"
+                ).fetchone()
+                if has_steps:
+                    cur_steps = con.execute(f"delete from workflow_steps where workflow_id in ({ph})", old_wf_ids)
+                    counts["workflow_steps"] = max(0, int(cur_steps.rowcount or 0))
+                cur_wf = con.execute(f"delete from workflows where id in ({ph})", old_wf_ids)
+                counts["workflows"] = max(0, int(cur_wf.rowcount or 0))
+        con.commit()
+        with suppress(sqlite3.OperationalError):
+            con.execute("PRAGMA wal_checkpoint(PASSIVE)")
+    return counts
