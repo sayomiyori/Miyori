@@ -14,13 +14,14 @@ from pathlib import Path
 import httpx
 from mcp.server.fastmcp import FastMCP
 
-from .common import clip, env, env_int, fail, ok, resolve_path
+from .common import clip, env, env_int, fail, mcp_transport_security, ok, resolve_path, run_mcp_http
 
 mcp = FastMCP(
     "miyori-docs",
     host=env("MCP_HOST", "127.0.0.1"),
     port=env_int("DOCS_PORT", 9101),
     stateless_http=True,
+    transport_security=mcp_transport_security(),
 )
 
 _READABLE = {
@@ -183,11 +184,13 @@ def doc_write(path: str, content: str, format: str = "md", overwrite: bool = Fal
         base_target = resolve_path(path)
         if base_target.exists() and base_target.is_dir():
             return fail("destination path is a directory", path=str(base_target))
-        target = (
-            base_target
-            if base_target.suffix.lower() in valid_exts
-            else base_target.with_suffix(canonical_ext)
-        )
+        known_doc_exts = {"", canonical_ext, ".md", ".markdown", ".txt", ".html", ".htm", ".json", ".csv", ".docx"}
+        if base_target.suffix.lower() in valid_exts:
+            target = base_target
+        elif base_target.suffix.lower() in known_doc_exts:
+            target = base_target.with_suffix(canonical_ext)
+        else:
+            target = Path(f"{base_target}{canonical_ext}")
         # Re-validate after suffix normalization so root boundaries still hold.
         target = resolve_path(str(target))
         if target.exists() and not overwrite:
@@ -386,7 +389,16 @@ def doc_parse(
                                 if first_ocr_skipped is None:
                                     first_ocr_skipped = pno
                             else:
-                                ocr_txt, backend = _ocr_bytes(bytes(imgs[0].data), "image/png", pno)
+                                img_blob = bytes(imgs[0].data)
+                                if img_blob.startswith(b"\xff\xd8\xff"):
+                                    img_mime = "image/jpeg"
+                                elif img_blob.startswith(b"\x89PNG\r\n\x1a\n"):
+                                    img_mime = "image/png"
+                                elif img_blob.startswith(b"\x00\x00\x00\x0cjP  "):
+                                    img_mime = "image/jp2"
+                                else:
+                                    img_mime = mimetypes.guess_type(getattr(imgs[0], "name", "") or "")[0] or "image/png"
+                                ocr_txt, backend = _ocr_bytes(img_blob, img_mime, pno)
                                 if ocr == "auto":
                                     ocr_pages_done += 1
                                 if backend != "none":
@@ -417,4 +429,4 @@ def doc_ocr(path: str, page_start: int = 1, page_end: int = 0, max_chars: int = 
 
 
 if __name__ == "__main__":
-    mcp.run(transport="streamable-http")
+    run_mcp_http(mcp, host=env("MCP_HOST", "127.0.0.1"), port=env_int("DOCS_PORT", 9101))

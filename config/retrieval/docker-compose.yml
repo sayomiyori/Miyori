@@ -10,9 +10,13 @@ services:
     restart: unless-stopped
     security_opt:
       - no-new-privileges:true
+    mem_limit: 2g
+    pids_limit: 256
     ports:
       - '127.0.0.1:6333:6333'
       - '127.0.0.1:6334:6334'
+    environment:
+      QDRANT__SERVICE__API_KEY: ${QDRANT_API_KEY:-}
     volumes:
       - ${MIYORI_QDRANT_DATA:-./data/qdrant}:/qdrant/storage
 
@@ -27,11 +31,15 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
+    mem_limit: 2g
+    pids_limit: 256
     ports:
       - '127.0.0.1:9110:9110'
     environment:
       CUDA_VISIBLE_DEVICES: ''
+      OMP_NUM_THREADS: '4'
       FASTEMBED_CACHE_PATH: /cache
+      MIYORI_RETRIEVAL_TOKEN: ${MIYORI_RETRIEVAL_TOKEN:-}
       RETRIEVAL_EMBED_MODEL: ${RETRIEVAL_EMBED_MODEL:-sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2}
       RETRIEVAL_RERANK_MODEL: ${RETRIEVAL_RERANK_MODEL:-Xenova/ms-marco-MiniLM-L-6-v2}
     volumes:

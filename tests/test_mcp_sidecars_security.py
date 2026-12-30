@@ -59,7 +59,7 @@ def test_common_resolve_path_blocks_traversal(mcp_sdk_stub: Path) -> None:
 
 def test_shell_srv_gate_rejects_metacharacters_and_runs_argv(monkeypatch: pytest.MonkeyPatch, mcp_sdk_stub: Path) -> None:
     monkeypatch.setenv("SHELL_MODE", "allow")
-    monkeypatch.setenv("SHELL_ALLOW", r"^ls(\s|$)")
+    monkeypatch.setenv("SHELL_ALLOW", r"^ls(\s+.*)?$")
 
     from miyori_mcp import shell_srv
 

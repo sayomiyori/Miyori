@@ -5,7 +5,7 @@ name: miyori-temporal
 
 services:
   temporal:
-    image: temporalio/temporal:latest
+    image: temporalio/temporal:1.10.2
     container_name: miyori-temporal
     restart: unless-stopped
     security_opt:

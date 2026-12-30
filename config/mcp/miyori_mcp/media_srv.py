@@ -16,13 +16,14 @@ from typing import Any
 import httpx
 from mcp.server.fastmcp import FastMCP
 
-from .common import clip, env, env_int, fail, ok, resolve_path
+from .common import clip, env, env_int, fail, mcp_transport_security, ok, resolve_path, run_mcp_http
 
 mcp = FastMCP(
     "miyori-media",
     host=env("MCP_HOST", "127.0.0.1"),
     port=env_int("MEDIA_PORT", 9104),
     stateless_http=True,
+    transport_security=mcp_transport_security(),
 )
 
 BASE = env("MEDIA_BASE", "http://127.0.0.1:8003/v1").rstrip("/")
@@ -136,6 +137,29 @@ def _extract_frames(video: Path, count: int) -> list[tuple[bytes, str]]:
     return frames
 
 
+_IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff"})
+
+
+def _prepare_image_payload(target: Path) -> tuple[bytes, str]:
+    raw = target.read_bytes()
+    mime = _mime(target)
+    if len(raw) <= 4 * 1024 * 1024:
+        return raw, mime
+    try:
+        import io
+        from PIL import Image as _PilImage
+
+        with _PilImage.open(io.BytesIO(raw)) as im:
+            im.thumbnail((2048, 2048))
+            if im.mode not in ("RGB", "L"):
+                im = im.convert("RGB")
+            buf = io.BytesIO()
+            im.save(buf, format="JPEG", quality=88)
+            return buf.getvalue(), "image/jpeg"
+    except Exception:
+        return raw, mime
+
+
 @mcp.tool()
 def analyze_image(path: str, prompt: str = "", detail: str = "normal") -> str:
     """Describe or inspect one image.
@@ -147,6 +171,13 @@ def analyze_image(path: str, prompt: str = "", detail: str = "normal") -> str:
     """
     try:
         target = resolve_path(path, must_exist=True)
+        if not target.is_file():
+            return fail("path is not a regular file", path=str(target))
+        if target.suffix.lower() not in _IMAGE_EXTS:
+            return fail(
+                f"unsupported image extension: {target.suffix or '(none)'}",
+                path=str(target),
+            )
         if target.stat().st_size > 25 * 1024 * 1024:
             return fail("image larger than 25 MB; downscale it first", path=str(target))
         ask = prompt or "Describe this image in detail: subject, composition, text, anything odd."
@@ -156,7 +187,8 @@ def analyze_image(path: str, prompt: str = "", detail: str = "normal") -> str:
                 "3) every piece of text, verbatim. 4) what is wrong or inconsistent. "
                 "5) what a careful person would ask next."
             )
-        answer = _vision([(target.read_bytes(), _mime(target))], ask)
+        img_bytes, img_mime = _prepare_image_payload(target)
+        answer = _vision([(img_bytes, img_mime)], ask)
         return f"# {target.name}\n\n{clip(answer)}"
     except Exception as exc:  # noqa: BLE001
         return fail(f"{type(exc).__name__}: {exc}", path=path)
@@ -218,4 +250,4 @@ def media_probe() -> str:
 
 
 if __name__ == "__main__":
-    mcp.run(transport="streamable-http")
+    run_mcp_http(mcp, host=env("MCP_HOST", "127.0.0.1"), port=env_int("MEDIA_PORT", 9104))

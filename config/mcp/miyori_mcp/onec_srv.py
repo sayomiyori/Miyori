@@ -26,13 +26,14 @@ from uuid import UUID
 import httpx
 from mcp.server.fastmcp import FastMCP
 
-from .common import clip, env, env_flag, env_int, fail, ok
+from .common import clip, env, env_flag, env_int, fail, mcp_transport_security, ok, run_mcp_http
 
 mcp = FastMCP(
     "miyori-onec",
     host=env("MCP_HOST", "127.0.0.1"),
     port=env_int("ONEC_PORT", 9103),
     stateless_http=True,
+    transport_security=mcp_transport_security(),
 )
 
 BASE = env("ONEC_BASE").rstrip("/")
@@ -218,7 +219,7 @@ class OnecReaderBridge:
         connect_host = "127.0.0.1" if cfg.get("ssh_relay") else str(cfg["host"])
         port = int(cfg["port"])
         server_name = str(cfg.get("server_name") or cfg["host"])
-        safe_route = quote(route, safe="/()'-_.$")
+        safe_route = quote(route, safe="/()'-_.$%")
         qs = ("?" + urlencode(params)) if params else ""
         req = (
             f"GET {safe_route}{qs} HTTP/1.1\r\n"
@@ -1222,4 +1223,4 @@ def onec_update(entity: str, key: str, patch: str) -> str:
 
 
 if __name__ == "__main__":
-    mcp.run(transport="streamable-http")
+    run_mcp_http(mcp, host=env("MCP_HOST", "127.0.0.1"), port=env_int("ONEC_PORT", 9103))

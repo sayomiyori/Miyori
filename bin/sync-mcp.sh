@@ -9,12 +9,13 @@ DST="$ROOT/agent/mcp.json"
 # The source list is the rig's single source of truth when it is deployed next to
 # the daemon: config/mcp/servers.json. A workspace copy still wins if it exists,
 # because that is the shape the agent has always read.
+CORE_SRC="$ROOT/config/mcp/servers.json"
 SRC="${MIYORI_MCP_SERVERS:-}"
 if [ -z "$SRC" ]; then
   if [ -f "$WS/mcp/servers.json" ]; then
     SRC="$WS/mcp/servers.json"
   else
-    SRC="$ROOT/config/mcp/servers.json"
+    SRC="$CORE_SRC"
   fi
 fi
 if [ ! -f "$SRC" ]; then
@@ -23,16 +24,38 @@ if [ ! -f "$SRC" ]; then
 fi
 PY="${PY:-$(command -v python3)}"
 
-export PATH="$WS/mcp/node_modules/.bin:$HOME/.local/bin:$HOME/hardpro/tools/node/bin:$ROOT/tools/node/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
+export PATH="$ROOT/.venv/bin:$WS/mcp/node_modules/.bin:$HOME/.local/bin:$HOME/hardpro/tools/node/bin:$ROOT/tools/node/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
 
-"$PY" - "$SRC" "$DST" "$WS" <<'PYEOF'
+echo "mcp source: $SRC"
+"$PY" - "$SRC" "$CORE_SRC" "$DST" "$WS" <<'PYEOF'
 import json, os, shutil, sys
-src, dst, ws = sys.argv[1], sys.argv[2], sys.argv[3]
-try:
-    with open(src, encoding="utf-8") as fh:
-        servers = (json.load(fh).get("servers") or {})
-except (OSError, ValueError):
-    servers = {}
+src, core_src, dst, ws = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+def _load_servers(path: str) -> dict:
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return dict(json.load(fh).get("servers") or {})
+    except (OSError, ValueError):
+        return {}
+
+servers = _load_servers(src)
+if os.path.abspath(src) != os.path.abspath(core_src) and os.path.isfile(core_src):
+    # Ensure core sidecar defaults (timeout_ms, auth, url) from config/mcp/servers.json
+    # are not shadowed by an older workspace bundle export.
+    core_servers = _load_servers(core_src)
+    for cname, cspec in core_servers.items():
+        if not isinstance(cspec, dict):
+            continue
+        cur = servers.get(cname)
+        if not isinstance(cur, dict):
+            servers[cname] = cspec
+            continue
+        merged = dict(cspec)
+        merged.update({k: v for k, v in cur.items() if v is not None})
+        if cspec.get("auth") and not cur.get("auth"):
+            merged["auth"] = cspec["auth"]
+        if cspec.get("timeout_ms") and int(cur.get("timeout_ms") or 0) < int(cspec["timeout_ms"]):
+            merged["timeout_ms"] = cspec["timeout_ms"]
+        servers[cname] = merged
 
 out = {"servers": {}}
 skipped = []

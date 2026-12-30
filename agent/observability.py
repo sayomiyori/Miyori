@@ -387,42 +387,47 @@ def build_langfuse_batch(span: dict[str, Any]) -> dict[str, Any]:
         "wall_ms": span.get("wall_ms"),
         "error": redact_text(str(span.get("error") or ""))[:500],
     }
-    return {
-        "batch": [
-            {
-                "id": f"tr-{trace_id[:16]}-{turn_id[:12]}",
-                "type": "trace-create",
-                "timestamp": _iso_utc(started),
-                "body": {
-                    "id": trace_id,
-                    "name": "miyori.turn",
-                    "sessionId": str(span.get("session_id") or ""),
-                    "userId": redact_text(str(span.get("owner") or "")),
-                    "metadata": meta,
-                },
-            },
-            {
-                "id": f"gen-{gen_id}-{turn_id[:12]}",
-                "type": "generation-create",
-                "timestamp": _iso_utc(started),
-                "body": {
-                    "id": gen_id,
-                    "traceId": trace_id,
-                    "name": "miyori.llm",
-                    "startTime": _iso_utc(started),
-                    "endTime": _iso_utc(ended),
-                    "model": redact_text(str(span.get("model") or "")),
-                    "usage": {
-                        "input": int(span.get("prompt_tokens") or 0),
-                        "output": int(span.get("completion_tokens") or 0),
-                        "total": int(span.get("total_tokens") or 0),
-                    },
-                    "metadata": meta,
-                    "level": "ERROR" if span.get("status") == "failed" else "DEFAULT",
-                },
-            },
-        ]
+    raw_sid = str(span.get("session_id") or "").strip()
+    raw_uid = redact_text(str(span.get("owner") or "")).strip()
+    trace_body: dict[str, Any] = {
+        "id": trace_id,
+        "name": "miyori.turn",
+        "metadata": meta,
     }
+    if raw_sid:
+        trace_body["sessionId"] = raw_sid
+    if raw_uid:
+        trace_body["userId"] = raw_uid
+
+    batch: list[dict[str, Any]] = [
+        {
+            "id": f"tr-{trace_id[:16]}-{turn_id[:12]}",
+            "type": "trace-create",
+            "timestamp": _iso_utc(started),
+            "body": trace_body,
+        },
+        {
+            "id": f"gen-{gen_id}-{turn_id[:12]}",
+            "type": "generation-create",
+            "timestamp": _iso_utc(started),
+            "body": {
+                "id": gen_id,
+                "traceId": trace_id,
+                "name": "miyori.llm",
+                "startTime": _iso_utc(started),
+                "endTime": _iso_utc(ended),
+                "model": redact_text(str(span.get("model") or "")),
+                "usage": {
+                    "input": int(span.get("prompt_tokens") or 0),
+                    "output": int(span.get("completion_tokens") or 0),
+                    "total": int(span.get("total_tokens") or 0),
+                },
+                "metadata": meta,
+                "level": "ERROR" if span.get("status") == "failed" else "DEFAULT",
+            },
+        },
+    ]
+    return {"batch": batch}
 
 
 def _post_langfuse_sync(host: str, pk: str, sk: str, payload: dict[str, Any]) -> None:
