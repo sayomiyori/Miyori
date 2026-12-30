@@ -351,6 +351,15 @@ def doc_parse(
                 total = len(reader.pages)
                 start = max(1, page_start)
                 last = min(total, page_end) if page_end > 0 else total
+                ocr_cap_notice = ""
+                if ocr != "off":
+                    max_ocr_pages = max(1, env_int("DOCS_OCR_MAX_PAGES", 25))
+                    if (last - start + 1) > max_ocr_pages:
+                        last = start + max_ocr_pages - 1
+                        ocr_cap_notice = (
+                            f"\n\n[OCR page cap reached: processed pages {start}..{last} of {total}; "
+                            f"pass page_start={last + 1} to continue]"
+                        )
                 blocks = []
                 for pno in range(start, last + 1):
                     page = reader.pages[pno - 1]
@@ -364,7 +373,7 @@ def doc_parse(
                             elif not txt:
                                 txt = ocr_txt
                     blocks.append(f"--- Page {pno} ---\n{txt}")
-                return clip(f"# {target.name}\n\n" + "\n\n".join(blocks), max_chars or None)
+                return clip(f"# {target.name}\n\n" + "\n\n".join(blocks) + ocr_cap_notice, max_chars or None)
             except ImportError:
                 pass
 
