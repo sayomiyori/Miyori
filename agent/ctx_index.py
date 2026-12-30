@@ -82,6 +82,7 @@ def _con():
         if pooled is not None:
             close_thread_connections()
 
+    store._ensure_private_db_file(db_path)
     con = sqlite3.connect(db_path, timeout=15)
     try:
         con.row_factory = sqlite3.Row
@@ -121,6 +122,7 @@ def _con():
                         PRIMARY KEY(source_id, chunk_idx))""")
                     con.commit()
                     _INITIALIZED_DBS.add(resolved)
+                    store._chmod_private_db(db_path)
         if store._SQLITE_POOL_ENABLED:
             _CTX_TLS.con = con
             _CTX_TLS.db_key = resolved

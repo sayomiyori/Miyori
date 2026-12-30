@@ -305,7 +305,7 @@ def list_detailed() -> list[dict[str, object]]:
     items: list[dict[str, object]] = []
     for v in cache.values():
         p = Path(v["path"]).resolve()
-        editable = root_resolved in p.parents
+        editable = (p.parent == root_resolved) or (root_resolved in p.parents and p.parent.parent == root_resolved)
         slug = p.parent.name if p.name == "SKILL.md" else p.stem
         vp = (v.get("plugin") or "").strip().lower()
         items.append({
@@ -329,12 +329,20 @@ def save_skill(name: str, description: str, body: str) -> dict[str, object]:
     if not clean_body:
         raise ValueError("skill body cannot be empty")
     clean_desc = " ".join((description or "").split())[:400] or slug
-    root_resolved = SKILLS_DIR.resolve()
-    skill_dir = (root_resolved / slug).resolve()
-    if skill_dir.parent != root_resolved:
-        raise ValueError("invalid skill path")
     with _SKILLS_LOCK:
+        root_resolved = SKILLS_DIR.resolve()
+        raw_dir = root_resolved / slug
+        if raw_dir.is_symlink():
+            raise ValueError("invalid skill path")
+        skill_dir = raw_dir.resolve()
+        if skill_dir.parent != root_resolved:
+            raise ValueError("invalid skill path")
         skill_dir.mkdir(parents=True, exist_ok=True)
+        target_md = skill_dir / "SKILL.md"
+        if target_md.is_symlink():
+            raise ValueError("invalid skill path")
+        if target_md.exists() and target_md.resolve().parent != skill_dir:
+            raise ValueError("invalid skill path")
         md = (
             f"---\n"
             f"name: {slug}\n"
@@ -342,7 +350,9 @@ def save_skill(name: str, description: str, body: str) -> dict[str, object]:
             f"---\n\n"
             f"{clean_body}\n"
         )
-        (skill_dir / "SKILL.md").write_text(md, encoding="utf-8")
+        tmp_md = skill_dir / ".SKILL.md.tmp"
+        tmp_md.write_text(md, encoding="utf-8")
+        os.replace(tmp_md, target_md)
         commit_sha = _git_commit_skill(f"skills: save {slug}")
         load()
     out: dict[str, object] = {

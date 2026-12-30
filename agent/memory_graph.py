@@ -24,6 +24,7 @@ def _con() -> sqlite3.Connection:
     db_path = Path(store.DB)
     db_path.parent.mkdir(parents=True, exist_ok=True)
     resolved = str(db_path.resolve())
+    store._ensure_private_db_file(db_path)
     con = sqlite3.connect(db_path, timeout=15)
     try:
         con.row_factory = sqlite3.Row
@@ -59,6 +60,7 @@ def _con() -> sqlite3.Connection:
                     con.execute("CREATE INDEX IF NOT EXISTS kg_facts_time ON kg_facts(owner, valid_from, valid_to)")
                     con.commit()
                     _INITIALIZED_DBS.add(resolved)
+                    store._chmod_private_db(db_path)
     except Exception:
         con.close()
         raise

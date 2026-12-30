@@ -151,6 +151,12 @@ def auth(request: Request, cred: HTTPBasicCredentials | None = Depends(security)
 def db() -> sqlite3.Connection:
     DB.parent.mkdir(parents=True, exist_ok=True)
     db_key = str(DB.resolve())
+    if os.name != "nt" and not DB.exists():
+        try:
+            fd = os.open(str(DB), os.O_CREAT | os.O_WRONLY, 0o600)
+            os.close(fd)
+        except OSError:
+            pass
     con = sqlite3.connect(DB, timeout=10)
     try:
         con.execute("PRAGMA busy_timeout=10000")

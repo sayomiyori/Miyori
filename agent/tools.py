@@ -164,10 +164,16 @@ def _allowed_local_roots() -> list[Path] | None:
 
 
 def _resolve(path: str) -> Path:
-    p = Path(path).expanduser()
-    if not p.is_absolute():
-        p = _active_local_root() / p
+    raw = (path or "").strip()
+    p = Path(raw).expanduser()
     roots = _allowed_local_roots()
+    if not p.is_absolute():
+        norm_rel = raw.replace("\\", "/").lstrip("/")
+        top_seg = norm_rel.split("/", 1)[0]
+        if roots is not None and top_seg in ("users", "projects"):
+            p = WORKSPACE.expanduser().resolve() / norm_rel
+        else:
+            p = _active_local_root() / p
     if roots is not None:
         resolved = p.resolve()
         if not any(resolved == r or resolved.is_relative_to(r) for r in roots):

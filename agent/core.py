@@ -597,22 +597,23 @@ async def cancel_owner_turns_and_wait(
     timeout: float = 5.0,
 ) -> int:
     """Cancel active turns belonging to `owner` and await their task cleanup before deletion."""
-    tasks: list[asyncio.Task[Any]] = []
-    count = 0
+    matched: list[tuple[str, asyncio.Task[Any] | None]] = []
+    # Cancel every matching entry synchronously before yielding to any await point.
     for tid, entry in list(_active_turns.items()):
         if not _owner_matches(str(entry.get("owner") or ""), owner, allow_legacy):
             continue
         _cancel_active_entry(entry, shutdown=False)
         task = entry.get("task")
-        if task is not None and not task.done():
-            tasks.append(task)
+        matched.append((tid, task if (task is not None and not task.done()) else None))
+    now = time.time()
+    for tid, _ in matched:
         await asyncio.to_thread(
-            store.update_turn, tid, status="cancelled", error="user deleted", finished=time.time()
+            store.update_turn, tid, status="cancelled", error="user deleted", finished=now
         )
-        count += 1
+    tasks = [task for _, task in matched if task is not None and not task.done()]
     if tasks:
         await asyncio.wait(tasks, timeout=timeout)
-    return count
+    return len(matched)
 
 
 async def cancel_all_active_turns(timeout: float = 3.0) -> int:

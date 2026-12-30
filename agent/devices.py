@@ -39,6 +39,7 @@ def _con() -> sqlite3.Connection:
     db_path = Path(store.DB)
     db_path.parent.mkdir(parents=True, exist_ok=True)
     resolved = str(db_path.resolve())
+    store._ensure_private_db_file(db_path)
     con = sqlite3.connect(db_path, timeout=15)
     try:
         con.row_factory = sqlite3.Row
@@ -69,6 +70,7 @@ def _con() -> sqlite3.Connection:
                         used INTEGER NOT NULL DEFAULT 0)""")
                     con.commit()
                     _INITIALIZED_DBS.add(resolved)
+                    store._chmod_private_db(db_path)
     except Exception:
         con.close()
         raise
@@ -241,14 +243,16 @@ def revoke_owner_devices(owner: str) -> int:
 
 
 def purge_owner_devices(owner: str) -> int:
-    """Revoke active devices and purge all device and pairing rows for a deleted user."""
+    """Atomically purge all pairing codes and devices for a deleted user and clear broker state."""
     clean = (owner or "").strip()
     if not clean:
         return 0
-    revoked = revoke_owner_devices(clean)
+    dev_ids: list[str] = []
     with closing(_con()) as con:
         con.execute("BEGIN IMMEDIATE")
         try:
+            rows = con.execute("select id from devices where owner=?", (clean,)).fetchall()
+            dev_ids = [str(r["id"]) for r in rows]
             cur_pair = con.execute("delete from device_pairings where owner=?", (clean,))
             cur_dev = con.execute("delete from devices where owner=?", (clean,))
             con.commit()
@@ -257,7 +261,20 @@ def purge_owner_devices(owner: str) -> int:
             if con.in_transaction:
                 con.rollback()
             raise
-    return max(revoked, removed)
+    for did in dev_ids:
+        _wake_device_waiters(did)
+        with _BROKER_LOCK:
+            _QUEUES.pop(did, None)
+            for rid, entry in list(_INFLIGHT.items()):
+                if entry.get("device_id") == did:
+                    fut = entry.get("future")
+                    if fut is not None and not fut.done():
+                        try:
+                            fut.set_result({"ok": False, "error": "device revoked"})
+                        except concurrent.futures.InvalidStateError:
+                            pass
+                    _INFLIGHT.pop(rid, None)
+    return max(len(dev_ids), removed)
 
 
 def revoke_device(device_id: str, owner: str | None = None, allow_legacy: bool = False) -> bool:

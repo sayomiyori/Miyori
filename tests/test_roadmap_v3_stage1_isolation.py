@@ -192,3 +192,69 @@ def test_loopback_bucket_cap_and_device_pair_isolated_rate_keys(tmp_path, monkey
     assert r_locked.status_code == 429
     r_other = client.post("/api/devices/pair", json={"code": "OTHERCODE-2222"})
     assert r_other.status_code == 401
+
+
+def test_member_media_path_resolves_in_tools_and_workspace_endpoint(tmp_path, monkeypatch):
+    _iso_db(tmp_path, monkeypatch)
+    ws = tmp_path / "ws"
+    (ws / "users" / "bob_member" / "media").mkdir(parents=True)
+    (ws / "users" / "bob_member" / "scratch").mkdir(parents=True)
+    sample = ws / "users" / "bob_member" / "media" / "pic.png"
+    sample.write_bytes(b"\x89PNG\r\n\x1a\nok")
+    monkeypatch.setattr(tools, "WORKSPACE", ws)
+    monkeypatch.setattr(app_mod.core, "WORKSPACE", ws)
+    monkeypatch.setattr(app_mod, "USER", "bootadmin")
+    sample_pass = "p_" + ("5" * 10)
+    monkeypatch.setattr(app_mod, "PASS", sample_pass)
+    store.create_user("bob_member", sample_pass, role="member")
+
+    tok_ctx = tools.set_project_context({
+        "kind": "local",
+        "_user_root": str(ws / "users" / "bob_member" / "scratch"),
+        "_allowed_roots": [
+            str((ws / "users" / "bob_member").resolve()),
+            str((ws / "projects" / "bob_member").resolve()),
+        ],
+    })
+    try:
+        resolved = tools._resolve("users/bob_member/media/pic.png")
+        assert resolved == sample.resolve()
+        with pytest.raises(PermissionError):
+            tools._resolve("users/other_user/media/pic.png")
+    finally:
+        tools.reset_project_context(tok_ctx)
+
+    auth_tok = store.issue_auth_token("bob_member")
+    client = TestClient(app_mod.app)
+    resp = client.get(
+        "/api/workspace/file?path=users/bob_member/media/pic.png&inline=1",
+        cookies={app_mod.COOKIE_NAME: auth_tok},
+    )
+    assert resp.status_code == 200
+    assert resp.content.startswith(b"\x89PNG")
+
+
+def test_add_memory_if_new_does_not_dedup_across_users_when_owner_empty(tmp_path, monkeypatch):
+    _iso_db(tmp_path, monkeypatch)
+    store.add_memory("Shared phrase", scope="global", owner="alice")
+    created = store.add_memory_if_new("Shared phrase", scope="global", owner="", allow_legacy=False)
+    assert created is not None
+    assert created["owner"] == ""
+
+
+def test_save_skill_rejects_symlink_target(tmp_path, monkeypatch):
+    outside = tmp_path / "outside.md"
+    outside.write_text("KEEP_ME", encoding="utf-8")
+    skills_root = tmp_path / "skills"
+    (skills_root / "my-skill").mkdir(parents=True)
+    target = skills_root / "my-skill" / "SKILL.md"
+    monkeypatch.setattr(skills, "SKILLS_DIR", skills_root)
+    monkeypatch.setenv("MIYORI_SKILLS_GIT", "0")
+    try:
+        target.symlink_to(outside)
+    except OSError:
+        monkeypatch.setattr(Path, "is_symlink", lambda self: self == target)
+    with pytest.raises(ValueError, match="invalid skill path"):
+        skills.save_skill("my-skill", "desc", "overwrite attempt")
+    assert outside.read_text(encoding="utf-8") == "KEEP_ME"
+

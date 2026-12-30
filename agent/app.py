@@ -687,9 +687,15 @@ async def api_delete_user(username: str, info: dict[str, Any] = Depends(auth_inf
     _require_admin(info)
     if username == USER:
         raise HTTPException(400, "cannot delete bootstrap admin")
-    await core.cancel_owner_turns_and_wait(owner=username, allow_legacy=False, timeout=5.0)
-    if not store.delete_user(username):
+    # 1. Atomically revoke credentials, auth sessions, and pairing codes first so no new
+    # turns or device pairings can start while active turns drain.
+    if not store.revoke_user_account(username):
         raise HTTPException(404, "user not found")
+    devices_mod.purge_owner_devices(username)
+    # 2. Cooperatively cancel and wait for in-flight turns before purging data/files.
+    await core.cancel_owner_turns_and_wait(owner=username, allow_legacy=False, timeout=5.0)
+    # 3. Purge remaining SQLite rows, devices, Context Vault chunks, and workspace dirs.
+    store.purge_owner_data(username)
     devices_mod.purge_owner_devices(username)
     await asyncio.to_thread(ctx_index_mod.purge, username)
     if store._VALID_USER_RE.fullmatch(username):
@@ -1037,7 +1043,8 @@ async def api_tools_catalog(_: str = Depends(auth)) -> JSONResponse:
 
 @app.get("/api/skills")
 async def api_skills_list(_: str = Depends(auth)) -> JSONResponse:
-    return JSONResponse({"skills": core.skills_mod.list_detailed()})
+    items = await asyncio.to_thread(core.skills_mod.list_detailed)
+    return JSONResponse({"skills": items})
 
 
 @app.get("/api/skills/history")
@@ -1280,7 +1287,8 @@ async def api_prompts_defaults_save(
 
 @app.get("/api/plugins")
 async def api_plugins_list(_: str = Depends(auth)) -> JSONResponse:
-    return JSONResponse({"ok": True, "plugins": core.skills_mod.list_plugins()})
+    items = await asyncio.to_thread(core.skills_mod.list_plugins)
+    return JSONResponse({"ok": True, "plugins": items})
 
 
 @app.post("/api/plugins/{plugin_id}/toggle")
@@ -2180,16 +2188,27 @@ async def api_ws_files(user: str = Depends(auth)) -> JSONResponse:
     return JSONResponse({**res, "preview_token": ptok, "preview_user": user})
 
 
+def _resolve_user_ws_read(user: str, raw_path: str) -> tuple[Path, str]:
+    """Resolve user-scoped `users/<user>/media/<file>` reads into `_user_media_dir(user)`."""
+    clean = (raw_path or "").replace("\\", "/").lstrip("/")
+    prefix = f"users/{user}/media/"
+    if user and clean.startswith(prefix):
+        sub = clean[len(prefix):]
+        if sub and "/" not in sub and sub not in (".", ".."):
+            return _user_media_dir(user), sub
+    return _user_default_workspace(user), raw_path
+
+
 @app.get("/api/workspace/file")
 async def api_ws_file_read(path: str, download: int = 0, inline: int = 0, user: str = Depends(auth)) -> Response:
-    root = _user_default_workspace(user)
+    root, eff_path = _resolve_user_ws_read(user, path)
     try:
-        raw = await asyncio.to_thread(core.tools.read_workspace_bytes, root, path, "local", "")
+        raw = await asyncio.to_thread(core.tools.read_workspace_bytes, root, eff_path, "local", "")
     except FileNotFoundError:
         raise HTTPException(404, "file not found") from None
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
-    return _raw_file_response(raw, path, download=download, inline=inline)
+    return _raw_file_response(raw, eff_path, download=download, inline=inline)
 
 
 @app.put("/api/workspace/file")
@@ -2217,20 +2236,20 @@ async def api_ws_zip(user: str = Depends(auth)) -> Response:
 async def api_ws_preview(owner: str, ptok: str, relpath: str) -> Response:
     if not _verify_preview_token(f"ws:{owner}", ptok):
         raise HTTPException(403, "invalid or expired preview token")
-    root = _user_default_workspace(owner)
     target_rel = relpath.strip("/") or "index.html"
+    root, eff_rel = _resolve_user_ws_read(owner, target_rel)
     try:
-        raw = await asyncio.to_thread(core.tools.read_workspace_bytes, root, target_rel, "local", "")
+        raw = await asyncio.to_thread(core.tools.read_workspace_bytes, root, eff_rel, "local", "")
     except (ValueError, FileNotFoundError):
         raise HTTPException(404, "not found") from None
-    return _preview_response(raw, target_rel)
+    return _preview_response(raw, eff_rel)
 
 
 @app.get("/api/workspace/office-preview")
 async def api_ws_office_preview(path: str, user: str = Depends(auth)) -> JSONResponse:
-    root = _user_default_workspace(user)
+    root, eff_path = _resolve_user_ws_read(user, path)
     try:
-        raw = await asyncio.to_thread(core.tools.read_workspace_bytes, root, path, "local", "")
+        raw = await asyncio.to_thread(core.tools.read_workspace_bytes, root, eff_path, "local", "")
     except (ValueError, FileNotFoundError) as exc:
         raise HTTPException(404, str(exc)) from None
     payload = await asyncio.to_thread(office_preview.parse_preview, raw, path)

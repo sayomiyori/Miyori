@@ -174,6 +174,10 @@ export function resolveChatImageSrc(src?: string, activeProjectId?: string): str
   if (!clean || clean.includes("..") || !WORKSPACE_IMAGE_RE.test(clean)) {
     return null;
   }
+  const mediaMatch = clean.match(/^(?:users\/[^/]+\/)?media\/([^/]+)$/);
+  if (mediaMatch) {
+    return `/agent/api/media/file/${encodeURIComponent(mediaMatch[1])}`;
+  }
   const enc = encodeURIComponent(clean);
   return activeProjectId
     ? `/agent/api/projects/${encodeURIComponent(activeProjectId)}/file?path=${enc}&inline=1`
