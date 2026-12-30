@@ -25,13 +25,14 @@ try:  # Image lives in the public FastMCP surface; keep the import honest if it 
 except ImportError:  # pragma: no cover
     Image = None  # type: ignore[assignment]
 
-from .common import DEFAULT_WORKSPACE, env, env_int, fail, ok, resolve_path
+from .common import DEFAULT_WORKSPACE, env, env_int, fail, mcp_transport_security, ok, resolve_path, run_mcp_http
 
 mcp = FastMCP(
     "miyori-comfy",
     host=env("MCP_HOST", "127.0.0.1"),
     port=env_int("COMFY_PORT", 9102),
     stateless_http=True,
+    transport_security=mcp_transport_security(),
 )
 
 COMFY_URL = env("COMFY_URL", "http://127.0.0.1:8180").rstrip("/")
@@ -716,4 +717,4 @@ def upscale_image(
 
 
 if __name__ == "__main__":
-    mcp.run(transport="streamable-http")
+    run_mcp_http(mcp, host=env("MCP_HOST", "127.0.0.1"), port=env_int("COMFY_PORT", 9102))

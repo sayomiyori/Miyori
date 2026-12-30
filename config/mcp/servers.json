@@ -34,36 +34,42 @@
     "docs": {
       "transport": "streamable-http",
       "url": "http://127.0.0.1:9101/mcp",
+      "auth": "Bearer ${MIYORI_MCP_TOKEN}",
       "purpose": "read and write documents, pdf/docx/xlsx/pptx conversion",
       "timeout_ms": 120000
     },
     "comfy": {
       "transport": "streamable-http",
       "url": "http://127.0.0.1:9102/mcp",
+      "auth": "Bearer ${MIYORI_MCP_TOKEN}",
       "purpose": "image, video, and upscaling on GPU 2 via media_router (:8180) and ComfyUI",
       "timeout_ms": 600000
     },
     "onec": {
       "transport": "streamable-http",
       "url": "http://127.0.0.1:9103/mcp",
+      "auth": "Bearer ${MIYORI_MCP_TOKEN}",
       "purpose": "1C production OData, read-only by default",
       "timeout_ms": 120000
     },
     "media": {
       "transport": "streamable-http",
       "url": "http://127.0.0.1:9104/mcp",
+      "auth": "Bearer ${MIYORI_MCP_TOKEN}",
       "purpose": "analyze images and sampled video frames using GPU 0 Vision",
       "timeout_ms": 180000
     },
     "shell": {
       "transport": "streamable-http",
       "url": "http://127.0.0.1:9105/mcp",
+      "auth": "Bearer ${MIYORI_MCP_TOKEN}",
       "purpose": "server work, local container or named SSH targets",
       "timeout_ms": 300000
     },
     "eis": {
       "transport": "streamable-http",
       "url": "http://127.0.0.1:9106/mcp",
+      "auth": "Bearer ${MIYORI_MCP_TOKEN}",
       "purpose": "EIS HARD-PRO catalog, MODX moderation, 1C sync/exchanges diagnostics, POS, WB/Ozon, and product image search/upload",
       "timeout_ms": 180000
     }

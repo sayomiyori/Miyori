@@ -207,7 +207,7 @@ def _default_mcp_library() -> dict[str, Any]:
             base_servers = {}
 
     # Keep Miyori's 6 core gVisor Streamable-HTTP sidecars active by default.
-    for core_name in ("browser-fast", "docs", "comfy", "onec", "media", "shell"):
+    for core_name in ("browser-fast", "docs", "comfy", "onec", "media", "shell", "eis"):
         if core_name in base_servers and isinstance(base_servers[core_name], dict):
             base_servers[core_name]["disabled"] = False
             base_servers[core_name].setdefault("plugin", "miyori-core")
@@ -373,14 +373,21 @@ def export_bundle(
     remote_design_dir: str = "/srv/models/miyori-workspaces/references/awesome-design-md",
 ) -> dict[str, Any]:
     """Package skills, plugin catalog, DESIGN.md references, and sanitized MCP catalog into a .tar.gz."""
-    p_root = plugins_root if plugins_root is not None else Path("C:/Users/User/.gemini/config/plugins")
+    default_plugins = Path(
+        os.environ.get("MIYORI_IMPORT_PLUGINS_DIR") or (Path.home() / ".gemini" / "config" / "plugins")
+    )
+    default_design = Path(
+        os.environ.get("MIYORI_IMPORT_DESIGN_DIR") or (ROOT.parent / "Tools" / "awesome-design-md" / "design-md")
+    )
+    p_root = plugins_root if plugins_root is not None else default_plugins
     if extra_sources is None:
+        tools_root = Path(os.environ.get("MIYORI_IMPORT_TOOLS_DIR") or (ROOT.parent / "Tools"))
         extra_sources = [
-            ("awwwards-skills", Path("E:/Work/Tools/awwwards-skills/skills")),
-            ("modern-web-guidance", Path("E:/Work/Tools/modern-web-guidance")),
-            ("studio-curated", Path("C:/Users/User/.agents/skills")),
+            ("awwwards-skills", tools_root / "awwwards-skills" / "skills"),
+            ("modern-web-guidance", tools_root / "modern-web-guidance"),
+            ("studio-curated", Path.home() / ".agents" / "skills"),
         ]
-    d_dir = design_md_dir if design_md_dir is not None else Path("E:/Work/Tools/awesome-design-md/design-md")
+    d_dir = design_md_dir if design_md_dir is not None else default_design
 
     seen_skills: dict[str, str] = {}
     plugin_skills: dict[str, list[str]] = {}
@@ -603,10 +610,16 @@ def main(argv: list[str] | None = None) -> int:
         default=Path(os.environ.get("MIYORI_WORKSPACE", Path.home() / "miyori" / "workspace")),
         help="Target Miyori workspace directory",
     )
+    parser.add_argument("--plugins-dir", type=Path, default=None, help="Override plugins directory for export")
+    parser.add_argument("--design-dir", type=Path, default=None, help="Override DESIGN.md directory for export")
     parser.add_argument("--no-git", action="store_true", help="Skip git commit in workspace/skills")
     args = parser.parse_args(argv)
     if args.export_bundle:
-        res = export_bundle(args.export_bundle)
+        res = export_bundle(
+            args.export_bundle,
+            plugins_root=args.plugins_dir,
+            design_md_dir=args.design_dir,
+        )
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
     if args.apply_bundle:

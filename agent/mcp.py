@@ -31,7 +31,19 @@ from . import observability, security
 # Only the bounded catalog turn sets this, never browser fields or tool JSON.
 eis_reader = contextvars.ContextVar("eis_reader", default="")
 
-_MAX_HTTP_RESPONSE_BYTES = 4 * 1024 * 1024
+_MAX_HTTP_RESPONSE_BYTES = 36 * 1024 * 1024
+
+
+def _max_http_response_bytes() -> int:
+    raw = (os.environ.get("MCP_IMAGE_DATA_MAX_BYTES") or "").strip()
+    if raw:
+        try:
+            img_cap = max(1024 * 1024, int(raw))
+            # Base64 encoding adds ~33% overhead plus JSON envelope headroom.
+            return max(4 * 1024 * 1024, (img_cap * 3) // 2 + 1024 * 1024)
+        except ValueError:
+            pass
+    return _MAX_HTTP_RESPONSE_BYTES
 
 WORKSPACE = Path(os.environ.get("MIYORI_WORKSPACE", Path.home() / "miyori" / "workspace"))
 
@@ -570,8 +582,12 @@ class McpServer:
         for k, v in (headers or {}).items():
             self.headers[str(k)] = _expand_vars(str(v), self.env, remote_http=is_remote_http)
         if auth:
-            expanded_auth = _expand_vars(str(auth), self.env, remote_http=is_remote_http)
-            if expanded_auth and not any(k.lower() == "authorization" for k in self.headers):
+            expanded_auth = _expand_vars(str(auth), self.env, remote_http=is_remote_http).strip()
+            if (
+                expanded_auth
+                and expanded_auth.lower() not in ("bearer", "basic", "token")
+                and not any(k.lower() == "authorization" for k in self.headers)
+            ):
                 self.headers["Authorization"] = expanded_auth
         self.proc: subprocess.Popen[str] | None = None
         self._http: httpx.Client | None = None
@@ -1159,8 +1175,26 @@ class McpServer:
             raise McpRpcError(f"{self.name}: {last_msg['error'].get('message', 'rpc error')}")
         raise McpTransportError(f"{self.name}: missing SSE result for id {rid}")
 
+    def _reinitialize_http_session(self, timeout: float = 15.0) -> None:
+        with self._rpc_lock:
+            self._session_id = ""
+        self._http_request(
+            "initialize",
+            {
+                "protocolVersion": PROTOCOL_VERSION,
+                "capabilities": {},
+                "clientInfo": {"name": "miyori-agent", "version": "0.1"},
+            },
+            timeout=min(float(timeout), 30.0),
+            _allow_reinit=False,
+        )
+        try:
+            self._http_notify("notifications/initialized", {})
+        except Exception:
+            pass
+
     def _http_request(self, method: str, params: dict[str, Any] | None,
-                      timeout: float):
+                      timeout: float, *, _allow_reinit: bool = True):
         with self._rpc_lock:
             if self._http is None:
                 self.start()
@@ -1169,6 +1203,7 @@ class McpServer:
                 raise McpTransportError(f"{self.name}: http client not initialized")
             self._id += 1
             rid = self._id
+            sent_sid = self._session_id
             headers = self._http_headers()
             http_cli = self._http
         payload = {"jsonrpc": "2.0", "id": rid, "method": method, "params": params or {}}
@@ -1183,6 +1218,10 @@ class McpServer:
                     if sid:
                         with self._rpc_lock:
                             self._session_id = sid
+                    if resp.status_code == 404 and sent_sid and _allow_reinit and method != "initialize":
+                        # Stateful Streamable-HTTP server restarted and dropped our Mcp-Session-Id.
+                        self._reinitialize_http_session(timeout=timeout)
+                        return self._http_request(method, params, timeout, _allow_reinit=False)
                     if resp.status_code >= 500:
                         snippet = self._read_http_body_capped(resp, limit=4096, truncate=True).decode("utf-8", "replace")[:300]
                         raise McpTransportError(f"{self.name}: HTTP {resp.status_code}: {snippet}")
@@ -1192,7 +1231,7 @@ class McpServer:
                     ctype = (resp.headers.get("content-type") or "").lower()
                     if "text/event-stream" in ctype:
                         return self._read_sse_stream_result(resp, rid)
-                    raw_body = self._read_http_body_capped(resp, limit=_MAX_HTTP_RESPONSE_BYTES)
+                    raw_body = self._read_http_body_capped(resp, limit=_max_http_response_bytes())
                     try:
                         msg = json.loads(raw_body.decode("utf-8", "replace"))
                     except ValueError as exc:

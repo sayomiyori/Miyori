@@ -19,13 +19,14 @@ from urllib.parse import quote_plus, urlsplit
 import httpx
 from mcp.server.fastmcp import FastMCP
 
-from .common import clip, env, env_flag, env_int, fail, ok
+from .common import clip, env, env_flag, env_int, fail, mcp_transport_security, ok, run_mcp_http
 
 mcp = FastMCP(
     "miyori-eis",
     host=env("MCP_HOST", "127.0.0.1"),
     port=env_int("EIS_MCP_PORT", 9106),
     stateless_http=True,
+    transport_security=mcp_transport_security(),
 )
 
 BASE = env("EIS_BASE_URL").rstrip("/")
@@ -671,11 +672,16 @@ def eis_overview() -> str:
 @mcp.tool()
 def eis_diagnostics(limit: int = 20) -> str:
     """Diagnose EIS errors and mismatches: quarantined stock snapshots, pending/shortage outbox orders, title/description conflicts, in-stock products missing media, awaiting moderation, failed CommerceML exchanges, and WB/Ozon error buckets."""
-    lim = max(1, min(int(limit or 20), 50))
-    success, data = _call_eis("GET", "/diagnostics", params={"limit": lim})
-    if not success:
-        return fail(str(data))
-    return ok(diagnostics=data)
+    try:
+        lim, err = _parse_int(limit if limit is not None else 20, "limit", minimum=1, maximum=50)
+        if err or lim is None:
+            return fail(err or "limit must be between 1 and 50")
+        success, data = _call_eis("GET", "/diagnostics", params={"limit": lim})
+        if not success:
+            return fail(str(data))
+        return ok(diagnostics=data)
+    except Exception as exc:  # noqa: BLE001
+        return fail(f"{type(exc).__name__}: {exc}")
 
 
 _CITIES = {"simferopol", "sevastopol"}
@@ -762,20 +768,29 @@ def eis_search_products(
     st = (state or "all").strip().lower()
     if st not in _VALID_STATES:
         return fail(f"invalid state '{state}'; expected one of: {', '.join(sorted(_VALID_STATES))}")
-    params = {
-        "q": (q or "").strip()[:128],
-        "state": st,
-        "in_stock_only": str(bool(in_stock_only)).lower(),
-        "missing_media": str(bool(missing_media)).lower(),
-        "has_media": str(bool(has_media)).lower(),
-        "content_conflict": str(bool(content_conflict)).lower(),
-        "limit": max(1, min(int(limit or 20), 100)),
-        "offset": max(0, int(offset or 0)),
-    }
-    success, data = _call_eis("GET", "/products", params=params)
-    if not success:
-        return fail(str(data))
-    return ok(result=data)
+    try:
+        lim, lim_err = _parse_int(limit if limit is not None else 20, "limit", minimum=1, maximum=100)
+        if lim_err or lim is None:
+            return fail(lim_err or "limit must be between 1 and 100")
+        off, off_err = _parse_int(offset if offset is not None else 0, "offset", minimum=0)
+        if off_err or off is None:
+            return fail(off_err or "offset must be non-negative")
+        params = {
+            "q": (q or "").strip()[:128],
+            "state": st,
+            "in_stock_only": str(bool(in_stock_only)).lower(),
+            "missing_media": str(bool(missing_media)).lower(),
+            "has_media": str(bool(has_media)).lower(),
+            "content_conflict": str(bool(content_conflict)).lower(),
+            "limit": lim,
+            "offset": off,
+        }
+        success, data = _call_eis("GET", "/products", params=params)
+        if not success:
+            return fail(str(data))
+        return ok(result=data)
+    except Exception as exc:  # noqa: BLE001
+        return fail(f"{type(exc).__name__}: {exc}")
 
 
 @_catalog_tool
@@ -838,30 +853,40 @@ def eis_list_product_photos(product_id: int, offset: int = 0, limit: int = 20) -
 @mcp.tool()
 def eis_exchanges(limit: int = 15) -> str:
     """Inspect 1C CommerceML exchange status, last successful import, staleness, warnings, and missing barcode counts."""
-    lim = max(1, min(int(limit or 15), 50))
-    success, data = _call_eis("GET", "/exchanges", params={"limit": lim})
-    if not success:
-        return fail(str(data))
-    return ok(exchanges=data)
+    try:
+        lim, err = _parse_int(limit if limit is not None else 15, "limit", minimum=1, maximum=50)
+        if err or lim is None:
+            return fail(err or "limit must be between 1 and 50")
+        success, data = _call_eis("GET", "/exchanges", params={"limit": lim})
+        if not success:
+            return fail(str(data))
+        return ok(exchanges=data)
+    except Exception as exc:  # noqa: BLE001
+        return fail(f"{type(exc).__name__}: {exc}")
 
 
 @mcp.tool()
 def eis_pos(action: str = "sales", warehouse: str = "sevastopol", code: str = "", limit: int = 20) -> str:
     """Inspect Blackout POS: action='sales' lists recent POS checks and their 1C sync status; action='lookup' searches barcode/article stock in warehouse ('sevastopol' or 'simferopol' or UUID)."""
-    act = (action or "sales").strip().lower()
-    if act == "sales":
-        lim = max(1, min(int(limit or 20), 100))
-        success, data = _call_eis("GET", "/pos/sales", params={"limit": lim})
-    elif act == "lookup":
-        if not (code or "").strip():
-            return fail("code (barcode or article) is required for action='lookup'")
-        wh = _resolve_warehouse(warehouse)
-        success, data = _call_eis("GET", "/pos/lookup", params={"warehouse_uuid": wh, "code": code.strip()})
-    else:
-        return fail("action must be 'sales' or 'lookup'")
-    if not success:
-        return fail(str(data))
-    return ok(pos=data)
+    try:
+        act = (action or "sales").strip().lower()
+        if act == "sales":
+            lim, err = _parse_int(limit if limit is not None else 20, "limit", minimum=1, maximum=100)
+            if err or lim is None:
+                return fail(err or "limit must be between 1 and 100")
+            success, data = _call_eis("GET", "/pos/sales", params={"limit": lim})
+        elif act == "lookup":
+            if not (code or "").strip():
+                return fail("code (barcode or article) is required for action='lookup'")
+            wh = _resolve_warehouse(warehouse)
+            success, data = _call_eis("GET", "/pos/lookup", params={"warehouse_uuid": wh, "code": code.strip()})
+        else:
+            return fail("action must be 'sales' or 'lookup'")
+        if not success:
+            return fail(str(data))
+        return ok(pos=data)
+    except Exception as exc:  # noqa: BLE001
+        return fail(f"{type(exc).__name__}: {exc}")
 
 
 @mcp.tool()
@@ -875,25 +900,31 @@ def eis_marketplaces(
     limit: int = 25,
 ) -> str:
     """Inspect WB and Ozon marketplace state via mp-bridge: view='overview'|'stocks'|'orders'|'by-barcodes'."""
-    vw = (view or "overview").strip().lower()
-    if vw not in _VALID_MP_VIEWS:
-        return fail(f"invalid view '{view}'; expected overview|stocks|orders|by-barcodes")
-    mp = (marketplace or "all").strip().lower()
-    if mp not in {"all", "wb", "ozon"}:
-        return fail("marketplace must be all|wb|ozon")
-    params = {
-        "view": vw,
-        "q": (q or "").strip()[:128],
-        "marketplace": mp,
-        "status_filter": (status_filter or "all").strip()[:32],
-        "barcodes": (barcodes or "").strip()[:1024],
-        "reserved_only": str(bool(reserved_only)).lower(),
-        "limit": max(1, min(int(limit or 25), 100)),
-    }
-    success, data = _call_eis("GET", "/marketplaces", params=params)
-    if not success:
-        return fail(str(data))
-    return ok(marketplaces=data)
+    try:
+        vw = (view or "overview").strip().lower()
+        if vw not in _VALID_MP_VIEWS:
+            return fail(f"invalid view '{view}'; expected overview|stocks|orders|by-barcodes")
+        mp = (marketplace or "all").strip().lower()
+        if mp not in {"all", "wb", "ozon"}:
+            return fail("marketplace must be all|wb|ozon")
+        lim, err = _parse_int(limit if limit is not None else 25, "limit", minimum=1, maximum=100)
+        if err or lim is None:
+            return fail(err or "limit must be between 1 and 100")
+        params = {
+            "view": vw,
+            "q": (q or "").strip()[:128],
+            "marketplace": mp,
+            "status_filter": (status_filter or "all").strip()[:32],
+            "barcodes": (barcodes or "").strip()[:1024],
+            "reserved_only": str(bool(reserved_only)).lower(),
+            "limit": lim,
+        }
+        success, data = _call_eis("GET", "/marketplaces", params=params)
+        if not success:
+            return fail(str(data))
+        return ok(marketplaces=data)
+    except Exception as exc:  # noqa: BLE001
+        return fail(f"{type(exc).__name__}: {exc}")
 
 
 @mcp.tool()
@@ -902,7 +933,9 @@ def eis_search_images(query: str, max_results: int = 6) -> str:
     q = (query or "").strip()
     if not q:
         return fail("query is required")
-    lim = max(1, min(int(max_results or 6), 12))
+    lim, err = _parse_int(max_results if max_results is not None else 6, "max_results", minimum=1, maximum=12)
+    if err or lim is None:
+        return fail(err or "max_results must be between 1 and 12")
     collected: list[dict[str, Any]] = []
     providers_used: list[str] = []
     errors: list[str] = []
@@ -1301,4 +1334,4 @@ def eis_manage_media(
 if __name__ == "__main__":
     # httpx INFO messages include the full selection URL and search terms.
     logging.getLogger("httpx").setLevel(logging.WARNING)
-    mcp.run(transport="streamable-http")
+    run_mcp_http(mcp, host=env("MCP_HOST", "127.0.0.1"), port=env_int("EIS_MCP_PORT", 9106))

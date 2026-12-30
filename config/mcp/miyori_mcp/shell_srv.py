@@ -19,13 +19,14 @@ from typing import Any
 
 from mcp.server.fastmcp import FastMCP
 
-from .common import clip, env, env_int, fail, ok, resolve_path
+from .common import clip, env, env_int, fail, mcp_transport_security, ok, resolve_path, run_mcp_http
 
 mcp = FastMCP(
     "miyori-shell",
     host=env("MCP_HOST", "127.0.0.1"),
     port=env_int("SHELL_PORT", 9105),
     stateless_http=True,
+    transport_security=mcp_transport_security(),
 )
 
 MODE = env("SHELL_MODE", "deny").lower()
@@ -65,7 +66,7 @@ def _gate(command: str) -> list[list[str]]:
         line = raw_line.strip()
         if not line:
             continue
-        if not any(p.match(line) for p in patterns):
+        if not any(p.fullmatch(line) for p in patterns):
             raise PermissionError(f"command not in SHELL_ALLOW: {line[:120]}")
         argv = shlex.split(line)
         if not argv:
@@ -93,7 +94,7 @@ def _ssh_gate(command: str) -> str:
     if not non_empty:
         raise ValueError("empty command")
     for line in non_empty:
-        if not any(p.match(line) for p in patterns):
+        if not any(p.fullmatch(line) for p in patterns):
             raise PermissionError(f"command not in SSH_ALLOW: {line[:120]}")
     return "\n".join(non_empty)
 
@@ -209,6 +210,9 @@ def ssh_run(target: str, command: str, timeout: int = 0) -> str:
 
         client = paramiko.SSHClient()
         client.load_system_host_keys()
+        known_hosts = env("SSH_KNOWN_HOSTS", "/keys/known_hosts")
+        if known_hosts and os.path.isfile(known_hosts):
+            client.load_host_keys(known_hosts)
         client.set_missing_host_key_policy(paramiko.RejectPolicy())
         connect: dict[str, Any] = {
             "hostname": host,
@@ -314,4 +318,4 @@ def shell_info() -> str:
 
 
 if __name__ == "__main__":
-    mcp.run(transport="streamable-http")
+    run_mcp_http(mcp, host=env("MCP_HOST", "127.0.0.1"), port=env_int("SHELL_PORT", 9105))
