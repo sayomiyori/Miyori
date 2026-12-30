@@ -1678,14 +1678,14 @@ export function HoloProgressBar({
           return (
             <span
               key={idx}
-              className={`h-1.5 w-1.5 rounded-full transition-[transform,background-color,box-shadow] duration-300 ${
+              className={`h-1.5 w-1.5 rounded-full transition-[transform,opacity,background-color] duration-200 ${
                 isIdle
-                  ? "bg-[var(--border-strong)]/45"
+                  ? "bg-[var(--border-strong)]/45 opacity-60"
                   : isHead
-                    ? `scale-125 ${dotColor} shadow-[0_0_8px_var(--accent)]`
+                    ? `scale-125 ${dotColor} opacity-100`
                     : isLit
-                      ? `${dotColor}/80`
-                      : "bg-[var(--border-strong)]/60"
+                      ? `${dotColor} opacity-80`
+                      : "bg-[var(--border-strong)]/60 opacity-65"
               }`}
             />
           );

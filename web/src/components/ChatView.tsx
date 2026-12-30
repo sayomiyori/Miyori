@@ -2234,7 +2234,7 @@ export function ChatView(props: ChatViewProps) {
               <div
                 role="listbox"
                 aria-label={ru ? "Слэш-команды" : "Slash commands"}
-                className="miyori-pop-up-left absolute bottom-full left-0 right-0 z-30 mb-2 overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] shadow-xl"
+                className="absolute bottom-full left-0 right-0 z-30 mb-2 overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] shadow-xl"
               >
                 {filteredSlash.map((item, idx) => (
                   <button
@@ -2900,7 +2900,7 @@ export function ChatView(props: ChatViewProps) {
                                 updateDraft("");
                                 onSendNow(txt);
                               }}
-                              className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg bg-[var(--accent)] px-2 text-xs font-medium text-[var(--on-accent)] hover:bg-[var(--accent-hover)] @sm:px-2.5"
+                              className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg bg-[var(--accent)] px-2 text-xs font-medium text-[var(--on-accent)] transition-transform duration-100 hover:bg-[var(--accent-hover)] active:scale-[0.97] @sm:px-2.5"
                             >
                               <Zap className="h-3.5 w-3.5" />
                               <span className="hidden @sm:inline">{ru ? "Сейчас" : "Now"}</span>
@@ -2912,7 +2912,7 @@ export function ChatView(props: ChatViewProps) {
                         type="button"
                         aria-label={String(t.stopBtn)}
                         onClick={onCancelRun}
-                        className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg bg-[var(--accent)] px-2.5 text-xs font-medium text-[var(--on-accent)] hover:bg-[var(--accent-hover)] @sm:px-3"
+                        className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg bg-[var(--accent)] px-2.5 text-xs font-medium text-[var(--on-accent)] transition-transform duration-100 hover:bg-[var(--accent-hover)] active:scale-[0.97] @sm:px-3"
                       >
                         <Square className="h-3.5 w-3.5 fill-current" />
                         <span className="hidden @sm:inline">{t.stopBtn}</span>
@@ -2927,7 +2927,7 @@ export function ChatView(props: ChatViewProps) {
                         (!draft.trim() && pendingImages.length === 0 && pendingAttachments.length === 0)
                       }
                       onClick={() => void triggerSend()}
-                      className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg bg-[var(--accent)] px-2.5 text-xs font-medium text-[var(--on-accent)] hover:bg-[var(--accent-hover)] disabled:opacity-45 @sm:px-3.5"
+                      className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg bg-[var(--accent)] px-2.5 text-xs font-medium text-[var(--on-accent)] transition-transform duration-100 hover:bg-[var(--accent-hover)] active:scale-[0.97] disabled:opacity-45 disabled:active:scale-100 @sm:px-3.5"
                     >
                       <Send className="h-3.5 w-3.5" />
                       <span className="hidden @sm:inline">{t.sendBtn}</span>

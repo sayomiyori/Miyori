@@ -25,7 +25,8 @@
   --miyori-radius: 16px;
   --miyori-blur: 0px;
   --miyori-bg-image: none;
-  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
 }
 
 html.dark {
@@ -225,11 +226,12 @@ select option::checkmark {
 }
 
 @keyframes miyoriShimmer {
-  0% {
-    background-position: 120% 0;
-  }
+  0%,
   100% {
-    background-position: -120% 0;
+    opacity: 0.62;
+  }
+  50% {
+    opacity: 1;
   }
 }
 
@@ -262,19 +264,8 @@ select option::checkmark {
 }
 
 .miyori-shimmer-text {
-  background: linear-gradient(
-    90deg,
-    var(--muted) 0%,
-    var(--muted) 36%,
-    var(--text) 50%,
-    var(--muted) 64%,
-    var(--muted) 100%
-  );
-  background-size: 240% 100%;
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent;
-  animation: miyoriShimmer 2.1s linear infinite;
+  color: var(--text-2);
+  animation: miyoriShimmer 1.8s var(--ease-in-out) infinite;
 }
 
 html,
@@ -436,18 +427,7 @@ html[data-ui-style="opencode"] .miyori-composer-box {
   }
 }
 
-/* Live streaming decode block entrance & trailing caret */
-@keyframes miyoriBlockReveal {
-  from {
-    opacity: 0.45;
-    transform: translateY(2px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
-}
-
+/* Live streaming trailing caret */
 @keyframes miyoriCaretPulse {
   0%,
   100% {
@@ -458,10 +438,6 @@ html[data-ui-style="opencode"] .miyori-composer-box {
   }
 }
 
-.miyori-stream-active > *:last-child {
-  animation: miyoriBlockReveal 160ms cubic-bezier(0.23, 1, 0.32, 1) both;
-}
-
 .miyori-stream-caret {
   display: inline-block;
   width: 2px;
@@ -470,7 +446,7 @@ html[data-ui-style="opencode"] .miyori-composer-box {
   border-radius: 1px;
   background-color: var(--accent);
   vertical-align: -0.16em;
-  animation: miyoriCaretPulse 900ms cubic-bezier(0.23, 1, 0.32, 1) infinite;
+  animation: miyoriCaretPulse 900ms var(--ease-out) infinite;
 }
 
 /* Trigger-anchored popover entrances */
@@ -479,7 +455,7 @@ html[data-ui-style="opencode"] .miyori-composer-box {
 .miyori-pop-down-right {
   opacity: 1;
   transform: scale(1) translateY(0);
-  transition: opacity 140ms cubic-bezier(0.23, 1, 0.32, 1), transform 140ms cubic-bezier(0.23, 1, 0.32, 1);
+  transition: opacity 140ms var(--ease-out), transform 140ms var(--ease-out);
 }
 
 .miyori-pop-up-left {
@@ -507,27 +483,36 @@ html[data-ui-style="opencode"] .miyori-composer-box {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
-    animation-duration: 0.01ms !important;
-    transition-duration: 0.01ms !important;
+  .animate-pulse,
+  .animate-spin,
+  .miyori-breathe-dot::before,
+  .miyori-breathe-dot::after,
+  .miyori-holo-stage::before,
+  .miyori-shimmer-text,
+  .miyori-stream-caret {
+    animation: none !important;
   }
   .miyori-snowflake {
     display: none;
   }
-  .miyori-holo-stage::before {
-    animation: none !important;
-  }
   .miyori-shimmer-text {
-    background: none;
     color: var(--text-2);
-  }
-  .miyori-stream-active > *:last-child {
-    animation: none !important;
+    opacity: 1;
   }
   .miyori-stream-caret {
-    animation: none !important;
     opacity: 0.75;
+  }
+  .miyori-pop-up-left,
+  .miyori-pop-up-right,
+  .miyori-pop-down-right {
+    transform: none !important;
+    transition: opacity 120ms ease !important;
+  }
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+    transition-property: opacity, color, background-color, border-color !important;
+    transition-duration: 120ms !important;
   }
 }

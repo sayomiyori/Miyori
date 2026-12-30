@@ -128,8 +128,15 @@ input:focus,textarea:focus,select:focus{outline:none;border-color:var(--ac);box-
 .links{display:flex;gap:12px;flex-wrap:wrap}
 .link{display:flex;flex-direction:column;gap:3px;background:var(--pnl2);border:1px solid var(--line);
   border-radius:11px;padding:11px 15px;text-decoration:none;color:var(--tx);min-width:210px;flex:1;
-  transition:border-color .15s,transform .15s}
-.link:hover{border-color:var(--ac);transform:translateY(-1px)}
+  transition:border-color .15s,transform .15s cubic-bezier(.23,1,.32,1)}
+.link:hover{border-color:var(--ac)}
+@media (hover:hover) and (pointer:fine){
+  .link:hover{transform:translateY(-1px)}
+}
+@media (prefers-reduced-motion:reduce){
+  .link,button{transition-property:color,background-color,border-color,opacity;transition-duration:120ms}
+  .link:hover{transform:none}
+}
 .link b{font-size:13.5px}
 .link span{font-size:12px;color:var(--dm)}
 .tsum{margin:0 0 12px;display:flex;gap:10px;align-items:center;flex-wrap:wrap;font-size:13px}

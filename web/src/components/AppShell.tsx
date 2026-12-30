@@ -1929,7 +1929,7 @@ export function AppShell() {
         <button
           type="button"
           onClick={() => handleNewThread("")}
-          className="flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-[var(--accent)] px-3 py-2 text-xs font-medium text-[var(--on-accent)] shadow-sm transition-colors hover:bg-[var(--accent-hover)]"
+          className="flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-[var(--accent)] px-3 py-2 text-xs font-medium text-[var(--on-accent)] shadow-sm transition-[background-color,transform] duration-150 hover:bg-[var(--accent-hover)] active:scale-[0.97]"
         >
           <Plus className="h-3.5 w-3.5" />
           <span>{t.newChat}</span>
