@@ -59,9 +59,9 @@ services:
       DOCS_PARSER_URL: '${DOCS_PARSER_URL:-}'
       DOCS_PARSER_KEY: '${DOCS_PARSER_KEY:-}'
       DOCS_PARSER_TIMEOUT: '${DOCS_PARSER_TIMEOUT:-120}'
-      MEDIA_BASE: '${MEDIA_BASE:-}'
-      MEDIA_KEY: '${MEDIA_KEY:-}'
-      MEDIA_MODEL: '${MEDIA_MODEL:-qwen4-35b-a3b}'
+      MEDIA_BASE: '${DOCS_MEDIA_BASE:-}'
+      MEDIA_KEY: '${DOCS_MEDIA_KEY:-}'
+      MEDIA_MODEL: '${DOCS_MEDIA_MODEL:-qwen4-35b-a3b}'
     volumes:
       - ${MIYORI_WORKSPACE:-./data/workspace}:/workspace
 

@@ -213,10 +213,18 @@ def test_shell_fullmatch_onec_percent_docs_suffix_and_eis_parse_int(tmp_path, mo
         shell_srv._gate("ls /etc/passwd")
     assert shell_srv._gate("ls") == [["ls"]]
     monkeypatch.setenv("SHELL_ALLOW", r"^cat\s+.*$")
-    with pytest.raises(PermissionError, match="/keys|/proc"):
-        shell_srv._gate("cat /keys/id_ed25519")
-    with pytest.raises(PermissionError, match="/keys|/proc"):
-        shell_srv._gate("cat /proc/1/environ")
+    for sneaky in (
+        "cat /keys/id_ed25519",
+        'cat "/keys/id_ed25519"',
+        "cat //keys/id_ed25519",
+        "cat ../keys/id_ed25519",
+        "cat /workspace/../keys/id_ed25519",
+        "cat /proc/1/environ",
+        "cat '/./proc/1/environ'",
+        "cat ../proc/1/environ",
+    ):
+        with pytest.raises(PermissionError, match="/keys|/proc"):
+            shell_srv._gate(sneaky, workdir="/workspace")
 
     # onec_srv quote safe includes '%'
     onec_src = (MCP_PKG_DIR / "miyori_mcp" / "onec_srv.py").read_text(encoding="utf-8")

@@ -747,7 +747,7 @@ def test_round1_shell_srv_ssh_run_drain_and_deadline(monkeypatch: pytest.MonkeyP
     if mcp_root not in sys.path:
         sys.path.insert(0, mcp_root)
     monkeypatch.setenv("SSH_MODE", "allow")
-    monkeypatch.setenv("SSH_ALLOW", "^echo")
+    monkeypatch.setenv("SSH_ALLOW", r"^echo(\s+.*)?$")
     monkeypatch.setenv("SSH_TARGETS", json.dumps({"box": {"host": "127.0.0.1", "user": "dev"}}))
 
     sys.modules.pop("miyori_mcp.shell_srv", None)

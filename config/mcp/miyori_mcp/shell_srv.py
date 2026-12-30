@@ -11,10 +11,12 @@ from __future__ import annotations
 
 import json
 import os
+import posixpath
 import re
 import shlex
 import subprocess
 import time
+from pathlib import Path
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
@@ -46,10 +48,43 @@ def _allow_patterns(env_name: str = "SHELL_ALLOW") -> list[re.Pattern[str]]:
 
 
 _FORBIDDEN_SHELL_META = re.compile(r"[;&|`<>]|\$[\(\{'\"]|\$[A-Za-z0-9_]")
-_FORBIDDEN_SECRET_PATH_RE = re.compile(r"(?:^|\s|=)(?:/keys|/proc)(?:/|\s|$)")
+_FORBIDDEN_ROOTS = ("/keys", "/proc")
 
 
-def _gate(command: str) -> list[list[str]]:
+def _is_forbidden_secret_path(token: str, workdir: str) -> bool:
+    if not token:
+        return False
+    cands = [token]
+    if "=" in token:
+        cands.append(token.split("=", 1)[1])
+    norm_wd = workdir.replace("\\", "/") if workdir else "/workspace"
+    for cand in cands:
+        raw = cand.strip().replace("\\", "/")
+        if not raw:
+            continue
+        # Check normalized POSIX path (catches //keys, /./proc, ../keys, /workspace/../proc)
+        if raw.startswith("/"):
+            norm = posixpath.normpath("/" + raw.lstrip("/"))
+        else:
+            norm = posixpath.normpath(posixpath.join(norm_wd, raw))
+        if norm.startswith("//"):
+            norm = "/" + norm.lstrip("/")
+        for root in _FORBIDDEN_ROOTS:
+            if norm == root or norm.startswith(root + "/"):
+                return True
+        # Also resolve symlinks on disk when running on POSIX containers
+        if os.name != "nt":
+            try:
+                real = os.path.realpath(os.path.join(workdir or "/workspace", raw))
+                for root in _FORBIDDEN_ROOTS:
+                    if real == root or real.startswith(root + "/"):
+                        return True
+            except OSError:
+                pass
+    return False
+
+
+def _gate(command: str, workdir: str = "") -> list[list[str]]:
     if MODE != "allow":
         raise PermissionError(
             "local shell is disabled (SHELL_MODE != allow); set SHELL_MODE=allow and a "
@@ -62,18 +97,20 @@ def _gate(command: str) -> list[list[str]]:
         raise PermissionError(
             "shell chaining, pipes, subshells, and redirection are refused in SHELL_MODE=allow"
         )
+    eff_wd = workdir or str(resolve_path("."))
     parsed_commands: list[list[str]] = []
     for raw_line in (command or "").splitlines():
         line = raw_line.strip()
         if not line:
             continue
-        if _FORBIDDEN_SECRET_PATH_RE.search(line):
-            raise PermissionError("access to /keys or /proc is forbidden in SHELL_MODE=allow")
         if not any(p.fullmatch(line) for p in patterns):
             raise PermissionError(f"command not in SHELL_ALLOW: {line[:120]}")
         argv = shlex.split(line)
         if not argv:
             continue
+        for tok in argv[1:]:
+            if _is_forbidden_secret_path(tok, eff_wd):
+                raise PermissionError("access to /keys or /proc is forbidden in SHELL_MODE=allow")
         parsed_commands.append(argv)
     if not parsed_commands:
         raise ValueError("empty command")
@@ -114,8 +151,8 @@ def run(command: str, cwd: str = "", timeout: int = 0) -> str:
         timeout: Seconds; 0 uses SHELL_TIMEOUT.
     """
     try:
-        commands = _gate(command)
         workdir = str(resolve_path(cwd, must_exist=True)) if cwd else str(resolve_path("."))
+        commands = _gate(command, workdir=workdir)
         limit = max(1, min(int(timeout or TIMEOUT), 600))
         run_env = {k: v for k, v in os.environ.items() if not _SENSITIVE_ENV_RE.search(k)}
         run_env["PAGER"] = "cat"

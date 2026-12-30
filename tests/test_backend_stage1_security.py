@@ -252,7 +252,7 @@ def test_shell_srv_env_scrubbing_and_ssh_default_closed(
 
     monkeypatch.setenv("WORKSPACE", str(tmp_path))
     monkeypatch.setenv("SHELL_MODE", "allow")
-    monkeypatch.setenv("SHELL_ALLOW", r"^echo(\s|$)")
+    monkeypatch.setenv("SHELL_ALLOW", r"^echo(\s+.*)?$")
     monkeypatch.setenv("SSH_MODE", "deny")
     monkeypatch.setenv("SSH_TARGETS", '{"prod":{"host":"1.2.3.4","password":"secret"}}')
     monkeypatch.setenv("EIS_AGENT_API_TOKEN", "eis-secret")
