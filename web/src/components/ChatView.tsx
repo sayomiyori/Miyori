@@ -1,6 +1,7 @@
 "use client";
 
-import React, { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import React, { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import dynamic from "next/dynamic";
 import {
   AssistantRuntimeProvider,
   ComposerPrimitive,
@@ -69,11 +70,15 @@ import type {
 } from "@/lib/types";
 import { useBrand } from "./BrandProvider";
 import { HoloProgressBar, MorphOrb, type HoloReaction, type HoloSphereMetrics } from "./HoloProgressBar";
-import { ImageAnnotatorModal } from "./ImageAnnotatorModal";
 import { MarkdownView } from "./MarkdownView";
 import { McpWidgetRenderer, extractMcpWidgetsFromText } from "./McpWidgetRenderer";
 import { ModelPicker } from "./ModelPicker";
 import { CatalogFilters, CatalogStatus, RequestStage } from "./CatalogStatus";
+
+const ImageAnnotatorModal = dynamic(
+  () => import("./ImageAnnotatorModal").then((m) => m.ImageAnnotatorModal),
+  { ssr: false },
+);
 
 interface ChatViewProps {
   catalogUrl?: string;
@@ -125,7 +130,7 @@ interface ChatViewProps {
   onSendMessage: (text: string, images: string[], attachments?: ChatAttachment[]) => Promise<void>;
   onCancelRun: () => void;
   onRegenerate: (assistantMsgId: string) => void;
-  onEditResend: (userText: string) => void;
+  onEditResend?: (userText: string) => void;
   onPinMemory: (text: string) => void;
   onOpenArtifact: (art: ArtifactItem) => void;
   onOpenProjectFiles: (targetPath?: string) => void;
@@ -356,7 +361,15 @@ function stopGlobalTts() {
   }
 }
 
-function MiyoriAssistantMessage({
+function pluralToolSteps(count: number, t: ReturnType<typeof dict>): string {
+  const mod10 = count % 10;
+  const mod100 = count % 100;
+  if (mod10 === 1 && mod100 !== 11) return `${count} ${String(t.toolStepSingular)}`;
+  if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return `${count} ${String(t.toolStepFew)}`;
+  return `${count} ${String(t.toolStepMany)}`;
+}
+
+const MiyoriAssistantMessage = React.memo(function MiyoriAssistantMessage({
   msg,
   lang,
   isStreaming,
@@ -379,13 +392,13 @@ function MiyoriAssistantMessage({
   ttsRate: number;
   ttsVoice: string;
   activeProjectId?: string;
-  onRegenerate: () => void;
+  onRegenerate: (msgId: string) => void;
   onContinueStepLimit?: () => void;
   onPinMemory: (text: string) => void;
   onOpenArtifact: (art: ArtifactItem) => void;
   onOpenProjectFiles: (targetPath?: string) => void;
 }) {
-  const t = dict(lang);
+  const t = useMemo(() => dict(lang), [lang]);
   const ru = lang !== "en";
   const brand = useBrand();
   const [thinkOpen, setThinkOpen] = useState(autoExpandThinking);
@@ -747,7 +760,7 @@ function MiyoriAssistantMessage({
                   streaming={isStreaming}
                   lang={lang}
                   onOpenArtifact={onOpenArtifact}
-                  onOpenWorkspaceFile={(p) => onOpenProjectFiles(p)}
+                  onOpenWorkspaceFile={onOpenProjectFiles}
                   workspaceFilePaths={createdFilePaths}
                   activeProjectId={activeProjectId}
                 />
@@ -865,6 +878,46 @@ function MiyoriAssistantMessage({
         </div>
       )}
 
+      {!isStreaming && regularTools.length > 0 && (
+        <details className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)]/55 text-xs text-[var(--text-2)]">
+          <summary className="flex cursor-pointer select-none items-center justify-between gap-2 px-3 py-1.5 text-[12px] text-[var(--muted)] hover:text-[var(--text)]">
+            <span className="truncate font-mono">
+              {pluralToolSteps(regularTools.length, t)} · {humanToolName(regularTools[regularTools.length - 1].name, lang)}
+            </span>
+            {regularTools.some((tool) => tool.ok === false) && (
+              <span className="shrink-0 rounded bg-[var(--danger)]/15 px-1.5 py-0.5 font-mono text-[10px] text-[var(--danger)]">
+                {ru ? "есть ошибки" : "has errors"}
+              </span>
+            )}
+          </summary>
+          <div className="space-y-1.5 border-t border-[var(--border)] px-3 py-2">
+            {regularTools.map((tool, idx) => (
+              <details key={tool.id || `${tool.name}_${idx}`} className="rounded-lg border border-[var(--border)]/80 bg-[var(--surface)] px-2.5 py-1.5">
+                <summary className="flex cursor-pointer select-none items-center justify-between gap-2 font-mono text-[11px]">
+                  <span className="truncate text-[var(--text)]">
+                    {idx + 1}. {humanToolName(tool.name, lang)}
+                  </span>
+                  <span className={tool.ok === false ? "shrink-0 text-[var(--danger)]" : "shrink-0 text-[var(--ok)]"}>
+                    {tool.ok === false ? (ru ? "ошибка" : "error") : "ok"}
+                  </span>
+                </summary>
+                {tool.argsText && (
+                  <pre className="mt-1.5 max-h-28 overflow-auto whitespace-pre-wrap break-all rounded bg-[var(--surface-2)] p-2 font-mono text-[11px] text-[var(--muted)]">
+                    {tool.argsText.slice(0, 1200)}
+                  </pre>
+                )}
+                {tool.resultText && (
+                  <pre className="mt-1.5 max-h-40 overflow-auto whitespace-pre-wrap break-words rounded bg-[var(--surface-2)] p-2 font-mono text-[11px] text-[var(--text-2)]">
+                    {tool.resultText.slice(0, 2000)}
+                    {tool.resultText.length > 2000 ? "\n…" : ""}
+                  </pre>
+                )}
+              </details>
+            ))}
+          </div>
+        </details>
+      )}
+
       {msg.reasoning && (
         <div className="text-xs">
           <button
@@ -964,7 +1017,7 @@ function MiyoriAssistantMessage({
             </button>
             <button
               type="button"
-              onClick={onRegenerate}
+              onClick={() => onRegenerate(msg.id)}
               aria-label={String(t.regenerate)}
               title={String(t.regenerate)}
               className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-1.5 text-[11px] hover:bg-[var(--surface-2)] hover:text-[var(--text)] sm:py-1"
@@ -1003,12 +1056,80 @@ function MiyoriAssistantMessage({
       </div>
     </div>
   );
+});
+
+interface MsgSnap {
+  msg?: UiChatMessage;
+  isLast: boolean;
+  isStreaming: boolean;
 }
 
-interface ChatMessagesContextValue {
-  msgMap: Map<string, UiChatMessage>;
-  messages: UiChatMessage[];
-  isRunning: boolean;
+const EMPTY_MSG_SNAP: MsgSnap = { msg: undefined, isLast: false, isStreaming: false };
+
+interface ChatMsgStore {
+  subscribe: (id: string, listener: () => void) => () => void;
+  getSnapshot: (id: string) => MsgSnap;
+  sync: (messages: UiChatMessage[], isRunning: boolean) => string[];
+  notify: (changedIds: string[]) => void;
+}
+
+function createChatMsgStore(): ChatMsgStore {
+  const snaps = new Map<string, MsgSnap>();
+  const listeners = new Map<string, Set<() => void>>();
+
+  return {
+    subscribe(id, listener) {
+      let set = listeners.get(id);
+      if (!set) {
+        set = new Set();
+        listeners.set(id, set);
+      }
+      set.add(listener);
+      return () => {
+        const cur = listeners.get(id);
+        if (!cur) return;
+        cur.delete(listener);
+        if (cur.size === 0) listeners.delete(id);
+      };
+    },
+    getSnapshot(id) {
+      return snaps.get(id) ?? EMPTY_MSG_SNAP;
+    },
+    sync(messages, isRunning) {
+      const changed: string[] = [];
+      const seen = new Set<string>();
+      const lastIdx = messages.length - 1;
+      for (let i = 0; i < messages.length; i++) {
+        const m = messages[i];
+        seen.add(m.id);
+        const isLast = i === lastIdx;
+        const isStreaming = isRunning && isLast;
+        const prev = snaps.get(m.id);
+        if (!prev || prev.msg !== m || prev.isLast !== isLast || prev.isStreaming !== isStreaming) {
+          snaps.set(m.id, { msg: m, isLast, isStreaming });
+          changed.push(m.id);
+        }
+      }
+      for (const existingId of Array.from(snaps.keys())) {
+        if (!seen.has(existingId)) {
+          snaps.delete(existingId);
+          changed.push(existingId);
+        }
+      }
+      return changed;
+    },
+    notify(changedIds) {
+      for (const id of changedIds) {
+        const set = listeners.get(id);
+        if (set) {
+          set.forEach((fn) => fn());
+        }
+      }
+    },
+  };
+}
+
+interface ChatStableContextValue {
   lang: UiLang;
   t: ReturnType<typeof dict>;
   autoExpandThinking: boolean;
@@ -1018,7 +1139,7 @@ interface ChatMessagesContextValue {
   activeProjectId?: string;
   updateDraft: (val: string) => void;
   onLoadMessageForEdit: (msg: UiChatMessage) => void;
-  onEditResend: (userText: string) => void;
+  onEditResend?: (userText: string) => void;
   onRegenerate: (assistantMsgId: string) => void;
   onContinueStepLimit?: () => void;
   onPinMemory: (text: string) => void;
@@ -1027,16 +1148,34 @@ interface ChatMessagesContextValue {
   textareaRef: React.RefObject<HTMLTextAreaElement | null>;
 }
 
-const ChatMessagesContext = createContext<ChatMessagesContextValue | null>(null);
+const ChatStableContext = createContext<ChatStableContextValue | null>(null);
+const ChatMsgStoreContext = createContext<ChatMsgStore | null>(null);
 
-function StableUserMessage() {
-  const ctx = useContext(ChatMessagesContext);
+function useMessageSnapshot(id: string): MsgSnap {
+  const store = useContext(ChatMsgStoreContext);
+  const subscribe = useCallback(
+    (onStoreChange: () => void) => (store ? store.subscribe(id, onStoreChange) : () => {}),
+    [store, id],
+  );
+  const getSnapshot = useCallback(
+    () => (store ? store.getSnapshot(id) : EMPTY_MSG_SNAP),
+    [store, id],
+  );
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+}
+
+const StableUserMessage = React.memo(function StableUserMessage() {
+  const ctx = useContext(ChatStableContext);
   const id = useAuiState((s) => s.message.id);
+  const snap = useMessageSnapshot(id);
   if (!ctx) return null;
-  const raw = ctx.msgMap.get(id);
+  const raw = snap.msg;
   const cleanText = raw?.text || "";
+  const isDeferred = !snap.isLast && !snap.isStreaming;
   return (
-    <MessagePrimitive.Root className="group mb-2.5 flex flex-col items-end gap-1 sm:mb-4">
+    <MessagePrimitive.Root
+      className={`group mb-2.5 flex flex-col items-end gap-1 sm:mb-4 ${isDeferred ? "miyori-msg-deferred" : ""}`}
+    >
       <div className="miyori-card max-w-[88%] border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3 py-2 text-[var(--text)] sm:max-w-[85%] sm:px-4 sm:py-2.5">
         {raw?.images && raw.images.length > 0 && (
           <div className="mb-2 flex flex-wrap gap-2">
@@ -1090,7 +1229,7 @@ function StableUserMessage() {
           <MessagePrimitive.Parts />
         </div>
       </div>
-      <div className="flex items-center gap-1 opacity-100 transition-opacity lg:opacity-0 lg:group-hover:opacity-100">
+      <div className="flex items-center gap-1 opacity-100 transition-opacity lg:opacity-0 lg:group-hover:opacity-100 lg:group-focus-within:opacity-100">
         <button
           type="button"
           onClick={() => {
@@ -1109,7 +1248,7 @@ function StableUserMessage() {
           onClick={() => {
             if (raw) ctx.onLoadMessageForEdit(raw);
             else ctx.updateDraft(cleanText);
-            ctx.onEditResend(cleanText);
+            ctx.onEditResend?.(cleanText);
           }}
           aria-label={String(ctx.t.editResend)}
           title={String(ctx.t.editResend)}
@@ -1121,24 +1260,26 @@ function StableUserMessage() {
       </div>
     </MessagePrimitive.Root>
   );
-}
+});
 
-function StableAssistantMessage() {
-  const ctx = useContext(ChatMessagesContext);
+const StableAssistantMessage = React.memo(function StableAssistantMessage() {
+  const ctx = useContext(ChatStableContext);
   const id = useAuiState((s) => s.message.id);
+  const snap = useMessageSnapshot(id);
   if (!ctx) return null;
-  const raw = ctx.msgMap.get(id);
-  const isLast = ctx.messages.length > 0 && ctx.messages[ctx.messages.length - 1]?.id === id;
+  const raw = snap.msg;
+  const isStreaming = snap.isStreaming;
+  const isDeferred = !snap.isLast && !isStreaming;
   if (!raw) {
     return (
-      <MessagePrimitive.Root className="mb-3 sm:mb-4">
+      <MessagePrimitive.Root className={`mb-3 sm:mb-4 ${isDeferred ? "miyori-msg-deferred" : ""}`}>
         <div className="miyori-card border border-[var(--border)] border-l-2 border-l-[var(--accent)] bg-[var(--surface)] px-4 py-3">
           <MessagePrimitive.Parts
             components={{
               Text: ({ text }) => (
                 <MarkdownView
                   text={text}
-                  streaming={ctx.isRunning && isLast}
+                  streaming={isStreaming}
                   lang={ctx.lang}
                   onOpenArtifact={ctx.onOpenArtifact}
                 />
@@ -1150,17 +1291,17 @@ function StableAssistantMessage() {
     );
   }
   return (
-    <MessagePrimitive.Root className="mb-3 sm:mb-4">
+    <MessagePrimitive.Root className={`mb-3 sm:mb-4 ${isDeferred ? "miyori-msg-deferred" : ""}`}>
       <MiyoriAssistantMessage
         msg={raw}
         lang={ctx.lang}
-        isStreaming={ctx.isRunning && isLast}
+        isStreaming={isStreaming}
         autoExpandThinking={ctx.autoExpandThinking}
         ttsEnabled={ctx.ttsEnabled}
         ttsRate={ctx.ttsRate}
         ttsVoice={ctx.ttsVoice}
         activeProjectId={ctx.activeProjectId}
-        onRegenerate={() => ctx.onRegenerate(raw.id)}
+        onRegenerate={ctx.onRegenerate}
         onContinueStepLimit={ctx.onContinueStepLimit}
         onPinMemory={ctx.onPinMemory}
         onOpenArtifact={ctx.onOpenArtifact}
@@ -1168,7 +1309,7 @@ function StableAssistantMessage() {
       />
     </MessagePrimitive.Root>
   );
-}
+});
 
 const THREAD_MESSAGE_COMPONENTS = {
   UserMessage: StableUserMessage,
@@ -1239,7 +1380,7 @@ export function ChatView(props: ChatViewProps) {
     onSlashCommand,
   } = props;
 
-  const t = dict(lang);
+  const t = useMemo(() => dict(lang), [lang]);
   const ru = lang !== "en";
   const brand = useBrand();
   const activeModelCard = useMemo(
@@ -1468,7 +1609,7 @@ export function ChatView(props: ChatViewProps) {
     };
   }, []);
 
-  const updateDraft = (val: string) => {
+  const updateDraft = useCallback((val: string) => {
     if (val !== draftRef.current) {
       setSlashDismissed(false);
       setSlashIdx(0);
@@ -1476,12 +1617,13 @@ export function ChatView(props: ChatViewProps) {
     draftRef.current = val;
     setDraft(val);
     try {
-      if (val) localStorage.setItem(draftStorageKey, val);
-      else localStorage.removeItem(draftStorageKey);
+      const key = draftStorageKeyRef.current;
+      if (val) localStorage.setItem(key, val);
+      else localStorage.removeItem(key);
     } catch {
       // ignore storage quota errors
     }
-  };
+  }, []);
 
   const loadMessageForEdit = useCallback((raw: UiChatMessage) => {
     const cleanText = raw.text === "[image]" ? "" : raw.text || "";
@@ -1534,15 +1676,31 @@ export function ChatView(props: ChatViewProps) {
     onSlashCommand(item.cmd);
   };
 
-  const msgMap = useMemo(() => new Map(messages.map((m) => [m.id, m])), [messages]);
+  const msgStoreRef = useRef<ChatMsgStore | null>(null);
+  if (!msgStoreRef.current) {
+    msgStoreRef.current = createChatMsgStore();
+  }
+  const changedMsgIds = msgStoreRef.current.sync(messages, isRunning);
+  useLayoutEffect(() => {
+    if (changedMsgIds.length > 0) {
+      msgStoreRef.current?.notify(changedMsgIds);
+    }
+  });
 
+  const threadMsgCacheRef = useRef<WeakMap<UiChatMessage, ThreadMessageLike>>(new WeakMap());
   const threadMessages = useMemo<ThreadMessageLike[]>(
     () =>
-      messages.map((m) => ({
-        id: m.id,
-        role: m.role,
-        content: [{ type: "text", text: m.text || (m.error ? m.error : " ") }],
-      })),
+      messages.map((m) => {
+        const cached = threadMsgCacheRef.current.get(m);
+        if (cached) return cached;
+        const created: ThreadMessageLike = {
+          id: m.id,
+          role: m.role,
+          content: [{ type: "text", text: m.text || (m.error ? m.error : " ") }],
+        };
+        threadMsgCacheRef.current.set(m, created);
+        return created;
+      }),
     [messages],
   );
 
@@ -1819,11 +1977,8 @@ export function ChatView(props: ChatViewProps) {
     el.scrollTo({ top: el.scrollHeight, behavior: isRunning ? "auto" : "smooth" });
   }, [messages, autoScroll, isRunning]);
 
-  const chatMessagesCtxValue = useMemo<ChatMessagesContextValue>(
+  const chatStableCtxValue = useMemo<ChatStableContextValue>(
     () => ({
-      msgMap,
-      messages,
-      isRunning,
       lang,
       t,
       autoExpandThinking,
@@ -1841,17 +1996,15 @@ export function ChatView(props: ChatViewProps) {
       onOpenProjectFiles,
       textareaRef,
     }),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
     [
-      msgMap,
-      messages,
-      isRunning,
       lang,
       t,
       autoExpandThinking,
       ttsEnabled,
       ttsRate,
       ttsVoice,
+      activeProject?.id,
+      updateDraft,
       loadMessageForEdit,
       onEditResend,
       onRegenerate,
@@ -1876,7 +2029,8 @@ export function ChatView(props: ChatViewProps) {
 
   return (
     <AssistantRuntimeProvider runtime={runtime}>
-      <ChatMessagesContext.Provider value={chatMessagesCtxValue}>
+      <ChatMsgStoreContext.Provider value={msgStoreRef.current}>
+      <ChatStableContext.Provider value={chatStableCtxValue}>
       <ThreadPrimitive.Root
         className="relative flex h-full min-h-0 flex-col bg-transparent"
         onDragEnter={(e) => {
@@ -2774,17 +2928,19 @@ export function ChatView(props: ChatViewProps) {
         </div>
       )}
 
-      <ImageAnnotatorModal
-        open={annotateIndex !== null}
-        src={annotateIndex !== null ? pendingImages[annotateIndex] || "" : ""}
-        lang={lang}
-        onClose={() => setAnnotateIndex(null)}
-        onSave={(editedUrl) => {
-          if (annotateIndex === null) return;
-          setPendingImages((prev) => prev.map((item, idx) => (idx === annotateIndex ? editedUrl : item)));
-        }}
-      />
-      </ChatMessagesContext.Provider>
+      {annotateIndex !== null && (
+        <ImageAnnotatorModal
+          open={true}
+          src={pendingImages[annotateIndex] || ""}
+          lang={lang}
+          onClose={() => setAnnotateIndex(null)}
+          onSave={(editedUrl) => {
+            setPendingImages((prev) => prev.map((item, idx) => (idx === annotateIndex ? editedUrl : item)));
+          }}
+        />
+      )}
+      </ChatStableContext.Provider>
+      </ChatMsgStoreContext.Provider>
     </AssistantRuntimeProvider>
   );
 }

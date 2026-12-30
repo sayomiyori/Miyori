@@ -305,6 +305,11 @@ body {
   font-family: var(--miyori-code-font, "JetBrains Mono", monospace);
 }
 
+.miyori-msg-deferred {
+  content-visibility: auto;
+  contain-intrinsic-size: auto none auto 180px;
+}
+
 .miyori-card {
   border-radius: var(--miyori-radius, 16px);
   backdrop-filter: blur(var(--miyori-blur, 0px));

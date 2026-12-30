@@ -1,3 +1,73 @@
+/**
+ * Split streaming markdown into stable completed top-level blocks and one active tail block
+ * so ReactMarkdown only re-parses the growing tail instead of O(N^2) full-document re-parsing.
+ */
+const REF_LINK_DEF_RE = /^[ \t]{0,3}\[[^\]]+\]:[ \t]/m;
+const FENCE_OPEN_RE = /^[ \t]{0,3}(`{3,}|~{3,})/;
+const INDENTED_CONT_RE = /^[ \t]{2,}\S/;
+const ORDERED_LIST_RE = /^[ \t]{0,3}\d+[.)][ \t]/;
+const TABLE_ROW_RE = /^[ \t]*\|/;
+
+export function splitStreamingMarkdownBlocks(raw: string): { completed: string[]; active: string } {
+  if (!raw) return { completed: [], active: "" };
+  if (REF_LINK_DEF_RE.test(raw)) {
+    return { completed: [], active: raw };
+  }
+  const lines = raw.split("\n");
+  const completed: string[] = [];
+  let buf: string[] = [];
+  let inFence = false;
+  let fenceChar = "";
+  let fenceLen = 0;
+
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!inFence) {
+      const m = line.match(FENCE_OPEN_RE);
+      if (m) {
+        inFence = true;
+        fenceChar = m[1][0];
+        fenceLen = m[1].length;
+        buf.push(line);
+        i += 1;
+        continue;
+      }
+      if (line.trim() === "" && buf.length > 0) {
+        let j = i;
+        while (j < lines.length && lines[j].trim() === "") j += 1;
+        if (j < lines.length) {
+          const nextLine = lines[j];
+          const prevNonEmpty = buf[buf.length - 1] || "";
+          const keepJoined =
+            INDENTED_CONT_RE.test(nextLine) ||
+            ORDERED_LIST_RE.test(nextLine) ||
+            (TABLE_ROW_RE.test(prevNonEmpty) && TABLE_ROW_RE.test(nextLine));
+          if (!keepJoined) {
+            completed.push(buf.join("\n"));
+            buf = [];
+            i = j;
+            continue;
+          }
+        }
+      }
+      buf.push(line);
+      i += 1;
+    } else {
+      buf.push(line);
+      const trimmed = line.trim();
+      const closeRe = new RegExp(`^[ \\t]{0,3}${fenceChar === "`" ? "`" : "~"}{${fenceLen},}[ \\t]*$`);
+      if (trimmed.length >= fenceLen && closeRe.test(line)) {
+        inFence = false;
+        fenceChar = "";
+        fenceLen = 0;
+      }
+      i += 1;
+    }
+  }
+  return { completed, active: buf.join("\n") };
+}
+
 /** Close dangling markdown fences / inline spans during streaming without touching fenced code. */
 export function closeOpenMarkdown(raw: string): string {
   if (!raw) return "";

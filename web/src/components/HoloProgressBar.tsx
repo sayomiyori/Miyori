@@ -725,6 +725,7 @@ export function MorphOrb({
   centerYRatio = 0.5,
   sphereMetricsRef,
   interactive = true,
+  paused = false,
   greetOnMount = false,
   greetKey,
   reaction,
@@ -737,6 +738,7 @@ export function MorphOrb({
   centerYRatio?: number;
   sphereMetricsRef?: React.MutableRefObject<HoloSphereMetrics | null>;
   interactive?: boolean;
+  paused?: boolean;
   greetOnMount?: boolean;
   greetKey?: string | number;
   reaction?: HoloReaction;
@@ -790,7 +792,9 @@ export function MorphOrb({
     lastPtrY: number;
     hasPtr: boolean;
     visible: boolean;
+    paused: boolean;
     wake: (() => void) | null;
+    pauseNow: (() => void) | null;
   } | null>(null);
 
   if (!stateRef.current) {
@@ -843,7 +847,9 @@ export function MorphOrb({
       lastPtrY: 0,
       hasPtr: false,
       visible: true,
+      paused,
       wake: null,
+      pauseNow: null,
     };
   }
 
@@ -865,6 +871,7 @@ export function MorphOrb({
   stateRef.current.fullStage = fullStage;
   stateRef.current.centerYRatio = centerYRatio;
   stateRef.current.isAnimated = isAnimated;
+  stateRef.current.paused = paused;
   stateRef.current.targetAttracting = reaction?.attracting ? 1 : 0;
   stateRef.current.targetAttentive = reaction?.attentive ? 1 : 0;
   stateRef.current.aimX = reaction?.aimOffset?.x ?? 0;
@@ -890,8 +897,12 @@ export function MorphOrb({
       stateRef.current.ripple = Math.max(stateRef.current.ripple, 0.8);
       stateRef.current.spinVelY = Math.max(-5, Math.min(5, stateRef.current.spinVelY + 1.4));
     }
-    stateRef.current?.wake?.();
-  }, [mode, isAnimated, variant]);
+    if (paused) {
+      stateRef.current?.pauseNow?.();
+    } else {
+      stateRef.current?.wake?.();
+    }
+  }, [mode, isAnimated, variant, paused]);
 
   useEffect(() => {
     const tick = reaction?.impulseTick ?? 0;
@@ -1036,9 +1047,18 @@ export function MorphOrb({
 
     const wake = () => {
       const st = stateRef.current;
-      if (stopped || document.hidden || !st?.visible || rafId || reduced) return;
+      if (stopped || document.hidden || !st?.visible || st.paused || rafId || reduced) return;
       lastMs = 0;
       rafId = requestAnimationFrame(step);
+    };
+
+    const pauseNow = () => {
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      lastMs = 0;
+      snapToTarget();
     };
 
     let ro: ResizeObserver | null = null;
@@ -1054,7 +1074,7 @@ export function MorphOrb({
     const step = (now: number) => {
       rafId = 0;
       const st = stateRef.current;
-      if (!st || stopped || document.hidden || !st.visible) {
+      if (!st || stopped || document.hidden || !st.visible || st.paused) {
         lastMs = 0;
         return;
       }
@@ -1143,7 +1163,10 @@ export function MorphOrb({
       rafId = requestAnimationFrame(step);
     };
 
-    if (stateRef.current) stateRef.current.wake = wake;
+    if (stateRef.current) {
+      stateRef.current.wake = wake;
+      stateRef.current.pauseNow = pauseNow;
+    }
     const onVis = () => {
       if (!document.hidden) wake();
     };
@@ -1234,7 +1257,7 @@ export function MorphOrb({
     }
     document.documentElement.addEventListener("mouseleave", resetPointer);
     window.addEventListener("blur", resetPointer);
-    if (reduced) snapToTarget();
+    if (reduced || stateRef.current?.paused) snapToTarget();
     else wake();
 
     return () => {
