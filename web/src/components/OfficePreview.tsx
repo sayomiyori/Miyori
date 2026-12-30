@@ -470,12 +470,21 @@ function SpreadsheetViewer({ data, ru }: { data: Extract<OfficePreviewPayload, {
                 {row.map((cell, ci) => (
                   <td
                     key={ci}
+                    tabIndex={0}
+                    role="button"
                     onClick={() => {
                       navigator.clipboard?.writeText(cell);
                       toast.success(ru ? "Ячейка скопирована" : "Cell copied");
                     }}
-                    title={ru ? "Нажмите, чтобы скопировать" : "Click to copy"}
-                    className="border-b border-r border-[var(--border)] px-2.5 py-1.5 max-w-[260px] truncate cursor-pointer hover:bg-[var(--accent)]/10"
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        navigator.clipboard?.writeText(cell);
+                        toast.success(ru ? "Ячейка скопирована" : "Cell copied");
+                      }
+                    }}
+                    title={ru ? "Нажмите или Enter, чтобы скопировать" : "Click or press Enter to copy"}
+                    className="border-b border-r border-[var(--border)] px-2.5 py-1.5 max-w-[260px] truncate cursor-pointer hover:bg-[var(--accent)]/10 focus-visible:bg-[var(--accent)]/15"
                   >
                     {cell}
                   </td>

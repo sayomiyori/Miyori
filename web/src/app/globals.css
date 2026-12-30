@@ -17,7 +17,7 @@
   --accent-border: #e8c6c5;
   --on-accent: #ffffff;
   --ok: #1f7a53;
-  --warn: #a66914;
+  --warn: #8f5608;
   --danger: #b91c1c;
   --scrollbar-thumb: var(--muted);
   --scrollbar-thumb-hover: var(--accent);
@@ -42,7 +42,7 @@ html.dark {
   --accent-hover: #d87a78;
   --accent-soft: #261819;
   --accent-border: #4e2d2e;
-  --on-accent: #ffffff;
+  --on-accent: #121011;
   --ok: #4ade80;
   --warn: #f59e0b;
   --danger: #f87171;

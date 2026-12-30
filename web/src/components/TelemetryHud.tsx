@@ -5,6 +5,7 @@ import {
   Activity,
   ChevronDown,
   ChevronUp,
+  LayoutGrid,
   Pin,
   PinOff,
   X,
@@ -211,6 +212,59 @@ export function TelemetryHud({
     dragRef.current = null;
   };
 
+  const clampHudPos = (nx: number, ny: number) => {
+    const rectW = cardRef.current?.offsetWidth || (collapsed ? 190 : 264);
+    const rectH = cardRef.current?.offsetHeight || (collapsed ? 42 : 360);
+    const maxX = typeof window !== "undefined" ? Math.max(8, window.innerWidth - rectW - 8) : 1000;
+    const maxY = typeof window !== "undefined" ? Math.max(8, window.innerHeight - rectH - 8) : 700;
+    return {
+      x: Math.max(8, Math.min(maxX, Math.round(nx))),
+      y: Math.max(8, Math.min(maxY, Math.round(ny))),
+    };
+  };
+
+  const cycleFloatingCorner = () => {
+    if (typeof window === "undefined") return;
+    const rectW = cardRef.current?.offsetWidth || (collapsed ? 190 : 264);
+    const rectH = cardRef.current?.offsetHeight || (collapsed ? 42 : 360);
+    const corners = [
+      { x: Math.max(16, window.innerWidth - rectW - 20), y: 72 },
+      { x: Math.max(16, window.innerWidth - rectW - 20), y: Math.max(72, window.innerHeight - rectH - 20) },
+      { x: 24, y: Math.max(72, window.innerHeight - rectH - 20) },
+      { x: 24, y: 72 },
+    ];
+    let nearest = 0;
+    let bestDist = Infinity;
+    for (let i = 0; i < corners.length; i++) {
+      const d = Math.hypot(pos.x - corners[i].x, pos.y - corners[i].y);
+      if (d < bestDist) {
+        bestDist = d;
+        nearest = i;
+      }
+    }
+    const next = corners[(nearest + 1) % corners.length];
+    onChangePos(clampHudPos(next.x, next.y));
+  };
+
+  const handleDragKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (mode !== "floating") return;
+    if ((e.target as HTMLElement).closest("button")) return;
+    const step = e.shiftKey ? 64 : 24;
+    if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      onChangePos(clampHudPos(pos.x - step, pos.y));
+    } else if (e.key === "ArrowRight") {
+      e.preventDefault();
+      onChangePos(clampHudPos(pos.x + step, pos.y));
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      onChangePos(clampHudPos(pos.x, pos.y - step));
+    } else if (e.key === "ArrowDown") {
+      e.preventDefault();
+      onChangePos(clampHudPos(pos.x, pos.y + step));
+    }
+  };
+
   const statusTone = isLiveOnActive || (engineMatches && (eng?.queue?.running || 0) > 0)
     ? "bg-amber-400"
     : (activeCard?.online || engineMatches)
@@ -221,6 +275,10 @@ export function TelemetryHud({
     return (
       <div
         ref={cardRef}
+        tabIndex={0}
+        role="group"
+        aria-label={ru ? "Позиция HUD телеметрии (клавиши курсора для сдвига)" : "Telemetry HUD position (use arrow keys to nudge)"}
+        onKeyDown={handleDragKeyDown}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
@@ -232,6 +290,15 @@ export function TelemetryHud({
         <span className="cursor-move font-semibold tabular-nums text-[var(--text)]">
           {displayTps > 0 ? `${displayTps.toFixed(1)} tok/s` : apiProviderShort}
         </span>
+        <button
+          type="button"
+          onClick={cycleFloatingCorner}
+          aria-label={ru ? "Переместить HUD в другой угол" : "Move HUD to next corner"}
+          title={ru ? "Переместить HUD в другой угол" : "Move HUD to next corner"}
+          className="inline-flex min-h-6 min-w-6 cursor-pointer items-center justify-center rounded p-0.5 text-[var(--muted)] hover:text-[var(--accent)]"
+        >
+          <LayoutGrid className="h-3.5 w-3.5" />
+        </button>
         <button
           type="button"
           onClick={onToggleCollapsed}
@@ -300,6 +367,16 @@ export function TelemetryHud({
     <div className="space-y-2.5 p-3">
       {/* Header / Drag handle */}
       <div
+        tabIndex={mode === "floating" ? 0 : undefined}
+        role={mode === "floating" ? "group" : undefined}
+        aria-label={
+          mode === "floating"
+            ? ru
+              ? "Перемещение HUD телеметрии (клавиши курсора)"
+              : "Move Telemetry HUD (use arrow keys)"
+            : undefined
+        }
+        onKeyDown={handleDragKeyDown}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
@@ -315,6 +392,17 @@ export function TelemetryHud({
           </span>
         </div>
         <div className="flex shrink-0 items-center gap-0.5">
+          {mode === "floating" && (
+            <button
+              type="button"
+              onClick={cycleFloatingCorner}
+              aria-label={ru ? "Переместить HUD в другой угол" : "Move HUD to next corner"}
+              title={ru ? "Переместить HUD в другой угол" : "Move HUD to next corner"}
+              className="inline-flex min-h-6 min-w-6 cursor-pointer items-center justify-center rounded p-1 text-[var(--muted)] hover:bg-[var(--surface-2)] hover:text-[var(--accent)]"
+            >
+              <LayoutGrid className="h-3.5 w-3.5" />
+            </button>
+          )}
           <button
             type="button"
             onClick={onToggleMode}

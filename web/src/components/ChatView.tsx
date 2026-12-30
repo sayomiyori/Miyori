@@ -964,6 +964,7 @@ const MiyoriAssistantMessage = React.memo(function MiyoriAssistantMessage({
 
       {msg.error && (
         <div
+          role="alert"
           className={
             msg.stepLimitReached
               ? "flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3.5 py-2.5 text-sm text-[var(--text)]"
@@ -2040,10 +2041,31 @@ export function ChatView(props: ChatViewProps) {
     [holoImpulse, composerFocused, draft, listening, isDragging, uploadingCount, aimOffset],
   );
 
+  const livePhaseAnnouncement = useMemo(() => {
+    const last = messages.length > 0 ? messages[messages.length - 1] : null;
+    if (!last || last.role !== "assistant") return "";
+    if (!isRunning) {
+      if (last.error) return ru ? "Завершено с ошибкой." : "Response finished with error.";
+      return last.text.trim() ? (ru ? "Ответ готов." : "Response ready.") : "";
+    }
+    const activeTool = (last.tools || []).find((tool) => tool.resultText === undefined);
+    if (activeTool) {
+      const label = humanToolName(activeTool.name, lang);
+      return ru ? `Выполняется инструмент: ${label}.` : `Running tool: ${label}.`;
+    }
+    if (last.text.trim()) return ru ? "Генерируется ответ." : "Generating response.";
+    if (last.reasoning) return ru ? "Модель размышляет." : "Model is thinking.";
+    if (last.stage) return last.stage;
+    return ru ? "Подключение к модели." : "Connecting to model.";
+  }, [messages, isRunning, lang, ru]);
+
   return (
     <AssistantRuntimeProvider runtime={runtime}>
       <ChatMsgStoreContext.Provider value={msgStoreRef.current}>
       <ChatStableContext.Provider value={chatStableCtxValue}>
+      <div className="sr-only" aria-live="polite" aria-atomic="true">
+        {livePhaseAnnouncement}
+      </div>
       <ThreadPrimitive.Root
         className="relative flex h-full min-h-0 flex-col bg-transparent"
         onDragEnter={(e) => {

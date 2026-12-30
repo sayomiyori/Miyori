@@ -42,6 +42,7 @@ import {
 import { api, createTraceparent } from "@/lib/api";
 import { dict, humanToolName } from "@/lib/i18n";
 import { applyRudexDomTheme } from "@/lib/rudex-themes";
+import { useFocusTrap } from "@/lib/use-focus-trap";
 import type {
   ArtifactItem,
   AuthUser,
@@ -282,7 +283,10 @@ export function AppShell() {
   const runIdRef = useRef(0);
   const hydratedRef = useRef(false);
   const projectMenuRef = useRef<HTMLDivElement>(null);
+  const mobileDrawerRef = useRef<HTMLElement>(null);
   const restoredSidRef = useRef(false);
+
+  useFocusTrap(mobileDrawerRef, drawerOpen && !prefs.zenMode);
 
   const broadcastSync = useCallback((type: "sessions_changed") => {
     try {
@@ -1834,6 +1838,7 @@ export function AppShell() {
             value={editingTitle}
             onChange={(e) => setEditingTitle(e.target.value)}
             onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
               if (e.key === "Enter") void handleSaveRename(s.id);
               if (e.key === "Escape") setEditingSid("");
             }}
@@ -1860,7 +1865,7 @@ export function AppShell() {
           </button>
           <div
             className={`ml-1 items-center gap-0.5 ${
-              sid === s.id ? "flex" : "flex lg:hidden lg:group-hover:flex"
+              sid === s.id ? "flex" : "flex lg:hidden lg:group-hover:flex lg:group-focus-within:flex"
             }`}
           >
             <button
@@ -2073,7 +2078,7 @@ export function AppShell() {
                         <span className="truncate">{p.name}</span>
                       </button>
 
-                      <div className="ml-1 flex items-center gap-0.5 opacity-100 lg:opacity-0 lg:group-hover:opacity-100">
+                      <div className="ml-1 flex items-center gap-0.5 opacity-100 lg:opacity-0 lg:group-hover:opacity-100 lg:group-focus-within:opacity-100">
                         <button
                           type="button"
                           title={String(t.newChat)}
@@ -2251,6 +2256,12 @@ export function AppShell() {
 
   return (
     <div className="relative flex h-[100dvh] w-full overflow-hidden bg-transparent text-[var(--text)]">
+      <a
+        href="#main-content"
+        className="sr-only focus:not-sr-only focus:fixed focus:left-3 focus:top-3 focus:z-[60] focus:rounded-lg focus:border focus:border-[var(--accent)] focus:bg-[var(--surface)] focus:px-3 focus:py-1.5 focus:text-xs focus:font-medium focus:text-[var(--text)] focus:shadow-lg"
+      >
+        {ru ? "Перейти к основному содержимому" : "Skip to main content"}
+      </a>
       {/* Subtle Rudex atmosphere snow particles */}
       {prefs.atmosphereSnow &&
         SNOW_PARTICLES.map((p, idx) => (
@@ -2295,7 +2306,13 @@ export function AppShell() {
             onClick={() => setDrawerOpen(false)}
             className="fixed inset-0 bg-black/40"
           />
-          <aside className="relative z-50 w-[280px] max-w-[85vw] border-r border-[var(--border)] bg-[var(--surface)] shadow-xl">
+          <aside
+            ref={mobileDrawerRef}
+            role="dialog"
+            aria-modal="true"
+            aria-label={ru ? "Навигация" : "Navigation"}
+            className="relative z-50 w-[280px] max-w-[85vw] border-r border-[var(--border)] bg-[var(--surface)] shadow-xl"
+          >
             {sidebarContent}
           </aside>
         </div>
@@ -2683,7 +2700,7 @@ export function AppShell() {
           </div>
         )}
 
-        <main className="flex min-h-0 flex-1 overflow-hidden">
+        <main id="main-content" tabIndex={-1} className="flex min-h-0 flex-1 overflow-hidden focus:outline-none">
           <div className="min-w-0 flex-1 overflow-hidden">
             {tab === "chat" && (
               <ChatView
