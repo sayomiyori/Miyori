@@ -61,7 +61,8 @@ def wrap_bearer_auth_asgi(app: Any, token_env: str = "MIYORI_MCP_TOKEN") -> Any:
                     ):
                         authorized = True
                 if not authorized:
-                    body = b'{"ok":false,"error":"unauthorized"}'
+                    is_head = (scope.get("method") or "").upper() == "HEAD"
+                    body = b"" if is_head else b'{"ok":false,"error":"unauthorized"}'
                     await send({
                         "type": "http.response.start",
                         "status": 401,

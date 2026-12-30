@@ -248,7 +248,7 @@ def _embed_texts(
     if not base:
         return None
     model = os.environ.get("MIYORI_EMBED_MODEL", "Qwen3-Embedding").strip() or "Qwen3-Embedding"
-    api_key = os.environ.get("MIYORI_EMBED_API_KEY", "").strip()
+    api_key = (os.environ.get("MIYORI_EMBED_API_KEY") or os.environ.get("MIYORI_RETRIEVAL_TOKEN") or "").strip()
     headers = {"content-type": "application/json"}
     if api_key:
         headers["authorization"] = f"Bearer {api_key}"
@@ -297,11 +297,19 @@ def _rerank_hits(
     if not base:
         return hits, False
     model = os.environ.get("MIYORI_RERANK_MODEL", "Qwen3-Reranker").strip() or "Qwen3-Reranker"
+    api_key = (os.environ.get("MIYORI_RERANK_API_KEY") or os.environ.get("MIYORI_RETRIEVAL_TOKEN") or "").strip()
+    headers = {"content-type": "application/json"}
+    if api_key:
+        headers["authorization"] = f"Bearer {api_key}"
     url = base if base.endswith("/rerank") else f"{base}/rerank"
     docs = [str(h.get("snippet") or "") for h in hits]
     try:
         with httpx.Client(trust_env=not security.is_local_url(url), timeout=15.0) as client:
-            resp = client.post(url, json={"model": model, "query": query, "documents": docs, "top_n": len(docs)})
+            resp = client.post(
+                url,
+                json={"model": model, "query": query, "documents": docs, "top_n": len(docs)},
+                headers=headers,
+            )
             if resp.status_code >= 400:
                 return hits, False
             payload = resp.json()

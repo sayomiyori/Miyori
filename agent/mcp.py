@@ -39,8 +39,8 @@ def _max_http_response_bytes() -> int:
     if raw:
         try:
             img_cap = max(1024 * 1024, int(raw))
-            # Base64 encoding adds ~33% overhead plus JSON envelope headroom.
-            return max(4 * 1024 * 1024, (img_cap * 3) // 2 + 1024 * 1024)
+            # Base64 encoding adds ~33% overhead plus JSON envelope headroom; never dip below default 36 MiB.
+            return max(_MAX_HTTP_RESPONSE_BYTES, (img_cap * 3) // 2 + 1024 * 1024)
         except ValueError:
             pass
     return _MAX_HTTP_RESPONSE_BYTES
@@ -606,6 +606,7 @@ class McpServer:
         self._initialized = False
         self._err: str = ""
         self._rpc_lock = threading.RLock()
+        self._reinit_lock = threading.Lock()
         self._state_lock = threading.Lock()
         self.cb_threshold = max(1, int(os.environ.get("MIYORI_MCP_CB_THRESHOLD", "3")))
         self.cb_cooldown = max(0.05, float(os.environ.get("MIYORI_MCP_CB_COOLDOWN", "30")))
@@ -931,7 +932,7 @@ class McpServer:
 
     def _reader(self, proc: subprocess.Popen[str]):
         assert proc.stdout is not None
-        max_line = _MAX_HTTP_RESPONSE_BYTES
+        max_line = _max_http_response_bytes()
         buf = getattr(proc.stdout, "buffer", None)
         try:
             while True:
@@ -1147,12 +1148,13 @@ class McpServer:
                 buf.append(line[5:].lstrip())
             return False, {}
 
+        max_sse_bytes = _max_http_response_bytes()
         for chunk in resp.iter_bytes():
             if not chunk:
                 continue
             total_bytes += len(chunk)
-            if total_bytes > _MAX_HTTP_RESPONSE_BYTES:
-                raise McpTransportError(f"{self.name}: SSE response exceeded {_MAX_HTTP_RESPONSE_BYTES} bytes")
+            if total_bytes > max_sse_bytes:
+                raise McpTransportError(f"{self.name}: SSE response exceeded {max_sse_bytes} bytes")
             pending.extend(chunk)
             while True:
                 nl = pending.find(b"\n")
@@ -1175,23 +1177,19 @@ class McpServer:
             raise McpRpcError(f"{self.name}: {last_msg['error'].get('message', 'rpc error')}")
         raise McpTransportError(f"{self.name}: missing SSE result for id {rid}")
 
-    def _reinitialize_http_session(self, timeout: float = 15.0) -> None:
-        with self._rpc_lock:
-            self._session_id = ""
-        self._http_request(
-            "initialize",
-            {
-                "protocolVersion": PROTOCOL_VERSION,
-                "capabilities": {},
-                "clientInfo": {"name": "miyori-agent", "version": "0.1"},
-            },
-            timeout=min(float(timeout), 30.0),
-            _allow_reinit=False,
-        )
-        try:
-            self._http_notify("notifications/initialized", {})
-        except Exception:
-            pass
+    def _reinitialize_http_session(self, expected_sid: str) -> None:
+        """Re-establish a dropped stateful HTTP session and re-verify pinned tools_digest."""
+        with self._reinit_lock:
+            with self._rpc_lock:
+                if self._session_id != expected_sid:
+                    return
+                self._session_id = ""
+            self.initialize()
+        with self._state_lock:
+            if self._schema_drift:
+                raise McpRpcError(
+                    f"{self.name}: blocked due to MCP tool schema drift; admin reload_mcp required"
+                )
 
     def _http_request(self, method: str, params: dict[str, Any] | None,
                       timeout: float, *, _allow_reinit: bool = True):
@@ -1208,26 +1206,32 @@ class McpServer:
             http_cli = self._http
         payload = {"jsonrpc": "2.0", "id": rid, "method": method, "params": params or {}}
         attempts = 9 if (self.sandbox in ("toolhive", "thv") and not self._initialized) else 1
+        need_reinit = False
         for idx in range(attempts):
             try:
                 with http_cli.stream("POST", eff_url, json=payload, headers=headers, timeout=timeout) as resp:
                     if resp.status_code in (502, 503) and idx + 1 < attempts:
                         time.sleep(0.25)
                         continue
-                    sid = resp.headers.get("mcp-session-id")
-                    if sid:
-                        with self._rpc_lock:
-                            self._session_id = sid
-                    if resp.status_code == 404 and sent_sid and _allow_reinit and method != "initialize":
-                        # Stateful Streamable-HTTP server restarted and dropped our Mcp-Session-Id.
-                        self._reinitialize_http_session(timeout=timeout)
-                        return self._http_request(method, params, timeout, _allow_reinit=False)
+                    if (
+                        resp.status_code == 404
+                        and sent_sid
+                        and _allow_reinit
+                        and method not in ("initialize", "tools/list")
+                    ):
+                        # Release the 404 HTTP stream before re-initializing the stateful session.
+                        need_reinit = True
+                        break
                     if resp.status_code >= 500:
                         snippet = self._read_http_body_capped(resp, limit=4096, truncate=True).decode("utf-8", "replace")[:300]
                         raise McpTransportError(f"{self.name}: HTTP {resp.status_code}: {snippet}")
                     if resp.status_code >= 400:
                         snippet = self._read_http_body_capped(resp, limit=4096, truncate=True).decode("utf-8", "replace")[:300]
                         raise McpRpcError(f"{self.name}: HTTP {resp.status_code}: {snippet}")
+                    sid = resp.headers.get("mcp-session-id")
+                    if sid:
+                        with self._rpc_lock:
+                            self._session_id = sid
                     ctype = (resp.headers.get("content-type") or "").lower()
                     if "text/event-stream" in ctype:
                         return self._read_sse_stream_result(resp, rid)
@@ -1246,6 +1250,9 @@ class McpServer:
                 raise McpTransportError(f"{self.name}: {type(exc).__name__}: {exc}") from exc
             except httpx.HTTPError as exc:
                 raise McpTransportError(f"{self.name}: {type(exc).__name__}: {exc}") from exc
+        if need_reinit:
+            self._reinitialize_http_session(sent_sid)
+            return self._http_request(method, params, timeout, _allow_reinit=False)
         raise McpTransportError(f"{self.name}: HTTP request exhausted retries")
 
     def _http_notify(self, method: str, params: dict[str, Any] | None):

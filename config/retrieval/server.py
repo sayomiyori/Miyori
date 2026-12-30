@@ -15,8 +15,19 @@ RERANK_MODEL = os.environ.get("RETRIEVAL_RERANK_MODEL", "Xenova/ms-marco-MiniLM-
 CACHE_DIR = os.environ.get("FASTEMBED_CACHE_PATH", "/cache").strip() or "/cache"
 MAX_BATCH_ITEMS = max(1, int(os.environ.get("RETRIEVAL_MAX_BATCH", "128")))
 MAX_TEXT_CHARS = max(256, int(os.environ.get("RETRIEVAL_MAX_TEXT_CHARS", "32768")))
+MAX_BODY_BYTES = max(65536, int(os.environ.get("RETRIEVAL_MAX_BODY_BYTES", str(16 * 1024 * 1024))))
 
 app = FastAPI(title="Miyori Local Retrieval Service", version="0.1.0")
+
+
+@app.middleware("http")
+async def _body_size_cap(request: Request, call_next):
+    raw_cl = (request.headers.get("content-length") or "").strip()
+    if raw_cl.isdigit() and int(raw_cl) > MAX_BODY_BYTES:
+        from fastapi.responses import JSONResponse
+
+        return JSONResponse({"detail": f"request body exceeds {MAX_BODY_BYTES} bytes"}, status_code=413)
+    return await call_next(request)
 
 
 def _require_token(request: Request) -> None:

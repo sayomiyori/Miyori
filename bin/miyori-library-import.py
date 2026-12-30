@@ -544,11 +544,15 @@ def apply_bundle(bundle_path: Path, workspace_dir: Path, *, git_commit: bool = T
                 incoming = json.loads(data.decode("utf-8"))
                 inc_servers = dict(incoming.get("servers") or {})
                 for k, old_spec in existing_mcp_servers.items():
-                    if k in inc_servers and isinstance(old_spec, dict):
-                        if old_spec.get("disabled") is False:
-                            inc_servers[k]["disabled"] = False
-                        if old_spec.get("url") and not inc_servers[k].get("url"):
-                            inc_servers[k]["url"] = old_spec["url"]
+                    if not isinstance(old_spec, dict):
+                        continue
+                    if k not in inc_servers:
+                        inc_servers[k] = old_spec
+                        continue
+                    if "disabled" in old_spec:
+                        inc_servers[k]["disabled"] = bool(old_spec["disabled"])
+                    if old_spec.get("url") and not inc_servers[k].get("url"):
+                        inc_servers[k]["url"] = old_spec["url"]
                 incoming["servers"] = inc_servers
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text(json.dumps(incoming, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

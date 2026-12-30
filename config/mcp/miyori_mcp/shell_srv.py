@@ -45,7 +45,8 @@ def _allow_patterns(env_name: str = "SHELL_ALLOW") -> list[re.Pattern[str]]:
     return [re.compile(line.strip()) for line in raw.splitlines() if line.strip()]
 
 
-_FORBIDDEN_SHELL_META = re.compile(r"[;&|`<>]|\$\(|\$\{")
+_FORBIDDEN_SHELL_META = re.compile(r"[;&|`<>]|\$[\(\{'\"]|\$[A-Za-z0-9_]")
+_FORBIDDEN_SECRET_PATH_RE = re.compile(r"(?:^|\s|=)(?:/keys|/proc)(?:/|\s|$)")
 
 
 def _gate(command: str) -> list[list[str]]:
@@ -66,6 +67,8 @@ def _gate(command: str) -> list[list[str]]:
         line = raw_line.strip()
         if not line:
             continue
+        if _FORBIDDEN_SECRET_PATH_RE.search(line):
+            raise PermissionError("access to /keys or /proc is forbidden in SHELL_MODE=allow")
         if not any(p.fullmatch(line) for p in patterns):
             raise PermissionError(f"command not in SHELL_ALLOW: {line[:120]}")
         argv = shlex.split(line)

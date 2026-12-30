@@ -37,13 +37,16 @@ services:
       start_period: 15s
     command: ['python', '-m', 'miyori_mcp.docs_srv']
     ports:
-      - '127.0.0.1:9101:9101'
+      - '127.0.0.1:${DOCS_PORT:-9101}:${DOCS_PORT:-9101}'
     networks:
       - mcp_internal
+    extra_hosts:
+      - 'host.docker.internal:host-gateway'
     environment:
       MCP_HOST: '0.0.0.0'
       DOCS_PORT: '${DOCS_PORT:-9101}'
       MIYORI_MCP_TOKEN: '${MIYORI_MCP_TOKEN:-}'
+      MCP_ALLOWED_HOSTS: '${MCP_ALLOWED_HOSTS:-}'
       WORKSPACE: '${WORKSPACE:-/workspace}'
       MAX_OUTPUT_CHARS: '${MAX_OUTPUT_CHARS:-60000}'
       DOCS_MAX_INPUT_BYTES: '${DOCS_MAX_INPUT_BYTES:-52428800}'
@@ -52,7 +55,11 @@ services:
       DOCS_OCR_KEY: '${DOCS_OCR_KEY:-}'
       DOCS_OCR_TIMEOUT: '${DOCS_OCR_TIMEOUT:-120}'
       DOCS_OCR_MAX_TOKENS: '${DOCS_OCR_MAX_TOKENS:-2048}'
-      MEDIA_BASE: '${MEDIA_BASE:-http://127.0.0.1:8003/v1}'
+      DOCS_OCR_MAX_PAGES: '${DOCS_OCR_MAX_PAGES:-25}'
+      DOCS_PARSER_URL: '${DOCS_PARSER_URL:-}'
+      DOCS_PARSER_KEY: '${DOCS_PARSER_KEY:-}'
+      DOCS_PARSER_TIMEOUT: '${DOCS_PARSER_TIMEOUT:-120}'
+      MEDIA_BASE: '${MEDIA_BASE:-}'
       MEDIA_KEY: '${MEDIA_KEY:-}'
       MEDIA_MODEL: '${MEDIA_MODEL:-qwen4-35b-a3b}'
     volumes:
@@ -89,7 +96,9 @@ services:
       MCP_HOST: '127.0.0.1'
       COMFY_PORT: '${COMFY_PORT:-9102}'
       MIYORI_MCP_TOKEN: '${MIYORI_MCP_TOKEN:-}'
+      MCP_ALLOWED_HOSTS: '${MCP_ALLOWED_HOSTS:-}'
       WORKSPACE: '${WORKSPACE:-/workspace}'
+      DOCS_ROOTS: '${DOCS_ROOTS:-}'
       MAX_OUTPUT_CHARS: '${MAX_OUTPUT_CHARS:-60000}'
       COMFY_URL: '${COMFY_URL:-http://127.0.0.1:8180}'
       COMFY_MODE: '${COMFY_MODE:-auto}'
@@ -136,6 +145,7 @@ services:
       MCP_HOST: '127.0.0.1'
       ONEC_PORT: '${ONEC_PORT:-9103}'
       MIYORI_MCP_TOKEN: '${MIYORI_MCP_TOKEN:-}'
+      MCP_ALLOWED_HOSTS: '${MCP_ALLOWED_HOSTS:-}'
       MAX_OUTPUT_CHARS: '${MAX_OUTPUT_CHARS:-60000}'
       ONEC_READER_CONFIG: '${ONEC_READER_CONFIG:-/onec-link/reader.json}'
       ONEC_CERTS_DIR: '/onec-certs'
@@ -182,7 +192,9 @@ services:
       MCP_HOST: '127.0.0.1'
       MEDIA_PORT: '${MEDIA_PORT:-9104}'
       MIYORI_MCP_TOKEN: '${MIYORI_MCP_TOKEN:-}'
+      MCP_ALLOWED_HOSTS: '${MCP_ALLOWED_HOSTS:-}'
       WORKSPACE: '${WORKSPACE:-/workspace}'
+      DOCS_ROOTS: '${DOCS_ROOTS:-}'
       MAX_OUTPUT_CHARS: '${MAX_OUTPUT_CHARS:-60000}'
       MEDIA_BASE: '${MEDIA_BASE:-http://127.0.0.1:8003/v1}'
       MEDIA_KEY: '${MEDIA_KEY:-}'
@@ -218,14 +230,16 @@ services:
       start_period: 15s
     command: ['python', '-m', 'miyori_mcp.shell_srv']
     ports:
-      - '127.0.0.1:9105:9105'
+      - '127.0.0.1:${SHELL_PORT:-9105}:${SHELL_PORT:-9105}'
     networks:
       - mcp_internal
     environment:
       MCP_HOST: '0.0.0.0'
       SHELL_PORT: '${SHELL_PORT:-9105}'
       MIYORI_MCP_TOKEN: '${MIYORI_MCP_TOKEN:-}'
+      MCP_ALLOWED_HOSTS: '${MCP_ALLOWED_HOSTS:-}'
       WORKSPACE: '${WORKSPACE:-/workspace}'
+      DOCS_ROOTS: '${DOCS_ROOTS:-}'
       MAX_OUTPUT_CHARS: '${MAX_OUTPUT_CHARS:-60000}'
       SHELL_MODE: '${SHELL_MODE:-deny}'
       SHELL_ALLOW: '${SHELL_ALLOW:-}'
@@ -273,7 +287,7 @@ services:
       - '3000'
       - --slim
     environment:
-      OBSCURA_MCP_TOKEN: ${OBSCURA_MCP_TOKEN}
+      OBSCURA_MCP_TOKEN: ${OBSCURA_MCP_TOKEN:?set OBSCURA_MCP_TOKEN in .env}
       # Research targets are public; leave private-network access closed.
       OBSCURA_ALLOW_PRIVATE_NETWORK: 'false'
 
@@ -306,13 +320,12 @@ services:
       MCP_HOST: '127.0.0.1'
       EIS_MCP_PORT: '${EIS_MCP_PORT:-9106}'
       MIYORI_MCP_TOKEN: '${MIYORI_MCP_TOKEN:-}'
+      MCP_ALLOWED_HOSTS: '${MCP_ALLOWED_HOSTS:-}'
       MAX_OUTPUT_CHARS: '${MAX_OUTPUT_CHARS:-60000}'
       EIS_BASE_URL: '${EIS_BASE_URL:-}'
       EIS_AGENT_API_TOKEN: '${EIS_AGENT_API_TOKEN:-}'
       EIS_ALLOW_WRITE: '${EIS_ALLOW_WRITE:-0}'
       EIS_TIMEOUT: '${EIS_TIMEOUT:-30}'
-      EIS_READER_BASE_URL: '${EIS_READER_BASE_URL:-}'
-      EIS_READER_TOKEN: '${EIS_READER_TOKEN:-}'
 
 networks:
   mcp_internal:

@@ -47,7 +47,7 @@ def _ensure_mcp_stub(monkeypatch):
         monkeypatch.setitem(sys.modules, "mcp.server.fastmcp", fake_fastmcp)
 
 
-def test_langfuse_batch_omits_empty_session_and_emits_session_create_when_present():
+def test_langfuse_batch_omits_empty_session_and_keeps_non_empty_session():
     ephemeral_batch = observability.build_langfuse_batch({
         "trace_id": "t" * 32,
         "span_id": "s" * 16,
@@ -184,25 +184,39 @@ def test_mcp_client_skips_bare_bearer_and_reinitializes_on_404(monkeypatch):
                 )
             if rpc_method == "notifications/initialized":
                 return _FakeResp(202)
+            if rpc_method == "tools/list":
+                return _FakeResp(200, {"jsonrpc": "2.0", "id": json["id"], "result": {"tools": [{"name": "ping", "description": "ok", "inputSchema": {}}]}})
             return _FakeResp(200, {"jsonrpc": "2.0", "id": json["id"], "result": {"ok": True}})
 
     srv_auth._http = _FakeHttp()  # type: ignore[assignment]
+    srv_auth._tools_sha256 = mcp.tools_digest([{"name": "ping", "description": "ok", "inputSchema": {}}])
     res = srv_auth._http_request("tools/call", {"name": "ping", "arguments": {}}, timeout=5.0)
     assert res == {"ok": True}
     assert srv_auth._session_id == "fresh-session"
-    assert [c[0] for c in calls] == ["tools/call", "initialize", "notifications/initialized", "tools/call"]
+    assert [c[0] for c in calls] == ["tools/call", "initialize", "notifications/initialized", "tools/list", "tools/call"]
+
+    # Rug-pull on 404 re-init must block tool execution when tools_digest changes
+    srv_auth._session_id = "stale-session"
+    srv_auth._tools_sha256 = mcp.tools_digest([{"name": "other", "description": "pinned", "inputSchema": {}}])
+    with pytest.raises(mcp.McpRpcError, match="schema drift"):
+        srv_auth._http_request("tools/call", {"name": "ping", "arguments": {}}, timeout=5.0)
 
 
 def test_shell_fullmatch_onec_percent_docs_suffix_and_eis_parse_int(tmp_path, monkeypatch):
     _ensure_mcp_stub(monkeypatch)
     from miyori_mcp import docs_srv, eis_srv, onec_srv, shell_srv
 
-    # shell_srv uses fullmatch, rejecting trailing args when pattern lacks $
+    # shell_srv uses fullmatch, rejecting trailing args when pattern lacks $ and blocking /keys or /proc
     monkeypatch.setattr(shell_srv, "MODE", "allow")
     monkeypatch.setenv("SHELL_ALLOW", r"^ls")
     with pytest.raises(PermissionError):
         shell_srv._gate("ls /etc/passwd")
     assert shell_srv._gate("ls") == [["ls"]]
+    monkeypatch.setenv("SHELL_ALLOW", r"^cat\s+.*$")
+    with pytest.raises(PermissionError, match="/keys|/proc"):
+        shell_srv._gate("cat /keys/id_ed25519")
+    with pytest.raises(PermissionError, match="/keys|/proc"):
+        shell_srv._gate("cat /proc/1/environ")
 
     # onec_srv quote safe includes '%'
     onec_src = (MCP_PKG_DIR / "miyori_mcp" / "onec_srv.py").read_text(encoding="utf-8")
@@ -245,3 +259,39 @@ def test_retrieval_server_enforces_batch_cap_and_optional_bearer_token(monkeypat
         json={"input": ["x"] * (mod.MAX_BATCH_ITEMS + 1)},
     )
     assert r_big.status_code == 413
+
+
+def test_ctx_index_rerank_forwards_retrieval_bearer_token(monkeypatch):
+    import httpx
+    from agent import ctx_index
+
+    tok = "rt_" + ("8" * 16)
+    monkeypatch.setenv("MIYORI_RERANK_BASE", "http://127.0.0.1:9110/v1")
+    monkeypatch.setenv("MIYORI_RETRIEVAL_TOKEN", tok)
+    monkeypatch.delenv("MIYORI_RERANK_API_KEY", raising=False)
+    seen_headers: dict[str, str] = {}
+
+    class _FakeResp:
+        status_code = 200
+
+        def json(self):
+            return {"results": [{"index": 0, "relevance_score": 0.9}]}
+
+    class _FakeCli:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def post(self, url, json=None, headers=None):
+            seen_headers.update(headers or {})
+            return _FakeResp()
+
+    monkeypatch.setattr(httpx, "Client", _FakeCli)
+    hits, used = ctx_index._rerank_hits("q", [{"snippet": "doc1"}])
+    assert used is True
+    assert seen_headers.get("authorization") == f"Bearer {tok}"
