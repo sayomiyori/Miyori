@@ -1053,6 +1053,9 @@ export function AppShell() {
                   tool: String(ev.tool || "tool"),
                   risk: String(ev.risk || "write"),
                   args_preview: String(ev.args_preview || "{}"),
+                  args_full: typeof ev.args_full === "string" ? ev.args_full : undefined,
+                  args_truncated: Boolean(ev.args_truncated),
+                  args_sha256: typeof ev.args_sha256 === "string" ? ev.args_sha256 : undefined,
                   created: Date.now() / 1000,
                   expires: Date.now() / 1000 + Number(ev.timeout_s || 120),
                 };

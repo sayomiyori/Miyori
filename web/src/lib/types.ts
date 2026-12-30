@@ -320,6 +320,9 @@ export interface PendingApproval {
   tool: string;
   risk: "write" | "dangerous" | string;
   args_preview: string;
+  args_full?: string;
+  args_truncated?: boolean;
+  args_sha256?: string;
   created: number;
   expires: number;
 }

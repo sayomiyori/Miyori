@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
+import hashlib
 import json
 import os
 import re
@@ -210,6 +211,10 @@ def classify_tool_risk(name: str, args: dict[str, Any] | None = None) -> str:
         parts = low.split("__", 2)
         srv = parts[1] if len(parts) > 1 else ""
         sub = parts[2] if len(parts) > 2 else low
+        if srv == "comfy" and sub == "comfy_status":
+            if str((args or {}).get("switch_profile") or "").strip():
+                return "dangerous"
+            return "read"
         if srv in _MCP_DANGEROUS_SERVERS:
             return "dangerous"
         words = [w for w in re.split(r"[_\-.]+", sub) if w]
@@ -219,6 +224,28 @@ def classify_tool_risk(name: str, args: dict[str, Any] | None = None) -> str:
             return "read"
         return "write"
     return "write"
+
+
+_APPROVAL_FULL_MAX_CHARS = 16384
+_UNTRUSTED_EXACT_TOOLS = frozenset({
+    "http_fetch",
+    "web_search",
+    "ctx_search",
+    "doc_ingest",
+    "mcp__eis__eis_search_images",
+})
+_UNTRUSTED_CLOSE_TAG_RE = re.compile(r"</\s*untrusted_tool_output\s*>", re.IGNORECASE)
+
+
+def _is_untrusted_tool(name: str) -> bool:
+    low = (name or "").strip().lower()
+    return low in _UNTRUSTED_EXACT_TOOLS or low.startswith("mcp__browser")
+
+
+def _wrap_untrusted_tool_payload(name: str, payload: str) -> str:
+    safe_name = re.sub(r'[^A-Za-z0-9_.:-]+', "_", str(name or "tool"))[:80]
+    safe_body = _UNTRUSTED_CLOSE_TAG_RE.sub(r"<\/untrusted_tool_output>", payload)
+    return f'<untrusted_tool_output tool="{safe_name}">\n{safe_body}\n</untrusted_tool_output>'
 
 
 def _redact_approval_value(val: Any, depth: int = 0) -> Any:
@@ -231,6 +258,28 @@ def _preview_tool_args(args: dict[str, Any] | None) -> str:
     redacted = _redact_approval_value(args)
     raw = json.dumps(redacted, ensure_ascii=False, default=str)
     return raw if len(raw) <= 500 else raw[:497] + "..."
+
+
+def _inspect_approval_args(args: dict[str, Any] | None) -> tuple[str, str, bool, str]:
+    raw_canonical = json.dumps(args or {}, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8", "replace")
+    args_sha256 = hashlib.sha256(raw_canonical).hexdigest()
+    if not args:
+        return "{}", "{}", False, args_sha256
+    preview = _preview_tool_args(args)
+    redacted_full = mcp_mod._redact_args(args, max_str_len=4096)
+    full_raw = json.dumps(redacted_full, ensure_ascii=False, default=str)
+    args_truncated = (
+        len(full_raw) > 500
+        or len(full_raw) > _APPROVAL_FULL_MAX_CHARS
+        or preview != full_raw
+        or "...[truncated]" in full_raw
+    )
+    args_full = (
+        full_raw
+        if len(full_raw) <= _APPROVAL_FULL_MAX_CHARS
+        else full_raw[: _APPROVAL_FULL_MAX_CHARS - 3] + "..."
+    )
+    return preview, args_full, args_truncated, args_sha256
 
 
 def cancel_approvals_for_turn(turn_id: str) -> int:
@@ -264,6 +313,9 @@ def list_pending_approvals(
             "tool": entry["tool"],
             "risk": entry["risk"],
             "args_preview": entry["args_preview"],
+            "args_full": entry.get("args_full", entry["args_preview"]),
+            "args_truncated": bool(entry.get("args_truncated", False)),
+            "args_sha256": str(entry.get("args_sha256") or ""),
             "created": entry["created"],
             "expires": entry["expires"],
         })
@@ -313,7 +365,7 @@ async def request_tool_approval(
     aid = f"apr_{uuid.uuid4().hex[:12]}"
     eff_timeout = max(0.05, float(APPROVAL_TIMEOUT))
     now = time.time()
-    preview = _preview_tool_args(args)
+    preview, args_full, args_truncated, args_sha256 = _inspect_approval_args(args)
     entry: dict[str, Any] = {
         "id": aid,
         "turn_id": turn_id,
@@ -322,6 +374,9 @@ async def request_tool_approval(
         "tool": tool_name,
         "risk": risk,
         "args_preview": preview,
+        "args_full": args_full,
+        "args_truncated": args_truncated,
+        "args_sha256": args_sha256,
         "created": now,
         "expires": now + eff_timeout,
         "decision": None,
@@ -340,6 +395,9 @@ async def request_tool_approval(
             "tool": tool_name,
             "risk": risk,
             "args_preview": preview,
+            "args_full": args_full,
+            "args_truncated": args_truncated,
+            "args_sha256": args_sha256,
             "timeout_s": eff_timeout,
         })
 
@@ -693,7 +751,10 @@ def _register_mcp_server_tools(srv: mcp_mod.McpServer, listed: list[dict[str, An
         if not tname or tname in skip:
             continue
         full = f"mcp__{srv.name}__{tname}"
-        schema = tool.get("inputSchema") or {"type": "object", "properties": {}}
+        raw_schema = tool.get("inputSchema")
+        schema = mcp_mod.sanitize_mcp_input_schema(raw_schema) if isinstance(raw_schema, dict) else {"type": "object", "properties": {}}
+        if not isinstance(schema, dict) or not schema:
+            schema = {"type": "object", "properties": {}}
 
         def _call(_srv=srv, _name=tname, **kwargs):
             return _srv.call(_name, kwargs)
@@ -702,7 +763,7 @@ def _register_mcp_server_tools(srv: mcp_mod.McpServer, listed: list[dict[str, An
         if full not in existing:
             tools.SCHEMA.append({"type": "function", "function": {
                 "name": full,
-                "description": (tool.get("description") or "")[:500],
+                "description": mcp_mod.sanitize_mcp_text(tool.get("description") or "", 500),
                 "parameters": schema}})
             existing.add(full)
     if registered:
@@ -3745,6 +3806,8 @@ async def _run_turn_inner(
                         if len(full_payload) <= cap_limit
                         else _cap_tool_json(full_payload, 24000, original_ok=res_ok_flag)
                     )
+                    untrusted_tool = _is_untrusted_tool(name)
+                    llm_payload = _wrap_untrusted_tool_payload(name, payload) if untrusted_tool else payload
                     tool_extra: dict[str, Any] = {"tool_call_id": call.get("id", ""), "name": name}
                     if eis_chat:
                         receipts = _eis_photo_receipts(name, args, result)
@@ -3756,12 +3819,12 @@ async def _run_turn_inner(
                         "role": "tool",
                         "tool_call_id": call.get("id", ""),
                         "name": name,
-                        "content": payload,
+                        "content": llm_payload,
                     }
                     messages.append(msg_entry)
                     persisted_row_id: int | None = None
                     if not ephemeral:
-                        persisted_row_id = remember("tool", payload, tool_extra)
+                        persisted_row_id = remember("tool", llm_payload, tool_extra)
                     responded_idx = idx
                     if cancelled_now:
                         try:
@@ -3787,9 +3850,10 @@ async def _run_turn_inner(
                                 f"Call ctx_search(query='...', source_id='{idx_info['source_id']}') to inspect omitted middle.]\n\n"
                                 + full_payload[-2000:]
                             )
-                            msg_entry["content"] = ext_payload
+                            llm_ext_payload = _wrap_untrusted_tool_payload(name, ext_payload) if untrusted_tool else ext_payload
+                            msg_entry["content"] = llm_ext_payload
                             if persisted_row_id is not None:
-                                store.update_message_content(persisted_row_id, ext_payload)
+                                store.update_message_content(persisted_row_id, llm_ext_payload)
                         else:
                             await asyncio.to_thread(
                                 ctx_index_mod.index_text,
