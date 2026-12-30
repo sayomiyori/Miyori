@@ -168,3 +168,61 @@ def test_bg_engine_revision_pinning_runtime_env(monkeypatch) -> None:
     monkeypatch.setenv("MIYORI_BG_REVISION", alt_sha)
     eng_rt = mod._BgEngine("ZhengPeng7/BiRefNet", idle_seconds=60, min_free_mib=1024)
     assert eng_rt.revision == alt_sha
+
+
+def test_bg_worker_excludes_gpu0_and_gpu1_and_closes_413(monkeypatch) -> None:
+    import socket
+    import threading
+    from http.server import ThreadingHTTPServer
+
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.delenv("MIYORI_BG_ALLOW_GPU0", raising=False)
+    monkeypatch.delenv("MIYORI_BG_ALLOW_GPU1", raising=False)
+    mod = _load_worker_module()
+
+    gb = 1024 * 1024 * 1024
+    # GPU 0 and GPU 1 have plenty of free VRAM, GPU 2 is full (only 500 MiB free) -> must fall back to cpu!
+    fake_torch = SimpleNamespace(
+        cuda=SimpleNamespace(
+            is_available=lambda: True,
+            device_count=lambda: 3,
+            mem_get_info=lambda idx: (
+                (20 * gb, 24 * gb) if idx in (0, 1) else (500 * 1024 * 1024, 24 * gb)
+            ),
+        )
+    )
+    assert mod._BgEngine._pick_device(fake_torch, 2500, "2") == "cpu"
+    assert mod._BgEngine._pick_device(fake_torch, 2500, "auto") == "cpu"
+    assert mod._BgEngine._pick_device(fake_torch, 2500, "0") == "cpu"
+    assert mod._BgEngine._pick_device(fake_torch, 2500, "1") == "cpu"
+
+    # When GPU 2 has enough free VRAM, default preferred_gpu='2' picks cuda:2
+    fake_torch_gpu2_ok = SimpleNamespace(
+        cuda=SimpleNamespace(
+            is_available=lambda: True,
+            device_count=lambda: 3,
+            mem_get_info=lambda idx: (10 * gb, 24 * gb),
+        )
+    )
+    assert mod._BgEngine._pick_device(fake_torch_gpu2_ok, 2500, "2") == "cuda:2"
+
+    # HTTP/1.1 413 closes keep-alive connection cleanly
+    eng = mod._BgEngine("ZhengPeng7/BiRefNet", idle_seconds=60, min_free_mib=1024, preferred_gpu="cpu")
+    server = ThreadingHTTPServer(("127.0.0.1", 0), mod._make_handler(eng))
+    server.daemon_threads = True
+    th = threading.Thread(target=server.serve_forever, daemon=True)
+    th.start()
+    try:
+        with socket.create_connection(("127.0.0.1", server.server_address[1]), timeout=3.0) as sock:
+            sock.sendall(
+                b"POST /remove-bg HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"Content-Length: 999999999\r\n"
+                b"Connection: keep-alive\r\n\r\n"
+            )
+            resp = sock.recv(4096).decode("latin-1", "replace")
+            assert "413" in resp.splitlines()[0]
+            assert "connection: close" in resp.lower()
+    finally:
+        server.shutdown()
+        server.server_close()

@@ -911,9 +911,18 @@ class McpServer:
 
     def _reader(self, proc: subprocess.Popen[str]):
         assert proc.stdout is not None
+        max_line = _MAX_HTTP_RESPONSE_BYTES
         try:
-            for line in proc.stdout:
-                line = line.strip()
+            while True:
+                raw_line = proc.stdout.readline(max_line + 1)
+                if not raw_line:
+                    break
+                if len(raw_line) > max_line and not raw_line.endswith("\n"):
+                    self._err = (
+                        self._err + f"\n{self.name}: stdio JSON-RPC line exceeded {max_line} bytes"
+                    )[-2000:]
+                    break
+                line = raw_line.strip()
                 if not line:
                     continue
                 try:

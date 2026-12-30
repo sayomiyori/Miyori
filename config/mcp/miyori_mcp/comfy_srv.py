@@ -656,6 +656,9 @@ def gen_video(
         return fail(f"{type(exc).__name__}: {exc}", prompt=prompt[:200])
 
 
+_MAX_UPSCALE_INPUT_BYTES = 25 * 1024 * 1024
+
+
 @mcp.tool()
 def upscale_image(
     path: str,
@@ -675,6 +678,12 @@ def upscale_image(
     """
     try:
         target = _resolve_media_input(path)
+        size = target.stat().st_size
+        if size > _MAX_UPSCALE_INPUT_BYTES:
+            return fail(
+                f"input image exceeds 25 MiB limit ({size} bytes)",
+                path=path,
+            )
         m = (model or DEFAULT_UPSCALE_MODEL).strip()
         payload = {
             "model": m,
