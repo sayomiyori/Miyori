@@ -303,10 +303,11 @@ def test_studioflow_sr_downscale_numeric_validation_and_external_port_collision(
     assert any("port 19222" in p for p in chk["problems"])
 
     # 3. StudioFlow worker: timeout, revision env, invalid numeric casts return 400, and pre-SR downscale
-    monkeypatch.setenv("MIYORI_BG_REVISION", "rev-pinned-test")
+    pinned_rev = "0123456789abcdef0123456789abcdef01234567"
+    monkeypatch.setenv("MIYORI_BG_REVISION", pinned_rev)
     sf = _load_script("bin/miyori-studioflow-worker.py", "_test_studioflow_s5")
     eng = sf._StudioFlowEngine(preferred_gpu="cpu")
-    assert eng.birefnet_revision == "rev-pinned-test"
+    assert eng.birefnet_revision == pinned_rev
     handler_cls = sf._make_handler(eng)
     assert handler_cls.timeout == 30
 

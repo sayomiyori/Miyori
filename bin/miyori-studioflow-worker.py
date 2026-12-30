@@ -22,6 +22,7 @@ import os
 os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
 
 from pathlib import Path
+import re
 import sys
 import threading
 import time
@@ -33,6 +34,21 @@ VALID_MATTINGS = ("birefnet", "floodfill")
 _MAX_IMAGE_BYTES = 15 * 1024 * 1024
 _MAX_BODY_BYTES = 24 * 1024 * 1024
 _MAX_IMAGE_PIXELS = 50_000_000
+PINNED_BIREFNET_REVISION = "ee8863f3d5a45cee9a24359528309b5b8b8ced06"
+PINNED_SD15_REVISION = "19e3643d7d963c156d01537188ec08f0b79a514a"
+_SHA40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+
+
+def _validate_hf_revision(revision: str, *, default_sha: str, label: str) -> str:
+    rev = (revision or "").strip() or default_sha
+    if _env("MIYORI_ALLOW_MUTABLE_HF_REVISION", "") == "1":
+        return rev
+    if not _SHA40_RE.match(rev):
+        raise ValueError(
+            f"{label} revision {rev!r} must be a pinned 40-char commit SHA "
+            "(set MIYORI_ALLOW_MUTABLE_HF_REVISION=1 to allow mutable branches)"
+        )
+    return rev
 
 
 class _PixelLimitError(ValueError):
@@ -278,7 +294,14 @@ def _build_studio_softbox_map(size: int = 768) -> Any:
     return np.stack([field, field, field], axis=-1)
 
 
-def _load_iclight_pipeline(weights_path: str, base_model_id: str, device: str) -> Any:
+def _load_iclight_pipeline(
+    weights_path: str,
+    base_model_id: str,
+    device: str,
+    *,
+    base_revision: str = PINNED_SD15_REVISION,
+    iclight_revision: str = "",
+) -> Any:
     import safetensors.torch as sf
     import torch
     from diffusers import (
@@ -291,21 +314,24 @@ def _load_iclight_pipeline(weights_path: str, base_model_id: str, device: str) -
     from huggingface_hub import hf_hub_download
     from transformers import CLIPTextModel, CLIPTokenizer
 
+    pinned_base_rev = _validate_hf_revision(base_revision, default_sha=PINNED_SD15_REVISION, label="SD15 base")
     resolved = Path(weights_path)
     if not resolved.exists():
+        dl_kwargs: dict[str, Any] = {
+            "repo_id": "lllyasviel/ic-light",
+            "filename": "iclight_sd15_fc.safetensors",
+            "local_dir": str(resolved.parent),
+        }
+        eff_ic_rev = (iclight_revision or _env("MIYORI_ICLIGHT_REVISION", "")).strip()
+        if eff_ic_rev or _env("MIYORI_ALLOW_MUTABLE_HF_REVISION", "") != "1":
+            dl_kwargs["revision"] = _validate_hf_revision(eff_ic_rev, default_sha="", label="IC-Light")
         resolved.parent.mkdir(parents=True, exist_ok=True)
-        resolved = Path(
-            hf_hub_download(
-                repo_id="lllyasviel/ic-light",
-                filename="iclight_sd15_fc.safetensors",
-                local_dir=str(resolved.parent),
-            )
-        )
+        resolved = Path(hf_hub_download(**dl_kwargs))
 
-    tokenizer = CLIPTokenizer.from_pretrained(base_model_id, subfolder="tokenizer")
-    text_encoder = CLIPTextModel.from_pretrained(base_model_id, subfolder="text_encoder")
-    vae = AutoencoderKL.from_pretrained(base_model_id, subfolder="vae")
-    unet = UNet2DConditionModel.from_pretrained(base_model_id, subfolder="unet")
+    tokenizer = CLIPTokenizer.from_pretrained(base_model_id, subfolder="tokenizer", revision=pinned_base_rev)
+    text_encoder = CLIPTextModel.from_pretrained(base_model_id, subfolder="text_encoder", revision=pinned_base_rev)
+    vae = AutoencoderKL.from_pretrained(base_model_id, subfolder="vae", revision=pinned_base_rev)
+    unet = UNet2DConditionModel.from_pretrained(base_model_id, subfolder="unet", revision=pinned_base_rev)
 
     with torch.no_grad():
         new_conv = torch.nn.Conv2d(
@@ -447,6 +473,8 @@ class _StudioFlowEngine:
         kandinsky_w4a8: str = "models/kandinsky-imagesr2/Kandinsky-ImageSR-2.0-W4A8-ConvRot.safetensors",
         iclight_weights: str = "models/iclight/iclight_sd15_fc.safetensors",
         iclight_base: str = "stablediffusionapi/realistic-vision-v51",
+        iclight_base_revision: str = "",
+        iclight_revision: str = "",
     ) -> None:
         self.preferred_gpu = preferred_gpu
         self.idle_seconds = max(30, int(idle_seconds))
@@ -454,9 +482,11 @@ class _StudioFlowEngine:
         self.allow_gpu1 = allow_gpu1
         self.studioflow_root = _discover_studioflow_root()
         self.birefnet_id = birefnet_id
-        self.birefnet_revision = (
+        self.birefnet_revision = _validate_hf_revision(
             birefnet_revision.strip()
-            or _env("MIYORI_BG_REVISION", _env("HF_HUB_REVISION", "main"))
+            or _env("MIYORI_BG_REVISION", _env("HF_HUB_REVISION", PINNED_BIREFNET_REVISION)),
+            default_sha=PINNED_BIREFNET_REVISION,
+            label="BiRefNet",
         )
         self.realplksr_weights = _resolve_weight_path(realplksr_weights, self.studioflow_root)
         self.dat2_weights = _resolve_weight_path(dat2_weights, self.studioflow_root)
@@ -464,6 +494,12 @@ class _StudioFlowEngine:
         self.kandinsky_w4a8 = _resolve_weight_path(kandinsky_w4a8, self.studioflow_root)
         self.iclight_weights = _resolve_weight_path(iclight_weights, self.studioflow_root)
         self.iclight_base = iclight_base
+        self.iclight_base_revision = _validate_hf_revision(
+            iclight_base_revision.strip() or _env("MIYORI_SD15_REVISION", PINNED_SD15_REVISION),
+            default_sha=PINNED_SD15_REVISION,
+            label="SD15 base",
+        )
+        self.iclight_revision = iclight_revision.strip() or _env("MIYORI_ICLIGHT_REVISION", "")
 
         self._lock = threading.Lock()
         self._device: str = "unloaded"
@@ -570,7 +606,11 @@ class _StudioFlowEngine:
             self._sr_dtype = dtype
             if track == "dat2_iclight_studio":
                 self._iclight_pipe = _load_iclight_pipeline(
-                    self.iclight_weights, self.iclight_base, device
+                    self.iclight_weights,
+                    self.iclight_base,
+                    device,
+                    base_revision=self.iclight_base_revision,
+                    iclight_revision=self.iclight_revision,
                 )
                 self._softbox_map = _build_studio_softbox_map(size=768)
         elif track == "kandinsky_hybrid":
