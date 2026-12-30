@@ -71,6 +71,7 @@ async def lifespan(_app: FastAPI):
     finally:
         await core.cancel_all_active_turns()
         core.shutdown_mcp()
+        core._shutdown_tool_pool()
 
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
@@ -532,7 +533,13 @@ async def api_login(body: LoginIn, request: Request, response: Response) -> JSON
         raise HTTPException(503, "password is not configured")
     check_csrf(request)
     auth_limiter.check(request, body.username)
-    user_obj = store.verify_user_credentials(body.username, body.password, admin_user=USER, admin_pass=PASS)
+    user_obj = await asyncio.to_thread(
+        store.verify_user_credentials,
+        body.username,
+        body.password,
+        admin_user=USER,
+        admin_pass=PASS,
+    )
     if user_obj is None:
         auth_limiter.record_failure(request, body.username)
         raise HTTPException(401, "invalid username or password")
@@ -583,7 +590,13 @@ async def api_change_password(
     if uname == USER and not store.user_has_password_hash(USER):
         raise HTTPException(400, "env bootstrap admin password is changed in config/miyori.env")
     auth_limiter.check(request, uname)
-    verified = store.verify_user_credentials(uname, body.current_password, admin_user=USER, admin_pass=PASS)
+    verified = await asyncio.to_thread(
+        store.verify_user_credentials,
+        uname,
+        body.current_password,
+        admin_user=USER,
+        admin_pass=PASS,
+    )
     if verified is None:
         auth_limiter.record_failure(request, uname)
         raise HTTPException(400, "current password is incorrect")
@@ -591,7 +604,7 @@ async def api_change_password(
     if len(body.new_password or "") < 8:
         raise HTTPException(400, "password must be at least 8 characters")
     try:
-        ok = store.update_user_password(uname, body.new_password)
+        ok = await asyncio.to_thread(store.update_user_password, uname, body.new_password)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     resp = JSONResponse({"ok": ok})
@@ -626,7 +639,13 @@ async def api_create_user(body: UserCreateIn, info: dict[str, Any] = Depends(aut
     if len(body.password or "") < 8:
         raise HTTPException(400, "password must be at least 8 characters")
     try:
-        created = store.create_user(body.username, body.password, role=body.role, display_name=body.display_name)
+        created = await asyncio.to_thread(
+            store.create_user,
+            body.username,
+            body.password,
+            role=body.role,
+            display_name=body.display_name,
+        )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     return JSONResponse({"user": created})
@@ -655,7 +674,7 @@ async def api_delete_user(username: str, info: dict[str, Any] = Depends(auth_inf
 
 @app.get("/v1/models")
 async def v1_models(request: Request) -> JSONResponse:
-    auth_openai(request)
+    await asyncio.to_thread(auth_openai, request)
     return JSONResponse({"object": "list", "data": [{
         "id": AGENT_MODEL_ID, "object": "model", "created": 0,
         "owned_by": "miyori", "name": "Miyori Agent"}, {
@@ -694,7 +713,7 @@ def _normalize_content(content: object, user: str = "") -> tuple[str, str | list
 
 @app.post("/v1/chat/completions")
 async def v1_chat(request: Request) -> StreamingResponse:
-    caller = auth_openai(request)
+    caller = await asyncio.to_thread(auth_openai, request)
     try:
         body = await request.json()
     except ValueError:
@@ -712,7 +731,7 @@ async def v1_chat(request: Request) -> StreamingResponse:
         if not isinstance(msg, dict):
             continue
         role = msg.get("role")
-        plain, normalized = _normalize_content(msg.get("content"), user=owner)
+        plain, normalized = await asyncio.to_thread(_normalize_content, msg.get("content"), user=owner)
         if normalized is None:
             continue
         if role in ("user", "assistant"):
@@ -2602,7 +2621,7 @@ async def _call_tool_scoped(user: str, tool_name: str, args: dict[str, Any]) -> 
         finally:
             ctx_index_mod.reset_ctx_scope(tok)
 
-    return await asyncio.to_thread(_run)
+    return await core._run_in_tool_pool(_run)
 
 
 @app.post("/api/media/generate")
@@ -2613,7 +2632,7 @@ async def api_media_generate(body: MediaGenIn, info: dict[str, Any] = Depends(au
         src = (body.source_image or body.prompt).strip()
         if not src:
             raise HTTPException(400, "empty upscale source")
-        resolved_src = _resolve_media_path_for_mcp(src, user, is_admin=admin)
+        resolved_src = await asyncio.to_thread(_resolve_media_path_for_mcp, src, user, is_admin=admin)
         await core.init_mcp()
         if "mcp__comfy__upscale_image" in core.tools.REGISTRY:
             res = await _call_tool_scoped(
@@ -2653,7 +2672,9 @@ async def api_media_generate(body: MediaGenIn, info: dict[str, Any] = Depends(au
         else:
             args["variants"] = max(1, min(int(body.variants or 1), 4))
         if body.source_image:
-            args["image_path"] = _resolve_media_path_for_mcp(body.source_image, user, is_admin=admin)
+            args["image_path"] = await asyncio.to_thread(
+                _resolve_media_path_for_mcp, body.source_image, user, is_admin=admin
+            )
         res = await _call_tool_scoped(user, tool_name, args)
         norm = _normalize_mcp_media_result(res)
         return JSONResponse(norm, status_code=200 if norm.get("ok", True) else 502)
@@ -2777,13 +2798,23 @@ async def api_media_studioflow(body: StudioFlowIn, info: dict[str, Any] = Depend
     occupancy = max(0.5, min(0.95, float(body.occupancy)))
     creativity = max(1, min(5, int(body.creativity)))
 
-    resolved_sources: list[tuple[str, Path, bytes]] = []
-    for raw in body.source_images:
-        src_path = _resolve_user_media_file(raw, user)
-        raw_bytes = src_path.read_bytes()
-        if len(raw_bytes) > _MAX_UPLOAD_BYTES:
-            raise HTTPException(413, f"image {src_path.name} exceeds 15 MB limit")
-        resolved_sources.append((raw, src_path, raw_bytes))
+    def _load_studioflow_sources() -> list[tuple[str, Path, str]]:
+        loaded: list[tuple[str, Path, str]] = []
+        for raw in body.source_images:
+            src_path = _resolve_user_media_file(raw, user)
+            try:
+                if src_path.stat().st_size > _MAX_UPLOAD_BYTES:
+                    raise HTTPException(413, f"image {src_path.name} exceeds 15 MB limit")
+                with src_path.open("rb") as fh:
+                    raw_bytes = fh.read(_MAX_UPLOAD_BYTES + 1)
+            except (FileNotFoundError, OSError):
+                raise HTTPException(404, "media file not found") from None
+            if len(raw_bytes) > _MAX_UPLOAD_BYTES:
+                raise HTTPException(413, f"image {src_path.name} exceeds 15 MB limit")
+            loaded.append((raw, src_path, base64.b64encode(raw_bytes).decode("ascii")))
+        return loaded
+
+    resolved_sources = await asyncio.to_thread(_load_studioflow_sources)
 
     worker_base = _studioflow_worker_url()
     media_dir = _user_media_dir(user)
@@ -2791,9 +2822,9 @@ async def api_media_studioflow(body: StudioFlowIn, info: dict[str, Any] = Depend
     results: list[dict[str, Any]] = []
 
     async with httpx.AsyncClient(timeout=300.0, trust_env=False) as client:
-        for raw_ref, src_path, raw_bytes in resolved_sources:
+        for raw_ref, src_path, image_b64 in resolved_sources:
             payload = {
-                "image_b64": base64.b64encode(raw_bytes).decode("ascii"),
+                "image_b64": image_b64,
                 "filename": src_path.name,
                 "track": track,
                 "target_size": target_size,
@@ -2821,14 +2852,18 @@ async def api_media_studioflow(body: StudioFlowIn, info: dict[str, Any] = Depend
                 err = data.get("error") if isinstance(data, dict) else "invalid response"
                 raise HTTPException(502, f"StudioFlow-2K processing failed: {err}")
 
-            try:
-                out_bytes = base64.b64decode(str(data["b64_png"]), validate=True)
-            except (binascii.Error, ValueError) as exc:
-                raise HTTPException(502, "StudioFlow-2K worker returned invalid base64 PNG") from exc
-
             out_name = f"studio2k_{src_path.stem}_{track}_{uuid.uuid4().hex[:6]}.png"
             out_path = media_dir / out_name
-            out_path.write_bytes(out_bytes)
+
+            def _decode_and_write(b64_text: str, dst: Path) -> int:
+                raw_out = base64.b64decode(b64_text, validate=True)
+                dst.write_bytes(raw_out)
+                return len(raw_out)
+
+            try:
+                out_len = await asyncio.to_thread(_decode_and_write, str(data["b64_png"]), out_path)
+            except (binascii.Error, ValueError) as exc:
+                raise HTTPException(502, "StudioFlow-2K worker returned invalid base64 PNG") from exc
             results.append({
                 "source": raw_ref,
                 "name": out_name,
@@ -2839,7 +2874,7 @@ async def api_media_studioflow(body: StudioFlowIn, info: dict[str, Any] = Depend
                 "mean_delta_e": data.get("mean_delta_e"),
                 "max_delta_e": data.get("max_delta_e"),
                 "deskew_angle_deg": data.get("deskew_angle_deg"),
-                "bytes": len(out_bytes),
+                "bytes": out_len,
                 "device": data.get("device"),
             })
 
@@ -3124,9 +3159,16 @@ def _hydrate_chat_image_url(raw: str, user: str) -> str:
             mime = _HYDRATE_IMAGE_MIMES.get(ext)
             if not mime:
                 raise HTTPException(400, "unsupported image type")
-            if target.stat().st_size > _MAX_UPLOAD_BYTES:
+            try:
+                if target.stat().st_size > _MAX_UPLOAD_BYTES:
+                    raise HTTPException(413, "image too large")
+                with target.open("rb") as fh:
+                    raw_bytes = fh.read(_MAX_UPLOAD_BYTES + 1)
+            except (FileNotFoundError, OSError):
+                raise HTTPException(404, "media file not found") from None
+            if len(raw_bytes) > _MAX_UPLOAD_BYTES:
                 raise HTTPException(413, "image too large")
-            b64 = base64.b64encode(target.read_bytes()).decode("ascii")
+            b64 = base64.b64encode(raw_bytes).decode("ascii")
             return f"data:{mime};base64,{b64}"
     if not clean.lower().startswith("data:image/"):
         raise HTTPException(400, "only uploaded media files or data:image URIs are allowed")
@@ -3164,7 +3206,7 @@ async def api_chat(request: Request, body: ChatIn, user: str = Depends(auth)) ->
     if not body.text.strip() and not body.images and not body.attachments:
         raise HTTPException(400, "empty request")
     raw_images = [img.strip() for img in body.images[:6] if isinstance(img, str) and img.strip()]
-    saved_images = [] if is_ephemeral else _persist_user_images(raw_images, user)
+    saved_images = [] if is_ephemeral else await asyncio.to_thread(_persist_user_images, raw_images, user)
     clean_attachments: list[dict[str, Any]] = []
     member_roots = None if _allow_legacy(user) else _member_allowed_roots(user)
     for raw_att in (body.attachments or [])[:8]:
@@ -3236,9 +3278,10 @@ async def api_chat(request: Request, body: ChatIn, user: str = Depends(auth)) ->
 
     user_content: str | list[dict] | None = None
     if raw_images:
+        hydrated = await asyncio.to_thread(lambda: [_hydrate_chat_image_url(img, user) for img in raw_images])
         parts: list[dict] = [{"type": "text", "text": prompt_text}]
-        for img in raw_images:
-            parts.append({"type": "image_url", "image_url": {"url": _hydrate_chat_image_url(img, user)}})
+        for data_uri in hydrated:
+            parts.append({"type": "image_url", "image_url": {"url": data_uri}})
         user_content = parts
     elif att_lines:
         user_content = prompt_text

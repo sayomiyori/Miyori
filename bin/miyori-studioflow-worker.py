@@ -69,9 +69,12 @@ def _visible_physical_gpu_ids() -> list[int] | None:
         if not tok:
             continue
         try:
-            ids.append(int(tok))
+            val = int(tok)
         except ValueError:
-            return None
+            return []
+        if val < 0:
+            return []
+        ids.append(val)
     return ids
 
 
@@ -161,9 +164,10 @@ def _pick_device(
     preferred_gpu: str = "2",
     min_free_mib: int = 2500,
     *,
+    allow_gpu0: bool = False,
     allow_gpu1: bool = False,
 ) -> str:
-    """Select CUDA device respecting ADR-0009 (GPU 1 is excluded by default)."""
+    """Select CUDA device respecting ADR-0009 (GPU 1 excluded, GPU 0 reserved for brain LLM)."""
     if not torch_mod.cuda.is_available():
         return "cpu"
 
@@ -176,6 +180,7 @@ def _pick_device(
         return "cpu"
 
     visible_ids = _visible_physical_gpu_ids()
+    min_bytes = max(512, int(min_free_mib)) * 1024 * 1024
 
     if pref != "auto":
         try:
@@ -184,16 +189,22 @@ def _pick_device(
             raise ValueError(f"Invalid GPU selector: {preferred_gpu!r}") from exc
         if want_phys == 1 and not allow_gpu1:
             raise ValueError("GPU 1 is excluded by ADR-0009; set MIYORI_STUDIOFLOW_ALLOW_GPU1=1 to override")
+        if want_phys == 0 and not allow_gpu0:
+            return "cpu"
         if visible_ids is not None:
             if want_phys not in visible_ids:
                 return "cpu"
             logical_idx = visible_ids.index(want_phys)
-            return f"cuda:{logical_idx}" if 0 <= logical_idx < count else "cpu"
-        if 0 <= want_phys < count:
-            return f"cuda:{want_phys}"
-        return "cpu"
+        else:
+            logical_idx = want_phys
+        if not (0 <= logical_idx < count):
+            return "cpu"
+        try:
+            free_b, _total_b = torch_mod.cuda.mem_get_info(logical_idx)
+        except Exception:
+            return "cpu"
+        return f"cuda:{logical_idx}" if free_b >= min_bytes else "cpu"
 
-    min_bytes = max(512, int(min_free_mib)) * 1024 * 1024
     best_idx = -1
     best_free = 0
     for idx in range(count):
@@ -204,6 +215,8 @@ def _pick_device(
         else:
             phys = idx
         if phys == 1 and not allow_gpu1:
+            continue
+        if phys == 0 and not allow_gpu0:
             continue
         try:
             free_b, _total_b = torch_mod.cuda.mem_get_info(idx)
@@ -465,6 +478,7 @@ class _StudioFlowEngine:
         preferred_gpu: str = "2",
         idle_seconds: int = 300,
         min_free_mib: int = 2500,
+        allow_gpu0: bool = False,
         allow_gpu1: bool = False,
         birefnet_id: str = "ZhengPeng7/BiRefNet",
         birefnet_revision: str = "",
@@ -480,6 +494,7 @@ class _StudioFlowEngine:
         self.preferred_gpu = preferred_gpu
         self.idle_seconds = max(30, int(idle_seconds))
         self.min_free_mib = max(512, int(min_free_mib))
+        self.allow_gpu0 = allow_gpu0
         self.allow_gpu1 = allow_gpu1
         self.studioflow_root = _discover_studioflow_root()
         self.birefnet_id = birefnet_id
@@ -571,6 +586,7 @@ class _StudioFlowEngine:
                 torch_mod,
                 self.preferred_gpu,
                 self.min_free_mib,
+                allow_gpu0=self.allow_gpu0,
                 allow_gpu1=self.allow_gpu1,
             )
         return self._device
@@ -814,11 +830,15 @@ def _make_handler(engine: _StudioFlowEngine) -> type[BaseHTTPRequestHandler]:
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
-        def _send_json(self, status: int, payload: dict[str, Any]) -> None:
+        def _send_json(self, status: int, payload: dict[str, Any], *, close: bool = False) -> None:
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            if close:
+                self.close_connection = True
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
+            if close:
+                self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(body)
 
@@ -830,22 +850,33 @@ def _make_handler(engine: _StudioFlowEngine) -> type[BaseHTTPRequestHandler]:
 
         def do_POST(self) -> None:  # noqa: N802
             if urlsplit(self.path).path != "/process":
-                self._send_json(404, {"ok": False, "error": "Not found"})
+                self._send_json(404, {"ok": False, "error": "Not found"}, close=True)
                 return
-            try:
-                content_len = int(self.headers.get("Content-Length") or "0")
-            except ValueError:
-                self._send_json(400, {"ok": False, "error": "Invalid Content-Length"})
+            if self.headers.get_all("Transfer-Encoding"):
+                self._send_json(400, {"ok": False, "error": "Transfer-Encoding is not supported"}, close=True)
                 return
+            cl_headers = self.headers.get_all("Content-Length") or []
+            if len(cl_headers) != 1:
+                self._send_json(400, {"ok": False, "error": "Missing or duplicate Content-Length"}, close=True)
+                return
+            cl_str = cl_headers[0].strip()
+            if not (cl_str.isascii() and cl_str.isdigit()):
+                self._send_json(400, {"ok": False, "error": "Invalid Content-Length"}, close=True)
+                return
+            content_len = int(cl_str)
             if content_len <= 0:
-                self._send_json(400, {"ok": False, "error": "Empty request body"})
+                self._send_json(400, {"ok": False, "error": "Empty request body"}, close=True)
                 return
             if content_len > _MAX_BODY_BYTES:
-                self._send_json(413, {"ok": False, "error": "Payload exceeds limit"})
+                self._send_json(413, {"ok": False, "error": "Payload exceeds limit"}, close=True)
                 return
 
+            raw = self.rfile.read(content_len)
+            if len(raw) != content_len:
+                self._send_json(400, {"ok": False, "error": "Truncated request body"}, close=True)
+                return
             try:
-                payload = json.loads(self.rfile.read(content_len).decode("utf-8"))
+                payload = json.loads(raw.decode("utf-8"))
             except (UnicodeDecodeError, json.JSONDecodeError) as exc:
                 self._send_json(400, {"ok": False, "error": f"Invalid JSON: {exc}"})
                 return
@@ -904,7 +935,7 @@ def _make_handler(engine: _StudioFlowEngine) -> type[BaseHTTPRequestHandler]:
                 self._send_json(400, {"ok": False, "error": str(exc)})
                 return
             except Exception as exc:
-                self._send_json(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+                self._send_json(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"}, close=True)
                 return
 
             self._send_json(200, result)
@@ -933,6 +964,7 @@ def main() -> None:
         preferred_gpu=args.gpu,
         idle_seconds=max(30, args.idle_seconds),
         min_free_mib=max(512, args.min_free_mib),
+        allow_gpu0=_env_bool("MIYORI_STUDIOFLOW_ALLOW_GPU0", False),
         allow_gpu1=_env_bool("MIYORI_STUDIOFLOW_ALLOW_GPU1", False),
     )
 
@@ -944,6 +976,7 @@ def main() -> None:
 
     threading.Thread(target=_watchdog, daemon=True, name="studioflow-idle-watchdog").start()
     server = ThreadingHTTPServer((args.host, args.port), _make_handler(engine))
+    server.daemon_threads = True
     try:
         server.serve_forever()
     except KeyboardInterrupt:

@@ -821,6 +821,8 @@ class McpServer:
                 "stdout": subprocess.PIPE,
                 "stderr": subprocess.PIPE,
                 "text": True,
+                "encoding": "utf-8",
+                "errors": "replace",
                 "bufsize": 1,
                 "env": environ,
                 "cwd": workdir,
@@ -911,9 +913,34 @@ class McpServer:
 
     def _reader(self, proc: subprocess.Popen[str]):
         assert proc.stdout is not None
+        max_line = _MAX_HTTP_RESPONSE_BYTES
+        buf = getattr(proc.stdout, "buffer", None)
         try:
-            for line in proc.stdout:
-                line = line.strip()
+            while True:
+                if buf is not None:
+                    raw_bytes = buf.readline(max_line + 1)
+                    if not raw_bytes:
+                        break
+                    if (len(raw_bytes) > max_line and not raw_bytes.endswith(b"\n")) or len(
+                        raw_bytes.rstrip(b"\r\n")
+                    ) > max_line:
+                        self._err = (
+                            self._err + f"\n{self.name}: stdio JSON-RPC line exceeded {max_line} bytes"
+                        )[-2000:]
+                        break
+                    line = raw_bytes.decode("utf-8", errors="replace").strip()
+                else:
+                    raw_line = proc.stdout.readline(max_line + 1)
+                    if not raw_line:
+                        break
+                    if (len(raw_line) > max_line and not raw_line.endswith("\n")) or len(
+                        raw_line.rstrip("\r\n").encode("utf-8", "replace")
+                    ) > max_line:
+                        self._err = (
+                            self._err + f"\n{self.name}: stdio JSON-RPC line exceeded {max_line} bytes"
+                        )[-2000:]
+                        break
+                    line = raw_line.strip()
                 if not line:
                     continue
                 try:
@@ -944,8 +971,13 @@ class McpServer:
     def _stderr(self, proc: subprocess.Popen[str]):
         assert proc.stderr is not None
         try:
-            for line in proc.stderr:
-                self._err = (self._err + line)[-2000:]
+            while True:
+                chunk = proc.stderr.readline(4096)
+                if not chunk:
+                    break
+                if isinstance(chunk, bytes):
+                    chunk = chunk.decode("utf-8", errors="replace")
+                self._err = (self._err + chunk)[-2000:]
         except (OSError, ValueError):
             pass
         finally:

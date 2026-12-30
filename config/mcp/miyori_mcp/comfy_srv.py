@@ -656,6 +656,9 @@ def gen_video(
         return fail(f"{type(exc).__name__}: {exc}", prompt=prompt[:200])
 
 
+_MAX_UPSCALE_INPUT_BYTES = 25 * 1024 * 1024
+
+
 @mcp.tool()
 def upscale_image(
     path: str,
@@ -675,13 +678,26 @@ def upscale_image(
     """
     try:
         target = _resolve_media_input(path)
+        size = target.stat().st_size
+        if size > _MAX_UPSCALE_INPUT_BYTES:
+            return fail(
+                f"input image exceeds 25 MiB limit ({size} bytes)",
+                path=path,
+            )
+        with target.open("rb") as fh:
+            raw = fh.read(_MAX_UPSCALE_INPUT_BYTES + 1)
+        if len(raw) > _MAX_UPSCALE_INPUT_BYTES:
+            return fail(
+                f"input image exceeds 25 MiB limit ({len(raw)} bytes read)",
+                path=path,
+            )
         m = (model or DEFAULT_UPSCALE_MODEL).strip()
         payload = {
             "model": m,
             "scale": int(scale),
             "restore_blurry": bool(restore_blurry),
             "max_output_edge": int(max_output_edge),
-            "image_b64": base64.b64encode(target.read_bytes()).decode("ascii"),
+            "image_b64": base64.b64encode(raw).decode("ascii"),
             "return_b64": True,
         }
         with httpx.Client(timeout=COMFY_TIMEOUT) as client:

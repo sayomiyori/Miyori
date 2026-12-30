@@ -300,19 +300,37 @@ def shell(cmd: str, cwd: str | None = None, timeout: int | None = None) -> dict:
             "cwd": str(workdir), "stdout": _clip(proc.stdout), "stderr": _clip(proc.stderr)}
 
 
+_MAX_READ_FILE_BYTES = 16 * 1024 * 1024
+
+
 def read_file(path: str, offset: int = 0, limit: int = 400) -> dict:
+    eff_off = max(0, int(offset))
+    eff_lim = max(0, int(limit))
     rc = _remote_ctx()
     if rc:
         host, rroot = rc
         rpath = _resolve_remote_path(rroot, path)
         py = (
-            "import json, pathlib, sys; p = pathlib.Path(sys.argv[1]); "
-            "off, lim = int(sys.argv[2]), int(sys.argv[3]); "
-            "print(json.dumps({'ok': False, 'error': f'no such file: {p}'} if not p.is_file() else "
-            "{'ok': True, 'path': str(p), 'total_lines': len(ls := p.read_text(encoding='utf-8', errors='replace').splitlines()), "
+            "import json, pathlib, sys\n"
+            "p = pathlib.Path(sys.argv[1])\n"
+            "off, lim, cap = int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])\n"
+            "if not p.is_file():\n"
+            "  print(json.dumps({'ok': False, 'error': f'no such file: {p}'})); sys.exit(0)\n"
+            "st_size = p.stat().st_size\n"
+            "if st_size > cap:\n"
+            "  print(json.dumps({'ok': False, 'error': f'file too large ({st_size} bytes, limit {cap})'})); sys.exit(0)\n"
+            "with p.open('rb') as fh:\n"
+            "  raw = fh.read(cap + 1)\n"
+            "if len(raw) > cap:\n"
+            "  print(json.dumps({'ok': False, 'error': f'file exceeded {cap} byte read limit'})); sys.exit(0)\n"
+            "ls = raw.decode('utf-8', errors='replace').splitlines()\n"
+            "print(json.dumps({'ok': True, 'path': str(p), 'total_lines': len(ls), "
             "'content': '\\n'.join(f'{off+i+1}: {ln}' for i, ln in enumerate(ls[off:off+lim]))}))"
         )
-        proc = _ssh_exec(host, f"python3 -c {shlex.quote(py)} {shlex.quote(rpath)} {int(offset)} {int(limit)}")
+        proc = _ssh_exec(
+            host,
+            f"python3 -c {shlex.quote(py)} {shlex.quote(rpath)} {eff_off} {eff_lim} {_MAX_READ_FILE_BYTES}",
+        )
         try:
             res = json.loads(proc.stdout.strip())
             if res.get("content"):
@@ -325,12 +343,35 @@ def read_file(path: str, offset: int = 0, limit: int = 400) -> dict:
     if not p.is_file():
         return {"ok": False, "error": f"no such file: {p}"}
     try:
-        lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+        st_size = p.stat().st_size
+        if st_size > _MAX_READ_FILE_BYTES:
+            return {
+                "ok": False,
+                "error": f"file too large ({st_size} bytes, limit {_MAX_READ_FILE_BYTES})",
+            }
+        chunk_lines: list[str] = []
+        total_lines = 0
+        total_bytes = 0
+        end_line = eff_off + eff_lim
+        with p.open("rb") as fh:
+            while True:
+                raw_line = fh.readline(_MAX_READ_FILE_BYTES + 1)
+                if not raw_line:
+                    break
+                total_bytes += len(raw_line)
+                if len(raw_line) > _MAX_READ_FILE_BYTES or total_bytes > _MAX_READ_FILE_BYTES:
+                    return {
+                        "ok": False,
+                        "error": f"file exceeded {_MAX_READ_FILE_BYTES} byte read limit",
+                    }
+                if eff_off <= total_lines < end_line:
+                    text_line = raw_line.rstrip(b"\r\n").decode("utf-8", errors="replace")
+                    chunk_lines.append(f"{total_lines + 1}: {text_line}")
+                total_lines += 1
     except OSError as exc:
         return {"ok": False, "error": str(exc)}
-    chunk = lines[offset: offset + limit]
-    body = "\n".join(f"{offset + i + 1}: {ln}" for i, ln in enumerate(chunk))
-    return {"ok": True, "path": str(p), "total_lines": len(lines), "content": _clip(body)}
+    body = "\n".join(chunk_lines)
+    return {"ok": True, "path": str(p), "total_lines": total_lines, "content": _clip(body)}
 
 
 def write_file(path: str, content: str) -> dict:
@@ -839,9 +880,20 @@ def ctx_index_tool(path_or_text: str, label: str = "") -> dict:
         if rf.get("ok") and isinstance(rf.get("content"), str):
             raw = rf["content"]
             eff_label = eff_label or Path(path_or_text).name
-        elif p is not None and p.is_file():
-            raw = p.read_text(encoding="utf-8", errors="replace")
-            eff_label = eff_label or p.name
+        else:
+            err_msg = str(rf.get("error") or "")
+            if "too large" in err_msg or "exceeded" in err_msg:
+                return {"ok": False, "error": err_msg}
+            if p is not None and p.is_file():
+                try:
+                    with p.open("rb") as fh:
+                        raw_bytes = fh.read(_MAX_READ_FILE_BYTES + 1)
+                except OSError as exc:
+                    return {"ok": False, "error": str(exc)}
+                if len(raw_bytes) > _MAX_READ_FILE_BYTES:
+                    return {"ok": False, "error": f"file exceeded {_MAX_READ_FILE_BYTES} byte read limit"}
+                raw = raw_bytes.decode("utf-8", errors="replace")
+                eff_label = eff_label or p.name
     return _ctx_idx.index_text(
         raw,
         label=eff_label or "indexed_text",
