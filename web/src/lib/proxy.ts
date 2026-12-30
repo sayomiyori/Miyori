@@ -1,5 +1,39 @@
 export const dynamic = "force-dynamic";
 
+const PROXY_HEADERS_TIMEOUT_MS = 600_000;
+const UNDICI_GLOBAL_DISPATCHER_SYM = Symbol.for("undici.globalDispatcher.1");
+let cachedProxyDispatcher: unknown = undefined;
+
+async function getProxyDispatcher(): Promise<unknown> {
+  if (cachedProxyDispatcher !== undefined) return cachedProxyDispatcher;
+  const g = globalThis as Record<symbol, unknown>;
+  if (!g[UNDICI_GLOBAL_DISPATCHER_SYM]) {
+    try {
+      await fetch("data:text/plain,");
+    } catch {
+      // ignore bootstrap error
+    }
+  }
+  const baseDispatcher = g[UNDICI_GLOBAL_DISPATCHER_SYM] as
+    | { constructor?: new (opts: Record<string, unknown>) => unknown }
+    | undefined;
+  const AgentCtor = baseDispatcher?.constructor;
+  if (typeof AgentCtor === "function") {
+    try {
+      cachedProxyDispatcher = new AgentCtor({
+        headersTimeout: PROXY_HEADERS_TIMEOUT_MS,
+        bodyTimeout: 0,
+      });
+      return cachedProxyDispatcher;
+    } catch {
+      cachedProxyDispatcher = null;
+      return null;
+    }
+  }
+  cachedProxyDispatcher = null;
+  return null;
+}
+
 const PASSTHROUGH_HEADERS = [
   "authorization",
   "x-miyori-request",
@@ -110,12 +144,16 @@ export async function proxyToUpstream(
   }
 
   const hasBody = req.method !== "GET" && req.method !== "HEAD";
-  const init: RequestInit & { duplex?: "half" } = {
+  const dispatcher = await getProxyDispatcher();
+  const init: RequestInit & { duplex?: "half"; dispatcher?: unknown } = {
     method: req.method,
     headers,
     redirect: "manual",
     signal: req.signal,
   };
+  if (dispatcher) {
+    init.dispatcher = dispatcher;
+  }
   if (hasBody && req.body) {
     init.body = req.body;
     init.duplex = "half";
@@ -145,6 +183,7 @@ export async function proxyToUpstream(
     "x-content-type-options",
     "x-frame-options",
     "referrer-policy",
+    "permissions-policy",
     "x-accel-buffering",
     "retry-after",
   ]) {

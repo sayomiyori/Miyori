@@ -119,6 +119,19 @@ app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 security = HTTPBasic(auto_error=False)
 
 
+@app.middleware("http")
+async def _security_headers_middleware(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+    response.headers.setdefault("Content-Security-Policy", "frame-ancestors 'self'")
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "same-origin")
+    response.headers.setdefault("Permissions-Policy", "camera=(), geolocation=(), payment=(), usb=()")
+    if (request.url.path or "").startswith("/api/"):
+        response.headers.setdefault("Cache-Control", "no-store")
+    return response
+
+
 def auth(request: Request, cred: HTTPBasicCredentials | None = Depends(security)) -> str:
     if not PASS:
         raise HTTPException(503, "hub password not configured")
