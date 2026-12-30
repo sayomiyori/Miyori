@@ -684,13 +684,20 @@ def upscale_image(
                 f"input image exceeds 25 MiB limit ({size} bytes)",
                 path=path,
             )
+        with target.open("rb") as fh:
+            raw = fh.read(_MAX_UPSCALE_INPUT_BYTES + 1)
+        if len(raw) > _MAX_UPSCALE_INPUT_BYTES:
+            return fail(
+                f"input image exceeds 25 MiB limit ({len(raw)} bytes read)",
+                path=path,
+            )
         m = (model or DEFAULT_UPSCALE_MODEL).strip()
         payload = {
             "model": m,
             "scale": int(scale),
             "restore_blurry": bool(restore_blurry),
             "max_output_edge": int(max_output_edge),
-            "image_b64": base64.b64encode(target.read_bytes()).decode("ascii"),
+            "image_b64": base64.b64encode(raw).decode("ascii"),
             "return_b64": True,
         }
         with httpx.Client(timeout=COMFY_TIMEOUT) as client:

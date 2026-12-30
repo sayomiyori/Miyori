@@ -50,9 +50,12 @@ def _visible_physical_gpu_ids() -> list[int] | None:
         if not tok:
             continue
         try:
-            ids.append(int(tok))
+            val = int(tok)
         except ValueError:
-            return None
+            return []
+        if val < 0:
+            return []
+        ids.append(val)
     return ids
 
 
@@ -508,11 +511,18 @@ def _make_handler(engine: _BgEngine) -> type[BaseHTTPRequestHandler]:
             if parsed.path != "/remove-bg":
                 self._send_json(404, {"error": "Not found"}, close=True)
                 return
-            try:
-                content_len = int(self.headers.get("Content-Length") or "0")
-            except ValueError:
+            if self.headers.get_all("Transfer-Encoding"):
+                self._send_json(400, {"error": "Transfer-Encoding is not supported"}, close=True)
+                return
+            cl_headers = self.headers.get_all("Content-Length") or []
+            if len(cl_headers) != 1:
+                self._send_json(400, {"error": "Missing or duplicate Content-Length"}, close=True)
+                return
+            cl_str = cl_headers[0].strip()
+            if not (cl_str.isascii() and cl_str.isdigit()):
                 self._send_json(400, {"error": "Invalid Content-Length"}, close=True)
                 return
+            content_len = int(cl_str)
             if content_len <= 0:
                 self._send_json(400, {"error": "Empty request body"}, close=True)
                 return
@@ -520,6 +530,9 @@ def _make_handler(engine: _BgEngine) -> type[BaseHTTPRequestHandler]:
                 self._send_json(413, {"error": "Image too large"}, close=True)
                 return
             raw = self.rfile.read(content_len)
+            if len(raw) != content_len:
+                self._send_json(400, {"error": "Truncated request body"}, close=True)
+                return
             qs = parse_qs(parsed.query)
             pad = qs.get("pad", ["1"])[0] != "0"
             try:
@@ -536,7 +549,7 @@ def _make_handler(engine: _BgEngine) -> type[BaseHTTPRequestHandler]:
                 self._send_json(422, {"error": str(exc)})
                 return
             except Exception as exc:
-                self._send_json(500, {"error": f"{type(exc).__name__}: {exc}"})
+                self._send_json(500, {"error": f"{type(exc).__name__}: {exc}"}, close=True)
                 return
 
             elapsed_ms = int((time.monotonic() - t0) * 1000)

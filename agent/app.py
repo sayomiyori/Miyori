@@ -71,6 +71,7 @@ async def lifespan(_app: FastAPI):
     finally:
         await core.cancel_all_active_turns()
         core.shutdown_mcp()
+        core._shutdown_tool_pool()
 
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
@@ -673,7 +674,7 @@ async def api_delete_user(username: str, info: dict[str, Any] = Depends(auth_inf
 
 @app.get("/v1/models")
 async def v1_models(request: Request) -> JSONResponse:
-    auth_openai(request)
+    await asyncio.to_thread(auth_openai, request)
     return JSONResponse({"object": "list", "data": [{
         "id": AGENT_MODEL_ID, "object": "model", "created": 0,
         "owned_by": "miyori", "name": "Miyori Agent"}, {
@@ -712,7 +713,7 @@ def _normalize_content(content: object, user: str = "") -> tuple[str, str | list
 
 @app.post("/v1/chat/completions")
 async def v1_chat(request: Request) -> StreamingResponse:
-    caller = auth_openai(request)
+    caller = await asyncio.to_thread(auth_openai, request)
     try:
         body = await request.json()
     except ValueError:
@@ -730,7 +731,7 @@ async def v1_chat(request: Request) -> StreamingResponse:
         if not isinstance(msg, dict):
             continue
         role = msg.get("role")
-        plain, normalized = _normalize_content(msg.get("content"), user=owner)
+        plain, normalized = await asyncio.to_thread(_normalize_content, msg.get("content"), user=owner)
         if normalized is None:
             continue
         if role in ("user", "assistant"):
@@ -2620,7 +2621,7 @@ async def _call_tool_scoped(user: str, tool_name: str, args: dict[str, Any]) -> 
         finally:
             ctx_index_mod.reset_ctx_scope(tok)
 
-    return await asyncio.to_thread(_run)
+    return await core._run_in_tool_pool(_run)
 
 
 @app.post("/api/media/generate")
@@ -2631,7 +2632,7 @@ async def api_media_generate(body: MediaGenIn, info: dict[str, Any] = Depends(au
         src = (body.source_image or body.prompt).strip()
         if not src:
             raise HTTPException(400, "empty upscale source")
-        resolved_src = _resolve_media_path_for_mcp(src, user, is_admin=admin)
+        resolved_src = await asyncio.to_thread(_resolve_media_path_for_mcp, src, user, is_admin=admin)
         await core.init_mcp()
         if "mcp__comfy__upscale_image" in core.tools.REGISTRY:
             res = await _call_tool_scoped(
@@ -2671,7 +2672,9 @@ async def api_media_generate(body: MediaGenIn, info: dict[str, Any] = Depends(au
         else:
             args["variants"] = max(1, min(int(body.variants or 1), 4))
         if body.source_image:
-            args["image_path"] = _resolve_media_path_for_mcp(body.source_image, user, is_admin=admin)
+            args["image_path"] = await asyncio.to_thread(
+                _resolve_media_path_for_mcp, body.source_image, user, is_admin=admin
+            )
         res = await _call_tool_scoped(user, tool_name, args)
         norm = _normalize_mcp_media_result(res)
         return JSONResponse(norm, status_code=200 if norm.get("ok", True) else 502)
@@ -2799,9 +2802,13 @@ async def api_media_studioflow(body: StudioFlowIn, info: dict[str, Any] = Depend
         loaded: list[tuple[str, Path, str]] = []
         for raw in body.source_images:
             src_path = _resolve_user_media_file(raw, user)
-            if src_path.stat().st_size > _MAX_UPLOAD_BYTES:
-                raise HTTPException(413, f"image {src_path.name} exceeds 15 MB limit")
-            raw_bytes = src_path.read_bytes()
+            try:
+                if src_path.stat().st_size > _MAX_UPLOAD_BYTES:
+                    raise HTTPException(413, f"image {src_path.name} exceeds 15 MB limit")
+                with src_path.open("rb") as fh:
+                    raw_bytes = fh.read(_MAX_UPLOAD_BYTES + 1)
+            except (FileNotFoundError, OSError):
+                raise HTTPException(404, "media file not found") from None
             if len(raw_bytes) > _MAX_UPLOAD_BYTES:
                 raise HTTPException(413, f"image {src_path.name} exceeds 15 MB limit")
             loaded.append((raw, src_path, base64.b64encode(raw_bytes).decode("ascii")))
@@ -3152,9 +3159,16 @@ def _hydrate_chat_image_url(raw: str, user: str) -> str:
             mime = _HYDRATE_IMAGE_MIMES.get(ext)
             if not mime:
                 raise HTTPException(400, "unsupported image type")
-            if target.stat().st_size > _MAX_UPLOAD_BYTES:
+            try:
+                if target.stat().st_size > _MAX_UPLOAD_BYTES:
+                    raise HTTPException(413, "image too large")
+                with target.open("rb") as fh:
+                    raw_bytes = fh.read(_MAX_UPLOAD_BYTES + 1)
+            except (FileNotFoundError, OSError):
+                raise HTTPException(404, "media file not found") from None
+            if len(raw_bytes) > _MAX_UPLOAD_BYTES:
                 raise HTTPException(413, "image too large")
-            b64 = base64.b64encode(target.read_bytes()).decode("ascii")
+            b64 = base64.b64encode(raw_bytes).decode("ascii")
             return f"data:{mime};base64,{b64}"
     if not clean.lower().startswith("data:image/"):
         raise HTTPException(400, "only uploaded media files or data:image URIs are allowed")

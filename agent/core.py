@@ -2760,17 +2760,26 @@ _TOOL_POOL_LOCK = threading.Lock()
 _TOOL_POOL: concurrent.futures.ThreadPoolExecutor | None = None
 
 
+def _get_tool_pool_locked() -> concurrent.futures.ThreadPoolExecutor:
+    global _TOOL_POOL
+    if _TOOL_POOL is None:
+        raw_workers = (os.environ.get("MIYORI_TOOL_WORKERS") or "").strip()
+        try:
+            parsed_workers = int(raw_workers) if raw_workers else 16
+        except ValueError:
+            parsed_workers = 16
+        workers = max(2, min(64, parsed_workers))
+        _TOOL_POOL = concurrent.futures.ThreadPoolExecutor(
+            max_workers=workers,
+            thread_name_prefix="miyori-tool",
+        )
+    return _TOOL_POOL
+
+
 def _get_tool_pool() -> concurrent.futures.ThreadPoolExecutor:
     """Return a dedicated bounded thread pool for blocking tool and MCP calls."""
-    global _TOOL_POOL
     with _TOOL_POOL_LOCK:
-        if _TOOL_POOL is None:
-            workers = max(2, min(64, int(os.environ.get("MIYORI_TOOL_WORKERS", "16"))))
-            _TOOL_POOL = concurrent.futures.ThreadPoolExecutor(
-                max_workers=workers,
-                thread_name_prefix="miyori-tool",
-            )
-        return _TOOL_POOL
+        return _get_tool_pool_locked()
 
 
 def _shutdown_tool_pool() -> None:
@@ -2778,8 +2787,8 @@ def _shutdown_tool_pool() -> None:
     with _TOOL_POOL_LOCK:
         pool = _TOOL_POOL
         _TOOL_POOL = None
-    if pool is not None:
-        pool.shutdown(wait=False, cancel_futures=True)
+        if pool is not None:
+            pool.shutdown(wait=False, cancel_futures=True)
 
 
 atexit.register(_shutdown_tool_pool)
@@ -2787,10 +2796,19 @@ atexit.register(_shutdown_tool_pool)
 
 async def _run_in_tool_pool(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
     """Run a blocking tool call on _TOOL_POOL while preserving ContextVars."""
+    global _TOOL_POOL
     loop = asyncio.get_running_loop()
     ctx = contextvars.copy_context()
     call = functools.partial(ctx.run, fn, *args, **kwargs)
-    return await loop.run_in_executor(_get_tool_pool(), call)
+    with _TOOL_POOL_LOCK:
+        pool = _get_tool_pool_locked()
+        try:
+            fut = loop.run_in_executor(pool, call)
+        except RuntimeError:
+            if _TOOL_POOL is pool:
+                _TOOL_POOL = None
+            fut = loop.run_in_executor(_get_tool_pool_locked(), call)
+    return await fut
 
 
 def _eis_photo_receipts(name: str, args: dict[str, Any], result: Any):

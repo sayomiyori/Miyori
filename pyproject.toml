@@ -7,8 +7,7 @@ name = "miyori"
 version = "0.1.0"
 description = "Self-hosted AI agent workspace for local GPUs: 512K/1M context on 1x RTX 3090, Host-RAM Vision, Streamable-HTTP MCP, GPU media router, FTS5 vault & Next.js Studio PWA"
 readme = "README.md"
-license = "Apache-2.0"
-license-files = ["LICENSE", "NOTICE"]
+license = { text = "Apache-2.0" }
 authors = [{ name = "Sayomi" }]
 requires-python = ">=3.11"
 keywords = [

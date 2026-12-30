@@ -213,7 +213,11 @@ def _lock() -> Iterator[None]:
 
 @contextlib.contextmanager
 def _switch_lock() -> Iterator[None]:
-    with _SWITCH_LOCK:
+    timeout = max(0.05, float(SWITCH_LOCK_TIMEOUT))
+    deadline = time.monotonic() + timeout
+    if not _SWITCH_LOCK.acquire(timeout=timeout):
+        raise RegistryError(f"timed out waiting for switch lock after {timeout:g}s")
+    try:
         depth = int(getattr(_SWITCH_LOCK_DEPTH, "depth", 0))
         if depth > 0:
             _SWITCH_LOCK_DEPTH.depth = depth + 1
@@ -224,10 +228,13 @@ def _switch_lock() -> Iterator[None]:
             return
         _SWITCH_LOCK_DEPTH.depth = 1
         try:
-            with _acquire_file_lock(_switch_lock_path(), timeout=SWITCH_LOCK_TIMEOUT):
+            remaining = max(0.05, deadline - time.monotonic())
+            with _acquire_file_lock(_switch_lock_path(), timeout=remaining):
                 yield
         finally:
             _SWITCH_LOCK_DEPTH.depth = 0
+    finally:
+        _SWITCH_LOCK.release()
 
 
 # ---------------------------------------------------------------- catalog
@@ -1046,6 +1053,20 @@ def launch(model: str, evict: bool | None = None, wait: bool = True) -> dict:
                     "gpus": prof["gpus"], "pid": (rec or {}).get("pid"), "evicted": [], "cached": True}
 
         if rec and rec.get("pid") and _alive(int(rec["pid"])):
+            rec_pid = int(rec["pid"])
+            if not _same_process(rec_pid, rec.get("identity")):
+                _forget_pid(model, rec_pid)
+                rec = None
+            elif rec.get("state") == "wedged":
+                if _terminate(rec_pid):
+                    _forget_pid(model, rec_pid)
+                    rec = None
+                else:
+                    raise RegistryError(
+                        f"{model}: previous process {rec_pid} is wedged and could not be terminated"
+                    )
+
+        if rec and rec.get("pid") and _alive(int(rec["pid"])):
             existing_pid = int(rec["pid"])
             existing_log = Path(str(rec.get("log") or log))
             if not wait:
@@ -1104,7 +1125,7 @@ def launch(model: str, evict: bool | None = None, wait: bool = True) -> dict:
                 try:
                     res = subprocess.run(sys_start, capture_output=True, text=True, timeout=30,
                                          env=_systemd_env(prof), check=False)
-                except OSError as exc:
+                except (OSError, subprocess.SubprocessError) as exc:
                     raise RegistryError(f"systemctl start failed for {model}: {exc}") from exc
                 if res.returncode != 0:
                     detail = (res.stderr or res.stdout or "").strip()
@@ -1155,11 +1176,16 @@ def launch(model: str, evict: bool | None = None, wait: bool = True) -> dict:
                     _write_json(STATE, data)
 
     if started_systemd:
+        started_at = time.monotonic()
         deadline = time.time() + budget
         while time.time() < deadline:
             if _health(port):
                 return {"ok": True, "model": model, "base": base_for(model), "port": port,
                         "gpus": gpu_ids, "evicted": evicted}
+            if (time.monotonic() - started_at) >= 2.0 and not _systemd_unit_active(prof):
+                raise RegistryError(
+                    f"{model}: systemd unit {prof.get('systemd_unit', '')} exited before becoming healthy"
+                )
             time.sleep(1.5)
         with contextlib.suppress(Exception):
             stop(model)
@@ -1290,15 +1316,21 @@ def stop(model: str) -> dict:
             try:
                 res = subprocess.run(sys_stop, capture_output=True, text=True, timeout=20,
                                      env=_systemd_env(prof), check=False)
-            except OSError as exc:
+            except (OSError, subprocess.SubprocessError) as exc:
                 return {"ok": False, "model": model, "stopped": False, "error": str(exc)}
             if res.returncode != 0:
                 detail = (res.stderr or res.stdout or "").strip()
                 return {"ok": False, "model": model, "stopped": False, "error": detail or f"exit {res.returncode}"}
-            if port:
-                deadline = time.time() + 10.0
-                while time.time() < deadline and _health(port):
-                    time.sleep(0.25)
+            deadline = time.time() + 10.0
+            while time.time() < deadline and ((port and _health(port)) or _systemd_unit_active(prof)):
+                time.sleep(0.25)
+            if (port and _health(port)) or _systemd_unit_active(prof):
+                return {
+                    "ok": False,
+                    "model": model,
+                    "stopped": False,
+                    "error": f"systemd unit {prof.get('systemd_unit', '')} did not stop within timeout",
+                }
             _forget(model)
             return {"ok": True, "model": model, "stopped": was_up, "systemd_unit": prof.get("systemd_unit", "")}
 
@@ -1315,6 +1347,7 @@ def stop(model: str) -> dict:
             return {"ok": False, "model": model, "stopped": False,
                     "error": "refusing to stop: the recorded pid no longer belongs to this model"}
         if not _terminate(pid):
+            _mark_running_state(model, pid, "wedged")
             return {"ok": False, "model": model, "stopped": False, "pid": pid,
                     "error": f"process {pid} did not exit within timeout"}
         _forget_pid(model, pid)
@@ -1323,31 +1356,31 @@ def stop(model: str) -> dict:
 
 def restart(model: str) -> dict:
     """Stop and start again: applies edited profile fields to the live process."""
-    with _switch_lock():
-        res = stop(model)
-        if not res.get("ok"):
-            raise RegistryError(res.get("error") or f"failed to stop {model}")
-        return launch(model)
+    res = stop(model)
+    if not res.get("ok"):
+        raise RegistryError(res.get("error") or f"failed to stop {model}")
+    return launch(model)
 
 
 def switch(role: str, model: str, start: bool = True) -> dict:
     """Bind a role to a model and, by default, start it on its cards."""
     if not role or not model:
         raise RegistryError("role and model are required")
-    with _switch_lock():
-        cat = catalog()
-        prof = _merged(cat, model)
-        out: dict[str, Any] = {"ok": True, "role": role, "model": model, "base": base_for(model),
-                               "gpus": prof["gpus"], "port": prof.get("port")}
-        if start:
-            # Start the model before persisting the role so a failed launch leaves the prior role intact.
-            launch_res = launch(model)
+    cat = catalog()
+    prof = _merged(cat, model)
+    out: dict[str, Any] = {"ok": True, "role": role, "model": model, "base": base_for(model),
+                           "gpus": prof["gpus"], "port": prof.get("port")}
+    if start:
+        # Start the model before persisting the role so a failed launch leaves the prior role intact.
+        launch_res = launch(model)
+        with _switch_lock():
             set_role(role, model)
-            out.update(launch_res)
-            out["role"] = role
-            return out
-        set_role(role, model)
+        out.update(launch_res)
+        out["role"] = role
         return out
+    with _switch_lock():
+        set_role(role, model)
+    return out
 
 
 def status() -> dict:
@@ -1407,6 +1440,7 @@ def status() -> dict:
             "context_error": context_error,
             "roles": [r for r, m in cat["roles"].items() if m == mid],
             "running": bool(rec),
+            "state": rec.get("state"),
             "pid": rec.get("pid"),
             "base": base_for(mid) if (prof.get("base") or prof.get("port")) else None,
             "online": online(mid),

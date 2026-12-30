@@ -220,8 +220,15 @@ def rewrite(header: bytes, client_ip: str = "") -> tuple[bytes, tuple[str, int]]
 async def _close_writer(w: asyncio.StreamWriter) -> None:
     with contextlib.suppress(OSError, RuntimeError):
         w.close()
-    with contextlib.suppress(OSError, RuntimeError, ConnectionError):
-        await w.wait_closed()
+    try:
+        await asyncio.wait_for(w.wait_closed(), timeout=1.0)
+    except asyncio.TimeoutError:
+        transport = getattr(w, "transport", None)
+        if transport is not None:
+            with contextlib.suppress(OSError, RuntimeError):
+                transport.abort()
+    except (OSError, RuntimeError, ConnectionError):
+        pass
 
 
 async def _drain_with_timeout(writer: asyncio.StreamWriter, timeout: float | None = None) -> None:
@@ -401,6 +408,8 @@ async def _handle_acquired(reader: asyncio.StreamReader, writer: asyncio.StreamW
             if not t_req.done():
                 t_req.cancel()
                 await asyncio.gather(t_req, return_exceptions=True)
+    except (asyncio.TimeoutError, ConnectionError, OSError):
+        return
     finally:
         for task in (t_req, t_res):
             if task and not task.done():

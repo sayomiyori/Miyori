@@ -226,3 +226,36 @@ def test_bg_worker_excludes_gpu0_and_gpu1_and_closes_413(monkeypatch) -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_bg_worker_uuid_fail_closed_and_http_framing(monkeypatch) -> None:
+    import socket
+    import threading
+    from http.server import ThreadingHTTPServer
+
+    mod = _load_worker_module()
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-12345678-aaaa")
+    assert mod._visible_physical_gpu_ids() == []
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "-1")
+    assert mod._visible_physical_gpu_ids() == []
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+
+    eng = mod._BgEngine("ZhengPeng7/BiRefNet", idle_seconds=60, min_free_mib=1024, preferred_gpu="cpu")
+    server = ThreadingHTTPServer(("127.0.0.1", 0), mod._make_handler(eng))
+    server.daemon_threads = True
+    th = threading.Thread(target=server.serve_forever, daemon=True)
+    th.start()
+    try:
+        for req_bytes in (
+            b"POST /remove-bg HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            b"POST /remove-bg HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 4\r\nContent-Length: 4\r\n\r\n1234",
+        ):
+            with socket.create_connection(("127.0.0.1", server.server_address[1]), timeout=3.0) as sock:
+                sock.sendall(req_bytes)
+                resp = sock.recv(4096).decode("latin-1", "replace")
+                assert "400" in resp.splitlines()[0]
+                assert "connection: close" in resp.lower()
+    finally:
+        server.shutdown()
+        server.server_close()
