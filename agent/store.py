@@ -87,6 +87,7 @@ def _apply_fast_pragmas(con: sqlite3.Connection) -> None:
     con.execute("PRAGMA synchronous=NORMAL")
     con.execute("PRAGMA cache_size=-64000")
     con.execute("PRAGMA temp_store=MEMORY")
+    con.execute("PRAGMA journal_size_limit=67108864")
 
 
 def _init_schema(con: sqlite3.Connection) -> None:
@@ -1153,6 +1154,9 @@ def upsert_session_state(
     }
 
 
+_CTX_SOURCE_ID_RE = re.compile(r"""['"]?source_id['"]?\s*[:=]\s*['"](ctx_[A-Za-z0-9_-]+)['"]""")
+
+
 def mask_stored_tool_outputs(session_id: str, keep_tail: int, min_chars: int) -> int:
     """Persist Tier 1 observation masking in SQLite so masked outputs stay masked across turns."""
     with closing(_con()) as con:
@@ -1170,7 +1174,13 @@ def mask_stored_tool_outputs(session_id: str, keep_tail: int, min_chars: int) ->
                 continue
             extra = _parse_extra(row["extra"])
             tname = extra.get("name") or "tool"
-            stub = f"[Observation masked: tool={tname}, original={len(content)} chars; head={content[:220]!r}...]"
+            src_matches = _CTX_SOURCE_ID_RE.findall(content)
+            src_note = (
+                f"; source_id='{src_matches[-1]}' (call ctx_search to read)"
+                if src_matches
+                else ""
+            )
+            stub = f"[Observation masked: tool={tname}, original={len(content)} chars{src_note}; head={content[:220]!r}...]"
             extra["masked"] = True
             con.execute(
                 "update messages set content=?, extra=? where id=?",
@@ -1197,24 +1207,35 @@ def drop(session_id: str, owner: str | None = None, allow_legacy: bool = False) 
         return cur.rowcount > 0
 
 
-def drop_all_sessions(owner: str, allow_legacy: bool = False) -> int:
+def drop_all_sessions_ids(owner: str, allow_legacy: bool = False) -> list[str]:
     clause, params = _owner_clause(owner, allow_legacy)
     where_sql = f"where {clause}" if clause else ""
     with closing(_con()) as con:
         con.execute("BEGIN IMMEDIATE")
-        rows = con.execute(f"select id from sessions {where_sql}", params).fetchall()
-        sids = [r["id"] for r in rows]
-        if not sids:
-            con.rollback()
-            return 0
-        placeholders = ",".join("?" for _ in sids)
-        con.execute(f"delete from messages where session_id in ({placeholders})", sids)
-        con.execute(f"delete from compaction_snapshots where session_id in ({placeholders})", sids)
-        con.execute(f"delete from session_state where session_id in ({placeholders})", sids)
-        con.execute(f"delete from turns where session_id in ({placeholders})", sids)
-        cur = con.execute(f"delete from sessions where id in ({placeholders})", sids)
-        con.commit()
-        return max(0, int(cur.rowcount or 0))
+        try:
+            rows = con.execute(f"select id from sessions {where_sql}", params).fetchall()
+            sids = [str(r["id"]) for r in rows]
+            if not sids:
+                con.rollback()
+                return []
+            for offset in range(0, len(sids), 500):
+                batch = sids[offset:offset + 500]
+                placeholders = ",".join("?" for _ in batch)
+                con.execute(f"delete from messages where session_id in ({placeholders})", batch)
+                con.execute(f"delete from compaction_snapshots where session_id in ({placeholders})", batch)
+                con.execute(f"delete from session_state where session_id in ({placeholders})", batch)
+                con.execute(f"delete from turns where session_id in ({placeholders})", batch)
+                con.execute(f"delete from sessions where id in ({placeholders})", batch)
+            con.commit()
+            return sids
+        except BaseException:
+            if con.in_transaction:
+                con.rollback()
+            raise
+
+
+def drop_all_sessions(owner: str, allow_legacy: bool = False) -> int:
+    return len(drop_all_sessions_ids(owner=owner, allow_legacy=allow_legacy))
 
 
 def export_account_data(owner: str, allow_legacy: bool = False) -> dict[str, Any]:
@@ -1375,9 +1396,11 @@ def active_memories(project_id: str = "", owner: str | None = None, allow_legacy
     args.extend(oparams)
     with closing(_con()) as con:
         q = (
+            "select id, scope, content, enabled, owner, category, created, updated from ("
             f"select id, scope, content, enabled, owner, category, created, updated from memories "
             f"where enabled=1 and scope in ({','.join('?' for _ in scopes)}) {owner_sql} "
-            f"order by updated desc limit 40"
+            "order by created desc, id desc limit 40"
+            ") order by created asc, id asc"
         )
         rows = con.execute(q, args).fetchall()
     return [{**dict(r), "enabled": True} for r in rows]
@@ -1622,3 +1645,59 @@ def recover_interrupted_turns(reason: str = "agent process restarted while turn 
         )
         con.commit()
         return int(cur.rowcount or 0)
+
+
+def prune_old_records(retention_days: int | None = None) -> dict[str, int]:
+    """Prune old service tables (compaction_snapshots, terminal turns/workflows) while never deleting messages/memories."""
+    if retention_days is None:
+        raw_env = (os.environ.get("MIYORI_RETENTION_DAYS") or "90").strip()
+        try:
+            eff_days = int(raw_env)
+        except ValueError:
+            eff_days = 90
+    else:
+        eff_days = int(retention_days)
+    counts = {"compaction_snapshots": 0, "turns": 0, "workflows": 0, "workflow_steps": 0}
+    if eff_days <= 0:
+        return counts
+    cutoff = time.time() - (eff_days * 86400.0)
+    with closing(_con()) as con:
+        con.execute("BEGIN IMMEDIATE")
+        try:
+            cur_snap = con.execute("delete from compaction_snapshots where created < ?", (cutoff,))
+            counts["compaction_snapshots"] = max(0, int(cur_snap.rowcount or 0))
+            cur_turns = con.execute(
+                "delete from turns where status != 'working' and coalesce(finished, updated, started) < ? "
+                "and not (status in ('cancelled', 'interrupted') "
+                "and exists (select 1 from messages m where m.session_id = turns.session_id))",
+                (cutoff,),
+            )
+            counts["turns"] = max(0, int(cur_turns.rowcount or 0))
+            has_wf = con.execute(
+                "select 1 from sqlite_master where type='table' and name='workflows'"
+            ).fetchone()
+            if has_wf:
+                has_steps = con.execute(
+                    "select 1 from sqlite_master where type='table' and name='workflow_steps'"
+                ).fetchone()
+                if has_steps:
+                    cur_steps = con.execute(
+                        "delete from workflow_steps where workflow_id in ("
+                        "select id from workflows where status in ('completed', 'failed', 'cancelled') and updated < ?"
+                        ")",
+                        (cutoff,),
+                    )
+                    counts["workflow_steps"] = max(0, int(cur_steps.rowcount or 0))
+                cur_wf = con.execute(
+                    "delete from workflows where status in ('completed', 'failed', 'cancelled') and updated < ?",
+                    (cutoff,),
+                )
+                counts["workflows"] = max(0, int(cur_wf.rowcount or 0))
+            con.commit()
+        except BaseException:
+            if con.in_transaction:
+                con.rollback()
+            raise
+        with suppress(sqlite3.OperationalError):
+            con.execute("PRAGMA wal_checkpoint(PASSIVE)")
+    return counts

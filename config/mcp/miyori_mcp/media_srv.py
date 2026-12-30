@@ -75,6 +75,7 @@ def _vision(images: list[tuple[bytes, str]], prompt: str, max_tokens: int = 2048
         "model": MODEL,
         "stream": False,
         "max_tokens": max_tokens,
+        "chat_template_kwargs": {"enable_thinking": False},
         "messages": [{"role": "user", "content": content}],
     }
     headers = {"Content-Type": "application/json"}

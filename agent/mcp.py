@@ -204,8 +204,10 @@ def validate_mcp_widget(raw: Any) -> dict[str, Any] | None:
     return {"kind": "list", "title": title, "items": list_items}
 
 
-def extract_mcp_widgets(result: Any) -> list[dict[str, Any]]:
+def extract_mcp_widgets(result: Any, _depth: int = 0) -> list[dict[str, Any]]:
     """Extract and validate declarative MCP Apps widgets from tool output or resource payloads."""
+    if _depth > 4:
+        return []
     data = result
     if isinstance(result, str):
         s = result.strip()
@@ -213,7 +215,7 @@ def extract_mcp_widgets(result: Any) -> list[dict[str, Any]]:
             return []
         try:
             data = json.loads(s)
-        except ValueError:
+        except (ValueError, RecursionError):
             return []
 
     candidates: list[Any] = []
@@ -223,11 +225,11 @@ def extract_mcp_widgets(result: Any) -> list[dict[str, Any]]:
         if isinstance(data.get("miyori_widgets"), list):
             candidates.extend(data["miyori_widgets"])
         if data.get("mimeType") == WIDGET_MIME_TYPE and "text" in data:
-            candidates.extend(extract_mcp_widgets(data["text"]))
+            candidates.extend(extract_mcp_widgets(data["text"], _depth=_depth + 1))
         if "kind" in data and ("items" in data or "columns" in data or "summary" in data):
             candidates.append(data)
         if isinstance(data.get("content"), str):
-            candidates.extend(extract_mcp_widgets(data["content"]))
+            candidates.extend(extract_mcp_widgets(data["content"], _depth=_depth + 1))
     elif isinstance(data, list):
         candidates.extend(data)
 

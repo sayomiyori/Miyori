@@ -141,28 +141,34 @@ def db() -> sqlite3.Connection:
     con = sqlite3.connect(DB, timeout=10)
     try:
         con.execute("PRAGMA busy_timeout=10000")
+        con.execute("PRAGMA journal_size_limit=16777216")
         need_init = db_key not in _INITIALIZED_DBS
         if not need_init:
             ver = int(con.execute("PRAGMA user_version").fetchone()[0] or 0)
             need_init = ver < HUB_SCHEMA_VERSION
         if need_init:
             with _DB_LOCK:
-                con.execute("PRAGMA journal_mode=WAL")
-                con.execute(
-                    """CREATE TABLE IF NOT EXISTS runs(
-                        ts REAL, target TEXT, model TEXT, prompt_tps REAL, gen_tps REAL,
-                        ttft_ms REAL, gen_tokens INTEGER, ok INTEGER, err TEXT)"""
-                )
-                con.execute(
-                    """CREATE TABLE IF NOT EXISTS tests(
-                        ts REAL, model TEXT, test TEXT, ok INTEGER, wall_s REAL,
-                        ttft_ms REAL, gen_tps REAL, detail TEXT, answer TEXT)"""
-                )
-                con.execute("CREATE INDEX IF NOT EXISTS runs_target_ts ON runs(target, ts DESC)")
-                con.execute("CREATE INDEX IF NOT EXISTS tests_model_ts ON tests(model, ts DESC)")
-                con.execute(f"PRAGMA user_version = {HUB_SCHEMA_VERSION}")
-                con.commit()
-                _INITIALIZED_DBS.add(db_key)
+                still_need = db_key not in _INITIALIZED_DBS
+                if not still_need:
+                    ver2 = int(con.execute("PRAGMA user_version").fetchone()[0] or 0)
+                    still_need = ver2 < HUB_SCHEMA_VERSION
+                if still_need:
+                    con.execute("PRAGMA journal_mode=WAL")
+                    con.execute(
+                        """CREATE TABLE IF NOT EXISTS runs(
+                            ts REAL, target TEXT, model TEXT, prompt_tps REAL, gen_tps REAL,
+                            ttft_ms REAL, gen_tokens INTEGER, ok INTEGER, err TEXT)"""
+                    )
+                    con.execute(
+                        """CREATE TABLE IF NOT EXISTS tests(
+                            ts REAL, model TEXT, test TEXT, ok INTEGER, wall_s REAL,
+                            ttft_ms REAL, gen_tps REAL, detail TEXT, answer TEXT)"""
+                    )
+                    con.execute("CREATE INDEX IF NOT EXISTS runs_target_ts ON runs(target, ts DESC)")
+                    con.execute("CREATE INDEX IF NOT EXISTS tests_model_ts ON tests(model, ts DESC)")
+                    con.execute(f"PRAGMA user_version = {HUB_SCHEMA_VERSION}")
+                    con.commit()
+                    _INITIALIZED_DBS.add(db_key)
         return con
     except Exception:
         con.close()
@@ -296,6 +302,12 @@ async def bench(target: dict) -> dict:
             (time.time(), target["id"], target["model"], prompt_tps, gen_tps,
              ttft, chunks, 0 if err else 1, err or None),
         )
+        con.execute(
+            "delete from runs where target=? and rowid not in ("
+            "  select rowid from runs where target=? order by ts desc, rowid desc limit 500"
+            ")",
+            (target["id"], target["id"]),
+        )
         con.commit()
     return {"target": target["id"], "ok": not err, "error": err, "prompt_tps": prompt_tps,
             "gen_tps": gen_tps, "ttft_ms": round(ttft, 1) if ttft else None,
@@ -371,6 +383,14 @@ def store_tests(model: str, results: list[dict]) -> None:
               (r.get("detail") or "")[:500], (r.get("answer") or "")[:1200])
              for r in results],
         )
+        test_ids = sorted({str(r.get("id") or "") for r in results if r.get("id")})
+        for tid in test_ids:
+            con.execute(
+                "delete from tests where model=? and test=? and rowid not in ("
+                "  select rowid from tests where model=? and test=? order by ts desc, rowid desc limit 20"
+                ")",
+                (model, tid, model, tid),
+            )
         con.commit()
 
 

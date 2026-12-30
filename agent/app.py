@@ -11,7 +11,7 @@ import asyncio
 import base64
 import binascii
 from collections import Counter
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 import hashlib
 import hmac
 import inspect
@@ -67,8 +67,31 @@ async def lifespan(_app: FastAPI):
     if recovered_wf:
         log.warning("recovered %d stale running workflows/steps as paused", recovered_wf)
     try:
+        pruned = await asyncio.to_thread(store.prune_old_records)
+        if any(pruned.values()):
+            log.info("pruned expired service records: %s", pruned)
+    except Exception as exc:
+        log.warning("startup retention prune failed: %s", exc)
+
+    async def _retention_loop() -> None:
+        while True:
+            await asyncio.sleep(6 * 3600)
+            try:
+                pruned_bg = await asyncio.to_thread(store.prune_old_records)
+                if any(pruned_bg.values()):
+                    log.info("periodic retention prune removed: %s", pruned_bg)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.warning("periodic retention prune failed: %s", exc)
+
+    retention_task = asyncio.create_task(_retention_loop())
+    try:
         yield
     finally:
+        retention_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await retention_task
         await core.cancel_all_active_turns()
         core.shutdown_mcp()
         core._shutdown_tool_pool()
@@ -1743,8 +1766,10 @@ async def api_drop_all_sessions(confirm: int = 0, user: str = Depends(auth)) -> 
         raise HTTPException(400, "confirm=1 required")
     allow_leg = _allow_legacy(user)
     core.cancel_owner_turns(owner=user, allow_legacy=allow_leg)
-    deleted = await asyncio.to_thread(store.drop_all_sessions, owner=user, allow_legacy=allow_leg)
-    return JSONResponse({"ok": True, "deleted": deleted})
+    deleted_sids = await asyncio.to_thread(store.drop_all_sessions_ids, owner=user, allow_legacy=allow_leg)
+    if deleted_sids:
+        await asyncio.to_thread(ctx_index_mod.purge_sessions, deleted_sids, owner=user, allow_legacy=allow_leg)
+    return JSONResponse({"ok": True, "deleted": len(deleted_sids)})
 
 
 @app.post("/api/sessions")
@@ -1820,6 +1845,7 @@ async def api_drop(sid: str, user: str = Depends(auth)) -> JSONResponse:
     core.cancel_session_turns(sid, owner=user, allow_legacy=allow_leg)
     if not await asyncio.to_thread(store.drop, sid, owner=user, allow_legacy=allow_leg):
         raise HTTPException(404, "session not found")
+    await asyncio.to_thread(ctx_index_mod.purge, owner=user, session_id=sid, allow_legacy=allow_leg)
     return JSONResponse({"ok": True})
 
 

@@ -25,6 +25,7 @@ def _setup(monkeypatch, tmp_path):
     importlib.reload(agent_app)
     core._mcp_ready = True
     core._mcp_servers = []
+    monkeypatch.setattr(core.tools, "schemas", lambda: [])
     return TestClient(agent_app.app), core, store
 
 

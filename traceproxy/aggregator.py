@@ -24,9 +24,11 @@ import time
 from typing import Any, AsyncIterator
 import weakref
 
+import anyio
 import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
+from starlette.background import BackgroundTask
 
 try:
     from .trace_proxy import (
@@ -162,24 +164,34 @@ async def refresh_registry(force: bool = False) -> dict[str, dict[str, str]]:
             return _registry
         if _last_refresh_attempt_at > 0.0 and (now - _last_refresh_attempt_at) < _REFRESH_COOLDOWN_S:
             return _registry
-        _last_refresh_attempt_at = now
         found: dict[str, dict[str, str]] = {}
-        for up in UPSTREAMS:
+
+        async def _probe_one(up: dict[str, str]) -> list[tuple[str, dict[str, str]]]:
             cli, owned = _shared_client(not _is_local_url(up["base"]))
+            items: list[tuple[str, dict[str, str]]] = []
             try:
                 r = await cli.get(f"{up['base']}/v1/models", headers=_headers(up), timeout=8.0)
                 if r.status_code != 200:
-                    continue
+                    return []
                 for item in r.json().get("data", []) or []:
                     mid = item.get("id") or item.get("name")
                     if mid:
-                        found[str(mid)] = up
+                        items.append((str(mid), up))
             except (httpx.HTTPError, ValueError):
-                continue
+                return []
             finally:
                 if owned:
                     await _close_client(cli)
-        if found:
+            return items
+
+        try:
+            results = await asyncio.gather(*(_probe_one(up) for up in UPSTREAMS))
+        finally:
+            _last_refresh_attempt_at = time.monotonic()
+        for batch in results:
+            for mid, up in batch:
+                found[mid] = up
+        if found or force:
             _registry = found
             _registry_at = time.monotonic()
         return _registry
@@ -277,6 +289,60 @@ async def chat(request: Request) -> Any:
                     model, elapsed, None, tokens, usage, timings, finish)
         return JSONResponse(data)
 
+    cli, owned = _shared_client(trust_env)
+    resp: Any = None
+    try:
+        req = cli.build_request(
+            "POST",
+            f"{up['base']}/v1/chat/completions",
+            content=raw,
+            headers=_headers(up),
+        )
+        resp = await cli.send(req, stream=True)
+    except httpx.HTTPError as exc:
+        if owned:
+            with anyio.CancelScope(shield=True):
+                await _close_client(cli)
+        return JSONResponse({"detail": str(exc)}, status_code=502)
+    except BaseException:
+        with anyio.CancelScope(shield=True):
+            try:
+                if resp is not None:
+                    await resp.aclose()
+            finally:
+                if owned:
+                    await _close_client(cli)
+        raise
+
+    if resp.status_code != 200:
+        try:
+            err_raw = await resp.aread()
+        finally:
+            with anyio.CancelScope(shield=True):
+                try:
+                    await resp.aclose()
+                finally:
+                    if owned:
+                        await _close_client(cli)
+        try:
+            err_body = json.loads(err_raw) if err_raw else {"detail": "upstream error"}
+        except ValueError:
+            err_body = {"detail": err_raw[:400].decode("utf-8", "replace") or "upstream error"}
+        return JSONResponse(err_body, status_code=resp.status_code)
+
+    closed = [False]
+
+    async def _cleanup_stream() -> None:
+        if closed[0]:
+            return
+        closed[0] = True
+        with anyio.CancelScope(shield=True):
+            try:
+                await resp.aclose()
+            finally:
+                if owned:
+                    await _close_client(cli)
+
     async def relay() -> AsyncIterator[bytes]:
         ttft: float | None = None
         tokens = 0
@@ -285,64 +351,60 @@ async def chat(request: Request) -> Any:
         finish: str | None = None
         saw_tool_calls = False
         sent = False
-        cli, owned = _shared_client(trust_env)
+        saw_done = False
         try:
-            async with cli.stream("POST", f"{up['base']}/v1/chat/completions", content=raw,
-                                  headers=_headers(up)) as resp:
-                if resp.status_code != 200:
-                    payload = (await resp.aread())[:400].decode("utf-8", "replace")
-                    yield _sse({"error": {"message": payload}}).encode()
+            async for line in resp.aiter_lines():
+                if not line or not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    saw_done = True
+                    if tail_on and not sent and not _should_skip_tail(body, has_tool_calls=saw_tool_calls, finish=finish):
+                        sent = True
+                        yield _sse({"choices": [{"index": 0, "finish_reason": None,
+                            "delta": {"content": _tail(model, time.perf_counter() - started,
+                                                       ttft, tokens, usage, timings, finish)}}]}
+                        ).encode()
                     yield b"data: [DONE]\n\n"
-                    return
-                async for line in resp.aiter_lines():
-                    if not line or not line.startswith("data:"):
-                        continue
-                    data = line[5:].strip()
-                    if data == "[DONE]":
-                        if tail_on and not sent and not _should_skip_tail(body, has_tool_calls=saw_tool_calls, finish=finish):
-                            sent = True
-                            yield _sse({"choices": [{"index": 0, "finish_reason": None,
-                                "delta": {"content": _tail(model, time.perf_counter() - started,
-                                                           ttft, tokens, usage, timings, finish)}}]}
-                            ).encode()
-                        yield b"data: [DONE]\n\n"
-                        break
-                    try:
-                        obj = json.loads(data)
-                    except ValueError:
-                        yield ("data: " + data + "\n\n").encode()
-                        continue
-                    if not isinstance(obj, dict):
-                        yield ("data: " + data + "\n\n").encode()
-                        continue
-                    if obj.get("usage"):
-                        usage = obj["usage"]
-                    if obj.get("timings"):
-                        timings = obj["timings"]
-                    for ch in obj.get("choices", []):
-                        delta = ch.get("delta") or {}
-                        if delta.get("tool_calls"):
-                            saw_tool_calls = True
-                        if (delta.get("content") or "") or (delta.get("reasoning_content") or ""):
-                            tokens += 1
-                            if ttft is None:
-                                ttft = time.perf_counter() - started
-                        if ch.get("finish_reason"):
-                            finish = ch["finish_reason"]
+                    break
+                try:
+                    obj = json.loads(data)
+                except ValueError:
                     yield ("data: " + data + "\n\n").encode()
-            if tail_on and not sent and not _should_skip_tail(body, has_tool_calls=saw_tool_calls, finish=finish):
-                yield _sse({"choices": [{"index": 0, "finish_reason": None,
-                    "delta": {"content": _tail(model, time.perf_counter() - started, ttft, tokens,
-                                               usage, timings, finish)}}]}).encode()
+                    continue
+                if not isinstance(obj, dict):
+                    yield ("data: " + data + "\n\n").encode()
+                    continue
+                if obj.get("usage"):
+                    usage = obj["usage"]
+                if obj.get("timings"):
+                    timings = obj["timings"]
+                for ch in obj.get("choices", []):
+                    delta = ch.get("delta") or {}
+                    if delta.get("tool_calls"):
+                        saw_tool_calls = True
+                    if (delta.get("content") or "") or (delta.get("reasoning_content") or ""):
+                        tokens += 1
+                        if ttft is None:
+                            ttft = time.perf_counter() - started
+                    if ch.get("finish_reason"):
+                        finish = ch["finish_reason"]
+                yield ("data: " + data + "\n\n").encode()
+            if not saw_done:
+                if tail_on and not sent and not _should_skip_tail(body, has_tool_calls=saw_tool_calls, finish=finish):
+                    yield _sse({"choices": [{"index": 0, "finish_reason": None,
+                        "delta": {"content": _tail(model, time.perf_counter() - started, ttft, tokens,
+                                                   usage, timings, finish)}}]}).encode()
+                yield b"data: [DONE]\n\n"
         except httpx.HTTPError as exc:
             yield _sse({"error": {"message": str(exc)}}).encode()
             yield b"data: [DONE]\n\n"
         finally:
-            if owned:
-                await _close_client(cli)
+            await _cleanup_stream()
 
     return StreamingResponse(relay(), media_type="text/event-stream",
-                             headers={"Cache-Control": "no-store"})
+                             headers={"Cache-Control": "no-store"},
+                             background=BackgroundTask(_cleanup_stream))
 
 
 @app.api_route("/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"])

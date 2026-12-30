@@ -14,6 +14,7 @@ import os
 import re
 import shlex
 import subprocess
+import time
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
@@ -111,7 +112,7 @@ def run(command: str, cwd: str = "", timeout: int = 0) -> str:
     try:
         commands = _gate(command)
         workdir = str(resolve_path(cwd, must_exist=True)) if cwd else str(resolve_path("."))
-        limit = timeout or TIMEOUT
+        limit = max(1, min(int(timeout or TIMEOUT), 600))
         run_env = {k: v for k, v in os.environ.items() if not _SENSITIVE_ENV_RE.search(k)}
         run_env["PAGER"] = "cat"
         run_env["GIT_PAGER"] = "cat"
@@ -224,11 +225,63 @@ def ssh_run(target: str, command: str, timeout: int = 0) -> str:
             connect["password"] = spec["password"]
         client.connect(**connect)
         try:
-            stdin, stdout, stderr = client.exec_command(safe_command, timeout=timeout or SSH_TIMEOUT)
+            import threading as _threading
+
+            eff_timeout = max(1, min(int(timeout or SSH_TIMEOUT), 600))
+            deadline = time.monotonic() + float(eff_timeout)
+            stdin, stdout, stderr = client.exec_command(safe_command, timeout=eff_timeout)
             stdin.close()
+            stdout.channel.settimeout(min(0.5, float(eff_timeout)))
             read_cap = max(4096, SSH_MAX_OUTPUT * 4)
-            out = stdout.read(read_cap).decode("utf-8", "replace")
-            err = stderr.read(read_cap).decode("utf-8", "replace")
+            out_buf: list[bytes] = []
+            err_buf: list[bytes] = []
+            read_errs: list[Exception] = []
+            timed_out = [False]
+
+            def _drain(stream: Any, target_buf: list[bytes]) -> None:
+                collected = bytearray()
+                while True:
+                    if time.monotonic() >= deadline:
+                        timed_out[0] = True
+                        return
+                    try:
+                        chunk = stream.read(4096)
+                    except TimeoutError:
+                        if time.monotonic() >= deadline:
+                            timed_out[0] = True
+                            return
+                        continue
+                    except Exception as exc:  # noqa: BLE001
+                        read_errs.append(exc)
+                        return
+                    if not chunk:
+                        break
+                    if isinstance(chunk, str):
+                        chunk = chunk.encode("utf-8", "replace")
+                    rem = read_cap - len(collected)
+                    if rem > 0:
+                        collected.extend(chunk[:rem])
+                    # Keep draining overflow bytes so the remote SSH window never stalls
+                target_buf.append(bytes(collected))
+
+            t_out = _threading.Thread(target=_drain, args=(stdout, out_buf), daemon=True)
+            t_err = _threading.Thread(target=_drain, args=(stderr, err_buf), daemon=True)
+            t_out.start()
+            t_err.start()
+            t_out.join(timeout=max(0.05, deadline - time.monotonic()))
+            t_err.join(timeout=max(0.05, deadline - time.monotonic()))
+            if timed_out[0] or t_out.is_alive() or t_err.is_alive():
+                stdout.channel.close()
+                return fail(f"ssh command timed out after {eff_timeout}s", target=target, command=command[:200])
+            if read_errs:
+                raise read_errs[0]
+            while not stdout.channel.exit_status_ready():
+                if time.monotonic() >= deadline:
+                    stdout.channel.close()
+                    return fail(f"ssh command timed out after {eff_timeout}s", target=target, command=command[:200])
+                time.sleep(min(0.05, max(0.005, deadline - time.monotonic())))
+            out = (out_buf[0] if out_buf else b"").decode("utf-8", "replace")
+            err = (err_buf[0] if err_buf else b"").decode("utf-8", "replace")
             code = stdout.channel.recv_exit_status()
         finally:
             client.close()

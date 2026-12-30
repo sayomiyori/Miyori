@@ -334,9 +334,25 @@ def doc_parse(
         if ext not in (_READABLE | _IMAGE_EXTS):
             return fail(f"unsupported extension {ext!r}", path=str(target))
 
-        parsed = _call_parser_service(target, max(1, page_start), page_end, ocr)
+        start = max(1, int(page_start or 1))
+        req_end = int(page_end or 0)
+        max_ocr_pages = max(1, env_int("DOCS_OCR_MAX_PAGES", 25))
+        cap_end = start + max_ocr_pages - 1
+        eff_end = (min(req_end, cap_end) if req_end > 0 else cap_end) if ocr == "force" else req_end
+
+        parsed = _call_parser_service(target, start, eff_end, ocr)
         if parsed is not None:
-            return clip(f"# {target.name}\n\n{parsed}", max_chars or None)
+            parser_notice = ""
+            if ocr == "force" and ext not in _IMAGE_EXTS:
+                hit_cap = (req_end > cap_end) or (
+                    req_end == 0 and (f"--- Page {eff_end} ---" in parsed or "--- Page " not in parsed)
+                )
+                if hit_cap:
+                    parser_notice = (
+                        f"\n\n[OCR page cap reached: processed pages {start}..{eff_end}; "
+                        f"pass page_start={eff_end + 1} to continue]"
+                    )
+            return clip(f"# {target.name}\n\n{parsed}{parser_notice}", max_chars or None)
 
         if ext in _IMAGE_EXTS:
             mime = mimetypes.guess_type(target.name)[0] or "image/png"
@@ -349,8 +365,16 @@ def doc_parse(
 
                 reader = pypdf.PdfReader(str(target))
                 total = len(reader.pages)
-                start = max(1, page_start)
-                last = min(total, page_end) if page_end > 0 else total
+                last = min(total, req_end) if req_end > 0 else total
+                ocr_cap_notice = ""
+                if ocr == "force" and last > cap_end:
+                    last = cap_end
+                    ocr_cap_notice = (
+                        f"\n\n[OCR page cap reached: processed pages {start}..{last} of {total}; "
+                        f"pass page_start={last + 1} to continue]"
+                    )
+                ocr_pages_done = 0
+                first_ocr_skipped: int | None = None
                 blocks = []
                 for pno in range(start, last + 1):
                     page = reader.pages[pno - 1]
@@ -358,13 +382,25 @@ def doc_parse(
                     if (ocr == "force") or (ocr == "auto" and len(txt) < 40):
                         imgs = list(getattr(page, "images", []) or [])
                         if imgs:
-                            ocr_txt, backend = _ocr_bytes(bytes(imgs[0].data), "image/png", pno)
-                            if backend != "none":
-                                txt = f"{txt}\n\n{ocr_txt}".strip() if txt and ocr_txt else (ocr_txt or txt)
-                            elif not txt:
-                                txt = ocr_txt
+                            if ocr == "auto" and ocr_pages_done >= max_ocr_pages:
+                                if first_ocr_skipped is None:
+                                    first_ocr_skipped = pno
+                            else:
+                                ocr_txt, backend = _ocr_bytes(bytes(imgs[0].data), "image/png", pno)
+                                if ocr == "auto":
+                                    ocr_pages_done += 1
+                                if backend != "none":
+                                    txt = f"{txt}\n\n{ocr_txt}".strip() if txt and ocr_txt else (ocr_txt or txt)
+                                elif not txt:
+                                    txt = ocr_txt
                     blocks.append(f"--- Page {pno} ---\n{txt}")
-                return clip(f"# {target.name}\n\n" + "\n\n".join(blocks), max_chars or None)
+                if first_ocr_skipped is not None:
+                    ocr_cap_notice = (
+                        f"\n\n[OCR page cap reached: ran OCR on {ocr_pages_done} pages (cap {max_ocr_pages}); "
+                        f"OCR skipped starting at page {first_ocr_skipped} of {total} "
+                        f"(plain text still extracted); pass page_start={first_ocr_skipped} to continue OCR]"
+                    )
+                return clip(f"# {target.name}\n\n" + "\n\n".join(blocks) + ocr_cap_notice, max_chars or None)
             except ImportError:
                 pass
 

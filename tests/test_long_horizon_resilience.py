@@ -126,6 +126,7 @@ def test_session_state_crud_endpoint_and_drop_cleanup(monkeypatch, tmp_path):
 
 def test_tier1_masking_persists_in_sqlite_across_turns(monkeypatch, tmp_path):
     _, core, store, _ = _setup(monkeypatch, tmp_path)
+    monkeypatch.setattr(core.tools, "schemas", lambda: [])
     monkeypatch.setattr(core, "model_registry", _StubRegistry(1850))
 
     sid = store.new_session("qwen-test")
@@ -157,6 +158,7 @@ def test_tier1_masking_persists_in_sqlite_across_turns(monkeypatch, tmp_path):
 
 def test_prompt_tokens_calibration_triggers_compaction_before_char_heuristic(monkeypatch, tmp_path):
     _, core, store, _ = _setup(monkeypatch, tmp_path)
+    monkeypatch.setattr(core.tools, "schemas", lambda: [])
     # 5000 token window -> 80% trigger = 4000 tokens
     monkeypatch.setattr(core, "model_registry", _StubRegistry(5000))
 
@@ -188,6 +190,7 @@ def test_prompt_tokens_calibration_triggers_compaction_before_char_heuristic(mon
 
 def test_api_external_model_supports_auto_compaction(monkeypatch, tmp_path):
     _, core, store, providers = _setup(monkeypatch, tmp_path)
+    monkeypatch.setattr(core.tools, "schemas", lambda: [])
     monkeypatch.setattr(core, "model_registry", None)
     monkeypatch.setattr(
         providers,
