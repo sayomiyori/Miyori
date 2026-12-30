@@ -1065,7 +1065,7 @@ export function MorphOrb({
     if (fullStage && typeof ResizeObserver !== "undefined") {
       ro = new ResizeObserver(() => {
         syncCanvasSize();
-        if (reduced) snapToTarget();
+        if (reduced || stateRef.current?.paused) snapToTarget();
         else wake();
       });
       ro.observe(wrap);
@@ -1272,7 +1272,10 @@ export function MorphOrb({
       document.documentElement.removeEventListener("mouseleave", resetPointer);
       window.removeEventListener("blur", resetPointer);
       if (rafId) cancelAnimationFrame(rafId);
-      if (stateRef.current) stateRef.current.wake = null;
+      if (stateRef.current) {
+        stateRef.current.wake = null;
+        stateRef.current.pauseNow = null;
+      }
     };
   }, [size, variant, fullStage, centerYRatio, interactive, sphereMetricsRef]);
 

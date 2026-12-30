@@ -369,6 +369,8 @@ function pluralToolSteps(count: number, t: ReturnType<typeof dict>): string {
   return `${count} ${String(t.toolStepMany)}`;
 }
 
+const EMPTY_STRING_ARRAY: string[] = [];
+
 const MiyoriAssistantMessage = React.memo(function MiyoriAssistantMessage({
   msg,
   lang,
@@ -545,7 +547,11 @@ const MiyoriAssistantMessage = React.memo(function MiyoriAssistantMessage({
     () => workspaceMedia.filter((m) => !failedMediaPaths.has(m.path)),
     [workspaceMedia, failedMediaPaths]
   );
-  const createdFilePaths = useMemo(() => createdFiles.map((f) => f.path), [createdFiles]);
+  const createdFilePathsKey = createdFiles.map((f) => f.path).join("\n");
+  const stableCreatedFilePaths = useMemo(
+    () => (isStreaming || !createdFilePathsKey ? EMPTY_STRING_ARRAY : createdFilePathsKey.split("\n")),
+    [isStreaming, createdFilePathsKey],
+  );
   const buildDownloadUrl = (filePath: string) =>
     activeProjectId
       ? `/agent/api/projects/${encodeURIComponent(activeProjectId)}/file?path=${encodeURIComponent(filePath)}&download=1`
@@ -752,20 +758,14 @@ const MiyoriAssistantMessage = React.memo(function MiyoriAssistantMessage({
       {msg.catalog?.filters && <CatalogFilters result={msg.catalog} ru={ru} />}
       {msg.text.trim() ? (
         <div className="miyori-assistant-card px-1 py-1">
-          <MessagePrimitive.Parts
-            components={{
-              Text: ({ text }) => (
-                <MarkdownView
-                  text={text}
-                  streaming={isStreaming}
-                  lang={lang}
-                  onOpenArtifact={onOpenArtifact}
-                  onOpenWorkspaceFile={onOpenProjectFiles}
-                  workspaceFilePaths={createdFilePaths}
-                  activeProjectId={activeProjectId}
-                />
-              ),
-            }}
+          <MarkdownView
+            text={msg.text}
+            streaming={isStreaming}
+            lang={lang}
+            onOpenArtifact={onOpenArtifact}
+            onOpenWorkspaceFile={onOpenProjectFiles}
+            workspaceFilePaths={stableCreatedFilePaths}
+            activeProjectId={activeProjectId}
           />
         </div>
       ) : (
@@ -1073,11 +1073,11 @@ interface ChatMsgStore {
   notify: (changedIds: string[]) => void;
 }
 
-function createChatMsgStore(): ChatMsgStore {
+function createChatMsgStore(initialMessages: UiChatMessage[] = [], initialRunning = false): ChatMsgStore {
   const snaps = new Map<string, MsgSnap>();
   const listeners = new Map<string, Set<() => void>>();
 
-  return {
+  const store: ChatMsgStore = {
     subscribe(id, listener) {
       let set = listeners.get(id);
       if (!set) {
@@ -1127,6 +1127,10 @@ function createChatMsgStore(): ChatMsgStore {
       }
     },
   };
+  if (initialMessages.length > 0) {
+    store.sync(initialMessages, initialRunning);
+  }
+  return store;
 }
 
 interface ChatStableContextValue {
@@ -1262,6 +1266,24 @@ const StableUserMessage = React.memo(function StableUserMessage() {
   );
 });
 
+const FallbackAssistantTextPart = React.memo(function FallbackAssistantTextPart({ text }: { text: string }) {
+  const ctx = useContext(ChatStableContext);
+  const id = useAuiState((s) => s.message.id);
+  const snap = useMessageSnapshot(id);
+  return (
+    <MarkdownView
+      text={text}
+      streaming={snap.isStreaming}
+      lang={ctx?.lang ?? "ru"}
+      onOpenArtifact={ctx?.onOpenArtifact}
+    />
+  );
+});
+
+const FALLBACK_ASSISTANT_PARTS = {
+  Text: FallbackAssistantTextPart,
+};
+
 const StableAssistantMessage = React.memo(function StableAssistantMessage() {
   const ctx = useContext(ChatStableContext);
   const id = useAuiState((s) => s.message.id);
@@ -1274,18 +1296,7 @@ const StableAssistantMessage = React.memo(function StableAssistantMessage() {
     return (
       <MessagePrimitive.Root className={`mb-3 sm:mb-4 ${isDeferred ? "miyori-msg-deferred" : ""}`}>
         <div className="miyori-card border border-[var(--border)] border-l-2 border-l-[var(--accent)] bg-[var(--surface)] px-4 py-3">
-          <MessagePrimitive.Parts
-            components={{
-              Text: ({ text }) => (
-                <MarkdownView
-                  text={text}
-                  streaming={isStreaming}
-                  lang={ctx.lang}
-                  onOpenArtifact={ctx.onOpenArtifact}
-                />
-              ),
-            }}
-          />
+          <MessagePrimitive.Parts components={FALLBACK_ASSISTANT_PARTS} />
         </div>
       </MessagePrimitive.Root>
     );
@@ -1678,14 +1689,16 @@ export function ChatView(props: ChatViewProps) {
 
   const msgStoreRef = useRef<ChatMsgStore | null>(null);
   if (!msgStoreRef.current) {
-    msgStoreRef.current = createChatMsgStore();
+    msgStoreRef.current = createChatMsgStore(messages, isRunning);
   }
-  const changedMsgIds = msgStoreRef.current.sync(messages, isRunning);
   useLayoutEffect(() => {
-    if (changedMsgIds.length > 0) {
-      msgStoreRef.current?.notify(changedMsgIds);
+    const store = msgStoreRef.current;
+    if (!store) return;
+    const changed = store.sync(messages, isRunning);
+    if (changed.length > 0) {
+      store.notify(changed);
     }
-  });
+  }, [messages, isRunning]);
 
   const threadMsgCacheRef = useRef<WeakMap<UiChatMessage, ThreadMessageLike>>(new WeakMap());
   const threadMessages = useMemo<ThreadMessageLike[]>(

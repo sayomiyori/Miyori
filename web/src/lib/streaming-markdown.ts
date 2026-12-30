@@ -2,11 +2,61 @@
  * Split streaming markdown into stable completed top-level blocks and one active tail block
  * so ReactMarkdown only re-parses the growing tail instead of O(N^2) full-document re-parsing.
  */
-const REF_LINK_DEF_RE = /^[ \t]{0,3}\[[^\]]+\]:[ \t]/m;
-const FENCE_OPEN_RE = /^[ \t]{0,3}(`{3,}|~{3,})/;
+const REF_LINK_DEF_RE = /^[ ]{0,3}\[[^\]]+\]:(?:[ \t\r]|$)/m;
+const FENCE_OPEN_RE = /^[ ]{0,3}(`{3,}|~{3,})(.*)$/;
 const INDENTED_CONT_RE = /^[ \t]{2,}\S/;
 const ORDERED_LIST_RE = /^[ \t]{0,3}\d+[.)][ \t]/;
 const TABLE_ROW_RE = /^[ \t]*\|/;
+
+interface OpenFence {
+  char: "`" | "~";
+  len: number;
+}
+
+function matchOpeningFence(line: string): OpenFence | null {
+  const m = line.match(FENCE_OPEN_RE);
+  if (!m) return null;
+  const marker = m[1];
+  const rest = m[2];
+  const char = marker[0] as "`" | "~";
+  // CommonMark 4.5: backtick fence info string cannot contain backticks
+  if (char === "`" && rest.includes("`")) {
+    return null;
+  }
+  return { char, len: marker.length };
+}
+
+function isClosingFence(line: string, fenceChar: "`" | "~", fenceLen: number): boolean {
+  let idx = 0;
+  const n = line.length;
+  while (idx < n && idx < 3 && line[idx] === " ") idx += 1;
+  let count = 0;
+  while (idx < n && line[idx] === fenceChar) {
+    count += 1;
+    idx += 1;
+  }
+  if (count < fenceLen) return false;
+  while (idx < n) {
+    const ch = line[idx];
+    if (ch !== " " && ch !== "\t" && ch !== "\r") return false;
+    idx += 1;
+  }
+  return true;
+}
+
+function findOpenFence(raw: string): OpenFence | null {
+  let open: OpenFence | null = null;
+  const lines = raw.split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (!open) {
+      open = matchOpeningFence(line);
+    } else if (isClosingFence(line, open.char, open.len)) {
+      open = null;
+    }
+  }
+  return open;
+}
 
 export function splitStreamingMarkdownBlocks(raw: string): { completed: string[]; active: string } {
   if (!raw) return { completed: [], active: "" };
@@ -16,19 +66,15 @@ export function splitStreamingMarkdownBlocks(raw: string): { completed: string[]
   const lines = raw.split("\n");
   const completed: string[] = [];
   let buf: string[] = [];
-  let inFence = false;
-  let fenceChar = "";
-  let fenceLen = 0;
+  let openFence: OpenFence | null = null;
 
   let i = 0;
   while (i < lines.length) {
     const line = lines[i];
-    if (!inFence) {
-      const m = line.match(FENCE_OPEN_RE);
-      if (m) {
-        inFence = true;
-        fenceChar = m[1][0];
-        fenceLen = m[1].length;
+    if (!openFence) {
+      const opened = matchOpeningFence(line);
+      if (opened) {
+        openFence = opened;
         buf.push(line);
         i += 1;
         continue;
@@ -55,12 +101,8 @@ export function splitStreamingMarkdownBlocks(raw: string): { completed: string[]
       i += 1;
     } else {
       buf.push(line);
-      const trimmed = line.trim();
-      const closeRe = new RegExp(`^[ \\t]{0,3}${fenceChar === "`" ? "`" : "~"}{${fenceLen},}[ \\t]*$`);
-      if (trimmed.length >= fenceLen && closeRe.test(line)) {
-        inFence = false;
-        fenceChar = "";
-        fenceLen = 0;
+      if (isClosingFence(line, openFence.char, openFence.len)) {
+        openFence = null;
       }
       i += 1;
     }
@@ -71,11 +113,11 @@ export function splitStreamingMarkdownBlocks(raw: string): { completed: string[]
 /** Close dangling markdown fences / inline spans during streaming without touching fenced code. */
 export function closeOpenMarkdown(raw: string): string {
   if (!raw) return "";
-  let out = raw;
-  const fenceLines = out.match(/^[ \t]*```/gm);
-  if (fenceLines && fenceLines.length % 2 === 1) {
-    return out + "\n```";
+  const openFence = findOpenFence(raw);
+  if (openFence) {
+    return raw + "\n" + openFence.char.repeat(openFence.len);
   }
+  let out = raw;
   const lastNl = out.lastIndexOf("\n");
   const tail = out.slice(lastNl + 1);
   const withoutInline = tail.replace(/`[^`]*`/g, "");

@@ -284,7 +284,7 @@ export function AppShell() {
   const projectMenuRef = useRef<HTMLDivElement>(null);
   const restoredSidRef = useRef(false);
 
-  const broadcastSync = useCallback((type: "sessions_changed" | "prefs_changed") => {
+  const broadcastSync = useCallback((type: "sessions_changed") => {
     try {
       syncChannelRef.current?.postMessage({ type });
     } catch {
@@ -678,14 +678,12 @@ export function AppShell() {
     if (!user || !hydratedRef.current) return;
     if (syncKey === lastSyncedPrefsRef.current) return;
     const timer = setTimeout(() => {
+      if (syncKey === lastSyncedPrefsRef.current) return;
       lastSyncedPrefsRef.current = syncKey;
-      void api
-        .saveUserPrefs(JSON.parse(syncKey))
-        .then(() => broadcastSync("prefs_changed"))
-        .catch(() => {});
+      void api.saveUserPrefs(JSON.parse(syncKey)).catch(() => {});
     }, 900);
     return () => clearTimeout(timer);
-  }, [user, syncKey, broadcastSync]);
+  }, [user, syncKey]);
 
   // Cross-tab synchronization via storage event and BroadcastChannel
   useEffect(() => {
@@ -707,7 +705,9 @@ export function AppShell() {
     }
     const onStorage = (e: StorageEvent) => {
       if (e.key === "miyori-studio-prefs-v2" && e.newValue) {
-        void Promise.resolve(usePrefsStore.persist.rehydrate()).then(() => {
+        const rehydrated = usePrefsStore.persist.rehydrate();
+        lastSyncedPrefsRef.current = JSON.stringify(extractSyncablePrefs(usePrefsStore.getState()));
+        void Promise.resolve(rehydrated).then(() => {
           lastSyncedPrefsRef.current = JSON.stringify(extractSyncablePrefs(usePrefsStore.getState()));
         });
       }
@@ -734,9 +734,12 @@ export function AppShell() {
       const currentSid = sidRef.current;
       if (!currentSid) return;
       if (abortRef.current && !bgTurnIdRef.current) return;
+      const startRun = runIdRef.current;
       try {
         const res = await api.getMessages(currentSid);
-        if (sidRef.current !== currentSid) return;
+        if (runIdRef.current !== startRun || sidRef.current !== currentSid || (abortRef.current && !bgTurnIdRef.current)) {
+          return;
+        }
         const mapped = mapStoredMessages(res.messages || []);
         const lastWithUsage = [...mapped].reverse().find((m) => m.usage?.prompt_tokens);
         if (lastWithUsage?.usage?.prompt_tokens) {
@@ -749,7 +752,10 @@ export function AppShell() {
           setIsRunning(true);
           try {
             const ap = await api.listApprovals(currentSid);
-            if (sidRef.current === currentSid && Array.isArray(ap.approvals)) {
+            if (runIdRef.current !== startRun || sidRef.current !== currentSid || (abortRef.current && !bgTurnIdRef.current)) {
+              return;
+            }
+            if (Array.isArray(ap.approvals)) {
               setPendingApprovals(ap.approvals);
             }
           } catch {
@@ -1029,6 +1035,7 @@ export function AppShell() {
           .map((m) => ({ role: m.role, content: m.text }))
       : undefined;
 
+    const baseMsgCount = messagesRef.current.length;
     const uid = `u_${Date.now()}_${Math.random().toString(16).slice(2, 6)}`;
     const aid = `a_${Date.now()}_${Math.random().toString(16).slice(2, 6)}`;
     setMessages((prev) => [
@@ -1091,6 +1098,7 @@ export function AppShell() {
     let streamSid = sid;
     let handedToBg = false;
     let sawTerminalEvent = false;
+    let httpRejected = false;
 
     const patchAssistant = (fn: (cur: UiChatMessage) => UiChatMessage) => {
       if (runIdRef.current !== myRun) return;
@@ -1119,7 +1127,7 @@ export function AppShell() {
             setIsRunning(true);
             return "bg";
           }
-          if (mapped.length > 0 && mapped[mapped.length - 1]?.role === "assistant") {
+          if (mapped.length > baseMsgCount && mapped[mapped.length - 1]?.role === "assistant") {
             setMessages(mapped);
             return "synced";
           }
@@ -1190,6 +1198,7 @@ export function AppShell() {
       });
 
       if (!res.ok || !res.body) {
+        httpRejected = true;
         let detail = `HTTP ${res.status}`;
         try {
           const errJson = (await res.json()) as { detail?: string };
@@ -1486,6 +1495,7 @@ export function AppShell() {
           if (frame.trim()) processSseFrame(frame);
         }
       }
+      if (abortRef.current === ac) abortRef.current = null;
       if (runIdRef.current === myRun && !sawTerminalEvent && !ac.signal.aborted) {
         const rec = await reconcileInterruptedTurn(streamSid);
         if (rec === "none" && runIdRef.current === myRun) {
@@ -1510,6 +1520,7 @@ export function AppShell() {
         }
       }
     } catch (err) {
+      if (abortRef.current === ac) abortRef.current = null;
       if (runIdRef.current === myRun) {
         if ((err as Error)?.name === "AbortError") {
           patchAssistant((cur) =>
@@ -1525,6 +1536,9 @@ export function AppShell() {
             void refreshSessions();
             broadcastSync("sessions_changed");
           }
+        } else if (httpRejected) {
+          const msg = err instanceof Error ? err.message : "Request failed";
+          patchAssistant((cur) => ({ ...cur, error: cur.error || msg, statusNote: undefined }));
         } else {
           const rec = await reconcileInterruptedTurn(streamSid);
           if (rec === "none" && runIdRef.current === myRun) {
@@ -1538,7 +1552,7 @@ export function AppShell() {
       }
     } finally {
       if (runIdRef.current === myRun) {
-        abortRef.current = null;
+        if (abortRef.current === ac) abortRef.current = null;
         setLiveStream((prev) => ({ ...prev, active: false }));
         if (!handedToBg) {
           setIsRunning(false);
