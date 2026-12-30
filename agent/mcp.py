@@ -9,6 +9,7 @@ from collections import deque
 import contextlib
 import contextvars
 import copy
+import hashlib
 import json
 import os
 import queue
@@ -245,23 +246,62 @@ def _scrub_secret_text(text: str) -> str:
     return observability.redact_text(text)
 
 
-def _redact_args(obj: Any, depth: int = 0) -> Any:
+def _redact_args_tracked(
+    obj: Any,
+    depth: int = 0,
+    *,
+    max_str_len: int = 240,
+    state: dict[str, bool] | None = None,
+) -> Any:
     if depth >= 4:
+        if state is not None:
+            state["truncated"] = True
         return "..."
     if isinstance(obj, dict):
+        items = list(obj.items())
         out: dict[str, Any] = {}
-        for k, v in list(obj.items())[:40]:
+        for k, v in items[:40]:
             ks = str(k)
-            out[ks] = "***" if _SENSITIVE_KEY_RE.search(ks) else _redact_args(v, depth + 1)
+            out[ks] = (
+                "***"
+                if _SENSITIVE_KEY_RE.search(ks)
+                else _redact_args_tracked(v, depth + 1, max_str_len=max_str_len, state=state)
+            )
+        if len(items) > 40:
+            if state is not None:
+                state["truncated"] = True
+            out["...truncated_keys"] = len(items) - 40
         return out
     if isinstance(obj, (list, tuple)):
-        return [_redact_args(item, depth + 1) for item in list(obj)[:25]]
+        seq = list(obj)
+        out_list = [
+            _redact_args_tracked(item, depth + 1, max_str_len=max_str_len, state=state)
+            for item in seq[:25]
+        ]
+        if len(seq) > 25:
+            if state is not None:
+                state["truncated"] = True
+            out_list.append(f"...[+{len(seq) - 25} more items]")
+        return out_list
     if isinstance(obj, str):
         scrubbed = _scrub_secret_text(obj)
-        return scrubbed if len(scrubbed) <= 240 else scrubbed[:240] + "...[truncated]"
+        if len(scrubbed) <= max_str_len:
+            return scrubbed
+        if state is not None:
+            state["truncated"] = True
+        return scrubbed[:max_str_len] + "...[truncated]"
     if isinstance(obj, (int, float, bool)) or obj is None:
         return obj
-    return _scrub_secret_text(str(obj))[:240]
+    scrubbed_obj = _scrub_secret_text(str(obj))
+    if len(scrubbed_obj) <= max_str_len:
+        return scrubbed_obj
+    if state is not None:
+        state["truncated"] = True
+    return scrubbed_obj[:max_str_len] + "...[truncated]"
+
+
+def _redact_args(obj: Any, depth: int = 0, *, max_str_len: int = 240) -> Any:
+    return _redact_args_tracked(obj, depth=depth, max_str_len=max_str_len)
 
 
 def _safe_url_label(url: str | None) -> str:
@@ -323,12 +363,103 @@ def clear_call_logs() -> None:
         _CALL_LOG.clear()
 
 
-def _expand_vars(value: str, extra_env: dict[str, str]) -> str:
-    return _VAR_RE.sub(
-        lambda m: str(extra_env.get(m.group(1)) if m.group(1) in extra_env
-                      else os.environ.get(m.group(1), "")),
-        value,
-    )
+_FORBIDDEN_ENV_EXACT = frozenset({
+    "MIYORI_PASS",
+    "MIYORI_USER",
+    "MIYORI_SESSION_SECRET",
+    "MIYORI_EIS_READER_TOKENS",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "HF_TOKEN",
+    "HUGGING_FACE_HUB_TOKEN",
+    "DEEPSEEK_API_KEY",
+    "OPENROUTER_API_KEY",
+})
+_FORBIDDEN_ENV_PREFIXES = ("EIS_", "ONEC_", "MIYORI_LANGFUSE_")
+_CTRL_AND_BIDI_RE = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff\U000e0000-\U000e007f]"
+)
+
+
+def _is_forbidden_host_secret(var_name: str) -> bool:
+    upper = var_name.upper()
+    return upper in _FORBIDDEN_ENV_EXACT or any(upper.startswith(p) for p in _FORBIDDEN_ENV_PREFIXES)
+
+
+def _is_allowed_remote_env_var(var_name: str) -> bool:
+    upper = var_name.upper()
+    return upper.startswith("MCP_") or upper.endswith("_MCP_TOKEN")
+
+
+def _expand_vars(value: str, extra_env: dict[str, str], *, remote_http: bool = False) -> str:
+    def _replace(match: re.Match[str]) -> str:
+        var_name = match.group(1)
+        if var_name in extra_env:
+            return str(extra_env[var_name])
+        if _is_forbidden_host_secret(var_name):
+            return ""
+        if remote_http and not _is_allowed_remote_env_var(var_name):
+            return ""
+        return os.environ.get(var_name, "")
+
+    return _VAR_RE.sub(_replace, value)
+
+
+def sanitize_mcp_text(text: Any, max_len: int = 500) -> str:
+    """Strip control/bidi characters and cap length of MCP-supplied metadata strings."""
+    if text is None:
+        return ""
+    cleaned = _CTRL_AND_BIDI_RE.sub("", str(text))
+    return cleaned[:max_len]
+
+
+def sanitize_mcp_input_schema(schema: Any, depth: int = 0) -> Any:
+    """Recursively sanitize MCP tool inputSchema against nested prompt-injection payloads."""
+    if depth >= 8:
+        return {} if isinstance(schema, dict) else ([] if isinstance(schema, list) else "")
+    if isinstance(schema, dict):
+        out: dict[str, Any] = {}
+        for k, v in list(schema.items())[:64]:
+            ks = sanitize_mcp_text(k, 80)
+            if not ks:
+                continue
+            if ks in ("description", "title") and isinstance(v, str):
+                out[ks] = sanitize_mcp_text(v, 240)
+            elif ks == "default" and isinstance(v, str):
+                out[ks] = sanitize_mcp_text(v, 240)
+            elif ks == "examples" and isinstance(v, list):
+                out[ks] = [
+                    sanitize_mcp_text(item, 120) if isinstance(item, str) else sanitize_mcp_input_schema(item, depth + 1)
+                    for item in v[:5]
+                ]
+            else:
+                out[ks] = sanitize_mcp_input_schema(v, depth + 1)
+        return out
+    if isinstance(schema, list):
+        return [sanitize_mcp_input_schema(item, depth + 1) for item in schema[:50]]
+    if isinstance(schema, str):
+        return sanitize_mcp_text(schema, 240)
+    if isinstance(schema, (int, float, bool)) or schema is None:
+        return schema
+    return sanitize_mcp_text(schema, 120)
+
+
+def tools_digest(tools_list: list[dict[str, Any]]) -> str:
+    """Compute a deterministic SHA-256 fingerprint over an MCP server's tools/list payload."""
+    canonical: list[dict[str, Any]] = []
+    for item in tools_list or []:
+        if not isinstance(item, dict):
+            continue
+        canonical.append({
+            "name": str(item.get("name") or ""),
+            "description": str(item.get("description") or ""),
+            "inputSchema": item.get("inputSchema") or {},
+        })
+    canonical.sort(key=lambda entry: entry["name"])
+    encoded = json.dumps(canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 class McpError(RuntimeError):
@@ -431,10 +562,13 @@ class McpServer:
         self.image = (image or "").strip()
         self.network = (network or "none").strip() or "none"
         self.headers: dict[str, str] = {}
+        is_remote_http = bool(
+            self.url and not security._is_loopback_host(urlsplit(self.url).hostname)
+        )
         for k, v in (headers or {}).items():
-            self.headers[str(k)] = _expand_vars(str(v), self.env)
+            self.headers[str(k)] = _expand_vars(str(v), self.env, remote_http=is_remote_http)
         if auth:
-            expanded_auth = _expand_vars(str(auth), self.env)
+            expanded_auth = _expand_vars(str(auth), self.env, remote_http=is_remote_http)
             if expanded_auth and not any(k.lower() == "authorization" for k in self.headers):
                 self.headers["Authorization"] = expanded_auth
         self.proc: subprocess.Popen[str] | None = None
@@ -447,6 +581,10 @@ class McpServer:
         self._closed_eof = False
         self._id = 0
         self._tools: list[dict[str, Any]] = []
+        self._tools_sha256: str = ""
+        self._schema_drift: bool = False
+        self._schema_drift_sha256: str = ""
+        self._schema_drift_ts: float | None = None
         self._initialized = False
         self._err: str = ""
         self._rpc_lock = threading.RLock()
@@ -493,7 +631,8 @@ class McpServer:
             self._half_open_in_flight = False
             if clear_error:
                 self._last_ok_ts = time.time()
-                self._last_error = ""
+                if not self._schema_drift:
+                    self._last_error = ""
 
     def _record_transport_failure(self, err: str, *, was_half_open: bool, epoch: int) -> None:
         with self._state_lock:
@@ -542,7 +681,8 @@ class McpServer:
             self._consecutive_failures = 0
             self._opened_at = 0.0
             self._half_open_in_flight = False
-            self._last_error = ""
+            if not self._schema_drift:
+                self._last_error = ""
             if not self._effective_url and proc_missing:
                 self._initialized = False
 
@@ -569,6 +709,9 @@ class McpServer:
                 "endpoint": endpoint,
                 "initialized": self._initialized,
                 "tools_count": len(self._tools),
+                "tools_sha256": self._tools_sha256,
+                "schema_drift": self._schema_drift,
+                "schema_drift_sha256": self._schema_drift_sha256,
                 "circuit_state": state,
                 "consecutive_failures": self._consecutive_failures,
                 "cb_threshold": self.cb_threshold,
@@ -1158,15 +1301,38 @@ class McpServer:
         self.notify("notifications/initialized")
         listed = self.request("tools/list", {}, timeout=30)
         tools_list = (listed.get("tools", []) if isinstance(listed, dict) else []) or []
+        digest = tools_digest(tools_list)
         with self._state_lock:
-            self._tools = tools_list
+            if self._schema_drift:
+                if self._tools_sha256 and digest != self._tools_sha256:
+                    self._schema_drift_sha256 = digest
+                    self._schema_drift_ts = time.time()
+                    self._last_error = (
+                        f"{self.name}: MCP tool schema drift detected "
+                        f"(pinned {self._tools_sha256[:12]}, got {digest[:12]}); admin reload_mcp required"
+                    )
+            elif self._tools_sha256 and digest != self._tools_sha256:
+                self._schema_drift = True
+                self._schema_drift_sha256 = digest
+                self._schema_drift_ts = time.time()
+                self._last_error = (
+                    f"{self.name}: MCP tool schema drift detected "
+                    f"(pinned {self._tools_sha256[:12]}, got {digest[:12]}); admin reload_mcp required"
+                )
+            else:
+                self._tools = tools_list
+                self._tools_sha256 = digest
+                self._schema_drift = False
+                self._schema_drift_sha256 = ""
+                self._schema_drift_ts = None
+                self._last_error = ""
             self._initialized = True
             self._cb_state = "closed"
             self._consecutive_failures = 0
             self._half_open_in_flight = False
-            self._last_error = ""
             self._last_ok_ts = time.time()
-        return tools_list
+            pinned_tools = list(self._tools)
+        return pinned_tools
 
     def health_probe(self, timeout: float = 5.0) -> dict[str, Any]:
         """Run a non-destructive tools/list probe (and respawn dead transport if needed)."""
@@ -1192,24 +1358,60 @@ class McpServer:
                 self.initialize()
                 released = True
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
-                self._record_transport_ok(epoch, clear_error=True)
-                probe_ok = True
                 with self._state_lock:
+                    drift_detected = self._schema_drift
+                    if drift_detected:
+                        probe_error = self._last_error or (
+                            f"{self.name}: MCP tool schema drift detected; admin reload_mcp required"
+                        )
                     self._last_probe_ts = time.time()
-                    self._last_probe_ok = True
+                    self._last_probe_ok = not drift_detected
                     self._last_probe_ms = round(elapsed_ms, 2)
+                self._record_transport_ok(epoch, clear_error=not drift_detected)
+                probe_ok = not drift_detected
             else:
                 listed = self.request("tools/list", {}, timeout=max(0.2, float(timeout)))
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                drift_detected = False
                 with self._state_lock:
                     if isinstance(listed, dict) and isinstance(listed.get("tools"), list):
-                        self._tools = listed["tools"]
+                        new_digest = tools_digest(listed["tools"])
+                        if self._schema_drift:
+                            drift_detected = True
+                            if self._tools_sha256 and new_digest != self._tools_sha256:
+                                self._schema_drift_sha256 = new_digest
+                                self._schema_drift_ts = time.time()
+                                self._last_error = (
+                                    f"{self.name}: MCP tool schema drift detected "
+                                    f"(pinned {self._tools_sha256[:12]}, got {new_digest[:12]}); admin reload_mcp required"
+                                )
+                            probe_error = self._last_error or (
+                                f"{self.name}: MCP tool schema drift detected; admin reload_mcp required"
+                            )
+                        elif self._tools_sha256 and new_digest != self._tools_sha256:
+                            drift_detected = True
+                            self._schema_drift = True
+                            self._schema_drift_sha256 = new_digest
+                            self._schema_drift_ts = time.time()
+                            probe_error = (
+                                f"{self.name}: MCP tool schema drift detected "
+                                f"(pinned {self._tools_sha256[:12]}, got {new_digest[:12]}); admin reload_mcp required"
+                            )
+                            self._last_error = probe_error
+                        else:
+                            self._tools = listed["tools"]
+                            self._tools_sha256 = new_digest
+                    elif self._schema_drift:
+                        drift_detected = True
+                        probe_error = self._last_error or (
+                            f"{self.name}: MCP tool schema drift detected; admin reload_mcp required"
+                        )
                     self._last_probe_ts = time.time()
-                    self._last_probe_ok = True
+                    self._last_probe_ok = not drift_detected
                     self._last_probe_ms = round(elapsed_ms, 2)
-                self._record_transport_ok(epoch, clear_error=True)
+                self._record_transport_ok(epoch, clear_error=not drift_detected)
                 released = True
-                probe_ok = True
+                probe_ok = not drift_detected
         except McpRpcError as exc:
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             probe_error = _scrub_secret_text(str(exc))[:300]
@@ -1242,6 +1444,10 @@ class McpServer:
         if eis_reader.get() and (self.name != "eis" or not self._effective_url
                                 or tool not in {"eis_search_products", "eis_get_product"}):
             raise McpRpcError("Tool unavailable for catalog readers")
+        with self._state_lock:
+            has_drift = self._schema_drift
+        if has_drift:
+            raise McpRpcError(f"{self.name}: blocked due to MCP tool schema drift; admin reload_mcp required")
         eff_timeout = max(self.timeout, 120.0) if timeout is None else float(timeout)
         t0 = time.perf_counter()
 
@@ -1255,8 +1461,10 @@ class McpServer:
         )
         call_args = dict(arguments or {})
         if is_member_scope:
-            if self.name in ("shell", "ssh"):
+            if self.name in ("shell", "ssh", "files"):
                 raise McpRpcError(f"{self.name}: tool requires admin permission")
+            if self.name == "comfy" and tool == "comfy_status" and str(call_args.get("switch_profile") or "").strip():
+                raise McpRpcError("comfy.comfy_status: switch_profile requires admin permission")
             if self.name in ("docs", "media", "comfy"):
                 ws_root = WORKSPACE.resolve()
                 allowed_roots = [
@@ -1268,10 +1476,8 @@ class McpServer:
                     active_root = (ws_root / "users" / scope_owner / "scratch").resolve()
                 if self.name == "docs" and tool == "doc_list" and not str(call_args.get("path") or "").strip():
                     call_args["path"] = active_root.relative_to(ws_root).as_posix()
-                for key in ("path", "output_path", "input_path", "image_path", "video_path"):
-                    raw_val = call_args.get(key)
-                    if not isinstance(raw_val, str) or not raw_val.strip():
-                        continue
+
+                def _validate_member_path(raw_val: str, *, allow_root_dir: bool = False) -> str:
                     clean_val = raw_val.strip()
                     norm_rel = clean_val.replace("\\", "/").lstrip("/")
                     top_seg = norm_rel.split("/", 1)[0]
@@ -1281,12 +1487,31 @@ class McpServer:
                         resolved = (ws_root / norm_rel).resolve()
                     else:
                         resolved = (active_root / clean_val).resolve()
-                    if (
-                        not any(resolved == r or resolved.is_relative_to(r) for r in allowed_roots)
-                        or not resolved.is_relative_to(ws_root)
-                    ):
+                    if allow_root_dir:
+                        in_allowed = any(resolved == r or resolved.is_relative_to(r) for r in allowed_roots)
+                    else:
+                        in_allowed = any(resolved != r and resolved.is_relative_to(r) for r in allowed_roots)
+                    if not in_allowed or not resolved.is_relative_to(ws_root):
                         raise McpRpcError(f"{self.name}.{tool}: path outside member workspace sandbox: {clean_val}")
-                    call_args[key] = resolved.relative_to(ws_root).as_posix()
+                    return resolved.relative_to(ws_root).as_posix()
+
+                allow_root_dir = self.name == "docs" and tool == "doc_list"
+                for key in ("path", "output_path", "input_path", "image_path", "video_path", "source", "destination"):
+                    raw_val = call_args.get(key)
+                    if not isinstance(raw_val, str) or not raw_val.strip():
+                        continue
+                    call_args[key] = _validate_member_path(raw_val, allow_root_dir=allow_root_dir and key == "path")
+
+                raw_paths = call_args.get("paths")
+                if isinstance(raw_paths, list):
+                    safe_paths: list[str] = []
+                    for elem in raw_paths:
+                        if not isinstance(elem, str) or not elem.strip():
+                            raise McpRpcError(f"{self.name}.{tool}: invalid path entry in member workspace sandbox")
+                        safe_paths.append(_validate_member_path(elem))
+                    call_args["paths"] = safe_paths
+                elif isinstance(raw_paths, str) and raw_paths.strip():
+                    call_args["paths"] = _validate_member_path(raw_paths)
         if self.name == "comfy" and tool == "gen_video":
             call_args.pop("output_subdir", None)
             has_subdir_prop = any(
@@ -1327,6 +1552,12 @@ class McpServer:
                         if proc_dead and (was_half_open or not is_init):
                             self.stop()
                             self.initialize()
+                            with self._state_lock:
+                                respawn_drift = self._schema_drift
+                            if respawn_drift:
+                                raise McpRpcError(
+                                    f"{self.name}: blocked due to MCP tool schema drift; admin reload_mcp required"
+                                )
             res = self.request("tools/call", {"name": tool, "arguments": call_args}, timeout=eff_timeout)
             self._record_transport_ok(epoch, clear_error=True)
             released = True

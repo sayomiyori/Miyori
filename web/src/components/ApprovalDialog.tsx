@@ -23,6 +23,7 @@ export function ApprovalDialog({ approvals, lang, onResolved, onCancelTurn }: Ap
   const inFlightIdRef = useRef<string | null>(null);
   const activeIdRef = useRef<string | undefined>(item?.id);
   const approveBtnRef = useRef<HTMLButtonElement | null>(null);
+  const denyBtnRef = useRef<HTMLButtonElement | null>(null);
   const dialogRef = useRef<HTMLDivElement | null>(null);
   activeIdRef.current = item?.id;
   useFocusTrap(dialogRef, Boolean(item));
@@ -40,7 +41,11 @@ export function ApprovalDialog({ approvals, lang, onResolved, onCancelTurn }: Ap
     setErrMsg("");
     setNowS(Date.now() / 1000);
     const id = window.setInterval(() => setNowS(Date.now() / 1000), 1000);
-    const focusTimer = window.setTimeout(() => approveBtnRef.current?.focus(), 0);
+    const preferDeny = item.risk === "dangerous" || Boolean(item.args_truncated);
+    const focusTimer = window.setTimeout(
+      () => (preferDeny ? denyBtnRef.current : approveBtnRef.current)?.focus(),
+      0,
+    );
     return () => {
       window.clearInterval(id);
       window.clearTimeout(focusTimer);
@@ -153,12 +158,27 @@ export function ApprovalDialog({ approvals, lang, onResolved, onCancelTurn }: Ap
           </span>
         </div>
 
-        <div className="space-y-1">
-          <div className="text-[11px] font-medium text-[var(--muted)]">
-            {ru ? "Аргументы (секреты скрыты):" : "Arguments (secrets redacted):"}
+        <div className="space-y-1.5">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-medium text-[var(--muted)]">
+            <span>{ru ? "Аргументы (секреты скрыты):" : "Arguments (secrets redacted):"}</span>
+            {item.args_sha256 && (
+              <span className="font-mono text-[10px] text-[var(--muted)]" title={item.args_sha256}>
+                SHA-256: {item.args_sha256.slice(0, 16)}
+              </span>
+            )}
           </div>
-          <pre className="max-h-48 overflow-auto rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-3 font-mono text-xs text-[var(--text-2)] whitespace-pre-wrap break-all">
-            {item.args_preview || "{}"}
+          {item.args_truncated && (
+            <div
+              role="alert"
+              className="rounded-lg border border-[var(--warn)]/40 bg-[var(--warn)]/10 px-2.5 py-1.5 text-[11px] text-[var(--warn)]"
+            >
+              {ru
+                ? "Внимание: аргументы длинные или частично усечены. Прокрутите блок до конца перед подтверждением."
+                : "Warning: arguments are long or partially truncated. Scroll to inspect the full payload before approving."}
+            </div>
+          )}
+          <pre className="max-h-60 overflow-auto rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-3 font-mono text-xs text-[var(--text-2)] whitespace-pre-wrap break-all">
+            {item.args_full || item.args_preview || "{}"}
           </pre>
         </div>
 
@@ -194,6 +214,7 @@ export function ApprovalDialog({ approvals, lang, onResolved, onCancelTurn }: Ap
           )}
           <div className="flex items-center gap-2">
             <button
+              ref={denyBtnRef}
               type="button"
               disabled={submitting}
               onClick={() => void handleDecision("deny")}

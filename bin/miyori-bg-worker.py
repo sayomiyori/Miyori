@@ -14,6 +14,7 @@ import os
 os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
 
 from pathlib import Path
+import re
 import sys
 import threading
 import time
@@ -66,8 +67,24 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+PINNED_BIREFNET_REVISION = "ee8863f3d5a45cee9a24359528309b5b8b8ced06"
+_SHA40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+
+
+def _validate_hf_revision(revision: str, *, default_sha: str, label: str = "BiRefNet") -> str:
+    rev = (revision or "").strip() or default_sha
+    if _env("MIYORI_ALLOW_MUTABLE_HF_REVISION", "") == "1":
+        return rev
+    if not _SHA40_RE.match(rev):
+        raise ValueError(
+            f"{label} revision {rev!r} must be a pinned 40-char commit SHA "
+            "(set MIYORI_ALLOW_MUTABLE_HF_REVISION=1 to allow mutable branches)"
+        )
+    return rev
+
+
 DEFAULT_MODEL_ID = _env("MIYORI_BG_MODEL", "ZhengPeng7/BiRefNet")
-DEFAULT_MODEL_REVISION = _env("MIYORI_BG_REVISION", _env("HF_HUB_REVISION", "main"))
+DEFAULT_MODEL_REVISION = _env("MIYORI_BG_REVISION", _env("HF_HUB_REVISION", PINNED_BIREFNET_REVISION))
 DEFAULT_IDLE_SECONDS = max(30, _env_int("MIYORI_BG_IDLE_SECONDS", 300))
 DEFAULT_MIN_FREE_MIB = max(512, _env_int("MIYORI_BG_MIN_FREE_MIB", 2500))
 
@@ -80,10 +97,13 @@ class _BgEngine:
         model_id: str,
         idle_seconds: int,
         min_free_mib: int,
-        revision: str = DEFAULT_MODEL_REVISION,
+        revision: str = "",
     ) -> None:
         self.model_id = model_id
-        self.revision = (revision or DEFAULT_MODEL_REVISION).strip() or "main"
+        eff_rev = (revision or "").strip() or _env(
+            "MIYORI_BG_REVISION", _env("HF_HUB_REVISION", PINNED_BIREFNET_REVISION)
+        )
+        self.revision = _validate_hf_revision(eff_rev, default_sha=PINNED_BIREFNET_REVISION, label="BiRefNet")
         self.idle_seconds = idle_seconds
         self.min_free_mib = min_free_mib
         self._lock = threading.Lock()
@@ -188,6 +208,7 @@ class _BgEngine:
                 str(local_dir),
                 trust_remote_code=True,
                 low_cpu_mem_usage=False,
+                local_files_only=True,
             )
         except Exception:
             model = self._load_direct_birefnet(local_dir, torch)

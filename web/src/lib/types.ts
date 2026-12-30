@@ -320,6 +320,9 @@ export interface PendingApproval {
   tool: string;
   risk: "write" | "dangerous" | string;
   args_preview: string;
+  args_full?: string;
+  args_truncated?: boolean;
+  args_sha256?: string;
   created: number;
   expires: number;
 }
@@ -427,6 +430,9 @@ export interface McpServerSnapshot {
   endpoint: string;
   initialized: boolean;
   tools_count: number;
+  tools_sha256?: string;
+  schema_drift?: boolean;
+  schema_drift_sha256?: string;
   circuit_state: "closed" | "open" | "half_open" | string;
   consecutive_failures: number;
   cb_threshold: number;
