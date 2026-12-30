@@ -97,10 +97,13 @@ class _BgEngine:
         model_id: str,
         idle_seconds: int,
         min_free_mib: int,
-        revision: str = DEFAULT_MODEL_REVISION,
+        revision: str = "",
     ) -> None:
         self.model_id = model_id
-        self.revision = _validate_hf_revision(revision, default_sha=PINNED_BIREFNET_REVISION, label="BiRefNet")
+        eff_rev = (revision or "").strip() or _env(
+            "MIYORI_BG_REVISION", _env("HF_HUB_REVISION", PINNED_BIREFNET_REVISION)
+        )
+        self.revision = _validate_hf_revision(eff_rev, default_sha=PINNED_BIREFNET_REVISION, label="BiRefNet")
         self.idle_seconds = idle_seconds
         self.min_free_mib = min_free_mib
         self._lock = threading.Lock()
@@ -205,6 +208,7 @@ class _BgEngine:
                 str(local_dir),
                 trust_remote_code=True,
                 low_cpu_mem_usage=False,
+                local_files_only=True,
             )
         except Exception:
             model = self._load_direct_birefnet(local_dir, torch)

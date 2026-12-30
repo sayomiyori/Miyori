@@ -23,6 +23,7 @@ export function ApprovalDialog({ approvals, lang, onResolved, onCancelTurn }: Ap
   const inFlightIdRef = useRef<string | null>(null);
   const activeIdRef = useRef<string | undefined>(item?.id);
   const approveBtnRef = useRef<HTMLButtonElement | null>(null);
+  const denyBtnRef = useRef<HTMLButtonElement | null>(null);
   const dialogRef = useRef<HTMLDivElement | null>(null);
   activeIdRef.current = item?.id;
   useFocusTrap(dialogRef, Boolean(item));
@@ -40,7 +41,11 @@ export function ApprovalDialog({ approvals, lang, onResolved, onCancelTurn }: Ap
     setErrMsg("");
     setNowS(Date.now() / 1000);
     const id = window.setInterval(() => setNowS(Date.now() / 1000), 1000);
-    const focusTimer = window.setTimeout(() => approveBtnRef.current?.focus(), 0);
+    const preferDeny = item.risk === "dangerous" || Boolean(item.args_truncated);
+    const focusTimer = window.setTimeout(
+      () => (preferDeny ? denyBtnRef.current : approveBtnRef.current)?.focus(),
+      0,
+    );
     return () => {
       window.clearInterval(id);
       window.clearTimeout(focusTimer);
@@ -209,6 +214,7 @@ export function ApprovalDialog({ approvals, lang, onResolved, onCancelTurn }: Ap
           )}
           <div className="flex items-center gap-2">
             <button
+              ref={denyBtnRef}
               type="button"
               disabled={submitting}
               onClick={() => void handleDecision("deny")}

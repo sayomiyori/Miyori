@@ -139,7 +139,32 @@ def test_model_precision_matches_device(monkeypatch, tmp_path, device) -> None:
     monkeypatch.setattr(engine, "_pick_device", lambda *_args: device)
 
     assert engine._ensure_loaded_unlocked() == (model, device, torch)
+    transformer.AutoModelForImageSegmentation.from_pretrained.assert_called_once_with(
+        str(tmp_path),
+        trust_remote_code=True,
+        low_cpu_mem_usage=False,
+        local_files_only=True,
+    )
     if device == "cpu":
         model.to.assert_called_once_with(device="cpu", dtype=torch.float32)
     else:
         model.to.assert_called_once_with("cuda:0")
+
+
+def test_bg_engine_revision_pinning_runtime_env(monkeypatch) -> None:
+    monkeypatch.delenv("MIYORI_ALLOW_MUTABLE_HF_REVISION", raising=False)
+    monkeypatch.delenv("MIYORI_BG_REVISION", raising=False)
+    monkeypatch.delenv("HF_HUB_REVISION", raising=False)
+    mod = _load_worker_module()
+
+    eng_default = mod._BgEngine("ZhengPeng7/BiRefNet", idle_seconds=60, min_free_mib=1024)
+    assert eng_default.revision == mod.PINNED_BIREFNET_REVISION
+
+    monkeypatch.setenv("MIYORI_BG_REVISION", "main")
+    with pytest.raises(ValueError, match="pinned 40-char commit SHA"):
+        mod._BgEngine("ZhengPeng7/BiRefNet", idle_seconds=60, min_free_mib=1024)
+
+    alt_sha = "b" * 40
+    monkeypatch.setenv("MIYORI_BG_REVISION", alt_sha)
+    eng_rt = mod._BgEngine("ZhengPeng7/BiRefNet", idle_seconds=60, min_free_mib=1024)
+    assert eng_rt.revision == alt_sha

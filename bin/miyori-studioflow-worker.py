@@ -36,6 +36,7 @@ _MAX_BODY_BYTES = 24 * 1024 * 1024
 _MAX_IMAGE_PIXELS = 50_000_000
 PINNED_BIREFNET_REVISION = "ee8863f3d5a45cee9a24359528309b5b8b8ced06"
 PINNED_SD15_REVISION = "19e3643d7d963c156d01537188ec08f0b79a514a"
+PINNED_ICLIGHT_REVISION = "9cad1878695f546a7fb9eaca14e2a89131ba5ffe"
 _SHA40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 
 
@@ -300,7 +301,7 @@ def _load_iclight_pipeline(
     device: str,
     *,
     base_revision: str = PINNED_SD15_REVISION,
-    iclight_revision: str = "",
+    iclight_revision: str = PINNED_ICLIGHT_REVISION,
 ) -> Any:
     import safetensors.torch as sf
     import torch
@@ -317,14 +318,14 @@ def _load_iclight_pipeline(
     pinned_base_rev = _validate_hf_revision(base_revision, default_sha=PINNED_SD15_REVISION, label="SD15 base")
     resolved = Path(weights_path)
     if not resolved.exists():
+        eff_ic_rev = (iclight_revision or _env("MIYORI_ICLIGHT_REVISION", PINNED_ICLIGHT_REVISION)).strip()
+        pinned_ic_rev = _validate_hf_revision(eff_ic_rev, default_sha=PINNED_ICLIGHT_REVISION, label="IC-Light")
         dl_kwargs: dict[str, Any] = {
             "repo_id": "lllyasviel/ic-light",
             "filename": "iclight_sd15_fc.safetensors",
             "local_dir": str(resolved.parent),
+            "revision": pinned_ic_rev,
         }
-        eff_ic_rev = (iclight_revision or _env("MIYORI_ICLIGHT_REVISION", "")).strip()
-        if eff_ic_rev or _env("MIYORI_ALLOW_MUTABLE_HF_REVISION", "") != "1":
-            dl_kwargs["revision"] = _validate_hf_revision(eff_ic_rev, default_sha="", label="IC-Light")
         resolved.parent.mkdir(parents=True, exist_ok=True)
         resolved = Path(hf_hub_download(**dl_kwargs))
 
@@ -499,7 +500,11 @@ class _StudioFlowEngine:
             default_sha=PINNED_SD15_REVISION,
             label="SD15 base",
         )
-        self.iclight_revision = iclight_revision.strip() or _env("MIYORI_ICLIGHT_REVISION", "")
+        self.iclight_revision = _validate_hf_revision(
+            iclight_revision.strip() or _env("MIYORI_ICLIGHT_REVISION", PINNED_ICLIGHT_REVISION),
+            default_sha=PINNED_ICLIGHT_REVISION,
+            label="IC-Light",
+        )
 
         self._lock = threading.Lock()
         self._device: str = "unloaded"
