@@ -912,12 +912,13 @@ def eis_search_images(query: str, max_results: int = 6) -> str:
         ("bing_ru", _search_bing_images, q),
         ("bing_official", _search_bing_images, f"{q} официальный сайт"),
     ]
+    deadline = time.monotonic() + 22.0
     pool = ThreadPoolExecutor(max_workers=3)
     try:
         futs = [(name, pool.submit(fn, q_arg, lim)) for name, fn, q_arg in tasks]
         for name, fut in futs:
             try:
-                batch = fut.result(timeout=22.0)
+                batch = fut.result(timeout=max(0.05, deadline - time.monotonic()))
                 if batch:
                     providers_used.append(name)
                     collected.extend(batch)

@@ -148,22 +148,27 @@ def db() -> sqlite3.Connection:
             need_init = ver < HUB_SCHEMA_VERSION
         if need_init:
             with _DB_LOCK:
-                con.execute("PRAGMA journal_mode=WAL")
-                con.execute(
-                    """CREATE TABLE IF NOT EXISTS runs(
-                        ts REAL, target TEXT, model TEXT, prompt_tps REAL, gen_tps REAL,
-                        ttft_ms REAL, gen_tokens INTEGER, ok INTEGER, err TEXT)"""
-                )
-                con.execute(
-                    """CREATE TABLE IF NOT EXISTS tests(
-                        ts REAL, model TEXT, test TEXT, ok INTEGER, wall_s REAL,
-                        ttft_ms REAL, gen_tps REAL, detail TEXT, answer TEXT)"""
-                )
-                con.execute("CREATE INDEX IF NOT EXISTS runs_target_ts ON runs(target, ts DESC)")
-                con.execute("CREATE INDEX IF NOT EXISTS tests_model_ts ON tests(model, ts DESC)")
-                con.execute(f"PRAGMA user_version = {HUB_SCHEMA_VERSION}")
-                con.commit()
-                _INITIALIZED_DBS.add(db_key)
+                still_need = db_key not in _INITIALIZED_DBS
+                if not still_need:
+                    ver2 = int(con.execute("PRAGMA user_version").fetchone()[0] or 0)
+                    still_need = ver2 < HUB_SCHEMA_VERSION
+                if still_need:
+                    con.execute("PRAGMA journal_mode=WAL")
+                    con.execute(
+                        """CREATE TABLE IF NOT EXISTS runs(
+                            ts REAL, target TEXT, model TEXT, prompt_tps REAL, gen_tps REAL,
+                            ttft_ms REAL, gen_tokens INTEGER, ok INTEGER, err TEXT)"""
+                    )
+                    con.execute(
+                        """CREATE TABLE IF NOT EXISTS tests(
+                            ts REAL, model TEXT, test TEXT, ok INTEGER, wall_s REAL,
+                            ttft_ms REAL, gen_tps REAL, detail TEXT, answer TEXT)"""
+                    )
+                    con.execute("CREATE INDEX IF NOT EXISTS runs_target_ts ON runs(target, ts DESC)")
+                    con.execute("CREATE INDEX IF NOT EXISTS tests_model_ts ON tests(model, ts DESC)")
+                    con.execute(f"PRAGMA user_version = {HUB_SCHEMA_VERSION}")
+                    con.commit()
+                    _INITIALIZED_DBS.add(db_key)
         return con
     except Exception:
         con.close()

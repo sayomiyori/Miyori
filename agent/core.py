@@ -1546,7 +1546,7 @@ def _split_preserving_tool_pairs(items: list[dict], keep_tail: int) -> tuple[lis
     return items[:split], items[split:]
 
 
-_CTX_SOURCE_ID_RE = re.compile(r"source_id=['\"](ctx_[A-Za-z0-9_-]+)['\"]")
+_CTX_SOURCE_ID_RE = re.compile(r"""['"]?source_id['"]?\s*[:=]\s*['"](ctx_[A-Za-z0-9_-]+)['"]""")
 
 
 def _mask_old_tool_observations(messages: list[dict], keep_tail: int) -> tuple[list[dict], int]:
@@ -1567,10 +1567,10 @@ def _mask_old_tool_observations(messages: list[dict], keep_tail: int) -> tuple[l
             out.append(msg)
             continue
         tname = msg.get("name") or "tool"
-        src_match = _CTX_SOURCE_ID_RE.search(content)
+        src_matches = _CTX_SOURCE_ID_RE.findall(content)
         src_note = (
-            f"; source_id='{src_match.group(1)}' (call ctx_search to read)"
-            if src_match
+            f"; source_id='{src_matches[-1]}' (call ctx_search to read)"
+            if src_matches
             else ""
         )
         stub = f"[Observation masked: tool={tname}, original={len(content)} chars{src_note}; head={content[:220]!r}...]"
@@ -1697,18 +1697,30 @@ def _format_tool_calls_brief(tool_calls: Any) -> str:
         fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
         tname = str(fn.get("name") or tc.get("name") or "tool").strip()
         raw_args = fn.get("arguments")
-        arg_str = raw_args if isinstance(raw_args, str) else json.dumps(raw_args or {}, ensure_ascii=False)
-        arg_snip = arg_str.replace("\n", " ").strip()[:100]
+        if isinstance(raw_args, str):
+            try:
+                parsed_args = json.loads(raw_args)
+            except (ValueError, RecursionError):
+                parsed_args = None
+            if isinstance(parsed_args, (dict, list)):
+                redacted = mcp_mod._redact_args(parsed_args, max_str_len=100)
+                arg_str = json.dumps(redacted, ensure_ascii=False)
+            else:
+                arg_str = raw_args
+        else:
+            redacted = mcp_mod._redact_args(raw_args if raw_args is not None else {}, max_str_len=100)
+            arg_str = json.dumps(redacted, ensure_ascii=False)
+        arg_snip = mcp_mod._scrub_secret_text(arg_str).replace("\n", " ").strip()[:100]
         items.append(f"{tname}({arg_snip})")
     if not items:
         return ""
-    return "[tool_calls: " + "; ".join(items)[:400] + "]"
+    return "[tool_calls: " + mcp_mod._scrub_secret_text("; ".join(items))[:400] + "]"
 
 
 async def _summarize_older(older: list[dict], base: str, model_name: str,
                            token: str, max_ctx: int,
                            session_state: dict[str, Any] | None = None) -> tuple[str, list[str]]:
-    max_chars = min(120_000, max(6_000, int(max_ctx * 0.45 * CHARS_PER_TOKEN)))
+    max_input_tokens = min(40_000, max(1_500, int(max_ctx * 0.45) - 2048))
     formatted: list[str] = []
     for m in older:
         raw_c = m.get("content")
@@ -1719,33 +1731,39 @@ async def _summarize_older(older: list[dict], base: str, model_name: str,
             entry = f"{entry} {tc_brief}".strip() if entry else tc_brief
         formatted.append(f"{m.get('role')}: {entry}")
     pinned_prefix = _format_pinned_state_block(session_state)
-    avail_chars = max(2_000, max_chars - (len(pinned_prefix) + 2 if pinned_prefix else 0))
-    total_chars = sum(len(x) + 1 for x in formatted)
-    if total_chars <= avail_chars:
+    pinned_tokens = _estimate_text_tokens(pinned_prefix + "\n\n") if pinned_prefix else 0.0
+    avail_tokens = max(500.0, float(max_input_tokens) - pinned_tokens)
+    line_tokens = [_estimate_text_tokens(line + "\n") for line in formatted]
+    if sum(line_tokens) <= avail_tokens:
         body_lines = formatted
     else:
-        head_budget = int(avail_chars * 0.30)
-        tail_budget = int(avail_chars * 0.68)
+        head_budget = avail_tokens * 0.30
+        tail_budget = avail_tokens * 0.68
         head_lines: list[str] = []
-        head_used = 0
+        head_used = 0.0
         head_idx = 0
         for idx, line in enumerate(formatted):
-            if head_used + len(line) + 1 > head_budget:
+            lt = line_tokens[idx]
+            if head_used + lt > head_budget:
                 break
             head_lines.append(line)
-            head_used += len(line) + 1
+            head_used += lt
             head_idx = idx + 1
         tail_lines: list[str] = []
-        tail_used = 0
+        tail_used = 0.0
         tail_idx = len(formatted)
         for idx in range(len(formatted) - 1, head_idx - 1, -1):
-            line = formatted[idx]
-            if tail_used + len(line) + 1 > tail_budget:
+            lt = line_tokens[idx]
+            if tail_used + lt > tail_budget:
                 break
-            tail_lines.append(line)
-            tail_used += len(line) + 1
+            tail_lines.append(formatted[idx])
+            tail_used += lt
             tail_idx = idx
         tail_lines.reverse()
+        if not head_lines and not tail_lines and formatted:
+            safe_chars = max(200, int(avail_tokens * max(NON_ASCII_CHARS_PER_TOKEN, 0.5)))
+            tail_lines = [formatted[-1][:safe_chars]]
+            tail_idx = len(formatted) - 1
         omitted = max(0, tail_idx - head_idx)
         marker = [f"[... {omitted} middle messages omitted ...]"] if omitted > 0 else []
         body_lines = [*head_lines, *marker, *tail_lines]
@@ -1958,7 +1976,12 @@ async def _auto_compress_if_needed(session_id: str, messages: list[dict], emit: 
     if masked_count > 0 and stateful and not preserve_transcript:
         store.mask_stored_tool_outputs(session_id, keep_tail=AUTO_COMPACT_KEEP_TAIL, min_chars=MASK_TOOL_MIN_CHARS)
     after_t1 = estimate_tokens(masked_msgs, schema=schema)
-    t1_shrank_enough = (after_t1 < trigger and (max_ctx - after_t1) >= 256) if not force else ((est_tokens - after_t1) >= 256 and after_t1 < trigger)
+    est_after_t1 = max(after_t1, before_tokens - max(0, est_tokens - after_t1))
+    t1_shrank_enough = (
+        (est_after_t1 < trigger and (max_ctx - est_after_t1) >= 256)
+        if not force
+        else ((est_tokens - after_t1) >= 256 and est_after_t1 < trigger)
+    )
     if masked_count > 0 and t1_shrank_enough:
         if isinstance(compact_state, dict):
             compact_state.pop("min_next_tokens", None)
@@ -1967,7 +1990,7 @@ async def _auto_compress_if_needed(session_id: str, messages: list[dict], emit: 
             "mode": "reactive" if force else "auto",
             "tier": tier_override or "mask",
             "before_tokens": before_tokens,
-            "after_tokens": after_t1,
+            "after_tokens": est_after_t1,
             "masked_tools": masked_count,
             "saved_memories": [],
         })
@@ -2007,8 +2030,8 @@ async def _auto_compress_if_needed(session_id: str, messages: list[dict], emit: 
     compacted_msgs = [messages[0], {"role": "assistant", "content": summary_block}, *tail]
     after_t2 = estimate_tokens(compacted_msgs, schema=schema)
     if isinstance(compact_state, dict):
-        if after_t2 >= int(before_tokens * 0.90):
-            compact_state["min_next_tokens"] = after_t2 + max(512, int(max_ctx * 0.05))
+        if after_t2 >= int(est_tokens * 0.90):
+            compact_state["min_next_tokens"] = before_tokens + max(512, int(max_ctx * 0.05))
         else:
             compact_state.pop("min_next_tokens", None)
     if stateful:
@@ -2359,8 +2382,10 @@ async def _run_auto_review_pass(
         for rstep in range(1, max_review_steps + 1):
             if eff_cancel.is_set():
                 raise asyncio.CancelledError()
+            step_rev_schema = rev_schema if rstep < max_review_steps else []
             rev_budget, rev_budget_err = _context_budget(
-                review_id, rev_msgs, desired_max_tokens=2048, api_ctx_max=rev_ctx_max
+                review_id, rev_msgs, desired_max_tokens=2048, api_ctx_max=rev_ctx_max,
+                schema=step_rev_schema,
             )
             if rev_budget_err:
                 return {
@@ -2378,7 +2403,7 @@ async def _run_auto_review_pass(
             try:
                 rev_content, _, rev_calls, rev_usage = await _chat_stream(
                     rev_msgs,
-                    rev_schema if rstep < max_review_steps else [],
+                    step_rev_schema,
                     rev_base,
                     rev_name,
                     rev_tok,
@@ -2547,6 +2572,7 @@ async def _run_subagent_loop(
                         sub_msgs,
                         desired_max_tokens=4096,
                         api_ctx_max=w_ctx_max,
+                        schema=sub_schema,
                     )
                     if budget_err:
                         out_err: dict[str, Any] = {
@@ -3708,7 +3734,7 @@ async def _run_turn_inner(
                     cur_opts.pop("_on_tool_prepare", None)
             if isinstance(usage, dict) and int(usage.get("prompt_tokens") or 0) > 0:
                 last_prompt_tokens = int(usage["prompt_tokens"])
-                last_est_tokens = estimate_tokens(messages)
+                last_est_tokens = estimate_tokens(messages, schema=schema)
             if metrics_box is not None:
                 last_m = (_TURN_OPTS.get() or {}).get("_last_metrics") or {}
                 if last_m.get("ttft_ms") is not None and metrics_box.get("ttft_ms") is None:
@@ -4077,6 +4103,11 @@ async def _run_turn_inner(
         })
         return "failed", limit_err
     finally:
+        if stateful and touched_files:
+            try:
+                store.upsert_session_state(session_id, touched_files=sorted(touched_files))
+            except Exception:
+                pass
         ctx_index_mod.reset_ctx_scope(ctx_tok)
         tools.reset_project_context(proj_tok)
         _TURN_OPTS.reset(turn_tok)

@@ -19,7 +19,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 import httpx
 
@@ -944,6 +944,7 @@ def purge(
 ) -> int:
     filter_sql, args = _purge_scope_sql(session_id=session_id, owner=owner, allow_legacy=allow_legacy)
     with closing(_con()) as con:
+        con.execute("BEGIN IMMEDIATE")
         try:
             src_filter = filter_sql.replace("source_id=?", "id=?")
             con.execute(
@@ -964,6 +965,55 @@ def purge(
             raise
     if _qdrant_url():
         _qdrant_delete(session_id=session_id, owner=owner, allow_legacy=allow_legacy)
+    return deleted
+
+
+def purge_sessions(
+    session_ids: Iterable[str],
+    owner: str | None = None,
+    allow_legacy: bool = False,
+) -> int:
+    """Purge Context Vault entries for specific non-empty session_ids only (never touches account-wide session_id='')."""
+    clean_sids = list(dict.fromkeys(str(s).strip() for s in session_ids if str(s or "").strip()))
+    if not clean_sids:
+        return 0
+    owner_clause = ""
+    owner_args: list[Any] = []
+    if owner is not None:
+        if allow_legacy:
+            owner_clause = " AND (owner=? OR owner='')"
+            owner_args = [owner]
+        else:
+            owner_clause = " AND owner=?"
+            owner_args = [owner]
+    deleted = 0
+    with closing(_con()) as con:
+        con.execute("BEGIN IMMEDIATE")
+        try:
+            for offset in range(0, len(clean_sids), 400):
+                batch = clean_sids[offset:offset + 400]
+                ph = ",".join("?" for _ in batch)
+                filter_sql = f"session_id IN ({ph}){owner_clause}"
+                args = [*batch, *owner_args]
+                con.execute(
+                    f"DELETE FROM ctx_chunk_vec WHERE source_id IN (SELECT id FROM ctx_sources WHERE {filter_sql})",
+                    args,
+                )
+                con.execute(
+                    f"DELETE FROM ctx_chunk_meta WHERE source_id IN (SELECT id FROM ctx_sources WHERE {filter_sql})",
+                    args,
+                )
+                cur = con.execute(f"DELETE FROM ctx_sources WHERE {filter_sql}", args)
+                con.execute(f"DELETE FROM ctx_fts WHERE {filter_sql}", args)
+                deleted += max(0, int(cur.rowcount or 0))
+            con.commit()
+        except BaseException:
+            if con.in_transaction:
+                con.rollback()
+            raise
+    if _qdrant_url():
+        for sid in clean_sids:
+            _qdrant_delete(session_id=sid, owner=owner, allow_legacy=allow_legacy)
     return deleted
 
 

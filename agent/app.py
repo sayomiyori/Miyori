@@ -1766,9 +1766,10 @@ async def api_drop_all_sessions(confirm: int = 0, user: str = Depends(auth)) -> 
         raise HTTPException(400, "confirm=1 required")
     allow_leg = _allow_legacy(user)
     core.cancel_owner_turns(owner=user, allow_legacy=allow_leg)
-    deleted = await asyncio.to_thread(store.drop_all_sessions, owner=user, allow_legacy=allow_leg)
-    await asyncio.to_thread(ctx_index_mod.purge, owner=user, allow_legacy=allow_leg)
-    return JSONResponse({"ok": True, "deleted": deleted})
+    deleted_sids = await asyncio.to_thread(store.drop_all_sessions_ids, owner=user, allow_legacy=allow_leg)
+    if deleted_sids:
+        await asyncio.to_thread(ctx_index_mod.purge_sessions, deleted_sids, owner=user, allow_legacy=allow_leg)
+    return JSONResponse({"ok": True, "deleted": len(deleted_sids)})
 
 
 @app.post("/api/sessions")

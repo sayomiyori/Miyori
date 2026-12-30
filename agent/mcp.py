@@ -215,7 +215,7 @@ def extract_mcp_widgets(result: Any, _depth: int = 0) -> list[dict[str, Any]]:
             return []
         try:
             data = json.loads(s)
-        except ValueError:
+        except (ValueError, RecursionError):
             return []
 
     candidates: list[Any] = []

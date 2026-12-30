@@ -24,9 +24,11 @@ import time
 from typing import Any, AsyncIterator
 import weakref
 
+import anyio
 import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
+from starlette.background import BackgroundTask
 
 try:
     from .trace_proxy import (
@@ -162,7 +164,6 @@ async def refresh_registry(force: bool = False) -> dict[str, dict[str, str]]:
             return _registry
         if _last_refresh_attempt_at > 0.0 and (now - _last_refresh_attempt_at) < _REFRESH_COOLDOWN_S:
             return _registry
-        _last_refresh_attempt_at = now
         found: dict[str, dict[str, str]] = {}
 
         async def _probe_one(up: dict[str, str]) -> list[tuple[str, dict[str, str]]]:
@@ -183,7 +184,10 @@ async def refresh_registry(force: bool = False) -> dict[str, dict[str, str]]:
                     await _close_client(cli)
             return items
 
-        results = await asyncio.gather(*(_probe_one(up) for up in UPSTREAMS))
+        try:
+            results = await asyncio.gather(*(_probe_one(up) for up in UPSTREAMS))
+        finally:
+            _last_refresh_attempt_at = time.monotonic()
         for batch in results:
             for mid, up in batch:
                 found[mid] = up
@@ -286,6 +290,7 @@ async def chat(request: Request) -> Any:
         return JSONResponse(data)
 
     cli, owned = _shared_client(trust_env)
+    resp: Any = None
     try:
         req = cli.build_request(
             "POST",
@@ -296,21 +301,47 @@ async def chat(request: Request) -> Any:
         resp = await cli.send(req, stream=True)
     except httpx.HTTPError as exc:
         if owned:
-            await _close_client(cli)
+            with anyio.CancelScope(shield=True):
+                await _close_client(cli)
         return JSONResponse({"detail": str(exc)}, status_code=502)
+    except BaseException:
+        with anyio.CancelScope(shield=True):
+            try:
+                if resp is not None:
+                    await resp.aclose()
+            finally:
+                if owned:
+                    await _close_client(cli)
+        raise
 
     if resp.status_code != 200:
         try:
             err_raw = await resp.aread()
         finally:
-            await resp.aclose()
-            if owned:
-                await _close_client(cli)
+            with anyio.CancelScope(shield=True):
+                try:
+                    await resp.aclose()
+                finally:
+                    if owned:
+                        await _close_client(cli)
         try:
             err_body = json.loads(err_raw) if err_raw else {"detail": "upstream error"}
         except ValueError:
             err_body = {"detail": err_raw[:400].decode("utf-8", "replace") or "upstream error"}
         return JSONResponse(err_body, status_code=resp.status_code)
+
+    closed = [False]
+
+    async def _cleanup_stream() -> None:
+        if closed[0]:
+            return
+        closed[0] = True
+        with anyio.CancelScope(shield=True):
+            try:
+                await resp.aclose()
+            finally:
+                if owned:
+                    await _close_client(cli)
 
     async def relay() -> AsyncIterator[bytes]:
         ttft: float | None = None
@@ -369,12 +400,11 @@ async def chat(request: Request) -> Any:
             yield _sse({"error": {"message": str(exc)}}).encode()
             yield b"data: [DONE]\n\n"
         finally:
-            await resp.aclose()
-            if owned:
-                await _close_client(cli)
+            await _cleanup_stream()
 
     return StreamingResponse(relay(), media_type="text/event-stream",
-                             headers={"Cache-Control": "no-store"})
+                             headers={"Cache-Control": "no-store"},
+                             background=BackgroundTask(_cleanup_stream))
 
 
 @app.api_route("/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"])
