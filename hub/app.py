@@ -222,7 +222,7 @@ async def probe(target: dict) -> dict:
             if r.status_code == 200:
                 info["online"] = True
                 info["models"] = [m.get("id") or m.get("name") for m in r.json().get("data", [])]
-            if target["kind"] == "llama.cpp":
+            if target.get("kind") == "llama.cpp":
                 p = await cli.get(f"{base}/props", headers=headers)
                 if p.status_code == 200:
                     props = p.json()
@@ -340,7 +340,7 @@ async def api_state(_: str = Depends(auth)) -> JSONResponse:
 @app.post("/api/bench/{target_id}")
 async def api_bench(target_id: str, _: str = Depends(auth)) -> JSONResponse:
     target = next((t for t in TARGETS if t["id"] == target_id), None)
-    if target is None or not target["bench"]:
+    if target is None or not bool(target.get("bench")):
         raise HTTPException(404, "unknown target")
     return JSONResponse(await bench(target))
 
@@ -349,7 +349,7 @@ async def api_bench(target_id: str, _: str = Depends(auth)) -> JSONResponse:
 async def api_bench_all(_: str = Depends(auth)) -> JSONResponse:
     out = []
     for t in TARGETS:
-        if t["bench"]:
+        if t.get("bench"):
             out.append(await bench(t))
     return JSONResponse({"runs": out})
 
@@ -535,10 +535,27 @@ function mmsg(text, bad){
   el.classList.toggle('bad', !!bad);
 }
 
-async function loadModels(){
-  try { M = await call('api/models', undefined, 'GET'); renderSwitch();
-    syncTestModels(); loadTestState(); mmsg(''); }
-  catch(e){ $('models').innerHTML = '<div class="dim">catalog is not answering: '+esc(e.message||e)+'</div>'; }
+let modelsDirty = false, rolesDirty = false;
+function isEditingIn(root){
+  const a = document.activeElement;
+  return Boolean(a && root && root.contains(a) && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName));
+}
+['input', 'change'].forEach(ev => {
+  $('models').addEventListener(ev, () => { modelsDirty = true; });
+  $('roles').addEventListener(ev, () => { rolesDirty = true; });
+});
+
+async function loadModels(fromTimer){
+  try {
+    M = await call('api/models', undefined, 'GET');
+    if (!fromTimer) { modelsDirty = false; rolesDirty = false; }
+    renderSwitch(Boolean(fromTimer));
+    syncTestModels(); loadTestState();
+    if (!fromTimer) mmsg('');
+  }
+  catch(e){
+    if (!fromTimer) $('models').innerHTML = '<div class="dim">catalog is not answering: '+esc(e.message||e)+'</div>';
+  }
 }
 
 function gpuName(i){
@@ -546,11 +563,11 @@ function gpuName(i){
   return g ? g.name.replace('NVIDIA ','') : 'GPU ' + i;
 }
 
-function renderSwitch(){
+function renderSwitch(fromTimer){
   if (!M) return;
   renderGpus();
-  renderRoles();
-  renderProfiles();
+  if (!fromTimer || (!rolesDirty && !isEditingIn($('roles')))) renderRoles();
+  if (!fromTimer || (!modelsDirty && !isEditingIn($('models')))) renderProfiles();
 }
 
 function renderGpus(){
@@ -868,7 +885,7 @@ $('testmodel').onchange = () => {
   T = null; $('tsum').innerHTML = ''; $('tests').innerHTML = ''; loadTestState();
 };
 
-$('refresh').onclick = () => loadModels();
+$('refresh').onclick = () => loadModels(false);
 $('checkbtn').onclick = async (e) => {
   e.target.disabled = true;
   $('checkmsg').textContent = 'checking…';
@@ -893,15 +910,24 @@ $('addmodel').onclick = async () => {
   } catch(e){ mmsg('error: ' + (e.message||e), true); }
 };
 
-$('bench').onclick = async (e) => {
-  e.target.disabled = true;
+$('bench').onclick = async () => {
+  const btn = $('bench');
+  btn.disabled = true;
   $('benchmsg').textContent = 'benchmark running…';
-  const r = await fetch('api/bench',{method:'POST', headers:{'X-Miyori-Request':'1'}}); const d = await r.json();
-  $('benchmsg').textContent = (d.runs||[]).map(x=>x.target+': '+(x.ok?fmt(x.gen_tps)+' tok/s':'error')).join(' · ');
-  setTimeout(()=>location.reload(), 1200);
+  try {
+    const r = await fetch('api/bench',{method:'POST', headers:{'X-Miyori-Request':'1'}});
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const d = await r.json();
+    $('benchmsg').textContent = (d.runs||[]).map(x=>x.target+': '+(x.ok?fmt(x.gen_tps)+' tok/s':'error')).join(' · ');
+    setTimeout(()=>location.reload(), 1200);
+  } catch(err) {
+    $('benchmsg').textContent = 'error: ' + (err && err.message ? err.message : err);
+  } finally {
+    btn.disabled = false;
+  }
 };
 
-loadModels();
-setInterval(loadModels, 30000);
+loadModels(false);
+setInterval(() => loadModels(true), 30000);
 </script></body></html>
 """
