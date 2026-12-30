@@ -42,15 +42,64 @@ def test_agent_and_hub_security_headers_and_no_store(monkeypatch, tmp_path):
         assert r_hub_api.headers.get("cache-control") == "no-store"
 
 
+def test_agent_sandbox_preview_inline_and_media_cache_headers(monkeypatch, tmp_path):
+    from agent import app as agent_app
+    from agent import store as agent_store
+
+    monkeypatch.setattr(agent_store, "DB", tmp_path / "agent.sqlite")
+    monkeypatch.setattr(agent_store, "_INITIALIZED_DBS", set())
+    ws_dir = tmp_path / "ws"
+    ws_dir.mkdir()
+    (ws_dir / "demo.html").write_text("<h1>demo</h1>", encoding="utf-8")
+    media_dir = tmp_path / "media"
+    media_dir.mkdir()
+    (media_dir / "sample.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+
+    monkeypatch.setattr(agent_app, "_user_default_workspace", lambda _user: ws_dir)
+    monkeypatch.setattr(agent_app, "_user_media_dir", lambda _user: media_dir)
+    agent_app.app.dependency_overrides[agent_app.auth] = lambda: "alice"
+    try:
+        with TestClient(agent_app.app) as cli:
+            r_inline = cli.get("/api/workspace/file", params={"path": "demo.html", "inline": 1})
+            assert r_inline.status_code == 200
+            inline_csp = r_inline.headers.get("content-security-policy", "")
+            assert "sandbox " in inline_csp
+            assert "frame-ancestors 'self'" in inline_csp
+            assert r_inline.headers.get("x-frame-options") == "SAMEORIGIN"
+            assert r_inline.headers.get("cache-control") == "no-store"
+
+            ptok = agent_app._sign_preview_token("ws:alice")
+            r_prev = cli.get(f"/api/workspace/preview/alice/{ptok}/demo.html")
+            assert r_prev.status_code == 200
+            prev_csp = r_prev.headers.get("content-security-policy", "")
+            assert "sandbox " in prev_csp
+            assert "frame-ancestors 'self'" in prev_csp
+            assert r_prev.headers.get("x-frame-options") == "SAMEORIGIN"
+            assert r_prev.headers.get("cache-control") == "no-store"
+
+            r_media = cli.get("/api/media/file/sample.png")
+            assert r_media.status_code == 200
+            assert r_media.headers.get("cache-control") == "private, no-cache"
+            assert r_media.headers.get("x-content-type-options") == "nosniff"
+            assert r_media.headers.get("x-frame-options") == "SAMEORIGIN"
+    finally:
+        agent_app.app.dependency_overrides.pop(agent_app.auth, None)
+
+
 def test_web_security_headers_proxy_timeout_and_grafana_sandbox():
     next_cfg = (ROOT / "web" / "next.config.ts").read_text(encoding="utf-8")
     for header in ("X-Frame-Options", "Content-Security-Policy", "X-Content-Type-Options", "Referrer-Policy", "Permissions-Policy"):
         assert header in next_cfg
+    assert 'source: "/((?!agent(?:/|$)|hub(?:/|$)).*)"' in next_cfg
 
     proxy_src = (ROOT / "web" / "src" / "lib" / "proxy.ts").read_text(encoding="utf-8")
     assert "600_000" in proxy_src
     assert "headersTimeout" in proxy_src
     assert '"permissions-policy"' in proxy_src
+    assert "proxyDispatcherPromise" in proxy_src
+    assert "cachedProxyDispatcher" not in proxy_src
+    assert "function proxyErrorJson(" in proxy_src
+    assert "PROXY_ERROR_HEADERS" in proxy_src
 
     tv_src = (ROOT / "web" / "src" / "components" / "TelemetryView.tsx").read_text(encoding="utf-8")
     assert 'sandbox="allow-scripts allow-same-origin allow-forms"' in tv_src
@@ -71,6 +120,10 @@ def test_wcag22_aa_and_motion_polish_contracts():
     assert "background-position: 120%" not in css
     assert "@keyframes miyoriShimmer" in css and "opacity: 0.62;" in css
     assert "0.01ms !important" not in css
+    reduced_css = css.split("@media (prefers-reduced-motion: reduce)", 1)[1]
+    assert "*, *::before, *::after" not in reduced_css
+    assert "*::before" not in reduced_css
+    assert "scroll-behavior: auto !important;" in reduced_css
 
     rudex = (ROOT / "web" / "src" / "lib" / "rudex-themes.ts").read_text(encoding="utf-8")
     assert '"#8f5608"' in rudex
@@ -81,6 +134,9 @@ def test_wcag22_aa_and_motion_polish_contracts():
     assert 'href="#main-content"' in ui_html
     assert "createElement('button')" in ui_html
     assert "prefers-reduced-motion" in ui_html
+    assert "--ac2:#d87a78;" in ui_html
+    assert "--ac2:#b3504e;" not in ui_html
+    assert "e.isComposing || e.keyCode === 229" in ui_html
 
     hub_css = (ROOT / "hub" / "style.css").read_text(encoding="utf-8")
     assert "scroll-padding-top:" in hub_css
@@ -94,6 +150,14 @@ def test_wcag22_aa_and_motion_polish_contracts():
     assert "isComposing" in shell_src
     assert "lg:group-focus-within:flex" in shell_src
     assert "useFocusTrap(mobileDrawerRef" in shell_src
+    assert 'matchMedia("(min-width: 1024px)")' in shell_src
+
+    focus_trap_src = (ROOT / "web" / "src" / "lib" / "use-focus-trap.ts").read_text(encoding="utf-8")
+    assert "container.getClientRects().length === 0" in focus_trap_src
+
+    chat_src = (ROOT / "web" / "src" / "components" / "ChatView.tsx").read_text(encoding="utf-8")
+    assert "e.nativeEvent.isComposing || e.keyCode === 229" in chat_src
+    assert "hadActiveRunRef" in chat_src
 
     drawer_src = (ROOT / "web" / "src" / "components" / "ArtifactDrawer.tsx").read_text(encoding="utf-8")
     assert "useFocusTrap(asideRef" in drawer_src
@@ -103,6 +167,11 @@ def test_wcag22_aa_and_motion_polish_contracts():
     hud_src = (ROOT / "web" / "src" / "components" / "TelemetryHud.tsx").read_text(encoding="utf-8")
     assert "cycleFloatingCorner" in hud_src
     assert "handleDragKeyDown" in hud_src
+    docked_collapsed = hud_src.split('if (mode === "docked" && collapsed)', 1)[1].split("const cardBody", 1)[0]
+    assert docked_collapsed.count("min-h-6 min-w-6") == 3
+
+    office_src = (ROOT / "web" / "src" / "components" / "OfficePreview.tsx").read_text(encoding="utf-8")
+    assert "if (e.defaultPrevented) return;" in office_src
 
 
 def test_deps_docker_gitguardian_and_lean_cleanup():
@@ -126,6 +195,16 @@ def test_deps_docker_gitguardian_and_lean_cleanup():
     assert compose.count("mem_limit:") >= 7
     assert compose.count("pids_limit:") >= 7
     assert compose.count("healthcheck:") >= 6
+    for env_name, port in (
+        ("DOCS_PORT", 9101),
+        ("COMFY_PORT", 9102),
+        ("ONEC_PORT", 9103),
+        ("MEDIA_PORT", 9104),
+        ("SHELL_PORT", 9105),
+        ("EIS_MCP_PORT", 9106),
+    ):
+        assert f"int(os.environ.get('{env_name}') or {port})" in compose
+        assert f", {port})" not in compose
 
     # PostCSS override >= 8.5.23 in web/package.json and lockfile
     pkg = json.loads((ROOT / "web" / "package.json").read_text(encoding="utf-8"))

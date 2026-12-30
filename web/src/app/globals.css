@@ -483,6 +483,9 @@ html[data-ui-style="opencode"] .miyori-composer-box {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto !important;
+  }
   .animate-pulse,
   .animate-spin,
   .miyori-breathe-dot::before,
@@ -508,11 +511,10 @@ html[data-ui-style="opencode"] .miyori-composer-box {
     transform: none !important;
     transition: opacity 120ms ease !important;
   }
-  *,
-  *::before,
-  *::after {
-    scroll-behavior: auto !important;
-    transition-property: opacity, color, background-color, border-color !important;
-    transition-duration: 120ms !important;
+  button,
+  a,
+  select {
+    transition-property: opacity, color, background-color, border-color;
+    transition-duration: 120ms;
   }
 }

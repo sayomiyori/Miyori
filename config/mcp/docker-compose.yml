@@ -30,7 +30,7 @@ services:
     mem_limit: 1g
     pids_limit: 256
     healthcheck:
-      test: ["CMD", "python", "-c", "import os,socket; s=socket.create_connection(('127.0.0.1', int(os.environ.get('DOCS_PORT', 9101))), 2); s.close()"]
+      test: ["CMD", "python", "-c", "import os,socket; s=socket.create_connection(('127.0.0.1', int(os.environ.get('DOCS_PORT') or 9101)), 2); s.close()"]
       interval: 30s
       timeout: 5s
       retries: 3
@@ -63,7 +63,7 @@ services:
     mem_limit: 1g
     pids_limit: 256
     healthcheck:
-      test: ["CMD", "python", "-c", "import os,socket; s=socket.create_connection(('127.0.0.1', int(os.environ.get('COMFY_PORT', 9102))), 2); s.close()"]
+      test: ["CMD", "python", "-c", "import os,socket; s=socket.create_connection(('127.0.0.1', int(os.environ.get('COMFY_PORT') or 9102)), 2); s.close()"]
       interval: 30s
       timeout: 5s
       retries: 3
@@ -101,7 +101,7 @@ services:
     mem_limit: 512m
     pids_limit: 128
     healthcheck:
-      test: ["CMD", "python", "-c", "import os,socket; s=socket.create_connection(('127.0.0.1', int(os.environ.get('ONEC_PORT', 9103))), 2); s.close()"]
+      test: ["CMD", "python", "-c", "import os,socket; s=socket.create_connection(('127.0.0.1', int(os.environ.get('ONEC_PORT') or 9103)), 2); s.close()"]
       interval: 30s
       timeout: 5s
       retries: 3
@@ -138,7 +138,7 @@ services:
     mem_limit: 1g
     pids_limit: 256
     healthcheck:
-      test: ["CMD", "python", "-c", "import os,socket; s=socket.create_connection(('127.0.0.1', int(os.environ.get('MEDIA_PORT', 9104))), 2); s.close()"]
+      test: ["CMD", "python", "-c", "import os,socket; s=socket.create_connection(('127.0.0.1', int(os.environ.get('MEDIA_PORT') or 9104)), 2); s.close()"]
       interval: 30s
       timeout: 5s
       retries: 3
@@ -170,7 +170,7 @@ services:
     mem_limit: 512m
     pids_limit: 128
     healthcheck:
-      test: ["CMD", "python", "-c", "import os,socket; s=socket.create_connection(('127.0.0.1', int(os.environ.get('SHELL_PORT', 9105))), 2); s.close()"]
+      test: ["CMD", "python", "-c", "import os,socket; s=socket.create_connection(('127.0.0.1', int(os.environ.get('SHELL_PORT') or 9105)), 2); s.close()"]
       interval: 30s
       timeout: 5s
       retries: 3
@@ -237,7 +237,7 @@ services:
     mem_limit: 1g
     pids_limit: 256
     healthcheck:
-      test: ["CMD", "python", "-c", "import os,socket; s=socket.create_connection(('127.0.0.1', int(os.environ.get('EIS_MCP_PORT', 9106))), 2); s.close()"]
+      test: ["CMD", "python", "-c", "import os,socket; s=socket.create_connection(('127.0.0.1', int(os.environ.get('EIS_MCP_PORT') or 9106)), 2); s.close()"]
       interval: 30s
       timeout: 5s
       retries: 3

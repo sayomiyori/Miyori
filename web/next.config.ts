@@ -13,7 +13,7 @@ const nextConfig: NextConfig = {
   async headers() {
     return [
       {
-        source: "/(.*)",
+        source: "/((?!agent(?:/|$)|hub(?:/|$)).*)",
         headers: SECURITY_HEADERS,
       },
     ];

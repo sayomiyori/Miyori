@@ -236,6 +236,7 @@ function PptxViewer({ data, ru }: { data: Extract<OfficePreviewPayload, { kind: 
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA") return;
       if (e.key === "ArrowLeft") setIdx((i) => Math.max(0, i - 1));

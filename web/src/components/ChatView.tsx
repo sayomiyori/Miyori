@@ -2041,10 +2041,20 @@ export function ChatView(props: ChatViewProps) {
     [holoImpulse, composerFocused, draft, listening, isDragging, uploadingCount, aimOffset],
   );
 
+  const hadActiveRunRef = useRef(false);
+  const liveSessionKeyRef = useRef(sessionKey);
+  if (liveSessionKeyRef.current !== sessionKey) {
+    liveSessionKeyRef.current = sessionKey;
+    hadActiveRunRef.current = isRunning;
+  } else if (isRunning) {
+    hadActiveRunRef.current = true;
+  }
+
   const livePhaseAnnouncement = useMemo(() => {
     const last = messages.length > 0 ? messages[messages.length - 1] : null;
     if (!last || last.role !== "assistant") return "";
     if (!isRunning) {
+      if (!hadActiveRunRef.current) return "";
       if (last.error) return ru ? "Завершено с ошибкой." : "Response finished with error.";
       return last.text.trim() ? (ru ? "Ответ готов." : "Response ready.") : "";
     }
@@ -2057,7 +2067,7 @@ export function ChatView(props: ChatViewProps) {
     if (last.reasoning) return ru ? "Модель размышляет." : "Model is thinking.";
     if (last.stage) return last.stage;
     return ru ? "Подключение к модели." : "Connecting to model.";
-  }, [messages, isRunning, lang, ru]);
+  }, [messages, isRunning, lang, ru, sessionKey]);
 
   return (
     <AssistantRuntimeProvider runtime={runtime}>
@@ -2665,6 +2675,7 @@ export function ChatView(props: ChatViewProps) {
                 onBlur={() => setComposerFocused(false)}
                 onChange={(e) => updateDraft(e.target.value)}
                 onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                   if (filteredSlash.length > 0) {
                     if (e.key === "ArrowDown") {
                       e.preventDefault();

@@ -115,8 +115,8 @@ async def _traceparent_middleware(request: Request, call_next):
         "Permissions-Policy",
         "camera=(), geolocation=(), payment=(), usb=(), microphone=(self)",
     )
+    response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
     if "content-security-policy" not in response.headers:
-        response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
         response.headers.setdefault("Content-Security-Policy", "frame-ancestors 'self'")
     path = request.url.path or ""
     if path.startswith("/api/") or path.startswith("/v1/"):
@@ -2075,7 +2075,8 @@ def _raw_file_response(raw: bytes, path: str, *, download: int = 0, inline: int 
         }
         if not mime.startswith("application/pdf"):
             headers["Content-Security-Policy"] = (
-                "sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob: https:;"
+                "sandbox allow-scripts allow-forms; frame-ancestors 'self'; "
+                "default-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob: https:;"
             )
         return Response(content=raw, media_type=mime, headers=headers)
     return JSONResponse({"ok": True, "path": path, "content": raw.decode("utf-8", errors="replace"), "size": len(raw)})
@@ -2138,7 +2139,8 @@ def _preview_response(raw: bytes, relpath: str) -> Response:
         headers["Content-Disposition"] = "inline"
     else:
         headers["Content-Security-Policy"] = (
-            "sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob: https:;"
+            "sandbox allow-scripts allow-forms; frame-ancestors 'self'; "
+            "default-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob: https:;"
         )
     return Response(
         content=raw,
@@ -2603,7 +2605,10 @@ async def api_media_file(name: str, user: str = Depends(auth)) -> FileResponse:
     target = (media_dir / name).resolve()
     if media_dir not in target.parents or not target.is_file() or target.suffix.lower() not in _ALLOWED_MEDIA_EXTS:
         raise HTTPException(404, "media file not found")
-    return FileResponse(target, headers={"X-Content-Type-Options": "nosniff"})
+    return FileResponse(
+        target,
+        headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-cache"},
+    )
 
 
 def _normalize_mcp_media_result(res: dict[str, Any]) -> dict[str, Any]:

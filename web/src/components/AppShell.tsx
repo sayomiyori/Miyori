@@ -288,6 +288,20 @@ export function AppShell() {
 
   useFocusTrap(mobileDrawerRef, drawerOpen && !prefs.zenMode);
 
+  useEffect(() => {
+    if (!drawerOpen || typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia("(min-width: 1024px)");
+    if (mq.matches) {
+      setDrawerOpen(false);
+      return;
+    }
+    const onChange = (e: MediaQueryListEvent) => {
+      if (e.matches) setDrawerOpen(false);
+    };
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, [drawerOpen]);
+
   const broadcastSync = useCallback((type: "sessions_changed") => {
     try {
       syncChannelRef.current?.postMessage({ type });

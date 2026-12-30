@@ -336,7 +336,7 @@ export function TelemetryHud({
             onClick={onToggleMode}
             title={ru ? "Открепить (свободное перемещение)" : "Undock (free floating HUD)"}
             aria-label={ru ? "Открепить HUD" : "Undock HUD"}
-            className="cursor-pointer rounded p-0.5 text-[var(--muted)] hover:text-[var(--accent)]"
+            className="inline-flex min-h-6 min-w-6 cursor-pointer items-center justify-center rounded p-0.5 text-[var(--muted)] hover:text-[var(--accent)]"
           >
             <PinOff className="h-3.5 w-3.5" />
           </button>
@@ -345,7 +345,7 @@ export function TelemetryHud({
             onClick={onToggleCollapsed}
             title={ru ? "Развернуть HUD" : "Expand HUD"}
             aria-label={ru ? "Развернуть HUD" : "Expand HUD"}
-            className="cursor-pointer rounded p-0.5 text-[var(--muted)] hover:text-[var(--text)]"
+            className="inline-flex min-h-6 min-w-6 cursor-pointer items-center justify-center rounded p-0.5 text-[var(--muted)] hover:text-[var(--text)]"
           >
             <ChevronUp className="h-3.5 w-3.5" />
           </button>
@@ -354,7 +354,7 @@ export function TelemetryHud({
             onClick={onClose}
             title={ru ? "Скрыть HUD" : "Hide HUD"}
             aria-label={ru ? "Скрыть HUD" : "Hide HUD"}
-            className="cursor-pointer rounded p-0.5 text-[var(--muted)] hover:text-[var(--danger)]"
+            className="inline-flex min-h-6 min-w-6 cursor-pointer items-center justify-center rounded p-0.5 text-[var(--muted)] hover:text-[var(--danger)]"
           >
             <X className="h-3.5 w-3.5" />
           </button>

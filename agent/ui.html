@@ -14,7 +14,7 @@
 html[data-theme="dark"]{
   --bg:#121011;--pnl:#191617;--pnl2:#201c1e;--line:#2e282a;--line2:#3d3437;
   --tx:#f3efef;--tx2:#d2c8c8;--dm:#96898b;
-  --ac:#c96563;--ac2:#b3504e;--ac-soft:#251819;--ac-bd:#4d2c2d;--on-ac:#121011;
+  --ac:#c96563;--ac2:#d87a78;--ac-soft:#251819;--ac-bd:#4d2c2d;--on-ac:#121011;
   --ok:#4ade80;--warn:#f59e0b;--no:#f87171;
 }
 *{box-sizing:border-box}
@@ -569,6 +569,7 @@ document.querySelector('main').addEventListener('click', ()=>{
   if (sidebarEl.classList.contains('open')) sidebarEl.classList.remove('open');
 });
 document.getElementById('text').addEventListener('keydown', e=>{
+  if (e.isComposing || e.keyCode === 229) return;
   if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) send();
 });
 document.getElementById('new').onclick = ()=>{
