@@ -850,7 +850,7 @@ def ctx_search(query: str, source_id: str = "", limit: int = 5) -> dict:
     return _ctx_idx.search(
         query,
         session_id=scope.get("session_id", ""),
-        owner=scope.get("owner") or None,
+        owner=scope["owner"] if "owner" in scope else None,
         allow_legacy=bool(scope.get("allow_legacy")),
         source_id=source_id,
         limit=limit,
@@ -935,7 +935,7 @@ def ctx_stats_tool() -> dict:
     scope = _ctx_idx.current_ctx_scope()
     return _ctx_idx.stats(
         session_id=scope.get("session_id", ""),
-        owner=scope.get("owner") or None,
+        owner=scope["owner"] if "owner" in scope else None,
         allow_legacy=bool(scope.get("allow_legacy")),
     )
 
@@ -966,7 +966,7 @@ def device_exec(
         device_id,
         action,
         params,
-        owner=scope.get("owner") or None,
+        owner=scope["owner"] if "owner" in scope else None,
         allow_legacy=bool(scope.get("allow_legacy")),
         timeout=max(5.0, eff_timeout),
     )
@@ -1021,7 +1021,7 @@ def memory_graph_query(
 
     scope = _ctx_idx.current_ctx_scope()
     return _mg.query_graph(
-        scope.get("owner") or None,
+        scope["owner"] if "owner" in scope else None,
         query=query,
         subject=subject,
         predicate=predicate,

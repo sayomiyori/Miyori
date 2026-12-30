@@ -687,10 +687,10 @@ async def api_delete_user(username: str, info: dict[str, Any] = Depends(auth_inf
     _require_admin(info)
     if username == USER:
         raise HTTPException(400, "cannot delete bootstrap admin")
-    core.cancel_owner_turns(owner=username, allow_legacy=False)
+    await core.cancel_owner_turns_and_wait(owner=username, allow_legacy=False, timeout=5.0)
     if not store.delete_user(username):
         raise HTTPException(404, "user not found")
-    devices_mod.revoke_owner_devices(username)
+    devices_mod.purge_owner_devices(username)
     await asyncio.to_thread(ctx_index_mod.purge, username)
     if store._VALID_USER_RE.fullmatch(username):
         ws_root = core.WORKSPACE.resolve()
@@ -751,9 +751,9 @@ async def v1_chat(request: Request) -> StreamingResponse:
         raise HTTPException(400, "bad json") from None
     if body.get("model") == status_report.MODEL_ID:
         return await status_report.completion(bool(body.get("stream")))
-    owner = "" if caller == "api" else caller
+    owner = USER if caller == "api" else caller
     _require_reader(owner)
-    allow_leg = True if caller == "api" else _allow_legacy(caller)
+    allow_leg = _allow_legacy(owner)
     messages = body.get("messages") or []
     history: list[dict] = []
     text = ""
@@ -799,7 +799,7 @@ async def v1_chat(request: Request) -> StreamingResponse:
             await queue.put(event)
 
     tid = "turn_" + os.urandom(6).hex()
-    turn_owner = "" if caller == "api" else caller
+    turn_owner = owner
     cancel_ev = core.register_turn(tid, sid, owner=turn_owner, allow_legacy=allow_leg)
 
     async def worker() -> None:
@@ -1099,7 +1099,8 @@ async def api_devices_pair_start(body: DevicePairStartIn, user: str = Depends(au
 
 @app.post("/api/devices/pair")
 async def api_devices_pair_complete(request: Request, body: DevicePairCompleteIn) -> JSONResponse:
-    auth_limiter.check(request, "device_pair")
+    rate_key = _token_rate_key("pair", body.code)
+    auth_limiter.check(request, rate_key)
     try:
         dev = devices_mod.complete_pairing(
             body.code,
@@ -1109,12 +1110,12 @@ async def api_devices_pair_complete(request: Request, body: DevicePairCompleteIn
             capabilities=body.capabilities,
         )
     except ValueError as exc:
-        auth_limiter.record_failure(request, "device_pair")
+        auth_limiter.record_failure(request, rate_key)
         raise HTTPException(400, str(exc)) from exc
     except PermissionError as exc:
-        auth_limiter.record_failure(request, "device_pair")
+        auth_limiter.record_failure(request, rate_key)
         raise HTTPException(401, str(exc)) from exc
-    auth_limiter.record_success(request, "device_pair")
+    auth_limiter.record_success(request, rate_key)
     return JSONResponse(dev)
 
 
@@ -1149,7 +1150,7 @@ async def api_devices_reply(request: Request, req_id: str, body: DeviceReplyIn) 
 async def api_skills_save(body: SkillIn, info: dict[str, Any] = Depends(auth_info)) -> JSONResponse:
     _require_admin(info)
     try:
-        saved = core.skills_mod.save_skill(body.name, body.description, body.body)
+        saved = await asyncio.to_thread(core.skills_mod.save_skill, body.name, body.description, body.body)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     core.tools.register_skills(core.skills_mod)
@@ -1159,7 +1160,7 @@ async def api_skills_save(body: SkillIn, info: dict[str, Any] = Depends(auth_inf
 @app.delete("/api/skills/{name}")
 async def api_skills_delete(name: str, info: dict[str, Any] = Depends(auth_info)) -> JSONResponse:
     _require_admin(info)
-    if not core.skills_mod.delete_skill(name):
+    if not await asyncio.to_thread(core.skills_mod.delete_skill, name):
         raise HTTPException(404, "skill not found")
     core.tools.register_skills(core.skills_mod)
     return JSONResponse({"ok": True})
@@ -2375,7 +2376,7 @@ async def api_providers(_: str = Depends(auth)) -> JSONResponse:
 async def api_save_provider(body: ProviderIn, info: dict[str, Any] = Depends(auth_info)) -> JSONResponse:
     _require_admin(info)
     try:
-        saved = providers_mod.upsert_provider(body.model_dump(exclude_none=True))
+        saved = await asyncio.to_thread(providers_mod.upsert_provider, body.model_dump(exclude_none=True))
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     return JSONResponse({"provider": saved})
@@ -2384,7 +2385,7 @@ async def api_save_provider(body: ProviderIn, info: dict[str, Any] = Depends(aut
 @app.delete("/api/providers/{pid}")
 async def api_delete_provider(pid: str, info: dict[str, Any] = Depends(auth_info)) -> JSONResponse:
     _require_admin(info)
-    if not providers_mod.delete_provider(pid):
+    if not await asyncio.to_thread(providers_mod.delete_provider, pid):
         raise HTTPException(404, "provider not found")
     return JSONResponse({"ok": True})
 
@@ -3247,7 +3248,8 @@ async def api_chat(request: Request, body: ChatIn, user: str = Depends(auth)) ->
     raw_images = [img.strip() for img in body.images[:6] if isinstance(img, str) and img.strip()]
     saved_images = [] if is_ephemeral else await asyncio.to_thread(_persist_user_images, raw_images, user)
     clean_attachments: list[dict[str, Any]] = []
-    member_roots = None if _allow_legacy(user) else _member_allowed_roots(user)
+    chat_user_info = store.get_user_public(user, admin_user=USER)
+    member_roots = None if _is_admin(chat_user_info) else _member_allowed_roots(user)
     for raw_att in (body.attachments or [])[:8]:
         if not isinstance(raw_att, dict):
             continue

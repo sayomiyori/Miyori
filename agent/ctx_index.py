@@ -32,10 +32,10 @@ _CTX_SCOPE: contextvars.ContextVar[dict[str, Any]] = contextvars.ContextVar(
 _TOKEN_RE = re.compile(r"[^\W_]+", flags=re.UNICODE)
 
 
-def set_ctx_scope(session_id: str = "", owner: str = "", allow_legacy: bool = False):
+def set_ctx_scope(session_id: str = "", owner: str | None = "", allow_legacy: bool = False):
     return _CTX_SCOPE.set({
         "session_id": (session_id or "").strip(),
-        "owner": (owner or "").strip(),
+        "owner": None if owner is None else str(owner).strip(),
         "allow_legacy": bool(allow_legacy),
     })
 

@@ -1592,8 +1592,7 @@ class McpServer:
                 if (
                     self.name == "comfy"
                     and tool == "gen_video"
-                    and scope_owner
-                    and scope_owner != admin_user
+                    and is_member_scope
                     and txt_part.lstrip().startswith("{")
                 ):
                     txt_part = _relocate_member_video_media(txt_part, scope_owner)
@@ -1607,7 +1606,7 @@ class McpServer:
                 }.get(mime.lower(), "png")
                 try:
                     blob = base64.b64decode(raw_b64, validate=True)
-                    if scope_owner and scope_owner != admin_user:
+                    if is_member_scope:
                         media_dir = WORKSPACE / "users" / scope_owner / "media"
                     else:
                         media_dir = WORKSPACE / "media"
@@ -1616,7 +1615,8 @@ class McpServer:
                     media_action = {"upscale_image": "upscale_", "gen_image": "gen_image_"}.get(tool, "") if self.name == "comfy" else ""
                     fname = f"mcp_{slug}_{media_action}{int(time.time())}_{uuid.uuid4().hex[:8]}.{ext}"
                     (media_dir / fname).write_bytes(blob)
-                    parts.append(f"[image saved: media/{fname} ({len(blob)} bytes, {mime})]")
+                    rel_media = f"users/{scope_owner}/media/{fname}" if is_member_scope else f"media/{fname}"
+                    parts.append(f"[image saved: {rel_media} ({len(blob)} bytes, {mime})]")
                 except (ValueError, OSError) as exc:
                     parts.append(f"[image decode error: {exc}]")
             elif itype == "resource":
