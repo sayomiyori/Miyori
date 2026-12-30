@@ -217,6 +217,16 @@ def _init_schema(con: sqlite3.Connection) -> None:
     con.commit()
 
 
+def _chmod_private_db(db_path: Path) -> None:
+    """Restrict SQLite DB/WAL/SHM files to owner-only (0600) on POSIX hosts."""
+    if os.name == "nt":
+        return
+    for cand in (db_path, Path(f"{db_path}-wal"), Path(f"{db_path}-shm")):
+        if cand.exists():
+            with suppress(OSError):
+                os.chmod(cand, 0o600)
+
+
 def _con() -> sqlite3.Connection | _PooledConn:
     DB.parent.mkdir(parents=True, exist_ok=True)
     db_key = str(DB.resolve())
@@ -243,6 +253,7 @@ def _con() -> sqlite3.Connection | _PooledConn:
                 if has_turns is None or db_key not in _INITIALIZED_DBS:
                     _init_schema(con)
                     _INITIALIZED_DBS.add(db_key)
+                _chmod_private_db(DB)
         if _SQLITE_POOL_ENABLED:
             _TLS.con = con
             _TLS.db_key = db_key

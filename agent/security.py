@@ -169,6 +169,9 @@ class AuthRateLimiter:
         if key.startswith("ug:"):
             return max_fail * 4
         if key.startswith("ip:"):
+            ip_part = key[3:]
+            if _is_loopback_host(ip_part) or ip_part in _LOOPBACK_HOSTS:
+                return max_fail * 8
             return max_fail * 2
         return max_fail
 

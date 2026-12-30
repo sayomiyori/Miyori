@@ -182,6 +182,13 @@ def db() -> sqlite3.Connection:
                     con.execute(f"PRAGMA user_version = {HUB_SCHEMA_VERSION}")
                     con.commit()
                     _INITIALIZED_DBS.add(db_key)
+                if os.name != "nt":
+                    for cand in (DB, Path(f"{DB}-wal"), Path(f"{DB}-shm")):
+                        if cand.exists():
+                            try:
+                                os.chmod(cand, 0o600)
+                            except OSError:
+                                pass
         return con
     except Exception:
         con.close()

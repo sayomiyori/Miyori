@@ -240,6 +240,26 @@ def revoke_owner_devices(owner: str) -> int:
     return len(dev_ids)
 
 
+def purge_owner_devices(owner: str) -> int:
+    """Revoke active devices and purge all device and pairing rows for a deleted user."""
+    clean = (owner or "").strip()
+    if not clean:
+        return 0
+    revoked = revoke_owner_devices(clean)
+    with closing(_con()) as con:
+        con.execute("BEGIN IMMEDIATE")
+        try:
+            cur_pair = con.execute("delete from device_pairings where owner=?", (clean,))
+            cur_dev = con.execute("delete from devices where owner=?", (clean,))
+            con.commit()
+            removed = int(cur_pair.rowcount or 0) + int(cur_dev.rowcount or 0)
+        except BaseException:
+            if con.in_transaction:
+                con.rollback()
+            raise
+    return max(revoked, removed)
+
+
 def revoke_device(device_id: str, owner: str | None = None, allow_legacy: bool = False) -> bool:
     clause, oparams = store._owner_clause(owner, allow_legacy)
     owner_sql = f"and {clause}" if clause else ""
