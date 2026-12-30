@@ -1667,7 +1667,7 @@ def prune_old_records(retention_days: int | None = None) -> dict[str, int]:
             cur_snap = con.execute("delete from compaction_snapshots where created < ?", (cutoff,))
             counts["compaction_snapshots"] = max(0, int(cur_snap.rowcount or 0))
             cur_turns = con.execute(
-                "delete from turns where status != 'working' and coalesce(finished, updated, started) < ? "
+                "delete from turns where status != 'working' and max(coalesce(finished, 0), updated, started) < ? "
                 "and not (status in ('cancelled', 'interrupted') "
                 "and exists (select 1 from messages m where m.session_id = turns.session_id))",
                 (cutoff,),

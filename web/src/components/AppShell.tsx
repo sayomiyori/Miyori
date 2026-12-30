@@ -1,10 +1,12 @@
 "use client";
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import dynamic from "next/dynamic";
 import { useTheme } from "next-themes";
 import { toast } from "sonner";
 import {
   Activity,
+  AlertTriangle,
   Brain,
   Check,
   ChevronDown,
@@ -27,6 +29,7 @@ import {
   MoreHorizontal,
   Pencil,
   Plus,
+  RefreshCw,
   Search,
   Settings2,
   SlidersHorizontal,
@@ -58,19 +61,21 @@ import type {
 } from "@/lib/types";
 import { extractSyncablePrefs, usePrefsStore } from "@/store/prefs";
 import { ApprovalDialog } from "./ApprovalDialog";
-import { ArtifactDrawer } from "./ArtifactDrawer";
 import { BrandMark, useBrand } from "./BrandProvider";
 import { ChatView } from "./ChatView";
-import { CreateStudioView } from "./CreateStudioView";
 import { DEFAULT_CONTEXT_TOKENS, workingContextTokens } from "@/lib/model-context";
 import { GlobalHoloSidebarCard } from "./GlobalHoloCompanion";
 import { LoginView } from "./LoginView";
-import { MemoryView } from "./MemoryView";
-import { ModelsView } from "./ModelsView";
-import { ProjectCreateModal } from "./ProjectCreateModal";
-import { SettingsDialog, type StudioTab } from "./SettingsDialog";
+import type { StudioTab } from "./SettingsDialog";
 import { TelemetryHud } from "./TelemetryHud";
-import { TelemetryView } from "./TelemetryView";
+
+const ArtifactDrawer = dynamic(() => import("./ArtifactDrawer").then((m) => m.ArtifactDrawer), { ssr: false });
+const CreateStudioView = dynamic(() => import("./CreateStudioView").then((m) => m.CreateStudioView), { ssr: false });
+const MemoryView = dynamic(() => import("./MemoryView").then((m) => m.MemoryView), { ssr: false });
+const ModelsView = dynamic(() => import("./ModelsView").then((m) => m.ModelsView), { ssr: false });
+const ProjectCreateModal = dynamic(() => import("./ProjectCreateModal").then((m) => m.ProjectCreateModal), { ssr: false });
+const SettingsDialog = dynamic(() => import("./SettingsDialog").then((m) => m.SettingsDialog), { ssr: false });
+const TelemetryView = dynamic(() => import("./TelemetryView").then((m) => m.TelemetryView), { ssr: false });
 
 type NavTab = "chat" | "create" | "memory" | "models" | "telemetry";
 
@@ -242,6 +247,7 @@ export function AppShell() {
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [mediaItems, setMediaItems] = useState<MediaItem[]>([]);
   const [chatSearch, setChatSearch] = useState("");
+  const [workspaceError, setWorkspaceError] = useState("");
 
   const [sid, setSid] = useState<string>("");
   const [messages, setMessages] = useState<UiChatMessage[]>([]);
@@ -260,10 +266,31 @@ export function AppShell() {
   const activeTurnIdRef = useRef<string>("");
   const sidRef = useRef<string>(sid);
   sidRef.current = sid;
+  const messagesRef = useRef<UiChatMessage[]>(messages);
+  messagesRef.current = messages;
+  const isRunningRef = useRef<boolean>(isRunning);
+  isRunningRef.current = isRunning;
+  const bgTurnIdRef = useRef<string>(bgTurnId);
+  bgTurnIdRef.current = bgTurnId;
+  const workspaceErrorRef = useRef<string>(workspaceError);
+  workspaceErrorRef.current = workspaceError;
+  const lastSyncedPrefsRef = useRef<string>("");
+  const syncChannelRef = useRef<BroadcastChannel | null>(null);
+  const sendMessageRef = useRef<(text: string, images: string[], attachments?: ChatAttachment[]) => Promise<void>>(
+    async () => {},
+  );
   const runIdRef = useRef(0);
   const hydratedRef = useRef(false);
   const projectMenuRef = useRef<HTMLDivElement>(null);
   const restoredSidRef = useRef(false);
+
+  const broadcastSync = useCallback((type: "sessions_changed") => {
+    try {
+      syncChannelRef.current?.postMessage({ type });
+    } catch {
+      // ignore BroadcastChannel errors
+    }
+  }, []);
 
   const applyBackgroundStatus = useCallback(
     (mapped: UiChatMessage[], activeTurn?: { id: string; trace_id?: string; stage?: string } | null): UiChatMessage[] => {
@@ -443,7 +470,7 @@ export function AppShell() {
     return () => window.removeEventListener("keydown", onKey);
   }, [prefs]);
 
-  const refreshModels = useCallback(async () => {
+  const refreshModels = useCallback(async (): Promise<boolean> => {
     try {
       const res = await api.getModels();
       setModels(res.models || []);
@@ -460,47 +487,52 @@ export function AppShell() {
           patch.reviewModel = res.review_model;
         }
         if (Object.keys(patch).length > 0) {
-          prefs.patchPrefs(patch);
+          usePrefsStore.getState().patchPrefs(patch);
         }
       }
+      return true;
     } catch {
-      // ignore initial offline race
+      return false;
     }
-  }, [prefs]);
+  }, []);
 
-  const refreshProjects = useCallback(async () => {
+  const refreshProjects = useCallback(async (): Promise<boolean> => {
     try {
       const res = await api.getProjects();
       setProjects(res.projects || []);
+      return true;
     } catch {
-      // ignore
+      return false;
     }
   }, []);
 
-  const refreshMemories = useCallback(async () => {
+  const refreshMemories = useCallback(async (): Promise<boolean> => {
     try {
       const res = await api.getMemories();
       setMemories(res.memories || []);
+      return true;
     } catch {
-      // ignore
+      return false;
     }
   }, []);
 
-  const refreshSessions = useCallback(async () => {
+  const refreshSessions = useCallback(async (): Promise<boolean> => {
     try {
       const res = await api.getSessions();
       setSessions(res.sessions || []);
+      return true;
     } catch {
-      // ignore
+      return false;
     }
   }, []);
 
-  const refreshMedia = useCallback(async () => {
+  const refreshMedia = useCallback(async (): Promise<boolean> => {
     try {
       const res = await api.getMedia(true);
       setMediaItems(res.items || []);
+      return true;
     } catch {
-      // ignore
+      return false;
     }
   }, []);
 
@@ -566,14 +598,29 @@ export function AppShell() {
   }, [needTelemetryPoll, refreshTelemetry]);
 
   const loadWorkspaceData = useCallback(async () => {
-    await Promise.all([
+    const [modelsOk, projectsOk, memoriesOk, sessionsOk] = await Promise.all([
       refreshModels(),
       refreshProjects(),
       refreshMemories(),
       refreshSessions(),
       refreshMedia(),
     ]);
-  }, [refreshModels, refreshProjects, refreshMemories, refreshSessions, refreshMedia]);
+    if (!modelsOk || !sessionsOk) {
+      setWorkspaceError(
+        ru
+          ? "Нет связи с сервером — часть данных (модели или чаты) не загрузилась."
+          : "Cannot reach server — some workspace data failed to load.",
+      );
+    } else if (!projectsOk || !memoriesOk) {
+      setWorkspaceError(
+        ru
+          ? "Часть разделов (проекты или память) временно недоступна."
+          : "Some workspace sections (projects or memory) are temporarily unavailable.",
+      );
+    } else {
+      setWorkspaceError("");
+    }
+  }, [refreshModels, refreshProjects, refreshMemories, refreshSessions, refreshMedia, ru]);
 
   // Dismiss transient menus & mobile drawer on Escape / outside click
   useEffect(() => {
@@ -609,6 +656,7 @@ export function AppShell() {
         if (res.user?.prefs && Object.keys(res.user.prefs).length > 0) {
           prefs.patchPrefs(res.user.prefs);
         }
+        lastSyncedPrefsRef.current = JSON.stringify(extractSyncablePrefs(usePrefsStore.getState()));
         hydratedRef.current = true;
         setAuthChecked(true);
         void loadWorkspaceData();
@@ -624,15 +672,123 @@ export function AppShell() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Cross-device account preference sync (debounced)
+  // Cross-device account preference sync (debounced; skips echo writes from other tabs)
   const syncKey = JSON.stringify(extractSyncablePrefs(prefs));
   useEffect(() => {
     if (!user || !hydratedRef.current) return;
+    if (syncKey === lastSyncedPrefsRef.current) return;
     const timer = setTimeout(() => {
+      if (syncKey === lastSyncedPrefsRef.current) return;
+      lastSyncedPrefsRef.current = syncKey;
       void api.saveUserPrefs(JSON.parse(syncKey)).catch(() => {});
     }, 900);
     return () => clearTimeout(timer);
   }, [user, syncKey]);
+
+  // Cross-tab synchronization via storage event and BroadcastChannel
+  useEffect(() => {
+    if (!user || typeof window === "undefined") return;
+    let bc: BroadcastChannel | null = null;
+    if (typeof BroadcastChannel !== "undefined") {
+      try {
+        bc = new BroadcastChannel("miyori-sync");
+        syncChannelRef.current = bc;
+        bc.onmessage = (ev: MessageEvent) => {
+          const kind = ev.data?.type;
+          if (kind === "sessions_changed") {
+            void refreshSessions();
+          }
+        };
+      } catch {
+        bc = null;
+      }
+    }
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === "miyori-studio-prefs-v2" && e.newValue) {
+        const rehydrated = usePrefsStore.persist.rehydrate();
+        lastSyncedPrefsRef.current = JSON.stringify(extractSyncablePrefs(usePrefsStore.getState()));
+        void Promise.resolve(rehydrated).then(() => {
+          lastSyncedPrefsRef.current = JSON.stringify(extractSyncablePrefs(usePrefsStore.getState()));
+        });
+      }
+    };
+    window.addEventListener("storage", onStorage);
+    return () => {
+      window.removeEventListener("storage", onStorage);
+      if (bc) {
+        bc.close();
+        if (syncChannelRef.current === bc) syncChannelRef.current = null;
+      }
+    };
+  }, [user, refreshSessions]);
+
+  // Reconcile open thread and connection state after mobile screen wake or network recovery
+  useEffect(() => {
+    if (!user || typeof window === "undefined") return;
+    const reconcileOnResume = async () => {
+      if (workspaceErrorRef.current) {
+        void loadWorkspaceData();
+      } else {
+        void refreshSessions();
+      }
+      const currentSid = sidRef.current;
+      if (!currentSid) return;
+      if (abortRef.current && !bgTurnIdRef.current) return;
+      const startRun = runIdRef.current;
+      try {
+        const res = await api.getMessages(currentSid);
+        if (runIdRef.current !== startRun || sidRef.current !== currentSid || (abortRef.current && !bgTurnIdRef.current)) {
+          return;
+        }
+        const mapped = mapStoredMessages(res.messages || []);
+        const lastWithUsage = [...mapped].reverse().find((m) => m.usage?.prompt_tokens);
+        if (lastWithUsage?.usage?.prompt_tokens) {
+          setPromptTokens(lastWithUsage.usage.prompt_tokens);
+        }
+        if (res.active_turn?.id) {
+          setMessages(applyBackgroundStatus(mapped, res.active_turn));
+          setBgTurnId(res.active_turn.id);
+          activeTurnIdRef.current = res.active_turn.id;
+          setIsRunning(true);
+          try {
+            const ap = await api.listApprovals(currentSid);
+            if (runIdRef.current !== startRun || sidRef.current !== currentSid || (abortRef.current && !bgTurnIdRef.current)) {
+              return;
+            }
+            if (Array.isArray(ap.approvals)) {
+              setPendingApprovals(ap.approvals);
+            }
+          } catch {
+            // non-fatal
+          }
+        } else if (bgTurnIdRef.current || (isRunningRef.current && !abortRef.current)) {
+          setMessages(mapped);
+          setBgTurnId("");
+          setIsRunning(false);
+          setPendingApprovals([]);
+          activeTurnIdRef.current = "";
+        } else if (mapped.length > messagesRef.current.length) {
+          setMessages(mapped);
+        }
+      } catch {
+        // retry on next resume or poll
+      }
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        void reconcileOnResume();
+      }
+    };
+    const onOnline = () => {
+      void reconcileOnResume();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("online", onOnline);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("online", onOnline);
+    };
+  }, [user, applyBackgroundStatus, loadWorkspaceData, refreshSessions]);
 
   const handleLogin = async (username: string, password: string) => {
     const res = await api.login(username, password);
@@ -643,6 +799,7 @@ export function AppShell() {
     if (res.user?.prefs && Object.keys(res.user.prefs).length > 0) {
       prefs.patchPrefs(res.user.prefs);
     }
+    lastSyncedPrefsRef.current = JSON.stringify(extractSyncablePrefs(usePrefsStore.getState()));
     hydratedRef.current = true;
     await loadWorkspaceData();
   };
@@ -785,6 +942,7 @@ export function AppShell() {
         setPromptTokens(0);
       }
       await refreshSessions();
+      broadcastSync("sessions_changed");
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Delete failed");
     }
@@ -797,6 +955,7 @@ export function AppShell() {
     try {
       await api.patchSession(sessionId, { title: clean });
       await refreshSessions();
+      broadcastSync("sessions_changed");
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Rename failed");
     }
@@ -876,6 +1035,7 @@ export function AppShell() {
           .map((m) => ({ role: m.role, content: m.text }))
       : undefined;
 
+    const baseMsgCount = messagesRef.current.length;
     const uid = `u_${Date.now()}_${Math.random().toString(16).slice(2, 6)}`;
     const aid = `a_${Date.now()}_${Math.random().toString(16).slice(2, 6)}`;
     setMessages((prev) => [
@@ -937,10 +1097,46 @@ export function AppShell() {
     let needAssistantBreak = false;
     let streamSid = sid;
     let handedToBg = false;
+    let sawTerminalEvent = false;
+    let httpRejected = false;
 
     const patchAssistant = (fn: (cur: UiChatMessage) => UiChatMessage) => {
       if (runIdRef.current !== myRun) return;
       setMessages((prev) => prev.map((m) => (m.id === aid ? fn(m) : m)));
+    };
+
+    const reconcileInterruptedTurn = async (targetSid: string): Promise<"bg" | "synced" | "none"> => {
+      if (isEphem || !targetSid) return "none";
+      const delays = [0, 800, 1600];
+      for (const waitMs of delays) {
+        if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
+        if (runIdRef.current !== myRun) return "none";
+        try {
+          const snap = await api.getMessages(targetSid);
+          if (runIdRef.current !== myRun) return "none";
+          const mapped = mapStoredMessages(snap.messages || []);
+          const lastWithUsage = [...mapped].reverse().find((m) => m.usage?.prompt_tokens);
+          if (lastWithUsage?.usage?.prompt_tokens) {
+            setPromptTokens(lastWithUsage.usage.prompt_tokens);
+          }
+          if (snap.active_turn?.id) {
+            handedToBg = true;
+            setMessages(applyBackgroundStatus(mapped, snap.active_turn));
+            setBgTurnId(snap.active_turn.id);
+            activeTurnIdRef.current = snap.active_turn.id;
+            setIsRunning(true);
+            return "bg";
+          }
+          if (mapped.length > baseMsgCount && mapped[mapped.length - 1]?.role === "assistant") {
+            setMessages(mapped);
+            return "synced";
+          }
+          return "none";
+        } catch {
+          // retry with backoff while mobile network wakes up
+        }
+      }
+      return "none";
     };
 
     try {
@@ -1002,6 +1198,7 @@ export function AppShell() {
       });
 
       if (!res.ok || !res.body) {
+        httpRejected = true;
         let detail = `HTTP ${res.status}`;
         try {
           const errJson = (await res.json()) as { detail?: string };
@@ -1073,6 +1270,7 @@ export function AppShell() {
                 patchAssistant((cur) => ({ ...cur, statusNote: undefined }));
               }
             } else if (kind === "cancelled") {
+              sawTerminalEvent = true;
               if (runIdRef.current === myRun) setPendingApprovals([]);
               patchAssistant((cur) => ({ ...cur, statusNote: undefined }));
             } else if (kind === "orchestrator") {
@@ -1235,6 +1433,7 @@ export function AppShell() {
             } else if (kind === "note") {
               patchAssistant((cur) => ({ ...cur, statusNote: String(ev.text || "") }));
             } else if (kind === "error") {
+              sawTerminalEvent = true;
               if (runIdRef.current === myRun) setPendingApprovals([]);
               const isStepLimit = ev.code === "step_limit" || ev.can_continue === true;
               patchAssistant((cur) => ({
@@ -1244,6 +1443,7 @@ export function AppShell() {
                 statusNote: undefined,
               }));
             } else if (kind === "done") {
+              sawTerminalEvent = true;
               if (runIdRef.current === myRun) setPendingApprovals([]);
               const u = ev.usage as UiChatMessage["usage"] | undefined;
               if (u?.prompt_tokens && runIdRef.current === myRun) setPromptTokens(Number(u.prompt_tokens));
@@ -1295,13 +1495,32 @@ export function AppShell() {
           if (frame.trim()) processSseFrame(frame);
         }
       }
+      if (abortRef.current === ac) abortRef.current = null;
+      if (runIdRef.current === myRun && !sawTerminalEvent && !ac.signal.aborted) {
+        const rec = await reconcileInterruptedTurn(streamSid);
+        if (rec === "none" && runIdRef.current === myRun) {
+          patchAssistant((cur) => ({
+            ...cur,
+            statusNote: undefined,
+            error:
+              cur.error ||
+              (ru
+                ? "Соединение прервалось до завершения ответа. Попробуйте обновить чат или повторить запрос."
+                : "Connection closed before the response finished. Refresh the thread or retry."),
+          }));
+        }
+      }
       if (runIdRef.current === myRun) {
-        if (!isEphem) await refreshSessions();
+        if (!isEphem) {
+          await refreshSessions();
+          broadcastSync("sessions_changed");
+        }
         if (touchedFiles) {
           setFilesRefreshTick((n) => n + 1);
         }
       }
     } catch (err) {
+      if (abortRef.current === ac) abortRef.current = null;
       if (runIdRef.current === myRun) {
         if ((err as Error)?.name === "AbortError") {
           patchAssistant((cur) =>
@@ -1313,33 +1532,27 @@ export function AppShell() {
                   error: cur.error || (ru ? "Генерация отменена" : "Generation cancelled"),
                 },
           );
-          if (!isEphem) void refreshSessions();
-        } else {
-          let bgActive: { id: string } | null = null;
-          if (!isEphem && streamSid) {
-            try {
-              const snap = await api.getMessages(streamSid);
-              if (runIdRef.current === myRun && snap.active_turn?.id) {
-                bgActive = snap.active_turn;
-                handedToBg = true;
-                setMessages(applyBackgroundStatus(mapStoredMessages(snap.messages || []), snap.active_turn));
-                setBgTurnId(snap.active_turn.id);
-                activeTurnIdRef.current = snap.active_turn.id;
-                setIsRunning(true);
-              }
-            } catch {
-              // keep error fallback below
-            }
+          if (!isEphem) {
+            void refreshSessions();
+            broadcastSync("sessions_changed");
           }
-          if (!bgActive && runIdRef.current === myRun) {
+        } else if (httpRejected) {
+          const msg = err instanceof Error ? err.message : "Request failed";
+          patchAssistant((cur) => ({ ...cur, error: cur.error || msg, statusNote: undefined }));
+        } else {
+          const rec = await reconcileInterruptedTurn(streamSid);
+          if (rec === "none" && runIdRef.current === myRun) {
             const msg = err instanceof Error ? err.message : "Request failed";
             patchAssistant((cur) => ({ ...cur, error: cur.error || msg, statusNote: undefined }));
+          } else if (rec === "synced" && !isEphem) {
+            void refreshSessions();
+            broadcastSync("sessions_changed");
           }
         }
       }
     } finally {
       if (runIdRef.current === myRun) {
-        abortRef.current = null;
+        if (abortRef.current === ac) abortRef.current = null;
         setLiveStream((prev) => ({ ...prev, active: false }));
         if (!handedToBg) {
           setIsRunning(false);
@@ -1426,17 +1639,29 @@ export function AppShell() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isRunning, queuedFollowUp]);
 
-  const handleRegenerate = (assistantMsgId: string) => {
-    const idx = messages.findIndex((m) => m.id === assistantMsgId);
+  sendMessageRef.current = handleSendMessage;
+
+  const handleRegenerate = useCallback((assistantMsgId: string) => {
+    const cur = messagesRef.current;
+    const idx = cur.findIndex((m) => m.id === assistantMsgId);
     for (let i = idx - 1; i >= 0; i--) {
-      if (messages[i].role === "user") {
-        void handleSendMessage(messages[i].text, messages[i].images || [], messages[i].attachments || []);
+      if (cur[i].role === "user") {
+        void sendMessageRef.current(cur[i].text, cur[i].images || [], cur[i].attachments || []);
         return;
       }
     }
-  };
+  }, []);
 
-  const handlePinMemory = async (text: string) => {
+  const handleContinueStepLimit = useCallback(() => {
+    void sendMessageRef.current(
+      ru
+        ? "Продолжай с последнего чекпоинта и заверши оставшиеся шаги."
+        : "Continue from the last checkpoint and finish the remaining steps.",
+      [],
+    );
+  }, [ru]);
+
+  const handlePinMemory = useCallback(async (text: string) => {
     const summary = text.trim().replace(/\s+/g, " ").slice(0, 320);
     if (!summary) return;
     try {
@@ -1446,7 +1671,25 @@ export function AppShell() {
     } catch (e) {
       toast.error(e instanceof Error ? e.message : String(e));
     }
-  };
+  }, [effectiveProjectId, refreshMemories, t.pinnedToMemory]);
+
+  const handleOpenArtifact = useCallback((art: ArtifactItem) => {
+    setActiveArtifact(art);
+    setArtifactMode("snippet");
+    setArtifactDrawerOpen(true);
+  }, []);
+
+  const handleOpenProjectFiles = useCallback((targetPath?: string) => {
+    setArtifactMode("files");
+    setFilesRefreshTick((n) => n + 1);
+    if (targetPath) {
+      setArtifactTargetPath(targetPath);
+      setArtifactTargetNonce((n) => n + 1);
+    } else {
+      setArtifactTargetPath("");
+    }
+    setArtifactDrawerOpen(true);
+  }, []);
 
   const handleSlashCommand = (cmd: string) => {
     if (cmd === "/compact") {
@@ -1542,30 +1785,34 @@ export function AppShell() {
             setSettingsOpen(true);
           }}
         />
-        <SettingsDialog
-          open={settingsOpen}
-          initialTab={settingsTab}
-          user={user}
-          models={models}
-          ephemeralChat={ephemeralChat}
-          onToggleEphemeral={(val) => {
-            setEphemeralChat(val);
-            if (val) handleNewThread();
-          }}
-          telemetrySnapshot={telemetrySnapshot}
-          onOpenTelemetryPage={() => setTab("telemetry")}
-          onDataChanged={async () => {
-            runIdRef.current += 1;
-            setQueuedFollowUp("");
-            await cancelActiveRun();
-            setIsRunning(false);
-            setSid("");
-            setMessages([]);
-            await refreshSessions();
-          }}
-          onRefreshModels={refreshModels}
-          onClose={() => setSettingsOpen(false)}
-        />
+        {settingsOpen && (
+          <SettingsDialog
+            open={settingsOpen}
+            initialTab={settingsTab}
+            user={user}
+            models={models}
+            ephemeralChat={ephemeralChat}
+            onToggleEphemeral={(val) => {
+              setEphemeralChat(val);
+              if (val) handleNewThread();
+            }}
+            telemetrySnapshot={telemetrySnapshot}
+            onOpenTelemetryPage={() => setTab("telemetry")}
+            onDataChanged={async () => {
+              runIdRef.current += 1;
+              setQueuedFollowUp("");
+              await cancelActiveRun();
+              setIsRunning(false);
+              setSid("");
+              setMessages([]);
+              await refreshSessions();
+            }}
+            onRefreshModels={async () => {
+              await refreshModels();
+            }}
+            onClose={() => setSettingsOpen(false)}
+          />
+        )}
       </div>
     );
   }
@@ -2416,6 +2663,26 @@ export function AppShell() {
           </header>
         )}
 
+        {workspaceError && (
+          <div
+            role="status"
+            className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--warn)]/35 bg-[var(--surface-2)] px-3 py-1.5 text-xs text-[var(--text)]"
+          >
+            <span className="inline-flex min-w-0 items-center gap-1.5">
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-[var(--warn)]" />
+              <span className="truncate">{workspaceError}</span>
+            </span>
+            <button
+              type="button"
+              onClick={() => void loadWorkspaceData()}
+              className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--text)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+            >
+              <RefreshCw className="h-3 w-3" />
+              <span>{ru ? "Повторить" : "Retry"}</span>
+            </button>
+          </div>
+        )}
+
         <main className="flex min-h-0 flex-1 overflow-hidden">
           <div className="min-w-0 flex-1 overflow-hidden">
             {tab === "chat" && (
@@ -2435,14 +2702,7 @@ export function AppShell() {
                 onToggleThinking={() => prefs.setPref("thinking", !prefs.thinking)}
                 effort={prefs.effort}
                 onChangeEffort={(lv: EffortLevel) => prefs.setPref("effort", lv)}
-                onContinueStepLimit={() =>
-                  void handleSendMessage(
-                    ru
-                      ? "Продолжай с последнего чекпоинта и заверши оставшиеся шаги."
-                      : "Continue from the last checkpoint and finish the remaining steps.",
-                    [],
-                  )
-                }
+                onContinueStepLimit={handleContinueStepLimit}
                 useOrchestrator={prefs.useOrchestrator}
                 orchestratorModel={prefs.orchestratorModel}
                 agentMode={prefs.agentMode}
@@ -2500,24 +2760,9 @@ export function AppShell() {
                 onSendMessage={handleSendMessage}
                 onCancelRun={() => void cancelActiveRun()}
                 onRegenerate={handleRegenerate}
-                onEditResend={() => {}}
                 onPinMemory={handlePinMemory}
-                onOpenArtifact={(art) => {
-                  setActiveArtifact(art);
-                  setArtifactMode("snippet");
-                  setArtifactDrawerOpen(true);
-                }}
-                onOpenProjectFiles={(targetPath?: string) => {
-                  setArtifactMode("files");
-                  setFilesRefreshTick((n) => n + 1);
-                  if (targetPath) {
-                    setArtifactTargetPath(targetPath);
-                    setArtifactTargetNonce((n) => n + 1);
-                  } else {
-                    setArtifactTargetPath("");
-                  }
-                  setArtifactDrawerOpen(true);
-                }}
+                onOpenArtifact={handleOpenArtifact}
+                onOpenProjectFiles={handleOpenProjectFiles}
                 onSlashCommand={handleSlashCommand}
               />
             )}
@@ -2525,7 +2770,9 @@ export function AppShell() {
             {tab === "create" && (
               <CreateStudioView
                 mediaItems={mediaItems}
-                onRefreshMedia={() => refreshMedia()}
+                onRefreshMedia={async () => {
+                  await refreshMedia();
+                }}
                 onSendPromptToChat={(p) => {
                   setTab("chat");
                   void handleSendMessage(p, []);
@@ -2537,7 +2784,9 @@ export function AppShell() {
               <MemoryView
                 memories={memories}
                 projects={projects}
-                onRefresh={() => refreshMemories()}
+                onRefresh={async () => {
+                  await refreshMemories();
+                }}
               />
             )}
 
@@ -2546,7 +2795,9 @@ export function AppShell() {
                 models={models}
                 gpus={gpus}
                 isAdmin={user.role === "admin"}
-                onRefresh={() => refreshModels()}
+                onRefresh={async () => {
+                  await refreshModels();
+                }}
                 onOpenApiSettings={() => {
                   setSettingsTab("providers");
                   setSettingsOpen(true);
@@ -2572,7 +2823,7 @@ export function AppShell() {
             )}
           </div>
 
-          {tab === "chat" && (
+          {tab === "chat" && artifactDrawerOpen && (
             <ArtifactDrawer
               open={artifactDrawerOpen}
               lang={prefs.lang}
@@ -2618,44 +2869,50 @@ export function AppShell() {
         </div>
       )}
 
-      <SettingsDialog
-        open={settingsOpen}
-        initialTab={settingsTab}
-        user={user}
-        models={models}
-        ephemeralChat={ephemeralChat}
-        onToggleEphemeral={(val) => {
-          setEphemeralChat(val);
-          if (val) handleNewThread();
-        }}
-        telemetrySnapshot={telemetrySnapshot}
-        onOpenTelemetryPage={() => setTab("telemetry")}
-        onDataChanged={async () => {
-          runIdRef.current += 1;
-          setQueuedFollowUp("");
-          await cancelActiveRun();
-          setIsRunning(false);
-          setSid("");
-          setMessages([]);
-          await refreshSessions();
-        }}
-        onRefreshModels={refreshModels}
-        onClose={() => setSettingsOpen(false)}
-      />
+      {settingsOpen && (
+        <SettingsDialog
+          open={settingsOpen}
+          initialTab={settingsTab}
+          user={user}
+          models={models}
+          ephemeralChat={ephemeralChat}
+          onToggleEphemeral={(val) => {
+            setEphemeralChat(val);
+            if (val) handleNewThread();
+          }}
+          telemetrySnapshot={telemetrySnapshot}
+          onOpenTelemetryPage={() => setTab("telemetry")}
+          onDataChanged={async () => {
+            runIdRef.current += 1;
+            setQueuedFollowUp("");
+            await cancelActiveRun();
+            setIsRunning(false);
+            setSid("");
+            setMessages([]);
+            await refreshSessions();
+          }}
+          onRefreshModels={async () => {
+            await refreshModels();
+          }}
+          onClose={() => setSettingsOpen(false)}
+        />
+      )}
 
-      <ProjectCreateModal
-        open={projectModalOpen}
-        lang={prefs.lang}
-        userRole={user.role}
-        initialKind={projectModalKind}
-        editingProject={editingProject}
-        onClose={() => setProjectModalOpen(false)}
-        onSaved={(proj) => {
-          void refreshProjects();
-          prefs.setPref("activeProjectId", proj.id);
-          setExpandedProjects((prev) => ({ ...prev, [proj.id]: true }));
-        }}
-      />
+      {projectModalOpen && (
+        <ProjectCreateModal
+          open={projectModalOpen}
+          lang={prefs.lang}
+          userRole={user.role}
+          initialKind={projectModalKind}
+          editingProject={editingProject}
+          onClose={() => setProjectModalOpen(false)}
+          onSaved={(proj) => {
+            void refreshProjects();
+            prefs.setPref("activeProjectId", proj.id);
+            setExpandedProjects((prev) => ({ ...prev, [proj.id]: true }));
+          }}
+        />
+      )}
 
       <ApprovalDialog
         approvals={pendingApprovals}

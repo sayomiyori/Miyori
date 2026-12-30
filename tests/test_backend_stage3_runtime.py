@@ -1184,7 +1184,8 @@ def test_r1_voice_final_reply_bool_speed_registry_catalog_and_tools_hardening(
         assert remote_cmds[-1].count(f" -- {shlex.quote('--pre=id')} ") == 2
         r_res = tools.read_file("ru.txt")
         assert r_res["ok"] is True and "Привет мир" in r_res["content"]
-        assert "encoding='utf-8'" in shlex.split(remote_cmds[-1])[2]
+        remote_py = shlex.split(remote_cmds[-1])[2]
+        assert "decode('utf-8'" in remote_py or "encoding='utf-8'" in remote_py
         lw_res = tools.list_workspace_files(str(r_ws), kind="remote", ssh_host="host1")
         assert lw_res["ok"] is True and any(f["path"] == "ru.txt" for f in lw_res["files"])
         assert "is_relative_to(base_r)" in shlex.split(remote_cmds[-1])[2]

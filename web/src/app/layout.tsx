@@ -52,8 +52,11 @@ export async function generateMetadata(): Promise<Metadata> {
       "Mobile-first PWA for Qwen 4 35B-A3B, 512K strict context with explicit auto-compaction, Vision, 1C/Obscura MCP, and GPU 2 Media Studio.",
     manifest: "/api/manifest",
     icons: {
-      icon: "/icon.svg",
-      apple: "/icon.svg",
+      icon: [
+        { url: "/icon.svg", type: "image/svg+xml" },
+        { url: "/icon-192.png", sizes: "192x192", type: "image/png" },
+      ],
+      apple: "/icon-192.png",
     },
     appleWebApp: {
       capable: true,

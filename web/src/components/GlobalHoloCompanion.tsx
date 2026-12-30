@@ -138,6 +138,7 @@ export function GlobalHoloSidebarCard({
           size={52}
           variant="standard"
           interactive={false}
+          paused={tab === "chat"}
           reaction={{ impulseTick: clickTick }}
         />
 
