@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import dynamic from "next/dynamic";
 import {
   Archive,
   Check,
@@ -33,10 +34,11 @@ import {
 import { toast } from "sonner";
 import { api } from "@/lib/api";
 import type { ArtifactItem, ProjectItem, UiLang, WorkspaceFileEntry } from "@/lib/types";
-import { ChartBlock } from "./ChartBlock";
 import { MarkdownView } from "./MarkdownView";
-import { MermaidBlock } from "./MermaidBlock";
-import { OfficePreview } from "./OfficePreview";
+
+const ChartBlock = dynamic(() => import("./ChartBlock").then((m) => m.ChartBlock), { ssr: false });
+const MermaidBlock = dynamic(() => import("./MermaidBlock").then((m) => m.MermaidBlock), { ssr: false });
+const OfficePreview = dynamic(() => import("./OfficePreview").then((m) => m.OfficePreview), { ssr: false });
 
 interface ArtifactDrawerProps {
   open: boolean;
