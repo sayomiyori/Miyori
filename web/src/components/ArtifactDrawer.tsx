@@ -264,17 +264,23 @@ export function ArtifactDrawer({
     setFileContent("");
     setDirty(false);
     setFilesError("");
+    setDirty(false);
+    setDiskUpdateNotice(false);
+    loadedFileKeyRef.current = "";
   }, [pid]);
 
   useEffect(() => {
     if (!open || mode !== "files" || !targetPath || appliedNonceRef.current === targetPathNonce) return;
     appliedNonceRef.current = targetPathNonce;
+    if (targetPath !== selectedPathRef.current && !confirmDiscardIfDirty()) return;
+    setDirty(false);
+    setDiskUpdateNotice(false);
     setSelectedPath(targetPath);
     setViewTab(detectFileKind(targetPath) !== "code" ? "preview" : "code");
     if (typeof window !== "undefined" && window.innerWidth < 780) {
       setListOpen(false);
     }
-  }, [open, mode, targetPath, targetPathNonce]);
+  }, [open, mode, targetPath, targetPathNonce, confirmDiscardIfDirty]);
 
   const refreshFiles = useCallback(async () => {
     const seq = ++refreshSeqRef.current;
@@ -297,8 +303,12 @@ export function ArtifactDrawer({
       const curStillExists = curSelected && nextFiles.some((f) => f.path === curSelected);
       if (pendingTarget) {
         appliedNonceRef.current = targetNonceRef.current;
-        setSelectedPath(pendingTarget);
-        setViewTab(detectFileKind(pendingTarget) !== "code" ? "preview" : "code");
+        if (pendingTarget === curSelected || confirmDiscardIfDirty()) {
+          setDirty(false);
+          setDiskUpdateNotice(false);
+          setSelectedPath(pendingTarget);
+          setViewTab(detectFileKind(pendingTarget) !== "code" ? "preview" : "code");
+        }
       } else if (curStillExists) {
         // Keep user's selected file stable across background refreshes.
       } else if (res.entry_html) {
@@ -334,13 +344,16 @@ export function ArtifactDrawer({
     selectedKind === "office";
 
   const reloadCurrentFile = useCallback(async () => {
-    if (!selectedPath || isBinaryMedia) return;
+    const reqPath = selectedPath;
+    const reqPid = pid;
+    if (!reqPath || isBinaryMedia) return;
     try {
-      const res = await api.readProjectFile(selectedPath, pid || undefined);
+      const res = await api.readProjectFile(reqPath, reqPid || undefined);
+      if (selectedPathRef.current !== reqPath) return;
       setFileContent(res.content || "");
       setDirty(false);
       setDiskUpdateNotice(false);
-      loadedFileKeyRef.current = `${pid}:${selectedPath}`;
+      loadedFileKeyRef.current = `${reqPid}:${reqPath}`;
     } catch {
       toast.error(ru ? "Не удалось перечитать файл" : "Failed to reload file");
     }
@@ -466,7 +479,9 @@ export function ArtifactDrawer({
       }
       toast.success(ru ? "Файлы загружены в рабочую папку" : "Uploaded to workspace");
       await refreshFiles();
-      if (lastRelPath) {
+      if (lastRelPath && (lastRelPath === selectedPathRef.current || confirmDiscardIfDirty())) {
+        setDirty(false);
+        setDiskUpdateNotice(false);
         setSelectedPath(lastRelPath);
         setViewTab(detectFileKind(lastRelPath) !== "code" ? "preview" : "code");
       }
@@ -482,6 +497,7 @@ export function ArtifactDrawer({
     try {
       await api.saveProjectFile(selectedPath, fileContent, pid || undefined);
       setDirty(false);
+      setDiskUpdateNotice(false);
       toast.success(ru ? `Сохранено: ${selectedPath}` : `Saved: ${selectedPath}`);
       await refreshFiles();
     } catch (e) {
@@ -910,7 +926,7 @@ export function ArtifactDrawer({
                     <button
                       type="button"
                       onClick={handleSaveEditedFile}
-                      className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-[var(--ok)] px-2 py-1 text-white"
+                      className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-[var(--ok)] px-2 py-1 font-medium text-[var(--on-ok,#111318)]"
                     >
                       <Save className="h-3.5 w-3.5" />
                       <span>{ru ? "Сохранить" : "Save"}</span>

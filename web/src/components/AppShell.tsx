@@ -341,7 +341,10 @@ export function AppShell() {
     const hadLocalStream = abortRef.current !== null;
     activeTurnIdRef.current = "";
     setBgTurnId("");
-    if (!keepQueue) setQueuedFollowUp("");
+    if (!keepQueue) {
+      queuedPayloadRef.current = null;
+      setQueuedFollowUp("");
+    }
     setPendingApprovals([]);
     abortRef.current?.abort();
     if (!hadLocalStream) {
@@ -843,6 +846,7 @@ export function AppShell() {
 
   const handleLogout = async () => {
     runIdRef.current += 1;
+    queuedPayloadRef.current = null;
     setQueuedFollowUp("");
     await cancelActiveRun();
     setIsRunning(false);
@@ -904,6 +908,7 @@ export function AppShell() {
 
   const handleNewThread = (forProjectId?: string) => {
     runIdRef.current += 1;
+    queuedPayloadRef.current = null;
     setQueuedFollowUp("");
     detachActiveStream();
     setIsRunning(false);
@@ -919,6 +924,7 @@ export function AppShell() {
 
   const handleOpenSession = async (session: SessionSummary) => {
     const openRun = ++runIdRef.current;
+    queuedPayloadRef.current = null;
     setQueuedFollowUp("");
     detachActiveStream();
     setIsRunning(false);
@@ -1679,9 +1685,8 @@ export function AppShell() {
 
   const handleToggleEphemeralChat = async (next: boolean) => {
     runIdRef.current += 1;
-    setQueuedFollowUp("");
     queuedPayloadRef.current = null;
-    await cancelActiveRun();
+    setQueuedFollowUp("");
     setEphemeralChat(next);
     setIsRunning(false);
     setSid("");
@@ -1696,18 +1701,19 @@ export function AppShell() {
           ? "Обычный режим (история сохраняется, временный чат очищен)"
           : "Normal history mode (incognito thread cleared)",
     );
+    await cancelActiveRun();
   };
 
-  // Auto-dispatch queued follow-up once streaming ends
+  // Auto-dispatch queued follow-up once streaming and compaction both end
   useEffect(() => {
-    if (!isRunning && (queuedFollowUp.trim() || queuedPayloadRef.current)) {
+    if (!isRunning && !isCompacting && (queuedFollowUp.trim() || queuedPayloadRef.current)) {
       const payload = queuedPayloadRef.current || { text: queuedFollowUp, images: [], attachments: [] };
       queuedPayloadRef.current = null;
       setQueuedFollowUp("");
       void handleSendMessage(payload.text, payload.images, payload.attachments);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isRunning, queuedFollowUp]);
+  }, [isRunning, isCompacting, queuedFollowUp]);
 
   sendMessageRef.current = handleSendMessage;
 
@@ -1863,13 +1869,13 @@ export function AppShell() {
             models={models}
             ephemeralChat={ephemeralChat}
             onToggleEphemeral={(val) => {
-              setEphemeralChat(val);
               if (val !== ephemeralChat) void handleToggleEphemeralChat(val);
             }}
             telemetrySnapshot={telemetrySnapshot}
             onOpenTelemetryPage={() => setTab("telemetry")}
             onDataChanged={async () => {
               runIdRef.current += 1;
+              queuedPayloadRef.current = null;
               setQueuedFollowUp("");
               await cancelActiveRun();
               setIsRunning(false);
@@ -2964,6 +2970,7 @@ export function AppShell() {
           onOpenTelemetryPage={() => setTab("telemetry")}
           onDataChanged={async () => {
             runIdRef.current += 1;
+            queuedPayloadRef.current = null;
             setQueuedFollowUp("");
             await cancelActiveRun();
             setIsRunning(false);

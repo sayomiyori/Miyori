@@ -34,18 +34,23 @@ export function ImageAnnotatorModal({ open, src, lang, onClose, onSave }: ImageA
     snap: null,
   });
 
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const ruRef = useRef(ru);
+  ruRef.current = ru;
+
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented) return;
       if (e.key === "Escape") {
         e.preventDefault();
-        onClose();
+        onCloseRef.current();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, onClose]);
+  }, [open]);
 
   useEffect(() => {
     if (!open || !src) return;
@@ -70,15 +75,15 @@ export function ImageAnnotatorModal({ open, src, lang, onClose, onSave }: ImageA
     };
     img.onerror = () => {
       if (cancelled) return;
-      toast.error(ru ? "Не удалось загрузить изображение для разметки" : "Failed to load image for annotation");
-      onClose();
+      toast.error(ruRef.current ? "Не удалось загрузить изображение для разметки" : "Failed to load image for annotation");
+      onCloseRef.current();
     };
     img.src = src;
     return () => {
       cancelled = true;
       drawingRef.current.snap = null;
     };
-  }, [open, src, ru, onClose]);
+  }, [open, src]);
 
   if (!open) return null;
 

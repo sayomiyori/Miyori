@@ -452,6 +452,7 @@ async function openSession(id){
 }
 
 async function send(){
+  if (working) return;
   const textEl = document.getElementById('text');
   const text = textEl.value.trim();
   if (!text) return;
@@ -515,7 +516,14 @@ async function send(){
       aprCard.appendChild(row);
     }
     else if (ev.type === 'approval_resolved' && ev.id){
-      const aprCard = feed.querySelector('[data-approval-id="' + ev.id + '"]');
+      let aprCard = null;
+      if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
+        aprCard = feed.querySelector('[data-approval-id="' + CSS.escape(String(ev.id)) + '"]');
+      } else {
+        aprCard = Array.from(feed.querySelectorAll('[data-approval-id]')).find(
+          (el) => el.getAttribute('data-approval-id') === String(ev.id)
+        ) || null;
+      }
       if (aprCard) aprCard.querySelectorAll('button').forEach(x => { x.disabled = true; });
       stateEl.textContent = 'approval: ' + (ev.decision || 'resolved');
     }
@@ -559,16 +567,17 @@ async function send(){
     }
     else if (ev.type === 'assistant'){
       currentBand = null;
+      const finalText = (ev.streamed && !ev.text && liveAssistantBuf) ? liveAssistantBuf : ev.text;
       if (liveAssistantEl) {
         let pre = liveAssistantEl.querySelector('pre');
         if (!pre) {
           pre = document.createElement('pre');
           liveAssistantEl.appendChild(pre);
         }
-        pre.textContent = ev.text;
+        pre.textContent = finalText;
         lastAssistantEl = liveAssistantEl;
-      } else {
-        lastAssistantEl = add('assistant','model', ev.text);
+      } else if (finalText) {
+        lastAssistantEl = add('assistant','model', finalText);
       }
       liveAssistantEl = null; liveAssistantBuf = '';
     }

@@ -212,7 +212,8 @@ function PptxViewer({ data, ru }: { data: Extract<OfficePreviewPayload, { kind: 
   const [stageWidth, setStageWidth] = useState(640);
 
   const slideCount = data.slides.length;
-  const activeSlide = data.slides[Math.min(idx, Math.max(0, slideCount - 1))];
+  const safeIdx = Math.min(idx, Math.max(0, slideCount - 1));
+  const activeSlide = data.slides[safeIdx];
   const virtualW = (data.slide_w_pt || 960) * (96 / 72);
   const virtualH = (data.slide_h_pt || 540) * (96 / 72);
   const scale = Math.max(0.15, Math.min(1.5, (stageWidth - 24) / virtualW));
@@ -238,10 +239,12 @@ function PptxViewer({ data, ru }: { data: Extract<OfficePreviewPayload, { kind: 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented) return;
-      const tag = (e.target as HTMLElement | null)?.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA") return;
-      if (e.key === "ArrowLeft") setIdx((i) => Math.max(0, i - 1));
-      if (e.key === "ArrowRight") setIdx((i) => Math.min(slideCount - 1, i + 1));
+      if (e.altKey || e.ctrlKey || e.metaKey) return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target?.isContentEditable) return;
+      if (e.key === "ArrowLeft") setIdx((i) => Math.max(0, Math.min(i, slideCount - 1) - 1));
+      if (e.key === "ArrowRight") setIdx((i) => Math.min(slideCount - 1, Math.min(i, slideCount - 1) + 1));
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -255,13 +258,13 @@ function PptxViewer({ data, ru }: { data: Extract<OfficePreviewPayload, { kind: 
     <div className="flex flex-col h-full min-h-0 bg-[var(--bg)]">
       <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-[var(--border)] bg-[var(--surface-2)]/60">
         <span className="text-xs font-medium text-[var(--muted)]">
-          {ru ? `Слайд ${idx + 1} из ${slideCount}` : `Slide ${idx + 1} of ${slideCount}`}
+          {ru ? `Слайд ${safeIdx + 1} из ${slideCount}` : `Slide ${safeIdx + 1} of ${slideCount}`}
         </span>
         <div className="flex items-center gap-1">
           <button
             type="button"
-            disabled={idx === 0}
-            onClick={() => setIdx((i) => Math.max(0, i - 1))}
+            disabled={safeIdx === 0}
+            onClick={() => setIdx((i) => Math.max(0, Math.min(i, slideCount - 1) - 1))}
             aria-label={ru ? "Предыдущий слайд" : "Previous slide"}
             className="inline-flex cursor-pointer items-center justify-center w-7 h-7 rounded-md border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] disabled:opacity-40 hover:border-[var(--accent)]"
             title={ru ? "Предыдущий слайд" : "Previous slide"}
@@ -270,8 +273,8 @@ function PptxViewer({ data, ru }: { data: Extract<OfficePreviewPayload, { kind: 
           </button>
           <button
             type="button"
-            disabled={idx >= slideCount - 1}
-            onClick={() => setIdx((i) => Math.min(slideCount - 1, i + 1))}
+            disabled={safeIdx >= slideCount - 1}
+            onClick={() => setIdx((i) => Math.min(slideCount - 1, Math.min(i, slideCount - 1) + 1))}
             aria-label={ru ? "Следующий слайд" : "Next slide"}
             className="inline-flex cursor-pointer items-center justify-center w-7 h-7 rounded-md border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] disabled:opacity-40 hover:border-[var(--accent)]"
             title={ru ? "Следующий слайд" : "Next slide"}
@@ -419,10 +422,22 @@ function SpreadsheetViewer({ data, ru }: { data: Extract<OfficePreviewPayload, {
     return activeSheet.rows.filter((row, idx) => idx === 0 || row.some((c) => c.toLowerCase().includes(q)));
   }, [activeSheet, query]);
 
+  const safeActiveCell = useMemo(() => {
+    if (filteredRows.length === 0) return { r: -1, c: -1 };
+    let r = Math.max(0, Math.min(filteredRows.length - 1, activeCell.r));
+    if (!filteredRows[r] || filteredRows[r].length === 0) {
+      r = filteredRows.findIndex((row) => row.length > 0);
+      if (r === -1) return { r: -1, c: -1 };
+    }
+    const c = Math.max(0, Math.min(filteredRows[r].length - 1, activeCell.c));
+    return { r, c };
+  }, [filteredRows, activeCell]);
+
   const focusCell = (r: number, c: number) => {
     if (filteredRows.length === 0) return;
     const clampedR = Math.max(0, Math.min(filteredRows.length - 1, r));
-    const rowLen = filteredRows[clampedR]?.length || 1;
+    const rowLen = filteredRows[clampedR]?.length || 0;
+    if (rowLen === 0) return;
     const clampedC = Math.max(0, Math.min(rowLen - 1, c));
     setActiveCell({ r: clampedR, c: clampedC });
     cellRefs.current.get(`${clampedR}:${clampedC}`)?.focus();
@@ -493,7 +508,7 @@ function SpreadsheetViewer({ data, ru }: { data: Extract<OfficePreviewPayload, {
                   {ri + 1}
                 </th>
                 {row.map((cell, ci) => {
-                  const isActive = activeCell.r === ri && activeCell.c === ci;
+                  const isActive = safeActiveCell.r === ri && safeActiveCell.c === ci;
                   const CellTag = ri === 0 ? "th" : "td";
                   return (
                     <CellTag

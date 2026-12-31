@@ -41,7 +41,12 @@ export const MermaidBlock = React.memo(function MermaidBlock({
   }, []);
 
   useEffect(() => {
-    if (streaming || !trimmed) return;
+    if (streaming) return;
+    if (!trimmed) {
+      setSvg("");
+      setError("");
+      return;
+    }
     const cached = MERMAID_SVG_CACHE.get(cacheKey);
     if (cached) {
       setSvg(cached);

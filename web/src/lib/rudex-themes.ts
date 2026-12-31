@@ -377,7 +377,10 @@ export function onAccentColor(hex: string): string {
   const g = linearize(parseInt(clean.slice(2, 4), 16));
   const b = linearize(parseInt(clean.slice(4, 6), 16));
   const L = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-  return L > 0.179 ? "#111318" : "#ffffff";
+  const darkL = 0.00651; // relative luminance of #111318
+  const contrastDark = (L + 0.05) / (darkL + 0.05);
+  const contrastLight = 1.05 / (L + 0.05);
+  return contrastDark > contrastLight ? "#111318" : "#ffffff";
 }
 
 function hexToRgb(hex: string): string | null {
@@ -454,9 +457,14 @@ export function applyRudexDomTheme(input: RudexDomInput, resolvedNextTheme?: str
   root.style.setProperty("--accent-soft", vars.accentSoft);
   root.style.setProperty("--accent-border", vars.accentBorder);
   root.style.setProperty("--on-accent", onAccentColor(vars.accent));
-  root.style.setProperty("--ok", vars.isDark ? "#4ade80" : "#1f7a53");
-  root.style.setProperty("--warn", vars.isDark ? "#f59e0b" : "#8f5608");
-  root.style.setProperty("--danger", vars.isDark ? "#f87171" : "#b91c1c");
+  const okColor = vars.isDark ? "#4ade80" : "#1f7a53";
+  const warnColor = vars.isDark ? "#f59e0b" : "#8f5608";
+  const dangerColor = vars.isDark ? "#f87171" : "#b91c1c";
+  root.style.setProperty("--ok", okColor);
+  root.style.setProperty("--on-ok", onAccentColor(okColor));
+  root.style.setProperty("--warn", warnColor);
+  root.style.setProperty("--danger", dangerColor);
+  root.style.setProperty("--on-danger", onAccentColor(dangerColor));
 
   root.style.setProperty("--miyori-radius", `${input.cornerRadius}px`);
   root.style.setProperty("--miyori-blur", `${Math.max(0, input.glassBlur)}px`);

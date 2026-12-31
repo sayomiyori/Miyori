@@ -498,6 +498,8 @@ const MiyoriAssistantMessage = React.memo(function MiyoriAssistantMessage({
     } catch {
       if (speakAudioRef.current) {
         try {
+          speakAudioRef.current.onerror = null;
+          speakAudioRef.current.onended = null;
           speakAudioRef.current.pause();
         } catch {
           // ignore pause errors
@@ -1941,12 +1943,25 @@ export function ChatView(props: ChatViewProps) {
           }
           const rec = new MediaRecorder(stream);
           const chunks: BlobPart[] = [];
+          const handleObj = {
+            stop: () => {
+              try {
+                if (rec.state !== "inactive") rec.stop();
+              } catch {
+                // ignore stop error
+              }
+              stream.getTracks().forEach((tr) => tr.stop());
+            },
+          };
           rec.ondataavailable = (ev) => {
             if (ev.data.size > 0) chunks.push(ev.data);
           };
           rec.onstop = async () => {
             stream.getTracks().forEach((tr) => tr.stop());
-            if (mountedRef.current) setListening(false);
+            if (mountedRef.current && recognitionRef.current === handleObj) {
+              recognitionRef.current = null;
+              setListening(false);
+            }
             const blob = new Blob(chunks, { type: rec.mimeType || "audio/webm" });
             if (blob.size === 0 || !mountedRef.current) return;
             try {
@@ -1964,12 +1979,16 @@ export function ChatView(props: ChatViewProps) {
                 const body = (await res.json()) as { text?: string };
                 const said = (body.text || "").trim();
                 if (said) {
-                  if (
-                    sttAutoSendRef.current &&
-                    !isRunningRef.current &&
-                    !isCompactingRef.current &&
-                    sessionKeyRef.current === startSessionKey
-                  ) {
+                  if (sessionKeyRef.current !== startSessionKey) {
+                    try {
+                      const sk = `miyori-draft:${startSessionKey}`;
+                      const prev = localStorage.getItem(sk) || "";
+                      localStorage.setItem(sk, prev ? `${prev} ${said}` : said);
+                    } catch {
+                      // ignore storage quota errors
+                    }
+                    toast.info(ru ? "Диктовка сохранена в черновик исходного чата" : "Dictation saved to original thread draft");
+                  } else if (sttAutoSendRef.current && !isRunningRef.current && !isCompactingRef.current) {
                     void triggerSendRef.current(said);
                   } else {
                     updateDraft((draftRef.current ? `${draftRef.current} ` : "") + said);
@@ -1989,18 +2008,16 @@ export function ChatView(props: ChatViewProps) {
               toast.error(ru ? "Не удалось отправить запись на распознавание речи" : "Failed to transcribe speech");
             }
           };
-          recognitionRef.current = {
-            stop: () => {
-              try {
-                if (rec.state !== "inactive") rec.stop();
-              } catch {
-                // ignore stop error
-              }
-              stream.getTracks().forEach((tr) => tr.stop());
-            },
-          };
+          try {
+            rec.start();
+          } catch {
+            stream.getTracks().forEach((tr) => tr.stop());
+            if (mountedRef.current) setListening(false);
+            toast.error(ru ? "Не удалось запустить запись с микрофона" : "Failed to start microphone recording");
+            return;
+          }
+          recognitionRef.current = handleObj;
           setListening(true);
-          rec.start();
           return;
         }
       }
@@ -2040,17 +2057,21 @@ export function ChatView(props: ChatViewProps) {
     rec.lang = ru ? "ru-RU" : "en-US";
     rec.interimResults = false;
     rec.onresult = (ev) => {
+      if (!mountedRef.current) return;
       const said = Array.from(ev.results)
         .map((r) => r[0]?.transcript || "")
         .join(" ")
         .trim();
       if (said) {
-        if (
-          sttAutoSendRef.current &&
-          !isRunningRef.current &&
-          !isCompactingRef.current &&
-          sessionKeyRef.current === startSessionKey
-        ) {
+        if (sessionKeyRef.current !== startSessionKey) {
+          try {
+            const sk = `miyori-draft:${startSessionKey}`;
+            const prev = localStorage.getItem(sk) || "";
+            localStorage.setItem(sk, prev ? `${prev} ${said}` : said);
+          } catch {
+            // ignore storage quota errors
+          }
+        } else if (sttAutoSendRef.current && !isRunningRef.current && !isCompactingRef.current) {
           void triggerSendRef.current(said);
         } else {
           const cur = draftRef.current;
@@ -2058,11 +2079,27 @@ export function ChatView(props: ChatViewProps) {
         }
       }
     };
-    rec.onend = () => setListening(false);
-    rec.onerror = () => setListening(false);
+    rec.onend = () => {
+      if (mountedRef.current && recognitionRef.current === rec) {
+        recognitionRef.current = null;
+        setListening(false);
+      }
+    };
+    rec.onerror = () => {
+      if (mountedRef.current && recognitionRef.current === rec) {
+        recognitionRef.current = null;
+        setListening(false);
+      }
+    };
+    try {
+      rec.start();
+    } catch {
+      if (mountedRef.current) setListening(false);
+      toast.error(String(t.voiceUnsupported));
+      return;
+    }
     recognitionRef.current = rec;
     setListening(true);
-    rec.start();
   };
 
   useEffect(() => {

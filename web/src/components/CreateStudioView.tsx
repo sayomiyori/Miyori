@@ -57,9 +57,10 @@ export function CreateStudioView({
   const [seedRaw, setSeedRaw] = useState("-1");
   const parseSeed = (val: string) => {
     const trimmed = val.trim();
-    if (!trimmed || trimmed === "-") return -1;
+    if (!/^-?\d+$/.test(trimmed)) return -1;
     const n = Number(trimmed);
-    return Number.isFinite(n) ? Math.trunc(n) : -1;
+    if (!Number.isSafeInteger(n) || n < -1) return -1;
+    return Math.min(2147483647, n);
   };
   const [variants, setVariants] = useState<1 | 2 | 3 | 4>(1);
   const [sourceImage, setSourceImage] = useState("");

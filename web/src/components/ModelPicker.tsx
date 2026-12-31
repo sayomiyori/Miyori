@@ -43,6 +43,7 @@ export function ModelPicker({
   const [query, setQuery] = useState("");
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const rootRef = useRef<HTMLDivElement>(null);
+  const triggerBtnRef = useRef<HTMLButtonElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
 
@@ -75,10 +76,11 @@ export function ModelPicker({
       }
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.defaultPrevented) return;
+      if (e.defaultPrevented || e.isComposing) return;
       if (e.key === "Escape") {
         e.preventDefault();
         setOpen(false);
+        window.setTimeout(() => triggerBtnRef.current?.focus(), 0);
         return;
       }
       if (e.key === "ArrowDown" || e.key === "ArrowUp") {
@@ -210,6 +212,7 @@ export function ModelPicker({
         }`}
       />
       <button
+        ref={triggerBtnRef}
         type="button"
         onClick={() => setOpen((v) => !v)}
         disabled={busySwitching}

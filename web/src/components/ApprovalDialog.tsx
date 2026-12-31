@@ -54,9 +54,12 @@ export function ApprovalDialog({ approvals, lang, onResolved, onCancelTurn }: Ap
 
   const handleDecisionRef = useRef<(decision: "approve" | "deny") => Promise<void>>(async () => {});
 
+  const hasActiveItem = Boolean(item);
+
   useEffect(() => {
-    if (!item) return;
+    if (!hasActiveItem) return;
     const onCaptureKey = (e: KeyboardEvent) => {
+      if (e.isComposing) return;
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopImmediatePropagation();
@@ -65,7 +68,7 @@ export function ApprovalDialog({ approvals, lang, onResolved, onCancelTurn }: Ap
     };
     window.addEventListener("keydown", onCaptureKey, true);
     return () => window.removeEventListener("keydown", onCaptureKey, true);
-  }, [item]);
+  }, [hasActiveItem]);
 
   if (!item) return null;
 

@@ -583,7 +583,16 @@ export function SettingsDialog({
     ? allNavItems.filter((item) => item.label.toLowerCase().includes(q) || item.keywords.toLowerCase().includes(q))
     : allNavItems;
   const currentTabMatches = !q || matchingTabs.some((tItem) => tItem.id === tab);
-  const match = (...terms: string[]) => !q || !currentTabMatches || terms.some((x) => x.toLowerCase().includes(q));
+  const appearanceBlockTerms = [
+    ["тема", "цвет", "цвета", "theme", "color", "claude", "codex", "opencode", "dark", "light", "оформление", "rudex", "appearance"],
+    ["стиль", "style", "antigravity", "claude", "codex", "opencode", "оформление", "rudex", "appearance"],
+    ["скругл", "radius", "corner", "градиент", "gradient", "обои", "wallpaper", "blur", "размыт", "стекло", "оформление", "rudex", "appearance"],
+    ["шрифт", "шрифты", "font", "size", "размер", "ширина", "width", "дзен", "zen", "снег", "snow", "оформление", "rudex", "appearance"],
+  ];
+  const appearanceHasTermMatch =
+    !q || appearanceBlockTerms.some((terms) => terms.some((x) => x.toLowerCase().includes(q)));
+  const match = (...terms: string[]) =>
+    !q || !currentTabMatches || !appearanceHasTermMatch || terms.some((x) => x.toLowerCase().includes(q));
   const apiOrAllModels = models.filter((m) => m.id.startsWith("api:") || m.backend !== "external");
 
   return (
@@ -669,7 +678,7 @@ export function SettingsDialog({
                     {grp.items.map((item) => {
                       const Icon = item.icon;
                       const active = tab === item.id;
-                      const dimmed = q && !item.label.toLowerCase().includes(q) && !item.keywords.includes(q);
+                      const dimmed = q && !item.label.toLowerCase().includes(q) && !item.keywords.toLowerCase().includes(q);
                       return (
                         <button
                           key={item.id}
@@ -2589,7 +2598,7 @@ export function SettingsDialog({
                               toast.error(e instanceof Error ? e.message : String(e));
                             }
                           }}
-                          className="cursor-pointer rounded-xl bg-[var(--danger)] px-3 py-1.5 font-medium text-white"
+                          className="cursor-pointer rounded-xl bg-[var(--danger)] px-3 py-1.5 font-medium text-[var(--on-danger,#ffffff)]"
                         >
                           {ru ? "Подтвердить удаление" : "Confirm Delete"}
                         </button>

@@ -129,3 +129,15 @@ def test_stage4_critical_component_safety_contracts() -> None:
 
     clip = (ROOT / "web/src/lib/clipboard.ts").read_text(encoding="utf-8")
     assert 'execCommand("copy")' in clip
+    assert "finally {" in clip
+
+    # Round 1 adversarial fixes contracts
+    assert "onCloseRef" in annotator and "}, [open, src]);" in annotator
+    assert "!isRunning && !isCompacting" in shell
+    assert 'text-[var(--on-ok' in drawer
+    assert 'text-[var(--on-danger' in settings
+    assert "safeActiveCell" in office
+    html = (ROOT / "agent/ui.html").read_text(encoding="utf-8")
+    assert "if (working) return;" in html and "CSS.escape" in html
+    themes = (ROOT / "web/src/lib/rudex-themes.ts").read_text(encoding="utf-8")
+    assert '"--on-ok"' in themes and '"--on-danger"' in themes and "contrastDark > contrastLight" in themes
