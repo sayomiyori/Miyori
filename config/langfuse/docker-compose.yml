@@ -5,7 +5,7 @@ name: miyori-langfuse
 
 services:
   langfuse-db:
-    image: postgres:16-alpine
+    image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
     container_name: miyori-langfuse-db
     restart: unless-stopped
     security_opt:
@@ -23,7 +23,7 @@ services:
       retries: 10
 
   langfuse:
-    image: langfuse/langfuse:2.95.11
+    image: langfuse/langfuse:2.95.11@sha256:85c278dcab96c15db94191a5c1664f85aba2d7fb6771a00e99681c902c4b7015
     container_name: miyori-langfuse
     restart: unless-stopped
     depends_on:

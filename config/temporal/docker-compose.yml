@@ -5,7 +5,7 @@ name: miyori-temporal
 
 services:
   temporal:
-    image: temporalio/temporal:1.10.2
+    image: temporalio/temporal:1.10.2@sha256:ab03d4a30532dab7c630599232e4c85b860e8bc874e0d3cb839855d7c373ac00
     container_name: miyori-temporal
     restart: unless-stopped
     security_opt:

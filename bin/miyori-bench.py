@@ -15,7 +15,6 @@ import math
 import os
 from pathlib import Path
 import re
-import sys
 import time
 from typing import Any
 from urllib.parse import urlsplit
@@ -478,6 +477,8 @@ def render_markdown(report: dict[str, Any]) -> str:
 
 def _load_default_env() -> None:
     """Load MIYORI_ENV_FILE or standard miyori.env defaults so CLI works outside systemd."""
+    if os.environ.get("PYTEST_CURRENT_TEST") and not os.environ.get("MIYORI_ENV_FILE"):
+        return
     candidates = [
         os.environ.get("MIYORI_ENV_FILE"),
         ROOT / "config" / "miyori" / "miyori.env",
