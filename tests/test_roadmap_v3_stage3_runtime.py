@@ -541,3 +541,30 @@ def test_stage3_round1_adversarial_fixes(
     assert empty_ord["action"] == "clarify_model"
     assert broad_calls == []
 
+    # 7. Round 2: partial tool_calls synthesizes missing tool result, foreign tool dropped, trailing unclosed closed
+    partial_msgs = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "run two"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "a", "arguments": "{}"}},
+                {"id": "c2", "type": "function", "function": {"name": "b", "arguments": "{}"}},
+            ],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": '{"ok": true}'},
+        {"role": "tool", "tool_call_id": "foreign_99", "content": "ignored"},
+        {"role": "user", "content": "continue"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "c_tail", "type": "function", "function": {"name": "z", "arguments": "{}"}}],
+        },
+    ]
+    norm2 = core._normalize_openai_messages(partial_msgs)
+    tool_ids = [m.get("tool_call_id") for m in norm2 if m.get("role") == "tool"]
+    assert tool_ids == ["c1", "c2"]
+    assert "tool_calls" not in norm2[-1] and norm2[-1]["content"] == "[Tool call interrupted]"
+
+

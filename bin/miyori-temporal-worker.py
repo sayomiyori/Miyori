@@ -68,7 +68,7 @@ async def _run(check_only: bool = False) -> int:
     finally:
         try:
             from agent import core as agent_core
-            await agent_core.shutdown_mcp()
+            await asyncio.to_thread(agent_core.shutdown_mcp)
         except Exception:
             pass
     return 0

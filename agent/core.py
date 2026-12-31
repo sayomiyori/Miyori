@@ -1114,25 +1114,53 @@ def _normalize_openai_messages(messages: list[dict]) -> list[dict]:
             body_msgs.append(cleaned)
 
     out: list[dict] = list(system_msgs)
-    pending_tool_calls = False
-    saw_tool_result = False
+    pending_call_ids: list[str] = []
+    matched_call_ids: set[str] = set()
+    pending_asst_idx: int = -1
+
+    def _extract_call_ids(tcalls: Any) -> list[str]:
+        ids: list[str] = []
+        if isinstance(tcalls, list):
+            for tc in tcalls:
+                if isinstance(tc, dict) and tc.get("id"):
+                    ids.append(str(tc["id"]))
+        return ids
 
     def _close_unanswered_tool_calls() -> None:
-        nonlocal pending_tool_calls, saw_tool_result
-        if pending_tool_calls and not saw_tool_result and out and out[-1].get("role") == "assistant" and out[-1].get("tool_calls"):
-            out[-1].pop("tool_calls", None)
-            if not out[-1].get("content"):
-                out[-1]["content"] = "[Tool call interrupted]"
-        pending_tool_calls = False
-        saw_tool_result = False
+        nonlocal pending_call_ids, matched_call_ids, pending_asst_idx
+        if not pending_call_ids:
+            return
+        missing = [cid for cid in pending_call_ids if cid not in matched_call_ids]
+        if missing:
+            if not matched_call_ids and 0 <= pending_asst_idx < len(out):
+                out[pending_asst_idx].pop("tool_calls", None)
+                if not out[pending_asst_idx].get("content"):
+                    out[pending_asst_idx]["content"] = "[Tool call interrupted]"
+            else:
+                for cid in missing:
+                    out.append({
+                        "role": "tool",
+                        "tool_call_id": cid,
+                        "content": '{"ok": false, "error": "interrupted"}',
+                    })
+        pending_call_ids = []
+        matched_call_ids = set()
+        pending_asst_idx = -1
 
     for msg in body_msgs:
         role = msg.get("role")
         if role == "tool":
-            if not pending_tool_calls:
+            tcid = str(msg.get("tool_call_id") or "")
+            if not pending_call_ids:
                 continue
-            out.append(msg)
-            saw_tool_result = True
+            if tcid and tcid in pending_call_ids and tcid not in matched_call_ids:
+                matched_call_ids.add(tcid)
+                out.append(msg)
+            elif not tcid and len(matched_call_ids) < len(pending_call_ids):
+                # Legacy tool message without explicit id while calls remain open
+                next_cid = next(c for c in pending_call_ids if c not in matched_call_ids)
+                matched_call_ids.add(next_cid)
+                out.append({**msg, "tool_call_id": next_cid})
             continue
 
         _close_unanswered_tool_calls()
@@ -1151,13 +1179,17 @@ def _normalize_openai_messages(messages: list[dict]) -> list[dict]:
             else:
                 prev["content"] = _merge_msg_content(prev.get("content"), msg.get("content"))
             if msg.get("tool_calls"):
-                pending_tool_calls = True
-                saw_tool_result = False
+                pending_call_ids = _extract_call_ids(msg.get("tool_calls"))
+                matched_call_ids = set()
+                pending_asst_idx = len(out) - 1
             continue
         out.append(msg)
         if role == "assistant" and msg.get("tool_calls"):
-            pending_tool_calls = True
-            saw_tool_result = False
+            pending_call_ids = _extract_call_ids(msg.get("tool_calls"))
+            matched_call_ids = set()
+            pending_asst_idx = len(out) - 1
+
+    _close_unanswered_tool_calls()
     return out
 
 

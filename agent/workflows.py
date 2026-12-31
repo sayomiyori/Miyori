@@ -24,8 +24,8 @@ _INIT_LOCK = threading.Lock()
 _INITIALIZED_DBS: set[str] = set()
 _ACTIVE_WF_LOCK = threading.Lock()
 _ACTIVE_WORKFLOW_TASKS: dict[str, tuple[asyncio.AbstractEventLoop, asyncio.Task[Any]]] = {}
-_ACTIVE_WORKFLOW_TURNS: dict[str, set[str]] = {}
-_SESSION_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, asyncio.Lock]] = (
+_ACTIVE_WORKFLOW_TURNS: dict[str, set[tuple[asyncio.AbstractEventLoop, str]]] = {}
+_SESSION_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, weakref.WeakValueDictionary[str, asyncio.Lock]] = (
     weakref.WeakKeyDictionary()
 )
 
@@ -36,7 +36,10 @@ _INTERACTIVE_PERMISSION_MODES = frozenset({"ask", "ask_write", "ask_dangerous", 
 
 def _session_lock_for(session_id: str) -> asyncio.Lock:
     loop = asyncio.get_running_loop()
-    locks = _SESSION_LOCKS.setdefault(loop, {})
+    locks = _SESSION_LOCKS.get(loop)
+    if locks is None:
+        locks = weakref.WeakValueDictionary()
+        _SESSION_LOCKS[loop] = locks
     lock = locks.get(session_id)
     if lock is None:
         lock = asyncio.Lock()
@@ -45,15 +48,18 @@ def _session_lock_for(session_id: str) -> asyncio.Lock:
 
 
 def cancel_active_workflow(wf_id: str) -> None:
-    """Cancel any in-flight workflow task and its active agent turns."""
+    """Cancel any in-flight workflow task and its active agent turns thread-safely."""
     with _ACTIVE_WF_LOCK:
         entry = _ACTIVE_WORKFLOW_TASKS.get(wf_id)
-        turn_ids = list(_ACTIVE_WORKFLOW_TURNS.get(wf_id) or ())
-    if turn_ids:
+        turn_entries = list(_ACTIVE_WORKFLOW_TURNS.get(wf_id) or ())
+    if turn_entries:
         try:
             from . import core
-            for tid in turn_ids:
-                core.cancel_turn(tid)
+            for t_loop, tid in turn_entries:
+                try:
+                    t_loop.call_soon_threadsafe(core.cancel_turn, tid)
+                except RuntimeError:
+                    pass
         except Exception:
             pass
     if entry is not None:
@@ -586,6 +592,16 @@ def start_or_attach_resume(
                     _ACTIVE_WORKFLOW_TURNS.pop(wf_id, None)
 
         task = asyncio.create_task(_runner())
+
+        def _consume_done(t: asyncio.Task[Any]) -> None:
+            if t.cancelled():
+                return
+            try:
+                t.exception()
+            except Exception:
+                pass
+
+        task.add_done_callback(_consume_done)
         _ACTIVE_WORKFLOW_TASKS[wf_id] = (loop, task)
         return task
 
@@ -653,15 +669,16 @@ def make_default_executor(
         done_reply = ""
         fallback_reply = ""
         err_text = ""
-        active_tid: str = ""
+        active_turn_entry: tuple[asyncio.AbstractEventLoop, str] | None = None
+        run_loop = asyncio.get_running_loop()
 
         async def _emit(ev: dict[str, Any]) -> None:
-            nonlocal done_reply, fallback_reply, err_text, active_tid
+            nonlocal done_reply, fallback_reply, err_text, active_turn_entry
             et = ev.get("type")
             if et == "turn" and ev.get("id") and step_wf:
-                active_tid = str(ev["id"])
+                active_turn_entry = (run_loop, str(ev["id"]))
                 with _ACTIVE_WF_LOCK:
-                    _ACTIVE_WORKFLOW_TURNS.setdefault(step_wf, set()).add(active_tid)
+                    _ACTIVE_WORKFLOW_TURNS.setdefault(step_wf, set()).add(active_turn_entry)
             elif et in ("assistant_delta", "delta") and ev.get("text"):
                 chunks.append(str(ev["text"]))
             elif et == "tool":
@@ -674,8 +691,8 @@ def make_default_executor(
                 err_text = str(ev["text"])
 
         sess_lock = _session_lock_for(eff_sid)
-        async with SUBAGENT_POOL.acquire(label=f"wf:{step_name}"):
-            async with sess_lock:
+        async with sess_lock:
+            async with SUBAGENT_POOL.acquire(label=f"wf:{step_name}"):
                 tok = ctx_index_mod.set_ctx_scope(session_id=eff_sid, owner=eff_owner, allow_legacy=allow_legacy)
                 try:
                     await core.run_turn(
@@ -689,11 +706,11 @@ def make_default_executor(
                     )
                 finally:
                     ctx_index_mod.reset_ctx_scope(tok)
-                    if active_tid and step_wf:
+                    if active_turn_entry and step_wf:
                         with _ACTIVE_WF_LOCK:
                             s = _ACTIVE_WORKFLOW_TURNS.get(step_wf)
                             if s is not None:
-                                s.discard(active_tid)
+                                s.discard(active_turn_entry)
         if err_text:
             raise RuntimeError(err_text)
         reply = (done_reply or "".join(chunks) or fallback_reply).strip()
