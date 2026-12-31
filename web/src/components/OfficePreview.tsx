@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ChevronLeft, ChevronRight, Download, FileArchive, Folder, FileText, Loader2, Search } from "lucide-react";
 import { toast } from "sonner";
+import { copyText } from "@/lib/clipboard";
 import { api } from "@/lib/api";
 import type { UiLang } from "@/lib/types";
 
@@ -211,7 +212,8 @@ function PptxViewer({ data, ru }: { data: Extract<OfficePreviewPayload, { kind: 
   const [stageWidth, setStageWidth] = useState(640);
 
   const slideCount = data.slides.length;
-  const activeSlide = data.slides[Math.min(idx, Math.max(0, slideCount - 1))];
+  const safeIdx = Math.min(idx, Math.max(0, slideCount - 1));
+  const activeSlide = data.slides[safeIdx];
   const virtualW = (data.slide_w_pt || 960) * (96 / 72);
   const virtualH = (data.slide_h_pt || 540) * (96 / 72);
   const scale = Math.max(0.15, Math.min(1.5, (stageWidth - 24) / virtualW));
@@ -237,10 +239,12 @@ function PptxViewer({ data, ru }: { data: Extract<OfficePreviewPayload, { kind: 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented) return;
-      const tag = (e.target as HTMLElement | null)?.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA") return;
-      if (e.key === "ArrowLeft") setIdx((i) => Math.max(0, i - 1));
-      if (e.key === "ArrowRight") setIdx((i) => Math.min(slideCount - 1, i + 1));
+      if (e.altKey || e.ctrlKey || e.metaKey) return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target?.isContentEditable) return;
+      if (e.key === "ArrowLeft") setIdx((i) => Math.max(0, Math.min(i, slideCount - 1) - 1));
+      if (e.key === "ArrowRight") setIdx((i) => Math.min(slideCount - 1, Math.min(i, slideCount - 1) + 1));
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -254,13 +258,13 @@ function PptxViewer({ data, ru }: { data: Extract<OfficePreviewPayload, { kind: 
     <div className="flex flex-col h-full min-h-0 bg-[var(--bg)]">
       <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-[var(--border)] bg-[var(--surface-2)]/60">
         <span className="text-xs font-medium text-[var(--muted)]">
-          {ru ? `Слайд ${idx + 1} из ${slideCount}` : `Slide ${idx + 1} of ${slideCount}`}
+          {ru ? `Слайд ${safeIdx + 1} из ${slideCount}` : `Slide ${safeIdx + 1} of ${slideCount}`}
         </span>
         <div className="flex items-center gap-1">
           <button
             type="button"
-            disabled={idx === 0}
-            onClick={() => setIdx((i) => Math.max(0, i - 1))}
+            disabled={safeIdx === 0}
+            onClick={() => setIdx((i) => Math.max(0, Math.min(i, slideCount - 1) - 1))}
             aria-label={ru ? "Предыдущий слайд" : "Previous slide"}
             className="inline-flex cursor-pointer items-center justify-center w-7 h-7 rounded-md border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] disabled:opacity-40 hover:border-[var(--accent)]"
             title={ru ? "Предыдущий слайд" : "Previous slide"}
@@ -269,8 +273,8 @@ function PptxViewer({ data, ru }: { data: Extract<OfficePreviewPayload, { kind: 
           </button>
           <button
             type="button"
-            disabled={idx >= slideCount - 1}
-            onClick={() => setIdx((i) => Math.min(slideCount - 1, i + 1))}
+            disabled={safeIdx >= slideCount - 1}
+            onClick={() => setIdx((i) => Math.min(slideCount - 1, Math.min(i, slideCount - 1) + 1))}
             aria-label={ru ? "Следующий слайд" : "Next slide"}
             className="inline-flex cursor-pointer items-center justify-center w-7 h-7 rounded-md border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] disabled:opacity-40 hover:border-[var(--accent)]"
             title={ru ? "Следующий слайд" : "Next slide"}
@@ -304,7 +308,7 @@ function PptxViewer({ data, ru }: { data: Extract<OfficePreviewPayload, { kind: 
             const thumbW = 112;
             const thumbScale = thumbW / virtualW;
             const thumbH = Math.round(virtualH * thumbScale);
-            const active = sIdx === idx;
+            const active = sIdx === safeIdx;
             return (
               <button
                 key={s.index}
@@ -382,11 +386,9 @@ function DocxViewer({ data, ru }: { data: Extract<OfficePreviewPayload, { kind: 
                 : b.level === 2
                   ? "text-lg font-semibold mt-2"
                   : "text-base font-semibold mt-1";
-            return (
-              <div key={idx} className={cls}>
-                {content}
-              </div>
-            );
+            if (b.level === 1) return <h2 key={idx} className={cls}>{content}</h2>;
+            if (b.level === 2) return <h3 key={idx} className={cls}>{content}</h3>;
+            return <h4 key={idx} className={cls}>{content}</h4>;
           }
           return (
             <p key={idx} className="text-sm leading-relaxed whitespace-pre-wrap">
@@ -403,11 +405,14 @@ function DocxViewer({ data, ru }: { data: Extract<OfficePreviewPayload, { kind: 
 function SpreadsheetViewer({ data, ru }: { data: Extract<OfficePreviewPayload, { kind: "spreadsheet" }>; ru: boolean }) {
   const [sheetIdx, setSheetIdx] = useState(0);
   const [query, setQuery] = useState("");
+  const [activeCell, setActiveCell] = useState<{ r: number; c: number }>({ r: 0, c: 0 });
+  const cellRefs = useRef<Map<string, HTMLTableCellElement>>(new Map());
   const activeSheet = data.sheets[Math.min(sheetIdx, Math.max(0, data.sheets.length - 1))];
 
   useEffect(() => {
     setSheetIdx(0);
     setQuery("");
+    setActiveCell({ r: 0, c: 0 });
   }, [data.sheets]);
 
   const filteredRows = useMemo(() => {
@@ -416,6 +421,33 @@ function SpreadsheetViewer({ data, ru }: { data: Extract<OfficePreviewPayload, {
     if (!q) return activeSheet.rows;
     return activeSheet.rows.filter((row, idx) => idx === 0 || row.some((c) => c.toLowerCase().includes(q)));
   }, [activeSheet, query]);
+
+  const safeActiveCell = useMemo(() => {
+    if (filteredRows.length === 0) return { r: -1, c: -1 };
+    let r = Math.max(0, Math.min(filteredRows.length - 1, activeCell.r));
+    if (!filteredRows[r] || filteredRows[r].length === 0) {
+      r = filteredRows.findIndex((row) => row.length > 0);
+      if (r === -1) return { r: -1, c: -1 };
+    }
+    const c = Math.max(0, Math.min(filteredRows[r].length - 1, activeCell.c));
+    return { r, c };
+  }, [filteredRows, activeCell]);
+
+  const focusCell = (r: number, c: number) => {
+    if (filteredRows.length === 0) return;
+    const clampedR = Math.max(0, Math.min(filteredRows.length - 1, r));
+    const rowLen = filteredRows[clampedR]?.length || 0;
+    if (rowLen === 0) return;
+    const clampedC = Math.max(0, Math.min(rowLen - 1, c));
+    setActiveCell({ r: clampedR, c: clampedC });
+    cellRefs.current.get(`${clampedR}:${clampedC}`)?.focus();
+  };
+
+  const copyCell = async (cell: string) => {
+    const ok = await copyText(cell);
+    if (ok) toast.success(ru ? "Ячейка скопирована" : "Cell copied");
+    else toast.error(ru ? "Не удалось скопировать" : "Copy failed");
+  };
 
   if (!activeSheet) {
     return <div className="p-6 text-center text-xs text-[var(--muted)]">{ru ? "Таблица пуста" : "Spreadsheet is empty"}</div>;
@@ -429,7 +461,11 @@ function SpreadsheetViewer({ data, ru }: { data: Extract<OfficePreviewPayload, {
             <button
               key={sh.name}
               type="button"
-              onClick={() => setSheetIdx(i)}
+              aria-pressed={i === sheetIdx}
+              onClick={() => {
+                setSheetIdx(i);
+                setActiveCell({ r: 0, c: 0 });
+              }}
               className={`cursor-pointer px-2.5 py-1 rounded-md text-xs border ${
                 i === sheetIdx
                   ? "bg-[var(--accent)]/15 border-[var(--accent)] text-[var(--text)] font-medium"
@@ -445,7 +481,10 @@ function SpreadsheetViewer({ data, ru }: { data: Extract<OfficePreviewPayload, {
           <input
             aria-label={ru ? "Фильтр строк таблицы" : "Filter spreadsheet rows"}
             value={query}
-            onChange={(e) => setQuery(e.target.value)}
+            onChange={(e) => {
+              setQuery(e.target.value);
+              setActiveCell({ r: 0, c: 0 });
+            }}
             placeholder={ru ? "Фильтр строк…" : "Filter rows…"}
             className="pl-7 pr-2.5 py-1 rounded-md text-xs bg-[var(--surface)] border border-[var(--border)] text-[var(--text)] outline-none focus:border-[var(--accent)]"
           />
@@ -461,35 +500,56 @@ function SpreadsheetViewer({ data, ru }: { data: Extract<OfficePreviewPayload, {
       ) : null}
 
       <div className="flex-1 min-h-0 overflow-auto">
-        <table className="w-full border-collapse text-xs">
+        <table role="grid" className="w-full border-collapse text-xs">
           <tbody>
             {filteredRows.map((row, ri) => (
               <tr key={ri} className={ri === 0 ? "sticky top-0 bg-[var(--surface-2)] font-semibold z-10" : "odd:bg-[var(--surface)] even:bg-[var(--surface-2)]/30"}>
-                <td className="border-b border-r border-[var(--border)] px-2 py-1 text-[10px] text-[var(--muted)] select-none w-9 text-right">
+                <th scope="row" className="border-b border-r border-[var(--border)] px-2 py-1 text-[10px] font-normal text-[var(--muted)] select-none w-9 text-right">
                   {ri + 1}
-                </td>
-                {row.map((cell, ci) => (
-                  <td
-                    key={ci}
-                    tabIndex={0}
-                    role="button"
-                    onClick={() => {
-                      navigator.clipboard?.writeText(cell);
-                      toast.success(ru ? "Ячейка скопирована" : "Cell copied");
-                    }}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" || e.key === " ") {
-                        e.preventDefault();
-                        navigator.clipboard?.writeText(cell);
-                        toast.success(ru ? "Ячейка скопирована" : "Cell copied");
-                      }
-                    }}
-                    title={ru ? "Нажмите или Enter, чтобы скопировать" : "Click or press Enter to copy"}
-                    className="border-b border-r border-[var(--border)] px-2.5 py-1.5 max-w-[260px] truncate cursor-pointer hover:bg-[var(--accent)]/10 focus-visible:bg-[var(--accent)]/15"
-                  >
-                    {cell}
-                  </td>
-                ))}
+                </th>
+                {row.map((cell, ci) => {
+                  const isActive = safeActiveCell.r === ri && safeActiveCell.c === ci;
+                  const CellTag = ri === 0 ? "th" : "td";
+                  return (
+                    <CellTag
+                      key={ci}
+                      scope={ri === 0 ? "col" : undefined}
+                      ref={(el: HTMLTableCellElement | null) => {
+                        const k = `${ri}:${ci}`;
+                        if (el) cellRefs.current.set(k, el);
+                        else cellRefs.current.delete(k);
+                      }}
+                      tabIndex={isActive ? 0 : -1}
+                      onFocus={() => setActiveCell({ r: ri, c: ci })}
+                      onClick={() => {
+                        setActiveCell({ r: ri, c: ci });
+                        void copyCell(cell);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "ArrowRight") {
+                          e.preventDefault();
+                          focusCell(ri, ci + 1);
+                        } else if (e.key === "ArrowLeft") {
+                          e.preventDefault();
+                          focusCell(ri, ci - 1);
+                        } else if (e.key === "ArrowDown") {
+                          e.preventDefault();
+                          focusCell(ri + 1, ci);
+                        } else if (e.key === "ArrowUp") {
+                          e.preventDefault();
+                          focusCell(ri - 1, ci);
+                        } else if (e.key === "Enter" || e.key === " " || ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "c")) {
+                          e.preventDefault();
+                          void copyCell(cell);
+                        }
+                      }}
+                      title={ru ? "Нажмите, Enter или Ctrl+C для копирования; стрелки для навигации" : "Click, Enter or Ctrl+C to copy; arrows to navigate"}
+                      className="border-b border-r border-[var(--border)] px-2.5 py-1.5 text-left max-w-[260px] truncate cursor-pointer hover:bg-[var(--accent)]/10 focus-visible:bg-[var(--accent)]/15 focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+                    >
+                      {cell}
+                    </CellTag>
+                  );
+                })}
               </tr>
             ))}
           </tbody>

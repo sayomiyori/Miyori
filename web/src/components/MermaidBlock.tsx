@@ -41,7 +41,12 @@ export const MermaidBlock = React.memo(function MermaidBlock({
   }, []);
 
   useEffect(() => {
-    if (streaming || !trimmed) return;
+    if (streaming) return;
+    if (!trimmed) {
+      setSvg("");
+      setError("");
+      return;
+    }
     const cached = MERMAID_SVG_CACHE.get(cacheKey);
     if (cached) {
       setSvg(cached);
@@ -50,6 +55,8 @@ export const MermaidBlock = React.memo(function MermaidBlock({
     }
     let cancelled = false;
     let renderId = "";
+    setSvg("");
+    setError("");
     (async () => {
       try {
         const mermaid = (await import("mermaid")).default;
@@ -74,6 +81,7 @@ export const MermaidBlock = React.memo(function MermaidBlock({
           document.getElementById(renderId)?.remove();
         }
         if (!cancelled) {
+          setSvg("");
           setError(e instanceof Error ? e.message : "Mermaid syntax error");
         }
       }

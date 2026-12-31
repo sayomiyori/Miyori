@@ -141,9 +141,9 @@ textarea{
   .wrap{grid-template-columns:1fr}
   aside{
     position:absolute;inset:0 auto 0 0;width:264px;z-index:20;
-    transform:translateX(-105%);transition:transform .15s ease;
+    transform:translateX(-105%);visibility:hidden;transition:transform .15s ease, visibility 0s linear .15s;
   }
-  aside.open{transform:translateX(0)}
+  aside.open{transform:translateX(0);visibility:visible;transition:transform .15s ease, visibility 0s}
   #feed{padding:12px}
   .composer-dock{padding:8px 10px calc(10px + env(safe-area-inset-bottom))}
 }
@@ -390,47 +390,69 @@ function attachUsage(el, usageObj, wallS){
 }
 
 async function refreshSessions(){
-  const r = await fetch('api/sessions');
-  const d = await r.json();
-  listEl.innerHTML = '';
-  d.sessions.forEach(s=>{
-    const el = document.createElement('button');
-    el.type = 'button';
-    el.className = 's' + (s.id === sid ? ' on' : '');
-    el.textContent = s.title || '(untitled)';
-    el.title = new Date(s.updated*1000).toLocaleString() + ' · ' + s.model;
-    el.onclick = ()=>{ sidebarEl.classList.remove('open'); openSession(s.id); };
-    listEl.appendChild(el);
-  });
+  try {
+    const r = await fetch('api/sessions');
+    if (!r.ok) {
+      stateEl.textContent = r.status === 401 ? 'auth required (401)' : ('error HTTP ' + r.status);
+      return;
+    }
+    const d = await r.json();
+    listEl.innerHTML = '';
+    (d.sessions || []).forEach(s=>{
+      const el = document.createElement('button');
+      el.type = 'button';
+      el.className = 's' + (s.id === sid ? ' on' : '');
+      el.textContent = s.title || '(untitled)';
+      el.title = new Date(s.updated*1000).toLocaleString() + ' · ' + s.model;
+      el.onclick = ()=>{ sidebarEl.classList.remove('open'); openSession(s.id); };
+      listEl.appendChild(el);
+    });
+  } catch(e) {
+    stateEl.textContent = 'offline';
+  }
 }
 
+let openSessionSeq = 0;
+
 async function openSession(id){
+  const reqSeq = ++openSessionSeq;
   sid = id;
   feed.innerHTML = '';
   currentBand = null;
   updateContextMeter(0);
-  const r = await fetch('api/sessions/'+id+'/messages');
-  const d = await r.json();
-  d.messages.forEach(m=>{
-    if (m.role === 'user') add('user','you', m.content);
-    else if (m.role === 'assistant'){
-      currentBand = null;
-      let msgEl = null;
-      if (m.content) msgEl = add('assistant','model', m.content);
-      if (msgEl && m.extra && m.extra.usage) attachUsage(msgEl, m.extra.usage, null);
-      (m.extra.tool_calls||[]).forEach(c=>addToolStep(humanToolName(c.function.name), c.function.arguments, c.function.name, false));
-    } else if (m.role === 'tool'){
-      const rawName = (m.extra && m.extra.name) || '';
-      const txt = (m.content || '').slice(0,4000);
-      const pinned = txt.includes('[image saved:') || txt.includes('"ok": false');
-      addToolStep('Result · ' + humanToolName(rawName), txt, rawName, pinned);
+  try {
+    const r = await fetch('api/sessions/'+id+'/messages');
+    if (reqSeq !== openSessionSeq || sid !== id) return;
+    if (!r.ok) {
+      add('err', 'error', r.status === 401 ? 'Authentication required (HTTP 401)' : ('Failed to load messages (HTTP ' + r.status + ')'));
+      return;
     }
-  });
-  scrollToBottom(true);
-  refreshSessions();
+    const d = await r.json();
+    if (reqSeq !== openSessionSeq || sid !== id) return;
+    (d.messages || []).forEach(m=>{
+      if (m.role === 'user') add('user','you', m.content);
+      else if (m.role === 'assistant'){
+        currentBand = null;
+        let msgEl = null;
+        if (m.content) msgEl = add('assistant','model', m.content);
+        if (msgEl && m.extra && m.extra.usage) attachUsage(msgEl, m.extra.usage, null);
+        ((m.extra && m.extra.tool_calls)||[]).forEach(c=>addToolStep(humanToolName(c.function.name), c.function.arguments, c.function.name, false));
+      } else if (m.role === 'tool'){
+        const rawName = (m.extra && m.extra.name) || '';
+        const txt = (m.content || '').slice(0,4000);
+        const pinned = txt.includes('[image saved:') || txt.includes('"ok": false');
+        addToolStep('Result · ' + humanToolName(rawName), txt, rawName, pinned);
+      }
+    });
+    scrollToBottom(true);
+    refreshSessions();
+  } catch(e) {
+    if (reqSeq === openSessionSeq) add('err', 'error', String(e));
+  }
 }
 
 async function send(){
+  if (working) return;
   const textEl = document.getElementById('text');
   const text = textEl.value.trim();
   if (!text) return;
@@ -446,6 +468,146 @@ async function send(){
   stateEl.textContent = 'working';
   ctrl = new AbortController();
   let lastAssistantEl = null, lastUsageObj = null;
+  let liveAssistantEl = null, liveAssistantBuf = '';
+  let liveThinkEl = null, liveThinkBuf = '';
+  const processPart = (part) => {
+    const line = part.split(/\r?\n/).find(l=>l.startsWith('data:'));
+    if (!line) return;
+    let ev; try { ev = JSON.parse(line.slice(5).trim()); } catch(e){ return; }
+    if (ev.type === 'session'){ sid = ev.id; refreshSessions(); }
+    else if (ev.type === 'turn' && ev.id){ activeTurnId = ev.id; }
+    else if (ev.type === 'status') stateEl.textContent = ev.text;
+    else if (ev.type === 'tool_prepare') stateEl.textContent = 'preparing ' + (ev.name || 'tool') + '...';
+    else if (ev.type === 'compacted'){
+      updateContextMeter(ev.after_tokens || 0);
+      add('status', 'compacted (' + (ev.tier || 'auto') + ')', 'from ' + (ev.before_tokens||0) + ' to ' + (ev.after_tokens||0) + ' tok');
+    }
+    else if (ev.type === 'approval_required' && ev.id){
+      const aprCard = add('status', 'approval required (' + (ev.risk||'write') + '): ' + (ev.tool||'tool'), ev.args_preview || '{}');
+      aprCard.setAttribute('data-approval-id', ev.id);
+      const row = document.createElement('div');
+      row.className = 'actions';
+      row.style.marginTop = '8px';
+      ['approve', 'deny'].forEach(decChoice => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = decChoice === 'approve' ? 'primary' : '';
+        b.textContent = decChoice;
+        b.onclick = async () => {
+          const btns = Array.from(row.querySelectorAll('button'));
+          btns.forEach(x => { x.disabled = true; });
+          let ok = false;
+          try {
+            const ar = await fetch('api/approvals/' + encodeURIComponent(ev.id), {
+              method:'POST',
+              headers:{'Content-Type':'application/json', 'X-Miyori-Request':'1'},
+              body: JSON.stringify({decision: decChoice})
+            });
+            ok = ar.ok;
+            if (!ok) add('err', 'approval', 'HTTP ' + ar.status);
+          } catch(err) {
+            add('err', 'approval', String(err));
+          } finally {
+            if (!ok) btns.forEach(x => { x.disabled = false; });
+          }
+        };
+        row.appendChild(b);
+      });
+      aprCard.appendChild(row);
+    }
+    else if (ev.type === 'approval_resolved' && ev.id){
+      let aprCard = null;
+      if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
+        aprCard = feed.querySelector('[data-approval-id="' + CSS.escape(String(ev.id)) + '"]');
+      } else {
+        aprCard = Array.from(feed.querySelectorAll('[data-approval-id]')).find(
+          (el) => el.getAttribute('data-approval-id') === String(ev.id)
+        ) || null;
+      }
+      if (aprCard) aprCard.querySelectorAll('button').forEach(x => { x.disabled = true; });
+      stateEl.textContent = 'approval: ' + (ev.decision || 'resolved');
+    }
+    else if (ev.type === 'cancelled') add('status', 'cancelled', 'turn cancelled');
+    else if (ev.type === 'reasoning_delta' && ev.text){
+      liveThinkBuf += ev.text;
+      if (!liveThinkEl) liveThinkEl = addThink(liveThinkBuf);
+      else {
+        const sum = liveThinkEl.querySelector('summary');
+        if (sum) sum.textContent = 'Thinking · ' + liveThinkBuf.length.toLocaleString() + ' chars';
+        const pre = liveThinkEl.querySelector('pre');
+        if (pre) pre.textContent = liveThinkBuf;
+      }
+      if (stickyScroll) scrollToBottom(false);
+    }
+    else if (ev.type === 'reasoning'){
+      if (liveThinkEl) {
+        const sum = liveThinkEl.querySelector('summary');
+        if (sum) sum.textContent = 'Thinking · ' + String(ev.text || '').length.toLocaleString() + ' chars';
+        const pre = liveThinkEl.querySelector('pre');
+        if (pre) pre.textContent = ev.text;
+      } else {
+        addThink(ev.text);
+      }
+      liveThinkEl = null; liveThinkBuf = '';
+    }
+    else if ((ev.type === 'assistant_delta' || ev.type === 'delta') && ev.text){
+      currentBand = null;
+      liveAssistantBuf += ev.text;
+      if (!liveAssistantEl) liveAssistantEl = add('assistant', 'model', liveAssistantBuf);
+      else {
+        let pre = liveAssistantEl.querySelector('pre');
+        if (!pre) {
+          pre = document.createElement('pre');
+          liveAssistantEl.appendChild(pre);
+        }
+        pre.textContent = liveAssistantBuf;
+      }
+      lastAssistantEl = liveAssistantEl;
+      if (stickyScroll) scrollToBottom(false);
+    }
+    else if (ev.type === 'assistant'){
+      currentBand = null;
+      const finalText = (ev.streamed && !ev.text && liveAssistantBuf) ? liveAssistantBuf : ev.text;
+      if (liveAssistantEl) {
+        let pre = liveAssistantEl.querySelector('pre');
+        if (!pre) {
+          pre = document.createElement('pre');
+          liveAssistantEl.appendChild(pre);
+        }
+        pre.textContent = finalText;
+        lastAssistantEl = liveAssistantEl;
+      } else if (finalText) {
+        lastAssistantEl = add('assistant','model', finalText);
+      }
+      liveAssistantEl = null; liveAssistantBuf = '';
+    }
+    else if (ev.type === 'tool'){
+      liveAssistantEl = null; liveAssistantBuf = ''; liveThinkEl = null; liveThinkBuf = '';
+      addToolStep(humanToolName(ev.name), JSON.stringify(ev.args, null, 1), ev.name, false);
+    }
+    else if (ev.type === 'tool_result'){
+      const res = ev.result || {};
+      const body = JSON.stringify(res, null, 1).slice(0,6000);
+      const pinned = res.ok === false || body.includes('[image saved:');
+      addToolStep('Result · ' + humanToolName(ev.name), body, ev.name, pinned);
+    }
+    else if (ev.type === 'usage'){
+      try { lastUsageObj = JSON.parse(ev.text); } catch(e){ lastUsageObj = null; }
+      if (lastUsageObj && lastAssistantEl) attachUsage(lastAssistantEl, lastUsageObj, null);
+      else if (lastUsageObj) updateContextMeter(lastUsageObj.prompt_tokens || 0);
+    }
+    else if (ev.type === 'note') add('status', 'note', ev.text);
+    else if (ev.type === 'error'){
+      currentBand = null;
+      if (String(ev.text||'').includes('context_exceeds_model_limit')) ctxEl.className = 'badge over';
+      add('err','error', ev.text);
+    }
+    else if (ev.type === 'done'){
+      stateEl.textContent = 'ready · ' + (ev.wall_s||'?') + ' s';
+      if (lastAssistantEl && lastUsageObj) attachUsage(lastAssistantEl, lastUsageObj, ev.wall_s);
+      liveAssistantEl = null; liveAssistantBuf = ''; liveThinkEl = null; liveThinkBuf = '';
+    }
+  };
   try {
     const r = await fetch('api/chat', {
       method:'POST', signal: ctrl.signal,
@@ -462,79 +624,20 @@ async function send(){
     let buf = '';
     while (true){
       const {value, done} = await reader.read();
-      if (done) break;
+      if (done) {
+        buf += dec.decode();
+        if (buf.trim()) {
+          for (const part of buf.split(/\r?\n\r?\n/)) {
+            if (part.trim()) processPart(part);
+          }
+        }
+        break;
+      }
       buf += dec.decode(value, {stream:true});
-      const parts = buf.split('\n\n');
+      const parts = buf.split(/\r?\n\r?\n/);
       buf = parts.pop();
       for (const part of parts){
-        const line = part.split('\n').find(l=>l.startsWith('data:'));
-        if (!line) continue;
-        let ev; try { ev = JSON.parse(line.slice(5).trim()); } catch(e){ continue; }
-        if (ev.type === 'session'){ sid = ev.id; refreshSessions(); }
-        else if (ev.type === 'turn' && ev.id){ activeTurnId = ev.id; }
-        else if (ev.type === 'status') stateEl.textContent = ev.text;
-        else if (ev.type === 'compacted'){
-          updateContextMeter(ev.after_tokens || 0);
-          add('status', 'compacted (' + (ev.tier || 'auto') + ')', 'from ' + (ev.before_tokens||0) + ' to ' + (ev.after_tokens||0) + ' tok');
-        }
-        else if (ev.type === 'approval_required' && ev.id){
-          const aprCard = add('status', 'approval required (' + (ev.risk||'write') + '): ' + (ev.tool||'tool'), ev.args_preview || '{}');
-          aprCard.setAttribute('data-approval-id', ev.id);
-          const row = document.createElement('div');
-          row.className = 'actions';
-          row.style.marginTop = '8px';
-          ['approve', 'deny'].forEach(decChoice => {
-            const b = document.createElement('button');
-            b.type = 'button';
-            b.className = decChoice === 'approve' ? 'primary' : '';
-            b.textContent = decChoice;
-            b.onclick = async () => {
-              row.querySelectorAll('button').forEach(x => { x.disabled = true; });
-              await fetch('api/approvals/' + encodeURIComponent(ev.id), {
-                method:'POST',
-                headers:{'Content-Type':'application/json', 'X-Miyori-Request':'1'},
-                body: JSON.stringify({decision: decChoice})
-              });
-            };
-            row.appendChild(b);
-          });
-          aprCard.appendChild(row);
-        }
-        else if (ev.type === 'approval_resolved' && ev.id){
-          const aprCard = feed.querySelector('[data-approval-id="' + ev.id + '"]');
-          if (aprCard) aprCard.querySelectorAll('button').forEach(x => { x.disabled = true; });
-          stateEl.textContent = 'approval: ' + (ev.decision || 'resolved');
-        }
-        else if (ev.type === 'cancelled') add('status', 'cancelled', 'turn cancelled');
-        else if (ev.type === 'reasoning') addThink(ev.text);
-        else if (ev.type === 'assistant'){
-          currentBand = null;
-          lastAssistantEl = add('assistant','model', ev.text);
-        }
-        else if (ev.type === 'tool'){
-          addToolStep(humanToolName(ev.name), JSON.stringify(ev.args, null, 1), ev.name, false);
-        }
-        else if (ev.type === 'tool_result'){
-          const res = ev.result || {};
-          const body = JSON.stringify(res, null, 1).slice(0,6000);
-          const pinned = res.ok === false || body.includes('[image saved:');
-          addToolStep('Result · ' + humanToolName(ev.name), body, ev.name, pinned);
-        }
-        else if (ev.type === 'usage'){
-          try { lastUsageObj = JSON.parse(ev.text); } catch(e){ lastUsageObj = null; }
-          if (lastUsageObj && lastAssistantEl) attachUsage(lastAssistantEl, lastUsageObj, null);
-          else if (lastUsageObj) updateContextMeter(lastUsageObj.prompt_tokens || 0);
-        }
-        else if (ev.type === 'note') add('status', 'note', ev.text);
-        else if (ev.type === 'error'){
-          currentBand = null;
-          if (String(ev.text||'').includes('context_exceeds_model_limit')) ctxEl.className = 'badge over';
-          add('err','error', ev.text);
-        }
-        else if (ev.type === 'done'){
-          stateEl.textContent = 'ready · ' + (ev.wall_s||'?') + ' s';
-          if (lastAssistantEl && lastUsageObj) attachUsage(lastAssistantEl, lastUsageObj, ev.wall_s);
-        }
+        processPart(part);
       }
     }
   } catch(e){

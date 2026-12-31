@@ -117,7 +117,8 @@ function normalizeChartSpec(raw: string): NormalizedChart | null {
       }));
   }
   if (series.length === 0) {
-    const numericKeys = Object.keys(first).filter((k) => k !== xKey && typeof first[k] === "number");
+    const allKeys = Array.from(new Set(data.flatMap((row) => Object.keys(row))));
+    const numericKeys = allKeys.filter((k) => k !== xKey && data.some((row) => typeof row[k] === "number"));
     series = numericKeys.map((k) => ({ key: k, label: k }));
   }
   if (series.length === 0) return null;
@@ -215,6 +216,7 @@ export function ChartBlock({
             <button
               key={btn.id}
               type="button"
+              aria-pressed={mode === btn.id}
               onClick={() => setOverrideMode(btn.id)}
               className={`inline-flex cursor-pointer items-center gap-1 rounded-md border px-2 py-0.5 transition-colors ${
                 mode === btn.id
@@ -247,8 +249,9 @@ export function ChartBlock({
                   content: raw,
                 })
               }
+              aria-label={ru ? "Открыть график в Холсте" : "Open chart in Canvas"}
               title={ru ? "Открыть в Холсте" : "Open in Canvas"}
-              className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-0.5 text-[var(--text-2)] hover:text-[var(--accent)]"
+              className="inline-flex min-h-6 min-w-6 cursor-pointer items-center justify-center gap-1 rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-0.5 text-[var(--text-2)] hover:text-[var(--accent)]"
             >
               <Code2 className="h-3 w-3" />
             </button>

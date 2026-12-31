@@ -16,6 +16,9 @@ interface ImageAnnotatorModalProps {
 
 type ToolKind = "arrow" | "rect" | "pen" | "redact";
 
+const MAX_CANVAS_EDGE = 2048;
+const MAX_UNDO_SNAPSHOTS = 8;
+
 export function ImageAnnotatorModal({ open, src, lang, onClose, onSave }: ImageAnnotatorModalProps) {
   const ru = lang !== "en";
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -31,38 +34,56 @@ export function ImageAnnotatorModal({ open, src, lang, onClose, onSave }: ImageA
     snap: null,
   });
 
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const ruRef = useRef(ru);
+  ruRef.current = ru;
+
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
       if (e.key === "Escape") {
         e.preventDefault();
-        onClose();
+        onCloseRef.current();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, onClose]);
+  }, [open]);
 
   useEffect(() => {
     if (!open || !src) return;
+    let cancelled = false;
+    setHistory([]);
+    drawingRef.current = { active: false, x0: 0, y0: 0, snap: null };
     const img = new Image();
     img.crossOrigin = "anonymous";
     img.onload = () => {
+      if (cancelled) return;
       const cvs = canvasRef.current;
       if (!cvs) return;
-      cvs.width = img.naturalWidth || 800;
-      cvs.height = img.naturalHeight || 600;
+      const natW = img.naturalWidth || 800;
+      const natH = img.naturalHeight || 600;
+      const scale = Math.min(1, MAX_CANVAS_EDGE / Math.max(natW, natH));
+      cvs.width = Math.max(1, Math.round(natW * scale));
+      cvs.height = Math.max(1, Math.round(natH * scale));
       const ctx = cvs.getContext("2d");
       if (!ctx) return;
-      ctx.drawImage(img, 0, 0);
+      ctx.drawImage(img, 0, 0, cvs.width, cvs.height);
       setHistory([ctx.getImageData(0, 0, cvs.width, cvs.height)]);
     };
     img.onerror = () => {
-      toast.error(ru ? "Не удалось загрузить изображение для разметки" : "Failed to load image for annotation");
-      onClose();
+      if (cancelled) return;
+      toast.error(ruRef.current ? "Не удалось загрузить изображение для разметки" : "Failed to load image for annotation");
+      onCloseRef.current();
     };
     img.src = src;
-  }, [open, src, ru, onClose]);
+    return () => {
+      cancelled = true;
+      drawingRef.current.snap = null;
+    };
+  }, [open, src]);
 
   if (!open) return null;
 
@@ -140,10 +161,11 @@ export function ImageAnnotatorModal({ open, src, lang, onClose, onSave }: ImageA
   const onPointerUp = () => {
     if (!drawingRef.current.active) return;
     drawingRef.current.active = false;
+    drawingRef.current.snap = null;
     const cvs = canvasRef.current;
     const ctx = cvs?.getContext("2d");
     if (cvs && ctx) {
-      setHistory((prev) => [...prev.slice(-14), ctx.getImageData(0, 0, cvs.width, cvs.height)]);
+      setHistory((prev) => [...prev.slice(-(MAX_UNDO_SNAPSHOTS - 1)), ctx.getImageData(0, 0, cvs.width, cvs.height)]);
     }
   };
 

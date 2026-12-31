@@ -54,7 +54,14 @@ export function CreateStudioView({
   const [negative, setNegative] = useState("blurry, low quality, distorted");
   const [ratio, setRatio] = useState<"1:1" | "16:9" | "9:16" | "4:3">("1:1");
   const [stepsRaw, setStepsRaw] = useState("20");
-  const [seed, setSeed] = useState(-1);
+  const [seedRaw, setSeedRaw] = useState("-1");
+  const parseSeed = (val: string) => {
+    const trimmed = val.trim();
+    if (!/^-?\d+$/.test(trimmed)) return -1;
+    const n = Number(trimmed);
+    if (!Number.isSafeInteger(n) || n < -1) return -1;
+    return Math.min(2147483647, n);
+  };
   const [variants, setVariants] = useState<1 | 2 | 3 | 4>(1);
   const [sourceImage, setSourceImage] = useState("");
   const [running, setRunning] = useState(false);
@@ -329,8 +336,10 @@ export function CreateStudioView({
     if (!canRun) return;
     const effFrames = clampFrames(framesRaw);
     const effSteps = clampSteps(stepsRaw);
+    const effSeed = parseSeed(seedRaw);
     setFramesRaw(String(effFrames));
     setStepsRaw(String(effSteps));
+    setSeedRaw(String(effSeed));
     setRunning(true);
     setLastOutput("");
     try {
@@ -341,7 +350,7 @@ export function CreateStudioView({
         width: dims.w,
         height: dims.h,
         steps: effSteps,
-        seed,
+        seed: effSeed,
         source_image: mode === "upscale" ? sourceImage : "",
         model: modelPreset || undefined,
         frames: mode === "video" ? effFrames : undefined,
@@ -466,14 +475,17 @@ export function CreateStudioView({
                     </button>
                   </div>
                 ) : (
-                  <label className="flex cursor-pointer flex-col items-center gap-1.5 py-2 text-xs text-[var(--muted)]">
+                  <label className="flex cursor-pointer flex-col items-center gap-1.5 rounded-lg py-2 text-xs text-[var(--muted)] focus-within:ring-2 focus-within:ring-[var(--accent)]">
                     <Upload className="h-5 w-5 text-[var(--accent)]" />
                     <span>{ru ? "Загрузите фото или выберите из галереи" : "Upload image or pick from gallery below"}</span>
                     <input
                       type="file"
                       accept="image/*"
-                      className="hidden"
-                      onChange={(e) => handleUpload(e.target.files?.[0])}
+                      className="sr-only"
+                      onChange={(e) => {
+                        handleUpload(e.target.files?.[0]);
+                        e.currentTarget.value = "";
+                      }}
                     />
                   </label>
                 )}
@@ -556,7 +568,7 @@ export function CreateStudioView({
                       </div>
                     </div>
                   )}
-                  <label className="flex cursor-pointer flex-col items-center gap-1.5 py-2 text-center text-xs text-[var(--muted)]">
+                  <label className="flex cursor-pointer flex-col items-center gap-1.5 rounded-lg py-2 text-center text-xs text-[var(--muted)] focus-within:ring-2 focus-within:ring-[var(--accent)]">
                     <Upload className="h-5 w-5 text-[var(--accent)]" />
                     <span>
                       {ru
@@ -567,10 +579,10 @@ export function CreateStudioView({
                       type="file"
                       accept="image/*"
                       multiple
-                      className="hidden"
+                      className="sr-only"
                       onChange={(e) => {
                         handleStudioUpload(e.target.files);
-                        e.target.value = "";
+                        e.currentTarget.value = "";
                       }}
                     />
                   </label>
@@ -770,9 +782,11 @@ export function CreateStudioView({
                     <label htmlFor="studio-seed" className="mb-1 block text-[11px] text-[var(--muted)]">Seed</label>
                     <input
                       id="studio-seed"
-                      type="number"
-                      value={seed}
-                      onChange={(e) => setSeed(Number(e.target.value))}
+                      type="text"
+                      inputMode="numeric"
+                      value={seedRaw}
+                      onChange={(e) => setSeedRaw(e.target.value)}
+                      onBlur={() => setSeedRaw(String(parseSeed(seedRaw)))}
                       className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 py-1.5 font-mono text-xs tabular-nums text-[var(--text)]"
                     />
                   </div>
@@ -818,8 +832,9 @@ export function CreateStudioView({
               )}
               {mode === "video" && (
                 <div>
-                  <label className="mb-1 block text-[11px] text-[var(--muted)]">{ru ? "Кадры" : "Frames"}</label>
+                  <label htmlFor="studio-frames" className="mb-1 block text-[11px] text-[var(--muted)]">{ru ? "Кадры" : "Frames"}</label>
                   <input
+                    id="studio-frames"
                     type="number"
                     min={9}
                     max={121}
@@ -832,8 +847,9 @@ export function CreateStudioView({
               )}
               {mode === "upscale" && (
                 <div>
-                  <label className="mb-1 block text-[11px] text-[var(--muted)]">{ru ? "Масштаб" : "Scale"}</label>
+                  <label htmlFor="studio-scale" className="mb-1 block text-[11px] text-[var(--muted)]">{ru ? "Масштаб" : "Scale"}</label>
                   <select
+                    id="studio-scale"
                     value={scale}
                     onChange={(e) => setScale(Number(e.target.value) === 4 ? 4 : 2)}
                     className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 py-1.5 font-mono text-xs text-[var(--text)]"

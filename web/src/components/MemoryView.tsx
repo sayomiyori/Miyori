@@ -63,9 +63,15 @@ export function MemoryView({ memories, projects, onRefresh }: MemoryViewProps) {
     }
   };
 
-  const drop = async (mid: string) => {
+  const drop = async (m: MemoryItem) => {
+    if (
+      typeof window !== "undefined" &&
+      !window.confirm(ru ? `Удалить запись памяти «${m.content.slice(0, 60)}»?` : `Delete memory "${m.content.slice(0, 60)}"?`)
+    ) {
+      return;
+    }
     try {
-      await api.deleteMemory(mid);
+      await api.deleteMemory(m.id);
       await onRefresh();
     } catch (e) {
       toast.error(e instanceof Error ? e.message : String(e));
@@ -86,7 +92,13 @@ export function MemoryView({ memories, projects, onRefresh }: MemoryViewProps) {
           </p>
         </div>
 
-        <div className="miyori-card flex flex-col gap-3 border border-[var(--border)] bg-[var(--surface)] p-4 sm:flex-row">
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            void add();
+          }}
+          className="miyori-card flex flex-col gap-3 border border-[var(--border)] bg-[var(--surface)] p-4 sm:flex-row"
+        >
           <input
             aria-label={ru ? "Факт или правило памяти" : "Memory fact or rule"}
             value={content}
@@ -124,20 +136,20 @@ export function MemoryView({ memories, projects, onRefresh }: MemoryViewProps) {
             ))}
           </select>
           <button
-            type="button"
+            type="submit"
             disabled={!content.trim()}
-            onClick={add}
             className="inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-[var(--accent)] px-4 py-2 text-sm font-medium text-[var(--on-accent)] hover:bg-[var(--accent-hover)] disabled:opacity-45"
           >
             <Plus className="h-4 w-4" />
             <span>{ru ? "Добавить" : "Add"}</span>
           </button>
-        </div>
+        </form>
 
         <div className="flex flex-wrap items-center gap-2">
           <div className="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
+              aria-pressed={filterCat === "all"}
               onClick={() => setFilterCat("all")}
               className={`cursor-pointer rounded-lg border px-2.5 py-1 text-xs ${
                 filterCat === "all"
@@ -151,6 +163,7 @@ export function MemoryView({ memories, projects, onRefresh }: MemoryViewProps) {
               <button
                 key={c.id}
                 type="button"
+                aria-pressed={filterCat === c.id}
                 onClick={() => setFilterCat(c.id)}
                 className={`cursor-pointer rounded-lg border px-2.5 py-1 text-xs ${
                   filterCat === c.id
@@ -216,8 +229,12 @@ export function MemoryView({ memories, projects, onRefresh }: MemoryViewProps) {
                   </button>
                   <button
                     type="button"
-                    aria-label={ru ? "Удалить запись памяти" : "Delete memory"}
-                    onClick={() => drop(m.id)}
+                    aria-label={
+                      ru
+                        ? `Удалить запись памяти: ${m.content.slice(0, 60)}`
+                        : `Delete memory: ${m.content.slice(0, 60)}`
+                    }
+                    onClick={() => void drop(m)}
                     className="cursor-pointer rounded p-1.5 min-h-6 min-w-6 text-[var(--muted)] hover:text-[var(--danger)]"
                   >
                     <Trash2 className="h-4 w-4" />

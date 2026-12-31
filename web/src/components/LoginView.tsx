@@ -100,7 +100,8 @@ export function LoginView({ onLogin }: LoginViewProps) {
                 setImpulseTick((n) => n + 1);
               }}
               placeholder={brand.brandName !== "Miyori Studio" ? (ru ? "логин" : "username") : "miyori"}
-              className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2 text-sm text-[var(--text)] focus:border-[var(--accent)] focus:outline-none"
+              aria-invalid={Boolean(error)}
+              className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2 text-sm text-[var(--text)] focus:border-[var(--accent)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
             />
           </div>
 
@@ -119,13 +120,14 @@ export function LoginView({ onLogin }: LoginViewProps) {
                 setPassword(e.target.value);
                 setImpulseTick((n) => n + 1);
               }}
-              className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2 text-sm text-[var(--text)] focus:border-[var(--accent)] focus:outline-none"
+              aria-invalid={Boolean(error)}
+              className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2 text-sm text-[var(--text)] focus:border-[var(--accent)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
             />
           </div>
         </div>
 
         {error && (
-          <div className="rounded-xl border border-[var(--danger)] bg-[var(--accent-soft)] px-3 py-2 text-xs text-[var(--danger)]">
+          <div role="alert" className="rounded-xl border border-[var(--danger)] bg-[var(--accent-soft)] px-3 py-2 text-xs text-[var(--danger)]">
             {error === "invalid username or password" ? String(t.loginError) : error}
           </div>
         )}
