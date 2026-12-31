@@ -52,6 +52,21 @@ export function ApprovalDialog({ approvals, lang, onResolved, onCancelTurn }: Ap
     };
   }, [item?.id]);
 
+  const handleDecisionRef = useRef<(decision: "approve" | "deny") => Promise<void>>(async () => {});
+
+  useEffect(() => {
+    if (!item) return;
+    const onCaptureKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        void handleDecisionRef.current("deny");
+      }
+    };
+    window.addEventListener("keydown", onCaptureKey, true);
+    return () => window.removeEventListener("keydown", onCaptureKey, true);
+  }, [item]);
+
   if (!item) return null;
 
   const remainingS = Math.max(0, Math.ceil(item.expires - nowS));
@@ -92,6 +107,7 @@ export function ApprovalDialog({ approvals, lang, onResolved, onCancelTurn }: Ap
       }
     }
   };
+  handleDecisionRef.current = handleDecision;
 
   return (
     <div
@@ -99,12 +115,6 @@ export function ApprovalDialog({ approvals, lang, onResolved, onCancelTurn }: Ap
       role="dialog"
       aria-modal="true"
       aria-labelledby="approval-dialog-title"
-      onKeyDown={(e) => {
-        if (e.key === "Escape") {
-          e.preventDefault();
-          void handleDecision("deny");
-        }
-      }}
     >
       <div ref={dialogRef} className="w-full max-w-lg rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-5 shadow-2xl space-y-4">
         <div className="flex items-start justify-between gap-3">

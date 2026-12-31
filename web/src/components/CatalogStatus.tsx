@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ArrowUpRight, RefreshCw } from "lucide-react";
+import { RefreshCw } from "lucide-react";
 import { api } from "@/lib/api";
 import { catalogStageLabel } from "@/lib/i18n";
 import type { CatalogReply } from "@/lib/types";
@@ -44,10 +44,16 @@ export function CatalogStatus({ model, url, ru }: { model: string; url: string; 
           </span>
         ))}
       </div>
-      <a className="inline-flex items-center gap-1 font-medium text-[var(--accent)] underline underline-offset-2"
-        href={url} target="_blank" rel="noopener noreferrer">
-        {ru ? "Открыть каталог" : "Open catalog"}<ArrowUpRight aria-hidden className="h-3.5 w-3.5" />
-      </a>
+      {/^https?:\/\//i.test(url.trim()) && (
+        <a
+          className="inline-flex items-center gap-1 font-medium text-[var(--accent)] hover:text-[var(--accent-hover)]"
+          href={url.trim()}
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          {ru ? "Открыть каталог" : "Open catalog"}
+        </a>
+      )}
       <button type="button" className="ml-auto grid h-8 w-8 place-items-center rounded-lg hover:bg-[var(--surface-2)]"
         aria-label={ru ? "Проверить сервисы" : "Check services"} disabled={busy} onClick={() => void probe()}>
         <RefreshCw className={`h-3.5 w-3.5 ${busy ? "motion-safe:animate-spin" : ""}`} />

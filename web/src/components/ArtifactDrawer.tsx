@@ -32,6 +32,7 @@ import {
   ZoomOut,
 } from "lucide-react";
 import { toast } from "sonner";
+import { copyText } from "@/lib/clipboard";
 import { api } from "@/lib/api";
 import { useFocusTrap } from "@/lib/use-focus-trap";
 import { usePrefsStore } from "@/store/prefs";
@@ -147,16 +148,36 @@ export function ArtifactDrawer({
   targetNonceRef.current = targetPathNonce;
   const appliedNonceRef = useRef(-1);
 
+  const refreshSeqRef = useRef(0);
+  const dirtyRef = useRef(false);
+  dirtyRef.current = dirty;
+  const loadedFileKeyRef = useRef("");
+  const [diskUpdateNotice, setDiskUpdateNotice] = useState(false);
+
+  const confirmDiscardIfDirty = useCallback((): boolean => {
+    if (!dirtyRef.current) return true;
+    if (typeof window === "undefined") return true;
+    return window.confirm(
+      ru
+        ? "Есть несохранённые правки файла. Отбросить изменения?"
+        : "You have unsaved file edits. Discard changes?",
+    );
+  }, [ru]);
+
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
+      if (e.defaultPrevented || e.key !== "Escape") return;
       if (isMaximized) setIsMaximized(false);
-      else onClose();
+      else if (confirmDiscardIfDirty()) {
+        setDirty(false);
+        setDiskUpdateNotice(false);
+        onClose();
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [open, isMaximized, onClose]);
+  }, [open, isMaximized, onClose, confirmDiscardIfDirty]);
 
   useEffect(() => {
     return () => {
@@ -256,10 +277,12 @@ export function ArtifactDrawer({
   }, [open, mode, targetPath, targetPathNonce]);
 
   const refreshFiles = useCallback(async () => {
+    const seq = ++refreshSeqRef.current;
     setLoadingFiles(true);
     setFilesError("");
     try {
       const res = await api.listProjectFiles(pid || undefined);
+      if (seq !== refreshSeqRef.current) return;
       const nextFiles = res.files || [];
       setFiles(nextFiles);
       setEntryHtml(res.entry_html || "");
@@ -287,10 +310,13 @@ export function ArtifactDrawer({
         setViewTab(detectFileKind(first) !== "code" ? "preview" : "code");
       }
     } catch (err) {
+      if (seq !== refreshSeqRef.current) return;
       setFiles([]);
       setFilesError(err instanceof Error ? err.message : String(err));
     } finally {
-      setLoadingFiles(false);
+      if (seq === refreshSeqRef.current) {
+        setLoadingFiles(false);
+      }
     }
   }, [pid]);
 
@@ -307,12 +333,31 @@ export function ArtifactDrawer({
     selectedKind === "pdf" ||
     selectedKind === "office";
 
+  const reloadCurrentFile = useCallback(async () => {
+    if (!selectedPath || isBinaryMedia) return;
+    try {
+      const res = await api.readProjectFile(selectedPath, pid || undefined);
+      setFileContent(res.content || "");
+      setDirty(false);
+      setDiskUpdateNotice(false);
+      loadedFileKeyRef.current = `${pid}:${selectedPath}`;
+    } catch {
+      toast.error(ru ? "Не удалось перечитать файл" : "Failed to reload file");
+    }
+  }, [selectedPath, isBinaryMedia, pid, ru]);
+
   useEffect(() => {
     if (!open || mode !== "files" || !selectedPath || isBinaryMedia) {
       if (isBinaryMedia) {
         setFileContent("");
         setDirty(false);
+        setDiskUpdateNotice(false);
       }
+      return;
+    }
+    const fileKey = `${pid}:${selectedPath}`;
+    if (dirtyRef.current && loadedFileKeyRef.current === fileKey) {
+      setDiskUpdateNotice(true);
       return;
     }
     let cancelled = false;
@@ -322,6 +367,8 @@ export function ArtifactDrawer({
         if (!cancelled) {
           setFileContent(res.content || "");
           setDirty(false);
+          setDiskUpdateNotice(false);
+          loadedFileKeyRef.current = fileKey;
         }
       })
       .catch(() => {
@@ -530,7 +577,12 @@ export function ArtifactDrawer({
             </button>
             <button
               type="button"
-              onClick={() => onModeChange("snippet")}
+              onClick={() => {
+                if (mode !== "snippet" && !confirmDiscardIfDirty()) return;
+                setDirty(false);
+                setDiskUpdateNotice(false);
+                onModeChange("snippet");
+              }}
               className={`flex cursor-pointer items-center gap-1.5 rounded-lg px-2.5 py-1 font-medium ${
                 mode === "snippet" ? "bg-[var(--surface)] text-[var(--accent)] shadow-xs" : "text-[var(--muted)]"
               }`}
@@ -577,6 +629,9 @@ export function ArtifactDrawer({
             <button
               type="button"
               onClick={() => {
+                if (!confirmDiscardIfDirty()) return;
+                setDirty(false);
+                setDiskUpdateNotice(false);
                 setIsMaximized(false);
                 onClose();
               }}
@@ -761,6 +816,9 @@ export function ArtifactDrawer({
                                   <button
                                     type="button"
                                     onClick={() => {
+                                      if (f.path !== selectedPath && !confirmDiscardIfDirty()) return;
+                                      setDirty(false);
+                                      setDiskUpdateNotice(false);
                                       setSelectedPath(f.path);
                                       setViewTab(k !== "code" ? "preview" : "code");
                                     }}
@@ -804,7 +862,16 @@ export function ArtifactDrawer({
                   {canPreview && (
                     <button
                       type="button"
-                      onClick={() => setViewTab("preview")}
+                      onClick={() => {
+                        if (dirty && selectedKind === "html") {
+                          toast.info(
+                            ru
+                              ? "Предпросмотр показывает сохранённую версию с диска. Сохраните файл, чтобы увидеть правки."
+                              : "Preview shows the saved disk version. Save the file to preview edits.",
+                          );
+                        }
+                        setViewTab("preview");
+                      }}
                       className={`inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-1 font-medium ${
                         viewTab === "preview" ? "bg-[var(--accent-soft)] text-[var(--accent)]" : "text-[var(--muted)]"
                       }`}
@@ -828,6 +895,17 @@ export function ArtifactDrawer({
                 </div>
 
                 <div className="flex items-center gap-1.5">
+                  {diskUpdateNotice && dirty && !isBinaryMedia && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (confirmDiscardIfDirty()) void reloadCurrentFile();
+                      }}
+                      className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[var(--warn)]/50 bg-[var(--warn)]/10 px-2 py-1 text-[11px] font-medium text-[var(--warn)]"
+                    >
+                      <span>{ru ? "Обновлён на диске · Перечитать" : "Updated on disk · Reload"}</span>
+                    </button>
+                  )}
                   {dirty && !isBinaryMedia && (
                     <button
                       type="button"
@@ -1048,10 +1126,14 @@ export function ArtifactDrawer({
                 <div className="flex items-center gap-1.5">
                   <button
                     type="button"
-                    onClick={() => {
-                      navigator.clipboard?.writeText(artifact.content);
-                      setCopied(true);
-                      setTimeout(() => setCopied(false), 1500);
+                    onClick={async () => {
+                      const ok = await copyText(artifact.content);
+                      if (ok) {
+                        setCopied(true);
+                        setTimeout(() => setCopied(false), 1500);
+                      } else {
+                        toast.error(ru ? "Не удалось скопировать" : "Copy failed");
+                      }
                     }}
                     className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-[var(--text-2)]"
                   >

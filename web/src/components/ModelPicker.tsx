@@ -43,6 +43,8 @@ export function ModelPicker({
   const [query, setQuery] = useState("");
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const rootRef = useRef<HTMLDivElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     try {
@@ -61,18 +63,42 @@ export function ModelPicker({
       setQuery("");
       return;
     }
+    window.setTimeout(() => searchInputRef.current?.focus(), 0);
     const onDown = (e: MouseEvent) => {
       if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
         setOpen(false);
       }
     };
+    const onFocusIn = (e: FocusEvent) => {
+      if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
+        setOpen(false);
+      }
+    };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpen(false);
+      if (e.defaultPrevented) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setOpen(false);
+        return;
+      }
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        const opts = Array.from(listRef.current?.querySelectorAll<HTMLButtonElement>("[data-model-option='1']") || []);
+        if (!opts.length) return;
+        e.preventDefault();
+        const curIdx = opts.findIndex((el) => el === document.activeElement);
+        const nextIdx =
+          e.key === "ArrowDown"
+            ? (curIdx + 1) % opts.length
+            : (curIdx <= 0 ? opts.length - 1 : curIdx - 1);
+        opts[nextIdx]?.focus();
+      }
     };
     document.addEventListener("mousedown", onDown);
+    document.addEventListener("focusin", onFocusIn);
     window.addEventListener("keydown", onKey);
     return () => {
       document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("focusin", onFocusIn);
       window.removeEventListener("keydown", onKey);
     };
   }, [open]);
@@ -235,6 +261,7 @@ export function ModelPicker({
           <div className="relative mb-2">
             <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-[var(--muted)]" />
             <input
+              ref={searchInputRef}
               aria-label={ru ? "Поиск модели" : "Search models"}
               value={query}
               onChange={(e) => setQuery(e.target.value)}
@@ -243,7 +270,7 @@ export function ModelPicker({
             />
           </div>
 
-          <div className="max-h-72 space-y-1.5 overflow-y-auto pr-0.5">
+          <div ref={listRef} className="max-h-72 space-y-1.5 overflow-y-auto pr-0.5">
             {groups.length === 0 && (
               <div className="px-2 py-4 text-center text-xs text-[var(--muted)]">
                 {ru ? "Модели не найдены" : "No matching models"}
@@ -256,6 +283,7 @@ export function ModelPicker({
                 <div key={grp.key} className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)]/40">
                   <button
                     type="button"
+                    aria-expanded={!isCollapsed}
                     onClick={() => toggleGroup(grp.key)}
                     className="flex w-full cursor-pointer items-center justify-between gap-2 px-2.5 py-1.5 text-left"
                   >
@@ -285,6 +313,7 @@ export function ModelPicker({
                           <button
                             key={m.id}
                             type="button"
+                            data-model-option="1"
                             onClick={() => void handlePickModel(m)}
                             className={`flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left transition-colors ${
                               active

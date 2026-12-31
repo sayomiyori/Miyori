@@ -50,6 +50,8 @@ export const MermaidBlock = React.memo(function MermaidBlock({
     }
     let cancelled = false;
     let renderId = "";
+    setSvg("");
+    setError("");
     (async () => {
       try {
         const mermaid = (await import("mermaid")).default;
@@ -74,6 +76,7 @@ export const MermaidBlock = React.memo(function MermaidBlock({
           document.getElementById(renderId)?.remove();
         }
         if (!cancelled) {
+          setSvg("");
           setError(e instanceof Error ? e.message : "Mermaid syntax error");
         }
       }
