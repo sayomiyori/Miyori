@@ -18,9 +18,13 @@ def test_app_shell_session_switch_compacting_and_drawer_state_machines():
     assert "sessionLoadError" in shell
     assert "void handleOpenSession(sessionLoadError.session)" in shell
 
-    # Session-scoped compaction instead of global boolean lock
-    assert "compactingSid" in shell
-    assert "const isCompacting = Boolean(compactingSid && compactingSid === sid);" in shell
+    # Session-scoped compaction supporting multiple concurrent sessions
+    assert "compactingSids" in shell
+    assert "const isCompacting = Boolean(sid && compactingSids.includes(sid));" in shell
+    # Forwarding all 3 arguments on onSendNow (text + images + attachments)
+    assert "onSendNow={(txt, imgs, atts) => void handleSendNow(txt, imgs, atts)}" in shell
+    # Mobile drawer focus trap yields to top-level modals
+    assert "drawerOpen && !prefs.zenMode && !settingsOpen && !projectModalOpen && pendingApprovals.length === 0" in shell
 
     # ArtifactDrawer stays mounted across tab switches to preserve unsaved edits
     assert 'className={tab === "chat" ? "contents" : "hidden"}' in shell
@@ -40,6 +44,7 @@ def test_fallback_agent_ui_aborts_sse_on_thread_switch():
     assert "let streamSeq = 0;" in html
     assert html.count("abortActiveStream();") >= 2
     assert "mySeq !== streamSeq" in html
+    assert "stateEl.textContent = 'stopped';" in html
 
 
 def test_artifact_drawer_guards_read_errors_races_and_saves():
@@ -49,7 +54,10 @@ def test_artifact_drawer_guards_read_errors_races_and_saves():
     assert "fileLoading" in drawer
     assert "savingFile" in drawer
     assert "if (!open || !visible || escapeDisabled) return;" in drawer
+    assert "useFocusTrap(asideRef, open && visible && !escapeDisabled && (isMaximized || isNarrowViewport));" in drawer
     assert "if (!selectedPath || savingFile || fileLoading || fileLoadError) return;" in drawer
+    assert "!isBinaryMedia && fileLoadError" in drawer
+    assert "!isBinaryMedia && fileLoading" in drawer
     assert "void refreshFiles()" in drawer
     assert "void reloadCurrentFile()" in drawer
     assert 'setSearchQuery("");' in drawer
@@ -61,12 +69,15 @@ def test_chat_view_and_stream_preserve_attachments_and_retry_empty_errors():
     stream = (SRC_DIR / "hooks" / "useChatStream.ts").read_text(encoding="utf-8")
     assert "explicitImages?: string[]" in stream
     assert "explicitAttachments?: ChatAttachment[]" in stream
+    assert "prev ? prev.text : queuedFollowUp" in stream
 
     chat = (SRC_DIR / "components" / "ChatView.tsx").read_text(encoding="utf-8")
     assert "onSendNow(txt, imgs, atts)" in chat
     assert "(msg.text.trim() || msg.error)" in chat
-    assert "fixed inset-x-3 bottom-20 z-50" in chat
-    assert "sm:absolute sm:inset-x-auto sm:bottom-full sm:right-0" in chat
+    # Agent Mode popover sits outside .miyori-card to avoid backdrop-filter containing block
+    assert "agentPopoverRef" in chat
+    assert "absolute bottom-full left-0 right-0 z-40 mb-2" in chat
+    assert "sm:left-auto sm:w-80 sm:max-w-[92vw]" in chat
 
 
 def test_create_studio_state_a11y_and_cutout_padding():
@@ -85,6 +96,7 @@ def test_create_studio_state_a11y_and_cutout_padding():
 def test_office_preview_a11y_retry_and_responsive_headers():
     office = (SRC_DIR / "components" / "OfficePreview.tsx").read_text(encoding="utf-8")
     assert "viewerRef" in office
+    assert "viewerRef.current.getClientRects().length === 0" in office
     assert "aria-label={ru ? `Слайд ${s.index}` : `Slide ${s.index}`}" in office
     assert "retryTick" in office
     assert 'setRetryTick((n) => n + 1)' in office
@@ -95,11 +107,14 @@ def test_office_preview_a11y_retry_and_responsive_headers():
 
 def test_custom_dark_theme_luminance_and_system_theme():
     themes = (SRC_DIR / "lib" / "rudex-themes.ts").read_text(encoding="utf-8")
+    assert "function normalizeHex(" in themes
     assert "export function hexRelativeLuminance(" in themes
+    assert "const surfLum = hexRelativeLuminance(input.customSurface);" in themes
     assert "const bgLum = hexRelativeLuminance(input.customBg);" in themes
-    assert "bgLum < 0.35" in themes
+    assert "effectiveLum < 0.35" in themes
 
     layout = (SRC_DIR / "app" / "layout.tsx").read_text(encoding="utf-8")
+    assert 'defaultTheme="system"' in layout
     assert "enableSystem={true}" in layout
 
 
@@ -122,7 +137,12 @@ def test_overlays_and_settings_forms_a11y_contracts():
     assert 'autoComplete="current-password"' in account
     assert 'autoComplete="new-password"' in account
     assert 'autoComplete="username"' in account
+    assert "changingPass" in account
+    assert "creatingUser" in account
     assert account.count("<form") >= 2
+
+    project_modal = (SRC_DIR / "components" / "ProjectCreateModal.tsx").read_text(encoding="utf-8")
+    assert "max-h-[90dvh]" in project_modal
 
     demeanor = (SRC_DIR / "components" / "settings" / "DemeanorTab.tsx").read_text(encoding="utf-8")
     assert "focus-visible:ring-2 focus-visible:ring-[var(--accent)]" in demeanor

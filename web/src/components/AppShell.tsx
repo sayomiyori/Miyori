@@ -295,8 +295,8 @@ export function AppShell() {
   const [sessionLoadError, setSessionLoadError] = useState<{ session: SessionSummary; message: string } | null>(null);
   const [isRunning, setIsRunning] = useState(false);
   const [bgTurnId, setBgTurnId] = useState<string>("");
-  const [compactingSid, setCompactingSid] = useState("");
-  const isCompacting = Boolean(compactingSid && compactingSid === sid);
+  const [compactingSids, setCompactingSids] = useState<string[]>([]);
+  const isCompacting = Boolean(sid && compactingSids.includes(sid));
   const [promptTokens, setPromptTokens] = useState(0);
   const [queuedFollowUp, setQueuedFollowUp] = useState("");
   const queuedPayloadRef = useRef<{ text: string; images: string[]; attachments: ChatAttachment[] } | null>(null);
@@ -332,7 +332,7 @@ export function AppShell() {
   const mobileDrawerRef = useRef<HTMLElement>(null);
   const restoredSidRef = useRef(false);
 
-  useFocusTrap(mobileDrawerRef, drawerOpen && !prefs.zenMode);
+  useFocusTrap(mobileDrawerRef, drawerOpen && !prefs.zenMode && !settingsOpen && !projectModalOpen && pendingApprovals.length === 0);
 
   useEffect(() => {
     if (!drawerOpen || typeof window === "undefined" || typeof window.matchMedia !== "function") return;
@@ -882,7 +882,7 @@ export function AppShell() {
     setMessages([]);
     setLoadingSession(null);
     setSessionLoadError(null);
-    setCompactingSid("");
+    setCompactingSids([]);
     setSessions([]);
     setProjects([]);
     setMemories([]);
@@ -1086,18 +1086,17 @@ export function AppShell() {
       toast.info(ru ? "Сначала откройте или начните диалог." : "Open or start a thread before compacting.");
       return;
     }
-    if (isRunning || compactingSid === sid) return;
+    if (isRunning || compactingSids.includes(sid)) return;
     const targetSid = sid;
-    const startRun = runIdRef.current;
-    setCompactingSid(targetSid);
+    setCompactingSids((prev) => (prev.includes(targetSid) ? prev : [...prev, targetSid]));
     try {
       const res = await api.compactSession(targetSid, selectedModel);
-      if (sidRef.current !== targetSid || runIdRef.current !== startRun) return;
+      if (sidRef.current !== targetSid) return;
       if (!res.compacted) {
         toast.info(ru ? "Диалог ещё короткий — сжимать нечего." : "Thread is still short; nothing to compact yet.");
       } else {
         const refreshed = await api.getMessages(targetSid);
-        if (sidRef.current !== targetSid || runIdRef.current !== startRun) return;
+        if (sidRef.current !== targetSid) return;
         setMessages(mapStoredMessages(refreshed.messages || []));
         setPromptTokens(res.after_tokens || 0);
         await refreshMemories();
@@ -1110,7 +1109,7 @@ export function AppShell() {
     } catch (err) {
       toast.error(err instanceof Error ? err.message : ru ? "Не удалось сжать контекст" : "Compact failed");
     } finally {
-      setCompactingSid((cur) => (cur === targetSid ? "" : cur));
+      setCompactingSids((prev) => prev.filter((id) => id !== targetSid));
     }
   };
 
@@ -1226,6 +1225,8 @@ export function AppShell() {
     setQueuedFollowUp("");
     setEphemeralChat(next);
     setIsRunning(false);
+    setLoadingSession(null);
+    setSessionLoadError(null);
     setSid("");
     setMessages([]);
     setPromptTokens(0);
@@ -1371,6 +1372,9 @@ export function AppShell() {
               setQueuedFollowUp("");
               await cancelActiveRun();
               setIsRunning(false);
+              setLoadingSession(null);
+              setSessionLoadError(null);
+              setCompactingSids([]);
               setSid("");
               setMessages([]);
               await refreshSessions();
@@ -2291,7 +2295,7 @@ export function AppShell() {
                 sessionKey={sid || `proj:${effectiveProjectId || "root"}`}
                 messages={messages}
                 isRunning={isRunning}
-                isCompacting={isCompacting}
+                isCompacting={isCompacting || Boolean(loadingSession)}
                 models={models}
                 selectedModel={selectedModel}
                 onSelectModel={setSelectedModel}
@@ -2311,8 +2315,12 @@ export function AppShell() {
                 }}
                 queuedFollowUp={queuedFollowUp}
                 onQueueFollowUp={queueFollowUp}
-                onSendNow={(txt) => void handleSendNow(txt)}
-                onSendMessage={handleSendMessage}
+                onSendNow={(txt, imgs, atts) => void handleSendNow(txt, imgs, atts)}
+                onSendMessage={async (text, images, attachments) => {
+                  setLoadingSession(null);
+                  setSessionLoadError(null);
+                  await handleSendMessage(text, images, attachments);
+                }}
                 onCancelRun={() => void cancelActiveRun()}
                 onRegenerate={handleRegenerate}
                 onPinMemory={handlePinMemory}
@@ -2445,7 +2453,7 @@ export function AppShell() {
             setIsRunning(false);
             setLoadingSession(null);
             setSessionLoadError(null);
-            setCompactingSid("");
+            setCompactingSids([]);
             setSid("");
             setMessages([]);
             await refreshSessions();

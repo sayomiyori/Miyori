@@ -112,7 +112,11 @@ export function CreateStudioView({
   useEffect(() => {
     if (!previewItem) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setPreviewItem(null);
+      if (e.defaultPrevented) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setPreviewItem(null);
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);

@@ -209,7 +209,7 @@ export function ArtifactDrawer({
     return () => window.removeEventListener("resize", syncNarrow);
   }, []);
 
-  useFocusTrap(asideRef, open && (isMaximized || isNarrowViewport));
+  useFocusTrap(asideRef, open && visible && !escapeDisabled && (isMaximized || isNarrowViewport));
 
   const getMaxDrawerWidth = useCallback(() => {
     if (typeof window === "undefined") return 960;
@@ -268,8 +268,11 @@ export function ArtifactDrawer({
   }, [drawerWidth, getMaxDrawerWidth]);
 
   useEffect(() => {
+    fileReadSeqRef.current += 1;
     setSelectedPath("");
     setFileContent("");
+    setFileLoading(false);
+    setFileLoadError("");
     setDirty(false);
     setFilesError("");
     setDiskUpdateNotice(false);
@@ -355,6 +358,8 @@ export function ArtifactDrawer({
     const reqPid = pid;
     if (!reqPath || isBinaryMedia) return;
     const readSeq = ++fileReadSeqRef.current;
+    setDirty(false);
+    setDiskUpdateNotice(false);
     setFileLoading(true);
     setFileLoadError("");
     try {
@@ -1136,6 +1141,26 @@ export function ArtifactDrawer({
                       a.click();
                     }}
                   />
+                ) : !isBinaryMedia && fileLoadError ? (
+                  <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center text-xs">
+                    <p className="font-semibold text-[var(--danger)]">
+                      {ru ? "Не удалось прочитать файл" : "Failed to load file"}
+                    </p>
+                    <p className="max-w-md font-mono break-all text-[var(--muted)]">{fileLoadError}</p>
+                    <button
+                      type="button"
+                      onClick={() => void reloadCurrentFile()}
+                      className="inline-flex min-h-6 cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-3 py-1.5 font-medium text-[var(--text)] hover:border-[var(--accent)]"
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" />
+                      <span>{ru ? "Повторить" : "Retry"}</span>
+                    </button>
+                  </div>
+                ) : !isBinaryMedia && fileLoading ? (
+                  <div className="flex h-full items-center justify-center gap-2 text-xs text-[var(--muted)]">
+                    <RefreshCw className="h-4 w-4 animate-spin text-[var(--accent)]" />
+                    <span>{ru ? "Загрузка файла…" : "Loading file…"}</span>
+                  </div>
                 ) : viewTab === "preview" && selectedKind === "json" ? (
                   <div className="h-full overflow-auto bg-[var(--surface)] p-4">
                     <pre className="font-mono text-xs leading-relaxed text-[var(--text)] whitespace-pre-wrap break-words">
@@ -1160,26 +1185,6 @@ export function ArtifactDrawer({
                     sandbox="allow-scripts allow-forms"
                     className="h-full w-full border-0 bg-white"
                   />
-                ) : fileLoadError ? (
-                  <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center text-xs">
-                    <p className="font-semibold text-[var(--danger)]">
-                      {ru ? "Не удалось прочитать файл" : "Failed to load file"}
-                    </p>
-                    <p className="max-w-md font-mono break-all text-[var(--muted)]">{fileLoadError}</p>
-                    <button
-                      type="button"
-                      onClick={() => void reloadCurrentFile()}
-                      className="inline-flex min-h-6 cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-3 py-1.5 font-medium text-[var(--text)] hover:border-[var(--accent)]"
-                    >
-                      <RefreshCw className="h-3.5 w-3.5" />
-                      <span>{ru ? "Повторить" : "Retry"}</span>
-                    </button>
-                  </div>
-                ) : fileLoading ? (
-                  <div className="flex h-full items-center justify-center gap-2 text-xs text-[var(--muted)]">
-                    <RefreshCw className="h-4 w-4 animate-spin text-[var(--accent)]" />
-                    <span>{ru ? "Загрузка файла…" : "Loading file…"}</span>
-                  </div>
                 ) : (
                   <textarea
                     aria-label={ru ? "Редактор кода файла" : "File source editor"}

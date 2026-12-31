@@ -242,6 +242,7 @@ function PptxViewer({ data, ru }: { data: Extract<OfficePreviewPayload, { kind: 
     const onKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented) return;
       if (e.altKey || e.ctrlKey || e.metaKey) return;
+      if (!viewerRef.current || viewerRef.current.getClientRects().length === 0) return;
       const target = e.target as HTMLElement | null;
       const tag = target?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target?.isContentEditable) return;

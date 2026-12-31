@@ -27,6 +27,8 @@ export function AccountTab({ user }: AccountTabProps) {
   const [newUserDisplay, setNewUserDisplay] = useState("");
   const [curPass, setCurPass] = useState("");
   const [nextPass, setNextPass] = useState("");
+  const [changingPass, setChangingPass] = useState(false);
+  const [creatingUser, setCreatingUser] = useState(false);
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -52,13 +54,15 @@ export function AccountTab({ user }: AccountTabProps) {
   }, [loadUsers]);
 
   const handleCreateUser = async () => {
-    if (!newUser.trim() || newUserPass.length < 4) return;
+    if (creatingUser || !newUser.trim() || newUserPass.length < 4) return;
+    setCreatingUser(true);
     try {
       await api.createUser({
         username: newUser.trim(),
         password: newUserPass,
         display_name: newUserDisplay.trim() || newUser.trim(),
       });
+      if (!mountedRef.current) return;
       setNewUser("");
       setNewUserPass("");
       setNewUserDisplay("");
@@ -66,6 +70,8 @@ export function AccountTab({ user }: AccountTabProps) {
       await loadUsers();
     } catch (e) {
       toast.error(e instanceof Error ? e.message : String(e));
+    } finally {
+      if (mountedRef.current) setCreatingUser(false);
     }
   };
 
@@ -86,14 +92,18 @@ export function AccountTab({ user }: AccountTabProps) {
         <form
           onSubmit={async (e) => {
             e.preventDefault();
-            if (!curPass || nextPass.length < 4) return;
+            if (changingPass || !curPass || nextPass.length < 4) return;
+            setChangingPass(true);
             try {
               await api.changePassword(curPass, nextPass);
+              if (!mountedRef.current) return;
               setCurPass("");
               setNextPass("");
               toast.success(ru ? "Пароль обновлён" : "Password updated");
             } catch (err) {
               toast.error(err instanceof Error ? err.message : String(err));
+            } finally {
+              if (mountedRef.current) setChangingPass(false);
             }
           }}
           className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-3"
@@ -118,7 +128,7 @@ export function AccountTab({ user }: AccountTabProps) {
           />
           <button
             type="submit"
-            disabled={!curPass || nextPass.length < 4}
+            disabled={changingPass || !curPass || nextPass.length < 4}
             className="inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3 py-1.5 font-medium text-[var(--accent)] disabled:opacity-40"
           >
             <KeyRound className="h-3.5 w-3.5" />
@@ -166,7 +176,7 @@ export function AccountTab({ user }: AccountTabProps) {
             />
             <button
               type="submit"
-              disabled={!newUser.trim() || newUserPass.length < 4}
+              disabled={creatingUser || !newUser.trim() || newUserPass.length < 4}
               className="inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-[var(--accent)] px-3 py-2 text-xs font-medium text-[var(--on-accent)] disabled:opacity-45"
             >
               <UserPlus className="h-3.5 w-3.5" />

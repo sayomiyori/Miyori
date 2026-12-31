@@ -427,6 +427,7 @@ function abortActiveStream(){
   const stBtn = document.getElementById('stop');
   if (sBtn) sBtn.disabled = false;
   if (stBtn) stBtn.disabled = true;
+  if (typeof stateEl !== 'undefined' && stateEl) stateEl.textContent = 'ready';
 }
 
 async function openSession(id){
@@ -689,6 +690,7 @@ stopBtn.onclick = ()=>{
     }).catch(()=>{});
   }
   if (ctrl) ctrl.abort();
+  stateEl.textContent = 'stopped';
 };
 
 document.getElementById('toggle-sessions').onclick = (e)=>{ e.stopPropagation(); sidebarEl.classList.toggle('open'); };

@@ -177,8 +177,8 @@ export function useChatStream({
     async (explicitText?: string, explicitImages?: string[], explicitAttachments?: ChatAttachment[]) => {
       const hasExplicit =
         explicitText !== undefined || explicitImages !== undefined || explicitAttachments !== undefined;
-      const target = (explicitText !== undefined ? explicitText : queuedFollowUp).trim();
       const prev = queuedPayloadRef.current;
+      const target = (explicitText !== undefined ? explicitText : (prev ? prev.text : queuedFollowUp)).trim();
       const imgs = hasExplicit ? (explicitImages ?? []) : (prev?.images ?? []);
       const atts = hasExplicit ? (explicitAttachments ?? []) : (prev?.attachments ?? []);
       if (!target && imgs.length === 0 && atts.length === 0) return;

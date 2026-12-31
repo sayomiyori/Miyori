@@ -366,9 +366,21 @@ export function fontStack(choice: FontChoice): string {
   return 'var(--font-ibm), "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
 }
 
-export function hexRelativeLuminance(hex: string): number | null {
+function normalizeHex(hex: string): string | null {
   const clean = hex.trim().replace(/^#/, "");
-  if (!/^[0-9a-fA-F]{6}$/.test(clean)) return null;
+  if (/^[0-9a-fA-F]{3}$/.test(clean)) {
+    return clean
+      .split("")
+      .map((ch) => ch + ch)
+      .join("");
+  }
+  if (/^[0-9a-fA-F]{6}$/.test(clean)) return clean;
+  return null;
+}
+
+export function hexRelativeLuminance(hex: string): number | null {
+  const clean = normalizeHex(hex);
+  if (!clean) return null;
   const linearize = (v: number) => {
     const c = v / 255;
     return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
@@ -389,8 +401,8 @@ export function onAccentColor(hex: string): string {
 }
 
 function hexToRgb(hex: string): string | null {
-  const clean = hex.trim().replace(/^#/, "");
-  if (!/^[0-9a-fA-F]{6}$/.test(clean)) return null;
+  const clean = normalizeHex(hex);
+  if (!clean) return null;
   const r = parseInt(clean.slice(0, 2), 16);
   const g = parseInt(clean.slice(2, 4), 16);
   const b = parseInt(clean.slice(4, 6), 16);
@@ -418,15 +430,22 @@ export interface RudexDomInput {
 
 export function applyRudexDomTheme(input: RudexDomInput, resolvedNextTheme?: string): boolean {
   const root = document.documentElement;
+  const systemDark =
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-color-scheme: dark)").matches;
+  const resolvedDark = resolvedNextTheme === "dark" || (resolvedNextTheme !== "light" && systemDark);
   let presetId = input.themePreset;
   if (presetId === "auto" || !presetId) {
-    presetId = resolvedNextTheme === "dark" ? "miyori-dark" : "miyori-light";
+    presetId = resolvedDark ? "miyori-dark" : "miyori-light";
   }
 
   let vars: RudexThemeDef | undefined = RUDEX_THEMES.find((t) => t.id === presetId);
   if (presetId === "custom") {
+    const surfLum = hexRelativeLuminance(input.customSurface);
     const bgLum = hexRelativeLuminance(input.customBg);
-    const isDark = bgLum !== null ? bgLum < 0.35 : resolvedNextTheme === "dark";
+    const effectiveLum = surfLum ?? bgLum;
+    const isDark = effectiveLum !== null ? effectiveLum < 0.35 : resolvedDark;
     vars = {
       ...(isDark ? RUDEX_THEMES[1] : RUDEX_THEMES[0]),
       id: "custom",

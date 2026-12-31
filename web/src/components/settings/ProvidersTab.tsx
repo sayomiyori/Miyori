@@ -60,11 +60,15 @@ export function ProvidersTab({ isAdmin, models, onRefreshModels }: ProvidersTabP
       const nextReview = res.review_model || "";
       const patch: Partial<ReturnType<typeof extractSyncablePrefs>> = {};
       if (nextModel !== st.orchestratorModel) patch.orchestratorModel = nextModel;
-      if (nextEnabled !== st.useOrchestrator) patch.useOrchestrator = nextEnabled;
-      if (nextEnabled && st.agentMode === "direct") {
-        patch.agentMode = "orchestrator";
-      } else if (!nextEnabled && st.agentMode === "orchestrator") {
-        patch.agentMode = "direct";
+      if (st.agentMode !== "auto_review") {
+        if (nextEnabled !== st.useOrchestrator) patch.useOrchestrator = nextEnabled;
+        if (nextEnabled && st.agentMode === "direct") {
+          patch.agentMode = "orchestrator";
+        } else if (!nextEnabled && st.agentMode === "orchestrator") {
+          patch.agentMode = "direct";
+        }
+      } else if (!nextEnabled && st.useOrchestrator) {
+        patch.useOrchestrator = false;
       }
       if (nextReview !== st.reviewModel) patch.reviewModel = nextReview;
       if (Object.keys(patch).length > 0) st.patchPrefs(patch);
