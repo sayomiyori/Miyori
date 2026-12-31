@@ -3502,7 +3502,7 @@ async def api_chat(request: Request, body: ChatIn, user: str = Depends(auth)) ->
 
 
 if models_api is not None:
-    _MODEL_FITS_PATH_RE = re.compile(r"^/api/models/context/[^/]+/fits$")
+    _MODEL_FITS_PATH_RE = re.compile(r"^/api/models/context/[A-Za-z0-9._:/-]+/fits$")
 
     def _auth_models(request: Request, info: dict[str, Any] = Depends(auth_info)) -> str:
         method = request.method.upper()

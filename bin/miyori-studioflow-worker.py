@@ -27,6 +27,7 @@ import re
 import sys
 import threading
 import time
+import types
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -119,6 +120,17 @@ def _env_int(name: str, default: int) -> int:
         return int(_env(name, str(default)))
     except ValueError:
         return default
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = _env(name, "")
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+    except ValueError:
+        return default
+    return val if math.isfinite(val) else default
 
 
 def _env_bool(name: str, default: bool = False) -> bool:
@@ -624,15 +636,25 @@ class _StudioFlowEngine:
         if str(local_dir) not in sys.path:
             sys.path.insert(0, str(local_dir))
 
-        cfg_spec = importlib.util.spec_from_file_location(f"{pkg_name}_cfg", cfg_path)
-        assert cfg_spec and cfg_spec.loader
+        pkg = types.ModuleType(pkg_name)
+        pkg.__path__ = [str(local_dir)]
+        sys.modules[pkg_name] = pkg
+
+        cfg_name = f"{pkg_name}.BiRefNet_config"
+        cfg_spec = importlib.util.spec_from_file_location(cfg_name, cfg_path)
+        if not (cfg_spec and cfg_spec.loader):
+            raise RuntimeError(f"Unable to load BiRefNet config module from {cfg_path}")
         cfg_mod = importlib.util.module_from_spec(cfg_spec)
+        sys.modules[cfg_name] = cfg_mod
         cfg_spec.loader.exec_module(cfg_mod)
         sys.modules.setdefault("BiRefNet_config", cfg_mod)
 
-        mod_spec = importlib.util.spec_from_file_location(f"{pkg_name}_mod", mod_path)
-        assert mod_spec and mod_spec.loader
+        mod_name = f"{pkg_name}.birefnet"
+        mod_spec = importlib.util.spec_from_file_location(mod_name, mod_path)
+        if not (mod_spec and mod_spec.loader):
+            raise RuntimeError(f"Unable to load BiRefNet model module from {mod_path}")
         net_mod = importlib.util.module_from_spec(mod_spec)
+        sys.modules[mod_name] = net_mod
         mod_spec.loader.exec_module(net_mod)
 
         from safetensors.torch import load_file
@@ -884,7 +906,7 @@ class _StudioFlowEngine:
 
 
 DEFAULT_MAX_CONCURRENT = max(1, _env_int("MIYORI_STUDIOFLOW_MAX_CONCURRENT", 2))
-DEFAULT_QUEUE_TIMEOUT_S = max(0.05, float(_env("MIYORI_STUDIOFLOW_QUEUE_TIMEOUT_S", "15.0") or "15.0"))
+DEFAULT_QUEUE_TIMEOUT_S = max(0.05, _env_float("MIYORI_STUDIOFLOW_QUEUE_TIMEOUT_S", 15.0))
 
 
 def _make_handler(

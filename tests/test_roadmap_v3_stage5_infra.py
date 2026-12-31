@@ -68,24 +68,57 @@ def test_registry_http_hardening_args_paths_ssrf_and_token_env(monkeypatch, tmp_
     monkeypatch.setattr(registry, "CATALOG", cat)
     monkeypatch.setattr(registry, "LOCK", tmp_path / "state.lock")
 
-    # Command profile args/model_path/cwd are locked over HTTP
+    # Command profile args/model_path/cwd/backend/subcmd are locked over HTTP
     with pytest.raises(registry.RegistryError, match="command backend"):
         registry.upsert_profile("cmd-svc", {"args": ["bash", "-c", "id"]}, from_http=True)
     with pytest.raises(registry.RegistryError, match="command backend"):
         registry.upsert_profile("cmd-svc", {"model_path": "/tmp/x"}, from_http=True)
     with pytest.raises(registry.RegistryError, match="command backend"):
         registry.upsert_profile("cmd-svc", {"cwd": "/tmp"}, from_http=True)
+    with pytest.raises(registry.RegistryError, match="command backend"):
+        registry.upsert_profile("cmd-svc", {"backend": "llamacpp"}, from_http=True)
+    with pytest.raises(registry.RegistryError, match="subcmd cannot be modified"):
+        registry.upsert_profile("llama-a", {"subcmd": "/tmp/pwn.py"}, from_http=True)
 
-    # Dangerous flags in args blocked over HTTP (including = and -H forms)
+    # Inherited defaults.backend == "command" also blocked on new HTTP profile
+    cat_cmd_def = tmp_path / "profiles_cmd_def.json"
+    cat_cmd_def.write_text(
+        json.dumps({"policy": {"excluded_gpus": [1]}, "defaults": {"backend": "command"}, "roles": {}, "profiles": {}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(registry, "CATALOG", cat_cmd_def)
+    with pytest.raises(registry.RegistryError, match="command backend"):
+        registry.upsert_profile("sneaky", {"port": 8098}, from_http=True)
+    monkeypatch.setattr(registry, "CATALOG", cat)
+
+    # Dangerous flags in args blocked over HTTP (underscore/case normalization, vLLM plugins, llama-server, -p)
     for bad_args in (
         ["--host", "0.0.0.0"],
         ["--host=0.0.0.0"],
         ["-H", "0.0.0.0"],
         ["-H0.0.0.0"],
+        ["--port", "9999"],
+        ["-p", "9999"],
+        ["-p9999"],
         ["--trust-remote-code"],
+        ["--trust_remote_code"],
+        ["--TRUST_REMOTE_CODE"],
         ["--api-key=secret"],
+        ["--api_key=secret"],
+        ["--api-key-file=/etc/passwd"],
         ["--ssl-keyfile", "/etc/key"],
+        ["--ssl_keyfile=/etc/key"],
+        ["--ssl-key-file=/etc/key"],
         ["--ssl-certfile=/etc/cert"],
+        ["--ssl-cert-file=/etc/cert"],
+        ["--tool-parser-plugin", "/tmp/evil.py"],
+        ["--reasoning_parser_plugin=/tmp/evil.py"],
+        ["--middleware", "evil.mod"],
+        ["--logits-processors", "evil.lp"],
+        ["--config", "/tmp/c.yaml"],
+        ["--config-file=/tmp/c.yaml"],
+        ["--path", "/etc"],
+        ["--log-file=/tmp/pwn.log"],
     ):
         with pytest.raises(registry.RegistryError, match="forbidden over HTTP"):
             registry.upsert_profile("llama-a", {"args": bad_args}, from_http=True)
@@ -94,9 +127,10 @@ def test_registry_http_hardening_args_paths_ssrf_and_token_env(monkeypatch, tmp_
     updated = registry.upsert_profile("llama-a", {"args": ["--jinja", "--flash-attn"]}, from_http=True)
     assert updated["args"] == ["--jinja", "--flash-attn"]
 
-    # Path traversal rejected over HTTP
-    with pytest.raises(registry.RegistryError, match="parent directory traversal"):
-        registry.upsert_profile("llama-a", {"model_path": "/srv/models/../../etc/passwd"}, from_http=True)
+    # Path traversal rejected over HTTP (including drafter_path and chat_template)
+    for pfield in ("model_path", "cwd", "mmproj", "drafter_path", "chat_template"):
+        with pytest.raises(registry.RegistryError, match="parent directory traversal"):
+            registry.upsert_profile("llama-a", {pfield: "/srv/models/../../etc/passwd"}, from_http=True)
 
     # SSRF / metadata / non-canonical IPv4 blocked for external base
     for bad_base in (
@@ -111,17 +145,24 @@ def test_registry_http_hardening_args_paths_ssrf_and_token_env(monkeypatch, tmp_
         with pytest.raises(registry.RegistryError, match="blocked"):
             registry.upsert_profile("ext-new", {"backend": "external", "base": bad_base}, from_http=True)
 
-    # New external profile cannot bind MIYORI_MODEL_TOKEN_* alongside a new host in one HTTP step
+    # Binding non-empty token_env over HTTP is blocked (prevents 2-step exfiltration)
+    registry.upsert_profile("ext-two-step", {"backend": "external", "base": "https://api.example.com"}, from_http=True)
+    with pytest.raises(registry.RegistryError, match="token_env cannot be bound over HTTP"):
+        registry.upsert_profile("ext-two-step", {"token_env": "MIYORI_MODEL_TOKEN_TEST"}, from_http=True)
+
+    # Scheme/port origin change on an existing profile with token_env is blocked
+    registry.upsert_profile(
+        "ext-disk",
+        {"backend": "external", "base": "https://api.example.com", "token_env": "MIYORI_MODEL_TOKEN_DISK"},
+        from_http=False,
+    )
     with pytest.raises(registry.RegistryError, match="clear token_env"):
-        registry.upsert_profile(
-            "ext-tok",
-            {
-                "backend": "external",
-                "base": "https://api.example.com",
-                "token_env": "MIYORI_MODEL_TOKEN_TEST",
-            },
-            from_http=True,
-        )
+        registry.upsert_profile("ext-disk", {"base": "http://api.example.com"}, from_http=True)
+    with pytest.raises(registry.RegistryError, match="clear token_env"):
+        registry.upsert_profile("ext-disk", {"base": "https://api.example.com:8443"}, from_http=True)
+    # Clearing token_env over HTTP is allowed
+    cleared = registry.upsert_profile("ext-disk", {"token_env": ""}, from_http=True)
+    assert cleared["token_env"] == ""
 
 
 def test_registry_local_url_gpus_lenient_and_systemd_concurrent_status(monkeypatch, tmp_path):
@@ -133,10 +174,10 @@ def test_registry_local_url_gpus_lenient_and_systemd_concurrent_status(monkeypat
     assert model_tests._is_local_url("http://172.16.5.10:8000/v1/models") is True
     assert model_tests._is_local_url("http://169.254.169.254/latest") is False
 
-    # Lenient nvidia-smi parser preserves rows with [N/A] / float values
+    # Lenient nvidia-smi parser preserves rows with [N/A] / float values and rejects inf without OverflowError
     fake_out = (
         "0, NVIDIA GeForce RTX 3090, 21100.5, 24576, [N/A], N/A\n"
-        "2, NVIDIA GeForce RTX 3090, [Not Supported], 24576, 12, 41\n"
+        "2, NVIDIA GeForce RTX 3090, [Not Supported], 24576, inf, 41\n"
         "bad, row, not, valid, 0, 0\n"
     )
     monkeypatch.setattr(
@@ -147,7 +188,37 @@ def test_registry_local_url_gpus_lenient_and_systemd_concurrent_status(monkeypat
     parsed = registry.gpus()
     assert len(parsed) == 2
     assert parsed[0] == {"index": 0, "name": "NVIDIA GeForce RTX 3090", "used_mib": 21100, "total_mib": 24576, "util": 0, "temp": 0}
-    assert parsed[1] == {"index": 2, "name": "NVIDIA GeForce RTX 3090", "used_mib": 0, "total_mib": 24576, "util": 12, "temp": 41}
+    assert parsed[1] == {"index": 2, "name": "NVIDIA GeForce RTX 3090", "used_mib": 0, "total_mib": 24576, "util": 0, "temp": 41}
+
+    # _http_ok does NOT follow HTTP 302 redirects (SSRF protection)
+    from http.server import BaseHTTPRequestHandler
+
+    class _RedirHandler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            return
+
+        def do_GET(self):
+            self.send_response(302)
+            self.send_header("Location", "http://169.254.169.254/latest/meta-data/")
+            self.end_headers()
+
+    rsrv = ThreadingHTTPServer(("127.0.0.1", 0), _RedirHandler)
+    rport = rsrv.server_address[1]
+    threading.Thread(target=rsrv.serve_forever, daemon=True).start()
+    try:
+        assert registry._http_ok(f"http://127.0.0.1:{rport}/health", timeout=2.0) is False
+    finally:
+        rsrv.shutdown()
+        rsrv.server_close()
+
+    # online() handles local profile without port gracefully
+    cat_noport = tmp_path / "profiles_noport.json"
+    cat_noport.write_text(
+        json.dumps({"policy": {"excluded_gpus": [1]}, "defaults": {}, "roles": {}, "profiles": {"noport": {"backend": "llamacpp"}}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(registry, "CATALOG", cat_noport)
+    assert registry.online("noport") is False
 
     # status() marks systemd-managed active unit as running=True and probes concurrently
     cat = tmp_path / "profiles.json"
@@ -222,6 +293,12 @@ def test_models_api_supports_slash_model_ids(monkeypatch, tmp_path):
     r_del = cli.delete("/api/models/profile/org/model-a")
     assert r_del.status_code == 200
     assert r_del.json() == {"dropped": "org/model-a"}
+
+    # Member RBAC regex in agent/app.py allows slash model IDs on /context/{model:path}/fits
+    from agent import app as agent_app
+
+    assert agent_app._MODEL_FITS_PATH_RE.fullmatch("/api/models/context/org/model-a/fits") is not None
+    assert agent_app._MODEL_FITS_PATH_RE.fullmatch("/api/models/profile/org/model-a") is None
 
 
 def test_hub_bench_usage_tokens_shared_lock_and_clean_html(monkeypatch, tmp_path):
@@ -326,6 +403,19 @@ def test_hub_bench_usage_tokens_shared_lock_and_clean_html(monkeypatch, tmp_path
         )
         assert proc.returncode == 0, proc.stderr
 
+        # Round-trip test for formatArgs / parseArgs with JSON & spaces
+        m_fmt = re.search(r"(function formatArgs\([\s\S]*?\n\}\n\nfunction parseArgs\([\s\S]*?\n\})", script_body)
+        assert m_fmt is not None
+        rt_script = (
+            m_fmt.group(1)
+            + '\nconst sample = ["--chat-template-kwargs", \'{"enable_thinking": false}\', "--flag", "a b c"];'
+            + '\nconst encoded = formatArgs(sample);'
+            + '\nconst decoded = parseArgs(encoded);'
+            + '\nif (JSON.stringify(decoded) !== JSON.stringify(sample)) { throw new Error("roundtrip mismatch: " + encoded + " vs " + JSON.stringify(decoded)); }'
+        )
+        rt_proc = subprocess.run([node, "-e", rt_script], text=True, capture_output=True, check=False)
+        assert rt_proc.returncode == 0, rt_proc.stderr
+
 
 def test_studioflow_worker_gpu1_500_and_semaphore_503(monkeypatch):
     sf = _load_script("bin/miyori-studioflow-worker.py", "_test_sf_s5")
@@ -408,7 +498,7 @@ def test_traceproxy_aggregator_auth_strip_and_trace_proxy_honest_status(monkeypa
     assert "8083" not in aggregator.DEFAULT_UPSTREAMS
     assert "http://127.0.0.1:8003" in aggregator.DEFAULT_UPSTREAMS
 
-    # 2. aggregator.passthrough strips client Authorization and injects upstream token
+    # 2. aggregator.passthrough strips client Authorization, Cookie, Proxy-Authorization and injects upstream token
     seen_headers: dict[str, str] = {}
 
     class _FakeAggCli:
@@ -430,12 +520,51 @@ def test_traceproxy_aggregator_auth_strip_and_trace_proxy_honest_status(monkeypa
     agg_cli = TestClient(aggregator.app)
     r_pt = agg_cli.post(
         "/v1/embeddings",
-        headers={"Authorization": "Bearer client-secret-leak"},
+        headers={
+            "Authorization": "Bearer client-secret-leak",
+            "Cookie": "miyori_session=secret-cookie",
+            "Proxy-Authorization": "Basic leak",
+        },
         json={"model": "m1", "input": "hi"},
     )
     assert r_pt.status_code == 200
     assert seen_headers.get("Authorization") == "Bearer up-tok-1"
+    low_keys = {k.lower() for k in seen_headers}
+    assert "cookie" not in low_keys
+    assert "proxy-authorization" not in low_keys
     assert all("client-secret-leak" not in v for v in seen_headers.values())
+    assert trace_proxy._is_local_url("http://169.254.169.254/latest") is False
+    assert trace_proxy._is_local_url("http://172.16.1.5:8000") is True
+
+
+def test_studioflow_direct_birefnet_loader_supports_relative_imports(monkeypatch, tmp_path):
+    import sys
+
+    sf = _load_script("bin/miyori-studioflow-worker.py", "_test_sf_rel_s5")
+    (tmp_path / "BiRefNet_config.py").write_text(
+        "class BiRefNetConfig:\n    def __init__(self, bb_pretrained=False):\n        self.bb_pretrained = bb_pretrained\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "birefnet.py").write_text(
+        "from .BiRefNet_config import BiRefNetConfig\n"
+        "class BiRefNet:\n"
+        "    def __init__(self, cfg):\n"
+        "        assert isinstance(cfg, BiRefNetConfig)\n"
+        "        self.loaded_state = None\n"
+        "    def load_state_dict(self, state, strict=True):\n"
+        "        self.loaded_state = (state, strict)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "model.safetensors").write_bytes(b"stub")
+
+    fake_sf_pkg = types.ModuleType("safetensors")
+    fake_sf_torch = types.ModuleType("safetensors.torch")
+    fake_sf_torch.load_file = lambda path, device="cpu": {"w": 1}
+    monkeypatch.setitem(sys.modules, "safetensors", fake_sf_pkg)
+    monkeypatch.setitem(sys.modules, "safetensors.torch", fake_sf_torch)
+
+    model = sf._StudioFlowEngine._load_direct_birefnet(tmp_path, object())
+    assert model.loaded_state == ({"w": 1}, True)
 
     # 3. trace_proxy streaming returns honest upstream 429 JSON instead of HTTP 200 SSE
     class _ErrStreamResp:

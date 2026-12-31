@@ -22,6 +22,7 @@ import concurrent.futures
 import contextlib
 import ipaddress
 import json
+import math
 import os
 import re
 import shutil
@@ -354,16 +355,27 @@ def model_for_role(role: str) -> str | None:
 
 
 _ALLOWED_BACKENDS = frozenset({"llamacpp", "vllm", "seppia", "command", "external"})
-_HTTP_LOCKED_PROFILE_KEYS = ("bin", "env", "systemd_unit", "systemd_scope")
+_HTTP_LOCKED_PROFILE_KEYS = ("bin", "env", "systemd_unit", "systemd_scope", "subcmd")
 _HTTP_COMMAND_LOCKED_KEYS = ("args", "model_path", "cwd")
 _HTTP_TOKEN_ENV_RE = re.compile(r"^MIYORI_MODEL_TOKEN_[A-Z0-9_]+$")
 _HTTP_FORBIDDEN_ARG_FLAGS = frozenset({
     "--host",
-    "-H",
+    "--port",
     "--trust-remote-code",
     "--api-key",
+    "--api-key-file",
     "--ssl-keyfile",
     "--ssl-certfile",
+    "--ssl-key-file",
+    "--ssl-cert-file",
+    "--tool-parser-plugin",
+    "--reasoning-parser-plugin",
+    "--middleware",
+    "--logits-processors",
+    "--config",
+    "--config-file",
+    "--path",
+    "--log-file",
 })
 _CLOUD_METADATA_HOSTS = frozenset({
     "metadata.google.internal",
@@ -516,6 +528,22 @@ def _validate_external_base_url(url: str) -> tuple[str, str]:
     return clean, host
 
 
+def _url_origin(url: str) -> tuple[str, str, int] | None:
+    clean = (url or "").strip()
+    if not clean:
+        return None
+    try:
+        parts = urlsplit(clean)
+        scheme = parts.scheme.lower()
+        host = (parts.hostname or "").strip().lower().rstrip(".")
+        if scheme not in ("http", "https") or not host:
+            return None
+        port = int(parts.port or (443 if scheme == "https" else 80))
+    except ValueError:
+        return None
+    return scheme, host, port
+
+
 def _validate_http_args(raw_args: Any) -> list[str]:
     if not isinstance(raw_args, list):
         raise RegistryError("args must be a list of strings")
@@ -528,9 +556,14 @@ def _validate_http_args(raw_args: Any) -> list[str]:
         tok = item.strip()
         if not tok:
             continue
-        flag_name = tok.split("=", 1)[0]
-        if flag_name in _HTTP_FORBIDDEN_ARG_FLAGS or (tok.startswith("-H") and len(tok) > 2):
-            raise RegistryError(f"argument flag is forbidden over HTTP: {flag_name}")
+        raw_flag = tok.split("=", 1)[0]
+        norm_flag = raw_flag.lower().replace("_", "-")
+        if (
+            raw_flag in ("-H", "-p")
+            or (tok.startswith(("-H", "-p")) and len(tok) > 2)
+            or norm_flag in _HTTP_FORBIDDEN_ARG_FLAGS
+        ):
+            raise RegistryError(f"argument flag is forbidden over HTTP: {raw_flag}")
         cleaned.append(tok)
     return cleaned
 
@@ -590,30 +623,46 @@ def upsert_profile(model: str, spec: dict, *, from_http: bool = False) -> dict:
                 list(clean.get("gpus") or []) + _env_cuda_gpu_ids(clean.get("env")),
                 cat,
             )
+        exists = model in cat["profiles"]
         current = cat["profiles"].get(model) or {}
         if from_http:
+            default_backend = str((cat.get("defaults") or {}).get("backend") or "llamacpp")
+            cur_backend = str(current.get("backend") or default_backend) if exists else ""
+            new_backend = str(
+                clean["backend"]
+                if "backend" in clean and clean["backend"]
+                else (cur_backend if exists else default_backend)
+            )
             for key in _HTTP_LOCKED_PROFILE_KEYS:
                 if key in clean and clean[key] != current.get(key):
                     raise RegistryError(f"{key} cannot be modified over HTTP")
-            if current.get("backend") == "command":
+            if exists and cur_backend == "command":
+                if new_backend != "command":
+                    raise RegistryError("backend cannot be modified over HTTP for command backend")
                 for key in _HTTP_COMMAND_LOCKED_KEYS:
                     if key in clean and clean[key] != current.get(key):
                         raise RegistryError(f"{key} cannot be modified over HTTP for command backend")
-            if clean.get("backend") == "command" and current.get("backend") != "command":
+            if exists and current.get("bin") and new_backend != cur_backend:
+                raise RegistryError("backend cannot be modified over HTTP when bin is declared")
+            if new_backend == "command" and (not exists or cur_backend != "command"):
                 raise RegistryError("command backend profiles must be declared in profiles.json on disk")
             if "args" in clean and clean["args"] != current.get("args"):
                 clean["args"] = _validate_http_args(clean["args"])
-            for pkey in ("model_path", "cwd", "mmproj"):
+            for pkey in ("model_path", "cwd", "mmproj", "drafter_path", "chat_template"):
                 if pkey in clean and clean[pkey] != current.get(pkey):
                     _validate_http_path(pkey, clean[pkey])
             if "token_env" in clean and clean["token_env"] and clean["token_env"] != current.get("token_env"):
                 if not _HTTP_TOKEN_ENV_RE.fullmatch(str(clean["token_env"])):
                     raise RegistryError("token_env over HTTP must match MIYORI_MODEL_TOKEN_*")
+                raise RegistryError(
+                    "token_env cannot be bound over HTTP; declare it in profiles.json on disk"
+                )
             if "base" in clean and clean["base"] and clean["base"] != current.get("base"):
-                _, host = _validate_external_base_url(str(clean["base"]))
-                old_host = (urlsplit(str(current.get("base") or "")).hostname or "").strip().lower().rstrip(".")
+                clean_base, _ = _validate_external_base_url(str(clean["base"]))
+                new_origin = _url_origin(clean_base)
+                old_origin = _url_origin(str(current.get("base") or ""))
                 eff_token_env = clean["token_env"] if "token_env" in clean else current.get("token_env")
-                if eff_token_env and host != old_host:
+                if eff_token_env and new_origin != old_origin:
                     raise RegistryError("clear token_env before changing external base host")
         current.update(clean)
         cat["profiles"][model] = current
@@ -885,8 +934,11 @@ def _parse_gpu_int(raw: str, *, required: bool = False) -> int | None:
     if not tok or tok.lower() in ("[n/a]", "n/a", "not supported", "[not supported]"):
         return None if required else 0
     try:
-        return int(round(float(tok)))
-    except ValueError:
+        val = float(tok)
+        if not math.isfinite(val):
+            return None if required else 0
+        return int(round(val))
+    except (ValueError, OverflowError):
         return None if required else 0
 
 
@@ -944,17 +996,24 @@ def _vram_check(prof: dict) -> dict:
 # ---------------------------------------------------------------- process
 
 def _http_ok(url: str, token: str = "", timeout: float = 3.0) -> bool:
-    """Health probe without dependencies: stdlib only, bypassing system proxy on local hosts."""
+    """Health probe without dependencies: stdlib only, no redirects, proxy bypassed on local hosts."""
     import urllib.error
     import urllib.request
+
+    class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+            return None
 
     req = urllib.request.Request(url)
     if token:
         req.add_header("Authorization", f"Bearer {token}")
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({})) if _is_local_url(url) else urllib.request.build_opener()
+    handlers: list[Any] = [_NoRedirectHandler()]
+    if _is_local_url(url):
+        handlers.append(urllib.request.ProxyHandler({}))
+    opener = urllib.request.build_opener(*handlers)
     try:
         with opener.open(req, timeout=timeout) as resp:
-            return 200 <= int(getattr(resp, "status", 0) or 0) < 400
+            return 200 <= int(getattr(resp, "status", 0) or 0) < 300
     except (urllib.error.URLError, OSError, ValueError):
         return False
 
@@ -996,7 +1055,10 @@ def online(model: str) -> bool:
         if not health_path.startswith("/"):
             health_path = "/" + health_path
         return _http_ok(f"{base.rstrip('/')}{health_path}", token_for(model))
-    return _health(int(prof["port"]))
+    raw_port = prof.get("port")
+    if not raw_port:
+        return False
+    return _health(int(raw_port))
 
 
 def _cmd_command(prof: dict) -> list[str]:

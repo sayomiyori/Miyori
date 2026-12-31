@@ -4,11 +4,13 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 import gc
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
 from io import BytesIO
 import json
+import math
 import os
 
 os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
@@ -18,6 +20,7 @@ import re
 import sys
 import threading
 import time
+import types
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
@@ -70,6 +73,17 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+def _env_float(name: str, default: float) -> float:
+    raw = _env(name, "")
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+    except ValueError:
+        return default
+    return val if math.isfinite(val) else default
+
+
 PINNED_BIREFNET_REVISION = "ee8863f3d5a45cee9a24359528309b5b8b8ced06"
 _SHA40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 
@@ -92,7 +106,7 @@ DEFAULT_GPU = _env("MIYORI_BG_GPU", "2")
 DEFAULT_IDLE_SECONDS = max(30, _env_int("MIYORI_BG_IDLE_SECONDS", 300))
 DEFAULT_MIN_FREE_MIB = max(512, _env_int("MIYORI_BG_MIN_FREE_MIB", 2500))
 DEFAULT_MAX_CONCURRENT = max(1, _env_int("MIYORI_BG_MAX_CONCURRENT", 2))
-DEFAULT_QUEUE_TIMEOUT_S = max(0.05, float(_env("MIYORI_BG_QUEUE_TIMEOUT_S", "15.0") or "15.0"))
+DEFAULT_QUEUE_TIMEOUT_S = max(0.05, _env_float("MIYORI_BG_QUEUE_TIMEOUT_S", 15.0))
 
 
 class _BgEngine:
@@ -212,17 +226,27 @@ class _BgEngine:
         if str(local_dir) not in sys.path:
             sys.path.insert(0, str(local_dir))
 
-        cfg_spec = importlib.util.spec_from_file_location(f"{pkg_name}_cfg", cfg_path)
-        assert cfg_spec and cfg_spec.loader
+        pkg = types.ModuleType(pkg_name)
+        pkg.__path__ = [str(local_dir)]
+        sys.modules[pkg_name] = pkg
+
+        cfg_name = f"{pkg_name}.BiRefNet_config"
+        cfg_spec = importlib.util.spec_from_file_location(cfg_name, cfg_path)
+        if not (cfg_spec and cfg_spec.loader):
+            raise RuntimeError(f"Unable to load BiRefNet config module from {cfg_path}")
         cfg_mod = importlib.util.module_from_spec(cfg_spec)
+        sys.modules[cfg_name] = cfg_mod
         cfg_spec.loader.exec_module(cfg_mod)
 
-        # birefnet.py imports BiRefNetConfig relatively or from local dir
+        # birefnet.py may import BiRefNet_config either relatively or top-level
         sys.modules.setdefault("BiRefNet_config", cfg_mod)
 
-        mod_spec = importlib.util.spec_from_file_location(f"{pkg_name}_mod", mod_path)
-        assert mod_spec and mod_spec.loader
+        mod_name = f"{pkg_name}.birefnet"
+        mod_spec = importlib.util.spec_from_file_location(mod_name, mod_path)
+        if not (mod_spec and mod_spec.loader):
+            raise RuntimeError(f"Unable to load BiRefNet model module from {mod_path}")
         net_mod = importlib.util.module_from_spec(mod_spec)
+        sys.modules[mod_name] = net_mod
         mod_spec.loader.exec_module(net_mod)
 
         from safetensors.torch import load_file
@@ -296,8 +320,10 @@ class _BgEngine:
         arr = (arr - _IMAGENET_MEAN) / _IMAGENET_STD
         chw = np.transpose(arr, (2, 0, 1))[None, ...]
 
-        with self._lock:
+        with self._lock, ExitStack() as device_scope:
             model, device, torch = self._ensure_loaded_unlocked()
+            if device.startswith("cuda"):
+                device_scope.enter_context(torch.cuda.device(device))
             tensor = torch.from_numpy(chw).to(device)
             with torch.inference_mode():
                 if device.startswith("cuda"):

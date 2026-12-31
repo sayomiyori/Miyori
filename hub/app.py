@@ -360,12 +360,15 @@ async def bench(target: dict) -> dict:
                             obj = json.loads(data)
                         except ValueError:
                             continue
+                        if not isinstance(obj, dict):
+                            continue
                         tim = obj.get("timings") or {}
-                        if tim.get("prompt_per_second"):
-                            prompt_tps = round(float(tim["prompt_per_second"]), 2)
-                        if tim.get("predicted_per_second"):
-                            predicted_tps = round(float(tim["predicted_per_second"]), 2)
-                        if isinstance(obj.get("usage"), dict):
+                        if isinstance(tim, dict):
+                            if tim.get("prompt_per_second"):
+                                prompt_tps = round(float(tim["prompt_per_second"]), 2)
+                            if tim.get("predicted_per_second"):
+                                predicted_tps = round(float(tim["predicted_per_second"]), 2)
+                        if isinstance(obj.get("usage"), dict) and obj["usage"]:
                             usage = obj["usage"]
                         for ch in obj.get("choices", []):
                             d = ch.get("delta") or {}
@@ -700,7 +703,7 @@ function renderSwitch(opts){
 function renderGpus(){
   $('gpus').innerHTML = (M.gpu||[]).map(g => {
     const pinned = (M.models||[]).filter(m => (m.gpus||[]).includes(g.index));
-    const pct = Math.max(0, Math.min(100, Math.round(g.used_mib / g.total_mib * 100)));
+    const pct = g.total_mib > 0 ? Math.max(0, Math.min(100, Math.round(g.used_mib / g.total_mib * 100))) : 0;
     return `<div class="gpucard">
       <div class="gttl"><b>GPU ${g.index}</b> ${esc(gpuName(g.index))} <span class="chip ${pct>5?'ok':''}">${pct}%</span></div>
       <div class="bar"><i style="width:${pct}%"></i></div>
@@ -751,6 +754,16 @@ function renderRoles(){
   };
 }
 
+function formatArgs(arr){
+  return (arr || []).map(raw => {
+    const s = String(raw == null ? '' : raw);
+    if (!s || /[\\s"'\\\\]/.test(s)){
+      return '"' + s.replace(/\\\\/g, '\\\\\\\\').replace(/"/g, '\\\\"') + '"';
+    }
+    return s;
+  }).join(' ');
+}
+
 function parseArgs(raw){
   const out = [];
   let cur = '';
@@ -799,14 +812,18 @@ function collectCard(card, m){
     const kv = card.querySelector('.f-kvoff');
     if (kv) spec.kv_offload = kv.checked;
     spec.autostart = card.querySelector('.f-auto').checked;
-    const pathEl = card.querySelector('.f-path');
-    if (pathEl){
-      const pval = pathEl.value.trim();
-      if (pval) spec.model_path = pval;
-      else if (m.backend === 'seppia') spec.model_path = null;
+    const isCommand = m.backend === 'command';
+    if (!isCommand){
+      const pathEl = card.querySelector('.f-path');
+      if (pathEl){
+        const pval = pathEl.value.trim();
+        if (pval) spec.model_path = pval;
+        else if (m.backend === 'seppia') spec.model_path = null;
+      }
+      const cwdEl = card.querySelector('.f-cwd');
+      if (cwdEl && cwdEl.value.trim()) spec.cwd = cwdEl.value.trim();
+      spec.args = parseArgs(card.querySelector('.f-args').value.trim());
     }
-    const cwdEl = card.querySelector('.f-cwd');
-    if (cwdEl && cwdEl.value.trim()) spec.cwd = cwdEl.value.trim();
     const mm = card.querySelector('.f-mmproj');
     if (mm) spec.mmproj = mm.value.trim();
     if ((M && M.gpu || []).length === 0){
@@ -814,7 +831,6 @@ function collectCard(card, m){
     } else {
       spec.gpus = [...card.querySelectorAll('input[data-gpu]:checked')].map(x => parseInt(x.dataset.gpu, 10));
     }
-    spec.args = parseArgs(card.querySelector('.f-args').value.trim());
     if (m.subcmd) spec.subcmd = m.subcmd;
   } else {
     spec.base = card.querySelector('.f-base').value.trim();
@@ -840,7 +856,8 @@ function renderProfileCardHtml(m){
   const isExternal = m.backend === 'external';
   const isLlama = m.backend === 'llamacpp';
   const isSeppia = m.backend === 'seppia';
-  const existsWarn = (isLlama || m.backend === 'vllm' || m.backend === 'command') && m.model_exists === false ? '<span class="bad">model file missing</span>' : '';
+  const isCommand = m.backend === 'command';
+  const existsWarn = (isLlama || m.backend === 'vllm' || isCommand) && m.model_exists === false ? '<span class="bad">model file missing</span>' : '';
   return `<article class="mcard ${m.online?'on':(m.running?'load':'off')}" data-id="${esc(m.id)}">
     <div class="mttl"><div class="mtop"><input class="f-label" aria-label="Display label for ${esc(m.id)}" value="${esc(m.label)}">${status}</div>
       <div class="mid">${esc(m.id)} · ${esc(m.backend)} ${existsWarn}</div></div>
@@ -859,9 +876,9 @@ function renderProfileCardHtml(m){
       </div>
       <div class="hint">context: 16-32k fits one card · 100k+ needs both cards (leave GPU layers empty for --fit) or uncheck "KV cache in VRAM" to keep the cache in RAM · after editing: save then restart</div>` : ''}
       ${isSeppia ? `<label class="wide">weights dir (cwd)<input class="f-cwd" value="${esc(m.cwd||'')}" spellcheck="false"></label>` : ''}
-      <label class="wide">model file${isSeppia ? ' (optional)' : ''}<input class="f-path" value="${esc(m.model_path||'')}" spellcheck="false"></label>
+      <label class="wide">model file${isSeppia ? ' (optional)' : ''}<input class="f-path" value="${esc(m.model_path||'')}" spellcheck="false"${isCommand ? ' readonly disabled title="Locked on disk for command backend"' : ''}></label>
       ${(isLlama || isSeppia) ? `<label class="wide">mmproj<input class="f-mmproj" value="${esc(m.mmproj||'')}" spellcheck="false"></label>` : ''}
-      <div class="frow"><span class="flab">flags</span><textarea class="f-args" aria-label="Launch flags for ${esc(m.id)}" rows="2" spellcheck="false">${esc((m.args||[]).join(' '))}</textarea></div>
+      <div class="frow"><span class="flab">flags</span><textarea class="f-args" aria-label="Launch flags for ${esc(m.id)}" rows="2" spellcheck="false"${isCommand ? ' readonly disabled title="Locked on disk for command backend"' : ''}>${esc(formatArgs(m.args||[]))}</textarea></div>
       <label class="chk"><input type="checkbox" class="f-auto" ${m.autostart?'checked':''}> start with the server</label>
     ` : `
       <div class="frow"><span class="flab">GPUs</span>${(m.gpus||[]).length

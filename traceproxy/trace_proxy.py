@@ -48,6 +48,8 @@ _STRIPPED_HEADERS = frozenset({
     "transfer-encoding",
     "keep-alive",
     "proxy-connection",
+    "proxy-authorization",
+    "cookie",
     "te",
     "trailer",
     "upgrade",
@@ -179,7 +181,9 @@ def _is_local_url(url: str) -> bool:
         return True
     try:
         ip = ipaddress.ip_address(host)
-        return ip.is_loopback or ip.is_private
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+            ip = ip.ipv4_mapped
+        return bool(ip.is_loopback or (ip.is_private and not ip.is_link_local))
     except ValueError:
         return False
 
@@ -336,6 +340,8 @@ async def chat(request: Request) -> Any:
     if resp.status_code != 200:
         try:
             err_raw = await resp.aread()
+        except httpx.HTTPError as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=502)
         finally:
             with anyio.CancelScope(shield=True):
                 try:

@@ -244,9 +244,11 @@ async def _post(base: str, body: dict, token: str, timeout: float) -> dict:
                     obj = json.loads(data)
                 except ValueError:
                     continue
+                if not isinstance(obj, dict):
+                    continue
                 if isinstance(obj.get("timings"), dict):
                     timings = obj["timings"]
-                if isinstance(obj.get("usage"), dict):
+                if isinstance(obj.get("usage"), dict) and obj["usage"]:
                     usage = obj["usage"]
                 for choice in obj.get("choices") or []:
                     delta = choice.get("delta") or {}

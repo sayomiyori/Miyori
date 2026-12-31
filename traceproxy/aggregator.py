@@ -315,6 +315,8 @@ async def chat(request: Request) -> Any:
     if resp.status_code != 200:
         try:
             err_raw = await resp.aread()
+        except httpx.HTTPError as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=502)
         finally:
             with anyio.CancelScope(shield=True):
                 try:
