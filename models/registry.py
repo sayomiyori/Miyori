@@ -18,12 +18,15 @@ fit must be rejected, never silently truncated.
 """
 from __future__ import annotations
 
+import concurrent.futures
 import contextlib
+import ipaddress
 import json
 import os
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import threading
 import time
@@ -352,7 +355,195 @@ def model_for_role(role: str) -> str | None:
 
 _ALLOWED_BACKENDS = frozenset({"llamacpp", "vllm", "seppia", "command", "external"})
 _HTTP_LOCKED_PROFILE_KEYS = ("bin", "env", "systemd_unit", "systemd_scope")
+_HTTP_COMMAND_LOCKED_KEYS = ("args", "model_path", "cwd")
 _HTTP_TOKEN_ENV_RE = re.compile(r"^MIYORI_MODEL_TOKEN_[A-Z0-9_]+$")
+_HTTP_FORBIDDEN_ARG_FLAGS = frozenset({
+    "--host",
+    "-H",
+    "--trust-remote-code",
+    "--api-key",
+    "--ssl-keyfile",
+    "--ssl-certfile",
+})
+_CLOUD_METADATA_HOSTS = frozenset({
+    "metadata.google.internal",
+    "metadata.goog",
+    "metadata",
+    "instance-data",
+})
+_BLOCKED_METADATA_IPS = frozenset({
+    "169.254.169.254",
+    "169.254.170.2",
+    "100.100.100.200",
+    "fd00:ec2::254",
+})
+_NAT64_NETS = (
+    ipaddress.IPv6Network("64:ff9b::/96"),
+    ipaddress.IPv6Network("64:ff9b:1::/48"),
+)
+
+
+def _is_literal_ip(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return False
+
+
+def _parse_noncanonical_ipv4(host: str) -> ipaddress.IPv4Address | None:
+    if not host or ":" in host:
+        return None
+    parts = host.split(".")
+    if not (1 <= len(parts) <= 4):
+        return None
+    nums: list[int] = []
+    for part in parts:
+        if not part:
+            return None
+        low = part.lower()
+        try:
+            if low.startswith("0x"):
+                if len(low) == 2:
+                    return None
+                val = int(low, 16)
+            elif len(low) > 1 and low.startswith("0"):
+                if not all(ch in "01234567" for ch in low):
+                    return None
+                val = int(low, 8)
+            else:
+                if not low.isdigit():
+                    return None
+                val = int(low, 10)
+        except ValueError:
+            return None
+        nums.append(val)
+    n = len(nums)
+    if n == 1:
+        if not (0 <= nums[0] <= 0xFFFFFFFF):
+            return None
+        packed = nums[0]
+    elif n == 2:
+        if not (0 <= nums[0] <= 0xFF and 0 <= nums[1] <= 0xFFFFFF):
+            return None
+        packed = (nums[0] << 24) | nums[1]
+    elif n == 3:
+        if not (0 <= nums[0] <= 0xFF and 0 <= nums[1] <= 0xFF and 0 <= nums[2] <= 0xFFFF):
+            return None
+        packed = (nums[0] << 24) | (nums[1] << 16) | nums[2]
+    else:
+        if any(not (0 <= x <= 0xFF) for x in nums):
+            return None
+        packed = (nums[0] << 24) | (nums[1] << 16) | (nums[2] << 8) | nums[3]
+    return ipaddress.IPv4Address(packed)
+
+
+def _is_blocked_external_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(addr, ipaddress.IPv6Address):
+        if any(addr in net for net in _NAT64_NETS):
+            return True
+        if str(addr).lower() in _BLOCKED_METADATA_IPS:
+            return True
+        if addr.ipv4_mapped is not None:
+            return _is_blocked_external_ip(addr.ipv4_mapped)
+        if addr.sixtofour is not None and _is_blocked_external_ip(addr.sixtofour):
+            return True
+        if addr.teredo is not None:
+            server, client = addr.teredo
+            if _is_blocked_external_ip(server) or _is_blocked_external_ip(client):
+                return True
+    if str(addr).lower() in _BLOCKED_METADATA_IPS:
+        return True
+    return bool(addr.is_link_local or addr.is_multicast or addr.is_unspecified)
+
+
+def _is_local_url(url: str) -> bool:
+    """True when URL points to localhost, loopback, or RFC1918 private LAN space."""
+    try:
+        parts = urlsplit((url or "").strip())
+    except ValueError:
+        return False
+    if parts.scheme.lower() not in ("http", "https"):
+        return False
+    host = (parts.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return False
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+        addr = addr.ipv4_mapped
+    return bool(addr.is_loopback or (addr.is_private and not addr.is_link_local))
+
+
+def _validate_external_base_url(url: str) -> tuple[str, str]:
+    """Validate an external profile base URL against SSRF/metadata/non-canonical IP tricks."""
+    clean = (url or "").strip()
+    try:
+        parts = urlsplit(clean)
+        port = parts.port or (443 if parts.scheme.lower() == "https" else 80)
+    except ValueError as exc:
+        raise RegistryError("external base must be a valid http(s) URL") from exc
+    if parts.scheme.lower() not in ("http", "https"):
+        raise RegistryError("external base must be a valid http(s) URL")
+    host = (parts.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        raise RegistryError("external base must be a valid http(s) URL")
+    if host in _CLOUD_METADATA_HOSTS or host in _BLOCKED_METADATA_IPS:
+        raise RegistryError(f"external base host is blocked: {host}")
+    if _is_literal_ip(host):
+        addr = ipaddress.ip_address(host)
+        if _is_blocked_external_ip(addr):
+            raise RegistryError(f"external base host is blocked: {host}")
+        return clean, host
+    if _parse_noncanonical_ipv4(host) is not None:
+        raise RegistryError(f"non-canonical IP literal is blocked: {host}")
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except socket.gaierror:
+        infos = []
+    for info in infos:
+        raw_ip = str(info[4][0])
+        try:
+            addr = ipaddress.ip_address(raw_ip)
+        except ValueError:
+            continue
+        if _is_blocked_external_ip(addr):
+            raise RegistryError(f"external base host resolves to blocked address: {host}")
+    return clean, host
+
+
+def _validate_http_args(raw_args: Any) -> list[str]:
+    if not isinstance(raw_args, list):
+        raise RegistryError("args must be a list of strings")
+    cleaned: list[str] = []
+    for item in raw_args:
+        if not isinstance(item, str):
+            raise RegistryError("args entries must be strings")
+        if any(ch in item for ch in ("\x00", "\r", "\n")):
+            raise RegistryError("args entries cannot contain control characters")
+        tok = item.strip()
+        if not tok:
+            continue
+        flag_name = tok.split("=", 1)[0]
+        if flag_name in _HTTP_FORBIDDEN_ARG_FLAGS or (tok.startswith("-H") and len(tok) > 2):
+            raise RegistryError(f"argument flag is forbidden over HTTP: {flag_name}")
+        cleaned.append(tok)
+    return cleaned
+
+
+def _validate_http_path(name: str, raw_val: Any) -> None:
+    if raw_val is None or raw_val == "":
+        return
+    if not isinstance(raw_val, str):
+        raise RegistryError(f"{name} must be a string")
+    if any(ch in raw_val for ch in ("\x00", "\r", "\n")):
+        raise RegistryError(f"{name} cannot contain control characters")
+    if ".." in Path(raw_val).parts:
+        raise RegistryError(f"{name} cannot contain parent directory traversal")
 
 
 def _as_int_field(name: str, val: Any, *, allow_none: bool = False) -> int | None:
@@ -404,23 +595,25 @@ def upsert_profile(model: str, spec: dict, *, from_http: bool = False) -> dict:
             for key in _HTTP_LOCKED_PROFILE_KEYS:
                 if key in clean and clean[key] != current.get(key):
                     raise RegistryError(f"{key} cannot be modified over HTTP")
+            if current.get("backend") == "command":
+                for key in _HTTP_COMMAND_LOCKED_KEYS:
+                    if key in clean and clean[key] != current.get(key):
+                        raise RegistryError(f"{key} cannot be modified over HTTP for command backend")
             if clean.get("backend") == "command" and current.get("backend") != "command":
                 raise RegistryError("command backend profiles must be declared in profiles.json on disk")
+            if "args" in clean and clean["args"] != current.get("args"):
+                clean["args"] = _validate_http_args(clean["args"])
+            for pkey in ("model_path", "cwd", "mmproj"):
+                if pkey in clean and clean[pkey] != current.get(pkey):
+                    _validate_http_path(pkey, clean[pkey])
             if "token_env" in clean and clean["token_env"] and clean["token_env"] != current.get("token_env"):
                 if not _HTTP_TOKEN_ENV_RE.fullmatch(str(clean["token_env"])):
                     raise RegistryError("token_env over HTTP must match MIYORI_MODEL_TOKEN_*")
             if "base" in clean and clean["base"] and clean["base"] != current.get("base"):
-                import urllib.parse
-
-                parsed = urllib.parse.urlsplit(str(clean["base"]))
-                host = (parsed.hostname or "").lower()
-                if parsed.scheme not in ("http", "https") or not host:
-                    raise RegistryError("external base must be a valid http(s) URL")
-                if host.startswith("169.254.") or host == "metadata.google.internal":
-                    raise RegistryError(f"external base host is blocked: {host}")
-                old_host = (urllib.parse.urlsplit(str(current.get("base") or "")).hostname or "").lower()
+                _, host = _validate_external_base_url(str(clean["base"]))
+                old_host = (urlsplit(str(current.get("base") or "")).hostname or "").strip().lower().rstrip(".")
                 eff_token_env = clean["token_env"] if "token_env" in clean else current.get("token_env")
-                if eff_token_env and old_host and host != old_host:
+                if eff_token_env and host != old_host:
                     raise RegistryError("clear token_env before changing external base host")
         current.update(clean)
         cat["profiles"][model] = current
@@ -687,6 +880,16 @@ def running() -> dict[str, dict]:
 
 # ---------------------------------------------------------------- gpu
 
+def _parse_gpu_int(raw: str, *, required: bool = False) -> int | None:
+    tok = (raw or "").strip()
+    if not tok or tok.lower() in ("[n/a]", "n/a", "not supported", "[not supported]"):
+        return None if required else 0
+    try:
+        return int(round(float(tok)))
+    except ValueError:
+        return None if required else 0
+
+
 def gpus() -> list[dict]:
     try:
         out = subprocess.run(
@@ -702,11 +905,18 @@ def gpus() -> list[dict]:
         p = [x.strip() for x in line.split(",")]
         if len(p) != 6:
             continue
-        try:
-            rows.append({"index": int(p[0]), "name": p[1], "used_mib": int(p[2]),
-                         "total_mib": int(p[3]), "util": int(p[4]), "temp": int(p[5])})
-        except ValueError:
+        idx = _parse_gpu_int(p[0], required=True)
+        total = _parse_gpu_int(p[3], required=True)
+        if idx is None or total is None:
             continue
+        rows.append({
+            "index": idx,
+            "name": p[1],
+            "used_mib": _parse_gpu_int(p[2], required=False) or 0,
+            "total_mib": total,
+            "util": _parse_gpu_int(p[4], required=False) or 0,
+            "temp": _parse_gpu_int(p[5], required=False) or 0,
+        })
     return rows
 
 
@@ -741,9 +951,7 @@ def _http_ok(url: str, token: str = "", timeout: float = 3.0) -> bool:
     req = urllib.request.Request(url)
     if token:
         req.add_header("Authorization", f"Bearer {token}")
-    host = (urlsplit(url).hostname or "").lower()
-    is_local = host in ("127.0.0.1", "localhost", "::1") or host.startswith(("192.168.", "10."))
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({})) if is_local else urllib.request.build_opener()
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({})) if _is_local_url(url) else urllib.request.build_opener()
     try:
         with opener.open(req, timeout=timeout) as resp:
             return 200 <= int(getattr(resp, "status", 0) or 0) < 400
@@ -1386,13 +1594,34 @@ def switch(role: str, model: str, start: bool = True) -> dict:
 def status() -> dict:
     cat = catalog()
     live = running()
-    cards = []
+    merged_items: list[tuple[str, dict[str, Any]]] = []
     for mid in cat["profiles"]:
         try:
-            prof = _merged(cat, mid)
+            merged_items.append((mid, _merged(cat, mid)))
         except RegistryError:
             continue
+
+    def _probe_profile(item: tuple[str, dict[str, Any]]) -> tuple[str, bool, bool]:
+        mid, prof = item
+        is_on = online(mid)
+        is_sys_active = bool(prof.get("systemd_unit")) and _systemd_unit_active(prof)
+        return mid, is_on, is_sys_active
+
+    probed: dict[str, tuple[bool, bool]] = {}
+    if len(merged_items) <= 1:
+        for item in merged_items:
+            mid, is_on, is_sys = _probe_profile(item)
+            probed[mid] = (is_on, is_sys)
+    else:
+        workers = min(8, len(merged_items))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            for mid, is_on, is_sys in pool.map(_probe_profile, merged_items):
+                probed[mid] = (is_on, is_sys)
+
+    cards = []
+    for mid, prof in merged_items:
         rec = live.get(mid) or {}
+        is_on, is_sys_active = probed.get(mid, (False, False))
         backend = prof["backend"]
         path = _expand(prof.get("model_path"))
         path_ok = (backend == "command" and not path) or (
@@ -1439,11 +1668,11 @@ def status() -> dict:
             "context": context,
             "context_error": context_error,
             "roles": [r for r, m in cat["roles"].items() if m == mid],
-            "running": bool(rec),
-            "state": rec.get("state"),
+            "running": bool(rec) or is_sys_active,
+            "state": rec.get("state") or ("running" if is_sys_active else None),
             "pid": rec.get("pid"),
             "base": base_for(mid) if (prof.get("base") or prof.get("port")) else None,
-            "online": online(mid),
+            "online": is_on,
             "startable": backend in ("llamacpp", "vllm", "seppia", "command"),
         }
         cards.append(card)
