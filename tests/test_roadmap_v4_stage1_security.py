@@ -626,6 +626,12 @@ def test_adversarial_review_regressions_all_10_findings(
     assert shell_srv._gate("curl https://example.com/api", workdir="/workspace") == [["curl", "https://example.com/api"]]
     with pytest.raises(PermissionError, match="outside allowed"):
         shell_srv._gate("curl @/etc/passwd", workdir="/workspace")
+    with pytest.raises(PermissionError, match="outside allowed"):
+        shell_srv._gate("curl --data=@/etc/passwd", workdir="/workspace")
+    with pytest.raises(PermissionError, match="/keys|/proc"):
+        shell_srv._gate("curl file:///keys/id_ed25519", workdir="/workspace")
+    with pytest.raises(PermissionError, match="outside allowed"):
+        shell_srv._gate("curl file:///etc/passwd", workdir="/workspace")
     with pytest.raises(PermissionError, match="/keys|/proc|outside allowed"):
         shell_srv._gate("rm -rf..", workdir="/workspace")
 

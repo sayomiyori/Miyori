@@ -50,7 +50,7 @@ def _allow_patterns(env_name: str = "SHELL_ALLOW") -> list[re.Pattern[str]]:
 _FORBIDDEN_SHELL_META = re.compile(r"[;&|`<>]|\$[\(\{'\"]|\$[A-Za-z0-9_]")
 _FORBIDDEN_ROOTS = ("/keys", "/proc")
 _FORBIDDEN_SEGMENT_RE = re.compile(r"(?:^|[^A-Za-z0-9_])/(?:keys|proc)(?:/|$)", re.I)
-_URI_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
+_URI_SCHEME_RE = re.compile(r"^https?://", re.I)
 
 
 def _extract_path_candidates(token: str) -> list[str]:
@@ -61,9 +61,15 @@ def _extract_path_candidates(token: str) -> list[str]:
     if stripped.startswith("@") and len(stripped) > 1:
         raw_cands.append(stripped[1:])
     if "=" in stripped:
-        raw_cands.append(stripped.split("=", 1)[1])
+        eq_val = stripped.split("=", 1)[1].strip().strip("'\"")
+        raw_cands.append(eq_val)
+        if eq_val.startswith("@") and len(eq_val) > 1:
+            raw_cands.append(eq_val[1:])
     elif ":" in stripped and not _URI_SCHEME_RE.match(stripped):
-        raw_cands.append(stripped.split(":", 1)[1])
+        col_val = stripped.split(":", 1)[1].strip().strip("'\"")
+        raw_cands.append(col_val)
+        if col_val.startswith("@") and len(col_val) > 1:
+            raw_cands.append(col_val[1:])
     if stripped.startswith("-") and not stripped.startswith("--") and len(stripped) > 2:
         raw_cands.append(stripped[2:])
         slash_idx = stripped.find("/")
