@@ -411,19 +411,34 @@ def edit_file(path: str, old: str, new: str, replace_all: bool = False) -> dict:
     if rc:
         host, rroot = rc
         rpath = _resolve_remote_path(rroot, path)
-        payload = json.dumps({"old": old, "new": new, "replace_all": bool(replace_all)}, ensure_ascii=False)
+        payload = json.dumps(
+            {"old": old, "new": new, "replace_all": bool(replace_all), "max_bytes": _MAX_READ_FILE_BYTES},
+            ensure_ascii=False,
+        )
         py = (
             "import json, pathlib, sys\n"
             "p = pathlib.Path(sys.argv[1])\n"
             "req = json.loads(sys.stdin.read())\n"
+            "max_b = int(req.get('max_bytes') or 16777216)\n"
             "if not p.is_file():\n"
             "  print(json.dumps({'ok': False, 'error': f'no such file: {p}'})); sys.exit(0)\n"
-            "t = p.read_text(encoding='utf-8', errors='replace'); o, n, ra = req['old'], req['new'], req['replace_all']\n"
+            "try:\n"
+            "  with p.open('rb') as fh:\n"
+            "    raw_b = fh.read(max_b + 1)\n"
+            "  if len(raw_b) > max_b:\n"
+            "    print(json.dumps({'ok': False, 'error': f'file exceeded {max_b} byte edit limit'})); sys.exit(0)\n"
+            "  t = raw_b.decode('utf-8', errors='replace')\n"
+            "except OSError as exc:\n"
+            "  print(json.dumps({'ok': False, 'error': str(exc)})); sys.exit(0)\n"
+            "o, n, ra = req['old'], req['new'], req['replace_all']\n"
             "if o not in t:\n"
             "  print(json.dumps({'ok': False, 'error': 'fragment not found'})); sys.exit(0)\n"
             "if (not ra) and t.count(o) > 1:\n"
             "  print(json.dumps({'ok': False, 'error': f'fragment occurs {t.count(o)} times'})); sys.exit(0)\n"
-            "p.write_text(t.replace(o, n, -1 if ra else 1), encoding='utf-8')\n"
+            "try:\n"
+            "  p.write_text(t.replace(o, n, -1 if ra else 1), encoding='utf-8')\n"
+            "except OSError as exc:\n"
+            "  print(json.dumps({'ok': False, 'error': str(exc)})); sys.exit(0)\n"
             "print(json.dumps({'ok': True, 'path': str(p)}))"
         )
         proc = _ssh_exec(host, f"python3 -c {shlex.quote(py)} {shlex.quote(rpath)}", input_text=payload)
@@ -435,12 +450,22 @@ def edit_file(path: str, old: str, new: str, replace_all: bool = False) -> dict:
     p = _resolve(path)
     if not p.is_file():
         return {"ok": False, "error": f"no such file: {p}"}
-    text = p.read_text(encoding="utf-8", errors="replace")
+    try:
+        with p.open("rb") as fh:
+            raw_b = fh.read(_MAX_READ_FILE_BYTES + 1)
+        if len(raw_b) > _MAX_READ_FILE_BYTES:
+            return {"ok": False, "error": f"file exceeded {_MAX_READ_FILE_BYTES} byte edit limit"}
+        text = raw_b.decode("utf-8", errors="replace")
+    except OSError as exc:
+        return {"ok": False, "error": str(exc)}
     if old not in text:
         return {"ok": False, "error": "fragment not found"}
     if not replace_all and text.count(old) > 1:
         return {"ok": False, "error": f"fragment occurs {text.count(old)} times"}
-    p.write_text(text.replace(old, new, -1 if replace_all else 1), encoding="utf-8")
+    try:
+        p.write_text(text.replace(old, new, -1 if replace_all else 1), encoding="utf-8")
+    except OSError as exc:
+        return {"ok": False, "error": str(exc)}
     return {"ok": True, "path": str(p)}
 
 
@@ -882,24 +907,48 @@ def ctx_index_tool(path_or_text: str, label: str = "") -> dict:
                 session_id=scope.get("session_id", ""),
                 owner=scope.get("owner", ""),
             )
-        rf = read_file(raw, offset=0, limit=20000)
-        if rf.get("ok") and isinstance(rf.get("content"), str):
-            raw = rf["content"]
-            eff_label = eff_label or Path(path_or_text).name
-        else:
-            err_msg = str(rf.get("error") or "")
-            if "too large" in err_msg or "exceeded" in err_msg:
-                return {"ok": False, "error": err_msg}
-            if p is not None and p.is_file():
+        if p is not None and p.is_file():
+            try:
+                with p.open("rb") as fh:
+                    raw_bytes = fh.read(_MAX_READ_FILE_BYTES + 1)
+            except OSError as exc:
+                return {"ok": False, "error": str(exc)}
+            if len(raw_bytes) > _MAX_READ_FILE_BYTES:
+                return {"ok": False, "error": f"file exceeded {_MAX_READ_FILE_BYTES} byte read limit"}
+            raw = raw_bytes.decode("utf-8", errors="replace")
+            eff_label = eff_label or p.name
+        elif _remote_ctx():
+            host, rroot = _remote_ctx()
+            try:
+                rpath = _resolve_remote_path(rroot, raw)
+            except Exception:
+                rpath = ""
+            if rpath:
+                py = (
+                    "import json, pathlib, sys\n"
+                    "p = pathlib.Path(sys.argv[1])\n"
+                    "max_b = int(sys.argv[2])\n"
+                    "if not p.is_file():\n"
+                    "  print(json.dumps({'kind': 'missing'})); sys.exit(0)\n"
+                    "try:\n"
+                    "  with p.open('rb') as fh:\n"
+                    "    data = fh.read(max_b + 1)\n"
+                    "  if len(data) > max_b:\n"
+                    "    print(json.dumps({'kind': 'error', 'error': f'file exceeded {max_b} byte read limit'})); sys.exit(0)\n"
+                    "  print(json.dumps({'kind': 'ok', 'content': data.decode('utf-8', errors='replace')}, ensure_ascii=False))\n"
+                    "except OSError as exc:\n"
+                    "  print(json.dumps({'kind': 'error', 'error': str(exc)}))\n"
+                )
+                proc = _ssh_exec(host, f"python3 -c {shlex.quote(py)} {shlex.quote(rpath)} {_MAX_READ_FILE_BYTES}")
                 try:
-                    with p.open("rb") as fh:
-                        raw_bytes = fh.read(_MAX_READ_FILE_BYTES + 1)
-                except OSError as exc:
-                    return {"ok": False, "error": str(exc)}
-                if len(raw_bytes) > _MAX_READ_FILE_BYTES:
-                    return {"ok": False, "error": f"file exceeded {_MAX_READ_FILE_BYTES} byte read limit"}
-                raw = raw_bytes.decode("utf-8", errors="replace")
-                eff_label = eff_label or p.name
+                    rf = json.loads((proc.stdout or "").strip())
+                except ValueError:
+                    rf = {}
+                if rf.get("kind") == "ok" and isinstance(rf.get("content"), str):
+                    raw = rf["content"]
+                    eff_label = eff_label or Path(path_or_text).name
+                elif rf.get("kind") == "error":
+                    return {"ok": False, "error": str(rf.get("error") or "remote read failed")}
     return _ctx_idx.index_text(
         raw,
         label=eff_label or "indexed_text",
