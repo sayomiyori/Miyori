@@ -2,8 +2,10 @@
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import type { UiChatMessage, UiLang } from "@/lib/types";
+import { computeHoloProgress, type OrbMode } from "@/lib/holo-progress";
+import { useRuntimeStore } from "@/store/runtime";
 import { useBrand } from "./BrandProvider";
-import { computeHoloProgress, MorphOrb, type OrbMode } from "./HoloProgressBar";
+import { DynamicMorphOrb } from "./HoloDynamic";
 
 function shortModelName(id: string): string {
   if (!id) return "";
@@ -61,7 +63,8 @@ export interface GlobalHoloSidebarCardProps {
   pendingApprovalsCount?: number;
   selectedModel: string;
   selectedModelOnline: boolean;
-  hudLiveTps: number;
+  telemetryModelId?: string;
+  hudLiveTps?: number;
   onOpenPanel: () => void;
 }
 
@@ -73,11 +76,23 @@ export function GlobalHoloSidebarCard({
   pendingApprovalsCount = 0,
   selectedModel,
   selectedModelOnline,
+  telemetryModelId,
   hudLiveTps,
   onOpenPanel,
 }: GlobalHoloSidebarCardProps) {
   const ru = lang !== "en";
   const brand = useBrand();
+  const effModel = telemetryModelId || selectedModel;
+  const runtimeLiveTps = useRuntimeStore((s) => {
+    if (s.liveStream.active) return s.liveStream.tps;
+    const snap = s.telemetrySnapshot;
+    if (!snap || !effModel) return 0;
+    const perModel = snap.models_metrics?.[effModel]?.decode_tok_s;
+    if (perModel) return perModel;
+    const engModel = snap.engine?.model_id || snap.engine?.model;
+    return engModel === effModel ? snap.engine?.last_request?.decode_tok_s || 0 : 0;
+  });
+  const effLiveTps = hudLiveTps !== undefined ? hudLiveTps : runtimeLiveTps;
   const [clickTick, setClickTick] = useState(0);
   const [settleKind, setSettleKind] = useState<"complete" | "error" | null>(null);
   const wasRunningRef = useRef(false);
@@ -116,7 +131,7 @@ export function GlobalHoloSidebarCard({
   const activeOrAlert = !progress.isIdle || pendingApprovalsCount > 0;
   const subParts: string[] = [];
   if (selectedModel) subParts.push(shortModelName(selectedModel));
-  subParts.push(hudLiveTps > 0 ? `${hudLiveTps.toFixed(0)} t/s` : tabDisplayLabel(tab, ru));
+  subParts.push(effLiveTps > 0 ? `${effLiveTps.toFixed(0)} t/s` : tabDisplayLabel(tab, ru));
 
   return (
     <div className="px-3 pt-3">
@@ -133,7 +148,7 @@ export function GlobalHoloSidebarCard({
             : "border-[var(--border)]"
         }`}
       >
-        <MorphOrb
+        <DynamicMorphOrb
           mode={displayMode}
           size={52}
           variant="standard"

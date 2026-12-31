@@ -9,9 +9,11 @@ import { copyText } from "@/lib/clipboard";
 import { closeOpenMarkdown, resolveChatImageSrc, splitStreamingMarkdownBlocks } from "@/lib/streaming-markdown";
 import { useSmoothStream } from "@/lib/smooth-stream";
 import type { ArtifactItem, UiLang } from "@/lib/types";
-import { MermaidBlock } from "./MermaidBlock";
 
 const ChartBlock = dynamic(() => import("./ChartBlock").then((m) => m.ChartBlock), {
+  ssr: false,
+});
+const MermaidBlock = dynamic(() => import("./MermaidBlock").then((m) => m.MermaidBlock), {
   ssr: false,
 });
 

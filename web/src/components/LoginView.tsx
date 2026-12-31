@@ -5,7 +5,7 @@ import { Globe, Lock, LogIn } from "lucide-react";
 import { dict } from "@/lib/i18n";
 import { usePrefsStore } from "@/store/prefs";
 import { BrandMark, useBrand } from "./BrandProvider";
-import { MorphOrb } from "./HoloProgressBar";
+import { DynamicMorphOrb } from "./HoloDynamic";
 
 interface LoginViewProps {
   onLogin: (username: string, password: string) => Promise<void>;
@@ -45,7 +45,7 @@ export function LoginView({ onLogin }: LoginViewProps) {
   return (
     <div className="relative flex min-h-[100dvh] w-full flex-col items-center justify-center overflow-hidden bg-[var(--bg)] p-4 text-[var(--text)]">
       <div className="fixed inset-0 z-0 overflow-hidden">
-        <MorphOrb
+        <DynamicMorphOrb
           fullStage
           centerYRatio={0.48}
           mode={busy ? "connecting" : error ? "error" : "idle"}

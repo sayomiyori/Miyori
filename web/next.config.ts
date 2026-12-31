@@ -10,6 +10,9 @@ const SECURITY_HEADERS = [
 
 const nextConfig: NextConfig = {
   images: { unoptimized: true },
+  experimental: {
+    optimizePackageImports: ["lucide-react", "recharts"],
+  },
   async headers() {
     return [
       {

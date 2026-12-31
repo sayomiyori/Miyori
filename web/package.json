@@ -9,7 +9,6 @@
     "lint": "next lint"
   },
   "dependencies": {
-    "@assistant-ui/react": "latest",
     "lucide-react": "latest",
     "mermaid": "^12.4.1",
     "next": "^15.3.0",

@@ -37,14 +37,15 @@ import type {
 } from "@/lib/types";
 import { copyText } from "@/lib/clipboard";
 import { usePrefsStore } from "@/store/prefs";
+import { useRuntimeStore } from "@/store/runtime";
 
 interface TelemetryViewProps {
   lang: UiLang;
-  snapshot: TelemetrySnapshot | null;
-  history: TelemetrySample[];
-  liveStream: LiveStreamStats;
-  paused: boolean;
-  onTogglePaused: () => void;
+  snapshot?: TelemetrySnapshot | null;
+  history?: TelemetrySample[];
+  liveStream?: LiveStreamStats;
+  paused?: boolean;
+  onTogglePaused?: () => void;
   onRefreshNow: () => Promise<void>;
   standalone?: boolean;
   onBackToChat?: () => void;
@@ -57,16 +58,26 @@ function fmtGb(bytes: number): string {
 
 export function TelemetryView({
   lang,
-  snapshot,
-  history,
-  liveStream,
-  paused,
-  onTogglePaused,
+  snapshot: snapshotProp,
+  history: historyProp,
+  liveStream: liveStreamProp,
+  paused: pausedProp,
+  onTogglePaused: onTogglePausedProp,
   onRefreshNow,
   standalone = false,
   onBackToChat,
   onOpenSettings,
 }: TelemetryViewProps) {
+  const storeSnapshot = useRuntimeStore((s) => s.telemetrySnapshot);
+  const storeHistory = useRuntimeStore((s) => s.telemetryHistory);
+  const storeLiveStream = useRuntimeStore((s) => s.liveStream);
+  const storePaused = useRuntimeStore((s) => s.telemetryPaused);
+  const storeTogglePaused = useRuntimeStore((s) => s.toggleTelemetryPaused);
+  const snapshot = snapshotProp !== undefined ? snapshotProp : storeSnapshot;
+  const history = historyProp !== undefined ? historyProp : storeHistory;
+  const liveStream = liveStreamProp !== undefined ? liveStreamProp : storeLiveStream;
+  const paused = pausedProp !== undefined ? pausedProp : storePaused;
+  const onTogglePaused = onTogglePausedProp ?? storeTogglePaused;
   const ru = lang !== "en";
   const prefs = usePrefsStore();
   const [showGrafana, setShowGrafana] = useState(Boolean(prefs.grafanaEmbedUrl));

@@ -106,9 +106,11 @@ def test_stage4_critical_component_safety_contracts() -> None:
     assert 'addEventListener("keydown", onCaptureKey, true)' in approval
 
     shell = (ROOT / "web/src/components/AppShell.tsx").read_text(encoding="utf-8")
+    stream_hook = (ROOT / "web/src/hooks/useChatStream.ts").read_text(encoding="utf-8")
+    shell_and_stream = shell + "\n" + stream_hook
     assert "document.hidden" in shell
     assert "handleToggleEphemeralChat" in shell
-    assert "if (isRunning || isCompacting)" in shell
+    assert "if (isRunning || isCompacting)" in shell_and_stream
 
     chat = (ROOT / "web/src/components/ChatView.tsx").read_text(encoding="utf-8")
     assert "voiceStartingRef" in chat
@@ -116,7 +118,12 @@ def test_stage4_critical_component_safety_contracts() -> None:
     assert "disabled={!isAdmin}" in chat
     assert "URL.revokeObjectURL(speakBlobUrlRef.current)" in chat
 
-    settings = (ROOT / "web/src/components/SettingsDialog.tsx").read_text(encoding="utf-8")
+    settings_dir = ROOT / "web/src/components/settings"
+    settings_parts = [(ROOT / "web/src/components/SettingsDialog.tsx").read_text(encoding="utf-8")]
+    if settings_dir.is_dir():
+        for p in sorted(settings_dir.glob("*.tsx")):
+            settings_parts.append(p.read_text(encoding="utf-8"))
+    settings = "\n".join(settings_parts)
     assert "e.defaultPrevented" in settings
     assert "setPromptModelId(selectable[0].id)" in settings
     assert "currentTabMatches" in settings
@@ -133,7 +140,7 @@ def test_stage4_critical_component_safety_contracts() -> None:
 
     # Round 1 adversarial fixes contracts
     assert "onCloseRef" in annotator and "}, [open, src]);" in annotator
-    assert "!isRunning && !isCompacting" in shell
+    assert "!isRunning && !isCompacting" in shell_and_stream
     assert 'text-[var(--on-ok' in drawer
     assert 'text-[var(--on-danger' in settings
     assert "safeActiveCell" in office

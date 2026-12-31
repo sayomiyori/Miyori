@@ -270,14 +270,16 @@ def test_stage4_frontend_streaming_and_reconnect_contracts():
     assert "!isStreaming && regularTools.length > 0" in chat_src
     assert "EMPTY_STRING_ARRAY" in chat_src
     assert "stableCreatedFilePaths" in chat_src
-    assert "FALLBACK_ASSISTANT_PARTS" in chat_src
+    assert "@assistant-ui/react" not in chat_src
 
     shell_src = (ROOT / "web" / "src" / "components" / "AppShell.tsx").read_text(encoding="utf-8")
-    assert "sawTerminalEvent" in shell_src
-    assert "httpRejected" in shell_src
-    assert "baseMsgCount" in shell_src
-    assert "startRun" in shell_src
-    assert "reconcileInterruptedTurn" in shell_src
+    stream_hook_src = (ROOT / "web" / "src" / "hooks" / "useChatStream.ts").read_text(encoding="utf-8")
+    shell_and_stream = shell_src + "\n" + stream_hook_src
+    assert "sawTerminalEvent" in shell_and_stream
+    assert "httpRejected" in shell_and_stream
+    assert "baseMsgCount" in shell_and_stream
+    assert "startRun" in shell_and_stream
+    assert "reconcileInterruptedTurn" in shell_and_stream
     assert "visibilitychange" in shell_src
     assert "BroadcastChannel" in shell_src
     assert "workspaceError" in shell_src
