@@ -46,6 +46,17 @@ def _max_http_response_bytes() -> int:
     return _MAX_HTTP_RESPONSE_BYTES
 
 WORKSPACE = Path(os.environ.get("MIYORI_WORKSPACE", Path.home() / "miyori" / "workspace"))
+_ADMIN_ONLY_MCP_SERVERS = frozenset({"shell", "ssh", "files"})
+DEFAULT_MEMBER_MCP_SERVERS = frozenset({"docs", "media", "comfy"})
+
+
+def member_allowed_mcp_servers() -> frozenset[str]:
+    """Return the allowlist of MCP server names callable by non-admin member accounts."""
+    raw = (os.environ.get("MIYORI_MEMBER_MCP_SERVERS") or "").strip()
+    if not raw:
+        return DEFAULT_MEMBER_MCP_SERVERS
+    parsed = {s.strip().lower() for s in raw.split(",") if s.strip()}
+    return frozenset(parsed - _ADMIN_ONLY_MCP_SERVERS)
 
 
 def _cwd(explicit: str | None) -> str:
@@ -1504,7 +1515,12 @@ class McpServer:
         )
         call_args = dict(arguments or {})
         if is_member_scope:
-            if self.name in ("shell", "ssh", "files"):
+            is_catalog_reader_call = (
+                bool(eis_reader.get())
+                and self.name == "eis"
+                and tool in {"eis_search_products", "eis_get_product"}
+            )
+            if not is_catalog_reader_call and self.name.lower() not in member_allowed_mcp_servers():
                 raise McpRpcError(f"{self.name}: tool requires admin permission")
             if self.name == "comfy" and tool == "comfy_status" and str(call_args.get("switch_profile") or "").strip():
                 raise McpRpcError("comfy.comfy_status: switch_profile requires admin permission")

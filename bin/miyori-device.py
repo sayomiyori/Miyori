@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shlex
 import subprocess
 import sys
@@ -19,6 +20,7 @@ import httpx
 DEFAULT_CONFIG = Path.home() / ".miyori" / "device.json"
 MAX_READ_BYTES = 256_000
 MAX_WRITE_BYTES = 4 * 1024 * 1024
+_SENSITIVE_CHILD_ENV_RE = re.compile(r"(?:TOKEN|SECRET|PASSWORD|PASS|KEY|AUTH|COOKIE|CREDENTIAL)", re.I)
 
 
 def _split_windows_argv(command: str) -> list[str]:
@@ -127,7 +129,8 @@ def execute_command(
             target = resolve_sandbox_path(root, str(params.get("path") or ""))
             if not target.is_file():
                 return {"ok": False, "error": "file not found"}
-            raw = target.read_bytes()[:MAX_READ_BYTES]
+            with target.open("rb") as fh:
+                raw = fh.read(MAX_READ_BYTES)
             return {"ok": True, "result": {"content": raw.decode("utf-8", errors="replace")}}
 
         if action == "write_file":
@@ -155,6 +158,7 @@ def execute_command(
             if not argv:
                 return {"ok": False, "error": "empty command"}
             timeout = max(1, min(int(params.get("timeout") or 30), 60))
+            child_env = {k: v for k, v in os.environ.items() if not _SENSITIVE_CHILD_ENV_RE.search(k)}
             proc = subprocess.run(
                 argv,
                 cwd=str(cwd),
@@ -163,6 +167,7 @@ def execute_command(
                 timeout=timeout,
                 check=False,
                 shell=False,
+                env=child_env,
             )
             return {
                 "ok": proc.returncode == 0,

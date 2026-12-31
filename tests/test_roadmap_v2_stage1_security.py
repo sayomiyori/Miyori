@@ -598,8 +598,8 @@ def test_untrusted_wrapping_in_subagent_auto_review_and_clean_db_history(
     monkeypatch.setattr(tools, "schemas", lambda: [])
 
     async def _run_two_turns():
-        await core.run_turn(sid, "find images", lambda ev: asyncio.sleep(0), model="mock-m", owner="admin")
-        await core.run_turn(sid, "follow up", lambda ev: asyncio.sleep(0), model="mock-m", owner="admin")
+        await core.run_turn(sid, "find images", lambda ev: asyncio.sleep(0), model="mock-m", owner="admin", admin_user="admin")
+        await core.run_turn(sid, "follow up", lambda ev: asyncio.sleep(0), model="mock-m", owner="admin", admin_user="admin")
 
     asyncio.run(_run_two_turns())
 

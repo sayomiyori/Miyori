@@ -154,6 +154,7 @@ def test_retrieval_server_endpoints_and_compose(monkeypatch) -> None:
         def rerank(self, _query, docs):
             return [0.2 * (i + 1) for i in range(len(docs))]
 
+    monkeypatch.setenv("MIYORI_RETRIEVAL_ALLOW_UNAUTH", "1")
     monkeypatch.setattr(mod, "_get_embedder", lambda: _FakeEmbedder())
     monkeypatch.setattr(mod, "_get_reranker", lambda: _FakeReranker())
 

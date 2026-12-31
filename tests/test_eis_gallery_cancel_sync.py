@@ -509,6 +509,7 @@ def test_user_prefs_eis_profile_activates_eis_chat(monkeypatch: pytest.MonkeyPat
                 noop_emit,
                 "mock-llm",
                 owner="eis_mgr",
+                admin_user="eis_mgr",
                 account_profile="auto",
                 turn_id="turn_prefs_1",
             )
@@ -687,6 +688,7 @@ def test_photo_receipts_shielding_emit_cancel_and_subagent_receipts(
                     emit,
                     "mock-llm",
                     owner="admin",
+                    admin_user="admin",
                     account_profile="eis",
                     turn_id=tid,
                 )

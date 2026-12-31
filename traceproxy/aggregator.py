@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager, suppress
+import hmac
 import json
 import os
 import time
@@ -223,8 +224,27 @@ async def healthz(force: bool = False) -> dict:
             "upstreams": [u["base"] for u in UPSTREAMS]}
 
 
+def _check_inbound_auth(request: Request, *, target_upstream: dict[str, str] | None = None) -> None:
+    expected = (os.environ.get("MIYORI_TA_AUTH_TOKEN") or "").strip()
+    has_static_token = bool(
+        (target_upstream and target_upstream.get("token"))
+        or any(u.get("token") for u in UPSTREAMS)
+    )
+    if expected:
+        auth_val = (request.headers.get("authorization") or "").strip()
+        if not auth_val.lower().startswith("bearer "):
+            raise HTTPException(401, "unauthorized")
+        supplied = auth_val[7:].strip()
+        if not supplied or not hmac.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8")):
+            raise HTTPException(401, "unauthorized")
+        return
+    if has_static_token:
+        raise HTTPException(503, "MIYORI_TA_AUTH_TOKEN is required when upstreams use static tokens")
+
+
 @app.get("/v1/models")
-async def models() -> JSONResponse:
+async def models(request: Request) -> JSONResponse:
+    _check_inbound_auth(request)
     reg = await refresh_registry(force=True)
     data = []
     for mid, up in sorted(reg.items()):
@@ -238,6 +258,7 @@ async def models() -> JSONResponse:
 
 @app.post("/v1/chat/completions")
 async def chat(request: Request) -> Any:
+    _check_inbound_auth(request)
     raw = await _read_body_capped(request, MAX_BODY_BYTES)
     try:
         body = json.loads(raw or b"{}")
@@ -249,6 +270,7 @@ async def chat(request: Request) -> Any:
     stream = bool(body.get("stream"))
     await refresh_registry()
     up = await resolve_upstream(model)
+    _check_inbound_auth(request, target_upstream=up)
     started = time.perf_counter()
     tail_on = model not in _skip_tail
     trust_env = not _is_local_url(up["base"])
@@ -409,7 +431,10 @@ async def chat(request: Request) -> Any:
 
 @app.api_route("/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"])
 async def passthrough(path: str, request: Request) -> Any:
+    _check_inbound_auth(request)
     clean_path = _validate_passthrough_path(path)
+    if not clean_path.lower().startswith("v1/"):
+        raise HTTPException(404, "path not allowed")
     raw = await _read_body_capped(request, MAX_BODY_BYTES)
     model = ""
     try:
@@ -425,10 +450,15 @@ async def passthrough(path: str, request: Request) -> Any:
         up = UPSTREAMS[0]
     else:
         raise HTTPException(503, "no upstream configured")
+    _check_inbound_auth(request, target_upstream=up)
     headers = {k: v for k, v in request.headers.items()
                if k.lower() not in _STRIPPED_HEADERS and k.lower() != "authorization"}
     if up.get("token"):
         headers["Authorization"] = f"Bearer {up['token']}"
+    elif (os.environ.get("MIYORI_TA_FORWARD_AUTH") or "").strip() == "1":
+        caller_auth = (request.headers.get("authorization") or "").strip()
+        if caller_auth and not (os.environ.get("MIYORI_TA_AUTH_TOKEN") or "").strip():
+            headers["Authorization"] = caller_auth
     cli, owned = _shared_client(not _is_local_url(up["base"]))
     try:
         resp = await cli.request(request.method, f"{up['base']}/{clean_path}",

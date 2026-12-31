@@ -42,12 +42,26 @@ def mcp_transport_security() -> Any:
 
 
 def wrap_bearer_auth_asgi(app: Any, token_env: str = "MIYORI_MCP_TOKEN") -> Any:
-    """Wrap an ASGI app with optional Bearer token enforcement (active whenever token_env is set)."""
+    """Wrap an ASGI app with fail-closed Bearer token enforcement (unless MIYORI_MCP_ALLOW_UNAUTH=1)."""
 
     async def _asgi(scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope.get("type") == "http":
             expected = env(token_env)
-            if expected:
+            if not expected:
+                if not env_flag("MIYORI_MCP_ALLOW_UNAUTH", False):
+                    is_head = (scope.get("method") or "").upper() == "HEAD"
+                    body = b"" if is_head else f'{{"ok":false,"error":"{token_env} is not configured"}}'.encode("utf-8")
+                    await send({
+                        "type": "http.response.start",
+                        "status": 503,
+                        "headers": [
+                            (b"content-type", b"application/json"),
+                            (b"content-length", str(len(body)).encode("ascii")),
+                        ],
+                    })
+                    await send({"type": "http.response.body", "body": body})
+                    return
+            else:
                 auth_val = ""
                 for k, v in scope.get("headers") or ():
                     if k.lower() == b"authorization":
@@ -80,8 +94,12 @@ def wrap_bearer_auth_asgi(app: Any, token_env: str = "MIYORI_MCP_TOKEN") -> Any:
 
 
 def run_mcp_http(mcp_instance: Any, *, host: str, port: int, token_env: str = "MIYORI_MCP_TOKEN") -> None:
-    """Run a FastMCP streamable-http server wrapped with Bearer auth when token_env is configured."""
-    if env(token_env) and hasattr(mcp_instance, "streamable_http_app"):
+    """Run a FastMCP streamable-http server wrapped with fail-closed Bearer auth."""
+    if not env(token_env) and not env_flag("MIYORI_MCP_ALLOW_UNAUTH", False):
+        raise RuntimeError(
+            f"{token_env} is required for streamable-http MCP (set MIYORI_MCP_ALLOW_UNAUTH=1 only for local dev)"
+        )
+    if hasattr(mcp_instance, "streamable_http_app"):
         import uvicorn
 
         app = wrap_bearer_auth_asgi(mcp_instance.streamable_http_app(), token_env=token_env)

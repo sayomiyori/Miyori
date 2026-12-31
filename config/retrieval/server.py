@@ -22,18 +22,45 @@ app = FastAPI(title="Miyori Local Retrieval Service", version="0.1.0")
 
 @app.middleware("http")
 async def _body_size_cap(request: Request, call_next):
-    raw_cl = (request.headers.get("content-length") or "").strip()
-    if raw_cl.isdigit() and int(raw_cl) > MAX_BODY_BYTES:
-        from fastapi.responses import JSONResponse
+    from fastapi.responses import JSONResponse
 
-        return JSONResponse({"detail": f"request body exceeds {MAX_BODY_BYTES} bytes"}, status_code=413)
+    raw_cl = (request.headers.get("content-length") or "").strip()
+    if raw_cl:
+        if not raw_cl.isdigit():
+            return JSONResponse({"detail": "invalid content-length"}, status_code=400)
+        if int(raw_cl) > MAX_BODY_BYTES:
+            return JSONResponse({"detail": f"request body exceeds {MAX_BODY_BYTES} bytes"}, status_code=413)
+    if request.method.upper() in ("POST", "PUT", "PATCH"):
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in request.stream():
+            if not chunk:
+                continue
+            total += len(chunk)
+            if total > MAX_BODY_BYTES:
+                return JSONResponse({"detail": f"request body exceeds {MAX_BODY_BYTES} bytes"}, status_code=413)
+            chunks.append(chunk)
+        body_bytes = b"".join(chunks)
+        request._body = body_bytes  # type: ignore[attr-defined]
+        sent = False
+
+        async def _replay_receive():
+            nonlocal sent
+            if not sent:
+                sent = True
+                return {"type": "http.request", "body": body_bytes, "more_body": False}
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        request._receive = _replay_receive  # type: ignore[attr-defined]
     return await call_next(request)
 
 
 def _require_token(request: Request) -> None:
     expected = (os.environ.get("MIYORI_RETRIEVAL_TOKEN") or "").strip()
     if not expected:
-        return
+        if (os.environ.get("MIYORI_RETRIEVAL_ALLOW_UNAUTH") or "").strip().lower() in {"1", "true", "yes"}:
+            return
+        raise HTTPException(503, "MIYORI_RETRIEVAL_TOKEN is not configured")
     auth_hdr = (request.headers.get("authorization") or "").strip()
     if not auth_hdr.lower().startswith("bearer "):
         raise HTTPException(401, "unauthorized")

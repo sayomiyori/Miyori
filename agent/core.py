@@ -85,7 +85,7 @@ _MCP_READ_WORDS = frozenset({
     "overview", "diagnostics", "exchanges", "pos", "marketplaces",
 })
 _READ_BUILTIN_TOOLS = frozenset({
-    "read_file", "list_dir", "grep", "http_fetch", "web_search",
+    "read_file", "list_dir", "grep", "web_search",
     "ctx_search", "ctx_stats", "memory_graph_query", "model_list", "gpu_status",
     "skill_list", "skill_read", "delegate_to_local_agent",
 })
@@ -246,7 +246,7 @@ _UNTRUSTED_DATA_RULE = (
 
 def _is_untrusted_tool(name: str) -> bool:
     low = (name or "").strip().lower()
-    return low in _UNTRUSTED_EXACT_TOOLS or low.startswith("mcp__browser")
+    return low in _UNTRUSTED_EXACT_TOOLS or low.startswith(("mcp__browser", "mcp__docs__", "mcp__media__"))
 
 
 def _wrap_untrusted_tool_payload(name: str, payload: str) -> str:
@@ -3103,8 +3103,22 @@ def _is_tool_blocked(
         return f"tool '{tool_name}' is disabled in user tool settings"
     low = (tool_name or "").strip().lower()
     is_host_shell = low in _HOST_SHELL_TOOLS or low.startswith(("mcp__shell__", "mcp__ssh__"))
-    if is_member and (is_host_shell or low.startswith("mcp__files__")):
-        return f"tool '{tool_name}' requires admin permission"
+    if is_member:
+        if is_host_shell:
+            return f"tool '{tool_name}' requires admin permission"
+        if low.startswith("mcp__"):
+            parts = low.split("__", 2)
+            srv = parts[1] if len(parts) > 1 else ""
+            sub = parts[2] if len(parts) > 2 else ""
+            is_catalog_reader_call = (
+                bool(mcp_mod.eis_reader.get())
+                and srv == "eis"
+                and sub in {"eis_search_products", "eis_get_product"}
+            )
+            if not is_catalog_reader_call and srv not in mcp_mod.member_allowed_mcp_servers():
+                return f"tool '{tool_name}' requires admin permission"
+            if srv == "comfy" and sub == "comfy_status" and str((args or {}).get("switch_profile") or "").strip():
+                return f"tool '{tool_name}' requires admin permission"
     act = str((args or {}).get("action") or "").strip().lower() if isinstance(args, dict) else ""
     is_exec = is_host_shell or (low == "device_exec" and act == "run_shell")
     mode = (permission_mode or "auto").strip().lower()

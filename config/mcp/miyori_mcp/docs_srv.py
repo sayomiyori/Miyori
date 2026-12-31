@@ -10,11 +10,13 @@ import base64
 import html
 import mimetypes
 from pathlib import Path
+import re
+import zipfile
 
 import httpx
 from mcp.server.fastmcp import FastMCP
 
-from .common import clip, env, env_int, fail, mcp_transport_security, ok, resolve_path, run_mcp_http
+from .common import MAX_OUTPUT_CHARS, clip, env, env_int, fail, mcp_transport_security, ok, resolve_path, run_mcp_http
 
 mcp = FastMCP(
     "miyori-docs",
@@ -121,6 +123,50 @@ def _format_size_limit(size_limit: int):
     return f"{int(mb)} MB" if size_limit % (1024 * 1024) == 0 else f"{mb:.2f} MB"
 
 
+_ZIP_BASED_EXTS = frozenset({".docx", ".xlsx", ".pptx", ".epub"})
+_UNSAFE_XML_DTD_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+
+
+def _check_zip_archive_safety(target: Path) -> None:
+    """Reject ZIP bombs and XML DTD/ENTITY payloads before passing archives to MarkItDown."""
+    if target.suffix.lower() not in _ZIP_BASED_EXTS and not zipfile.is_zipfile(target):
+        return
+    max_entries = env_int("DOCS_MAX_ZIP_ENTRIES", 2000)
+    max_uncompressed = env_int("DOCS_MAX_UNCOMPRESSED_BYTES", 100 * 1024 * 1024)
+    max_xml_entry = env_int("DOCS_MAX_XML_ENTRY_BYTES", 20 * 1024 * 1024)
+    try:
+        zf = zipfile.ZipFile(target, "r")
+    except zipfile.BadZipFile:
+        return
+    with zf:
+        infos = zf.infolist()
+        if len(infos) > max_entries:
+            raise ValueError(f"archive has too many entries ({len(infos)} > {max_entries})")
+        total_uncompressed = 0
+        total_compressed = 0
+        for info in infos:
+            total_uncompressed += max(0, int(info.file_size))
+            total_compressed += max(0, int(info.compress_size))
+            if total_uncompressed > max_uncompressed:
+                raise ValueError(f"archive uncompressed size exceeds {_format_size_limit(max_uncompressed)} limit")
+            low_name = info.filename.lower()
+            if low_name.endswith((".xml", ".rels")):
+                if info.file_size > max_xml_entry:
+                    raise ValueError(f"XML member {info.filename!r} exceeds safe size limit")
+                with zf.open(info, "r") as fh:
+                    head = fh.read(65536)
+                for enc in ("utf-8", "utf-16"):
+                    try:
+                        decoded = head.decode(enc, errors="ignore")
+                    except UnicodeError:
+                        continue
+                    if _UNSAFE_XML_DTD_RE.search(decoded):
+                        raise ValueError(f"unsafe XML DTD/ENTITY declaration in {info.filename!r}")
+        if total_uncompressed > 10 * 1024 * 1024 and total_compressed > 0:
+            if (total_uncompressed / total_compressed) > 100.0:
+                raise ValueError("archive compression ratio exceeds safe decompression limit")
+
+
 @mcp.tool()
 def doc_read(path: str, max_chars: int = 0) -> str:
     """Read a document and return its text.
@@ -145,11 +191,13 @@ def doc_read(path: str, max_chars: int = 0) -> str:
         if target.suffix.lower() in {".txt", ".md", ".rst", ".log", ".ini", ".toml", ".yaml", ".yml", ".json", ".xml", ".csv"}:
             text = target.read_text(encoding="utf-8", errors="replace")
         else:
+            _check_zip_archive_safety(target)
             text = _converter().convert(str(target)).text_content or ""
 
+        eff_max = min(max(1, int(max_chars)), MAX_OUTPUT_CHARS) if max_chars and int(max_chars) > 0 else MAX_OUTPUT_CHARS
         return clip(
             f"# {target.name}\n\n{text}",
-            max_chars or None,
+            eff_max,
         )
     except Exception as exc:  # noqa: BLE001 - the model reads the error and retries
         return fail(f"{type(exc).__name__}: {exc}", path=path)
@@ -302,6 +350,7 @@ def doc_convert(source: str, destination: str, overwrite: bool = False) -> str:
 
         suffix = dst.suffix.lower()
         if suffix in {".md", ".txt", ".html"}:
+            _check_zip_archive_safety(src)
             text = _converter().convert(str(src)).text_content or ""
             if suffix == ".html":
                 text = f"<!doctype html><meta charset=\"utf-8\">\n<pre>{html.escape(text)}</pre>"

@@ -507,6 +507,30 @@ def remove_background_bytes(
     return buf.getvalue(), True, device
 
 
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _configured_worker_token() -> str:
+    return (os.environ.get("MIYORI_BG_TOKEN") or os.environ.get("MIYORI_WORKER_TOKEN") or "").strip()
+
+
+def _check_worker_auth(handler: BaseHTTPRequestHandler) -> tuple[int, str] | None:
+    import hmac
+
+    expected = _configured_worker_token()
+    if not expected:
+        if (os.environ.get("MIYORI_WORKER_REQUIRE_AUTH") or "").strip().lower() in {"1", "true", "yes"}:
+            return (503, "MIYORI_BG_TOKEN is not configured")
+        return None
+    auth_hdr = (handler.headers.get("Authorization") or "").strip()
+    if not auth_hdr.lower().startswith("bearer "):
+        return (401, "Unauthorized")
+    supplied = auth_hdr[7:].strip()
+    if not supplied or not hmac.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8")):
+        return (401, "Unauthorized")
+    return None
+
+
 def _make_handler(
     engine: _BgEngine,
     *,
@@ -548,6 +572,10 @@ def _make_handler(
             parsed = urlsplit(self.path)
             if parsed.path != "/remove-bg":
                 self._send_json(404, {"error": "Not found"}, close=True)
+                return
+            auth_err = _check_worker_auth(self)
+            if auth_err is not None:
+                self._send_json(auth_err[0], {"error": auth_err[1]}, close=True)
                 return
             if self.headers.get_all("Transfer-Encoding"):
                 self._send_json(400, {"error": "Transfer-Encoding is not supported"}, close=True)
@@ -618,6 +646,8 @@ def main() -> None:
     parser.add_argument("--idle-seconds", type=int, default=DEFAULT_IDLE_SECONDS)
     parser.add_argument("--min-free-mib", type=int, default=DEFAULT_MIN_FREE_MIB)
     args = parser.parse_args()
+    if args.host.strip().lower() not in _LOOPBACK_HOSTS and not _configured_worker_token():
+        raise SystemExit("Refusing to bind non-loopback host without MIYORI_BG_TOKEN or MIYORI_WORKER_TOKEN")
 
     engine = _BgEngine(
         model_id=args.model,
