@@ -45,7 +45,6 @@ MAX_ROWS = env_int("ONEC_MAX_ROWS", 500)
 ALLOWED = {name.strip() for name in env("ONEC_ENTITIES").split(",") if name.strip()}
 
 MSK = timezone(timedelta(hours=3))
-_TRANSIENT_ERRORS = (ConnectionResetError, BrokenPipeError, ssl.SSLEOFError, EOFError)
 _MAX_READER_BYTES = 2 * 1024 * 1024
 
 

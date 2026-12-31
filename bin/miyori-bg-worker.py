@@ -4,11 +4,13 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 import gc
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
 from io import BytesIO
 import json
+import math
 import os
 
 os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
@@ -18,6 +20,7 @@ import re
 import sys
 import threading
 import time
+import types
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
@@ -70,6 +73,17 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+def _env_float(name: str, default: float) -> float:
+    raw = _env(name, "")
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+    except ValueError:
+        return default
+    return val if math.isfinite(val) else default
+
+
 PINNED_BIREFNET_REVISION = "ee8863f3d5a45cee9a24359528309b5b8b8ced06"
 _SHA40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 
@@ -91,6 +105,8 @@ DEFAULT_MODEL_REVISION = _env("MIYORI_BG_REVISION", _env("HF_HUB_REVISION", PINN
 DEFAULT_GPU = _env("MIYORI_BG_GPU", "2")
 DEFAULT_IDLE_SECONDS = max(30, _env_int("MIYORI_BG_IDLE_SECONDS", 300))
 DEFAULT_MIN_FREE_MIB = max(512, _env_int("MIYORI_BG_MIN_FREE_MIB", 2500))
+DEFAULT_MAX_CONCURRENT = max(1, _env_int("MIYORI_BG_MAX_CONCURRENT", 2))
+DEFAULT_QUEUE_TIMEOUT_S = max(0.05, _env_float("MIYORI_BG_QUEUE_TIMEOUT_S", 15.0))
 
 
 class _BgEngine:
@@ -210,17 +226,27 @@ class _BgEngine:
         if str(local_dir) not in sys.path:
             sys.path.insert(0, str(local_dir))
 
-        cfg_spec = importlib.util.spec_from_file_location(f"{pkg_name}_cfg", cfg_path)
-        assert cfg_spec and cfg_spec.loader
+        pkg = types.ModuleType(pkg_name)
+        pkg.__path__ = [str(local_dir)]
+        sys.modules[pkg_name] = pkg
+
+        cfg_name = f"{pkg_name}.BiRefNet_config"
+        cfg_spec = importlib.util.spec_from_file_location(cfg_name, cfg_path)
+        if not (cfg_spec and cfg_spec.loader):
+            raise RuntimeError(f"Unable to load BiRefNet config module from {cfg_path}")
         cfg_mod = importlib.util.module_from_spec(cfg_spec)
+        sys.modules[cfg_name] = cfg_mod
         cfg_spec.loader.exec_module(cfg_mod)
 
-        # birefnet.py imports BiRefNetConfig relatively or from local dir
+        # birefnet.py may import BiRefNet_config either relatively or top-level
         sys.modules.setdefault("BiRefNet_config", cfg_mod)
 
-        mod_spec = importlib.util.spec_from_file_location(f"{pkg_name}_mod", mod_path)
-        assert mod_spec and mod_spec.loader
+        mod_name = f"{pkg_name}.birefnet"
+        mod_spec = importlib.util.spec_from_file_location(mod_name, mod_path)
+        if not (mod_spec and mod_spec.loader):
+            raise RuntimeError(f"Unable to load BiRefNet model module from {mod_path}")
         net_mod = importlib.util.module_from_spec(mod_spec)
+        sys.modules[mod_name] = net_mod
         mod_spec.loader.exec_module(net_mod)
 
         from safetensors.torch import load_file
@@ -294,8 +320,10 @@ class _BgEngine:
         arr = (arr - _IMAGENET_MEAN) / _IMAGENET_STD
         chw = np.transpose(arr, (2, 0, 1))[None, ...]
 
-        with self._lock:
+        with self._lock, ExitStack() as device_scope:
             model, device, torch = self._ensure_loaded_unlocked()
+            if device.startswith("cuda"):
+                device_scope.enter_context(torch.cuda.device(device))
             tensor = torch.from_numpy(chw).to(device)
             with torch.inference_mode():
                 if device.startswith("cuda"):
@@ -479,10 +507,20 @@ def remove_background_bytes(
     return buf.getvalue(), True, device
 
 
-def _make_handler(engine: _BgEngine) -> type[BaseHTTPRequestHandler]:
+def _make_handler(
+    engine: _BgEngine,
+    *,
+    max_concurrent: int | None = None,
+    acquire_timeout: float | None = None,
+) -> type[BaseHTTPRequestHandler]:
+    limit = max(1, int(max_concurrent if max_concurrent is not None else DEFAULT_MAX_CONCURRENT))
+    wait_s = max(0.01, float(acquire_timeout if acquire_timeout is not None else DEFAULT_QUEUE_TIMEOUT_S))
+    req_sem = threading.BoundedSemaphore(limit)
+
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
         timeout = 30
+        _request_semaphore = req_sem
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
@@ -529,38 +567,44 @@ def _make_handler(engine: _BgEngine) -> type[BaseHTTPRequestHandler]:
             if content_len > _MAX_BODY_BYTES:
                 self._send_json(413, {"error": "Image too large"}, close=True)
                 return
-            raw = self.rfile.read(content_len)
-            if len(raw) != content_len:
-                self._send_json(400, {"error": "Truncated request body"}, close=True)
+            if not req_sem.acquire(timeout=wait_s):
+                self._send_json(503, {"error": "Worker busy, retry later"}, close=True)
                 return
-            qs = parse_qs(parsed.query)
-            pad = qs.get("pad", ["1"])[0] != "0"
             try:
-                pad_ratio = float(qs.get("pad_ratio", ["0.07"])[0])
-            except ValueError:
-                pad_ratio = 0.07
+                raw = self.rfile.read(content_len)
+                if len(raw) != content_len:
+                    self._send_json(400, {"error": "Truncated request body"}, close=True)
+                    return
+                qs = parse_qs(parsed.query)
+                pad = qs.get("pad", ["1"])[0] != "0"
+                try:
+                    pad_ratio = float(qs.get("pad_ratio", ["0.07"])[0])
+                except ValueError:
+                    pad_ratio = 0.07
 
-            t0 = time.monotonic()
-            try:
-                out_bytes, removed, device = remove_background_bytes(
-                    engine, raw, pad=pad, pad_ratio=pad_ratio
-                )
-            except ValueError as exc:
-                self._send_json(422, {"error": str(exc)})
-                return
-            except Exception as exc:
-                self._send_json(500, {"error": f"{type(exc).__name__}: {exc}"}, close=True)
-                return
+                t0 = time.monotonic()
+                try:
+                    out_bytes, removed, device = remove_background_bytes(
+                        engine, raw, pad=pad, pad_ratio=pad_ratio
+                    )
+                except ValueError as exc:
+                    self._send_json(422, {"error": str(exc)})
+                    return
+                except Exception as exc:
+                    self._send_json(500, {"error": f"{type(exc).__name__}: {exc}"}, close=True)
+                    return
 
-            elapsed_ms = int((time.monotonic() - t0) * 1000)
-            self.send_response(200)
-            self.send_header("Content-Type", "image/png")
-            self.send_header("Content-Length", str(len(out_bytes)))
-            self.send_header("X-BG-Removed", "1" if removed else "0")
-            self.send_header("X-BG-Device", device)
-            self.send_header("X-BG-Elapsed-Ms", str(elapsed_ms))
-            self.end_headers()
-            self.wfile.write(out_bytes)
+                elapsed_ms = int((time.monotonic() - t0) * 1000)
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Content-Length", str(len(out_bytes)))
+                self.send_header("X-BG-Removed", "1" if removed else "0")
+                self.send_header("X-BG-Device", device)
+                self.send_header("X-BG-Elapsed-Ms", str(elapsed_ms))
+                self.end_headers()
+                self.wfile.write(out_bytes)
+            finally:
+                req_sem.release()
 
     return Handler
 

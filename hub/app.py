@@ -17,6 +17,7 @@ import threading
 import time
 from pathlib import Path
 from urllib.parse import urlsplit
+import weakref
 
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, Request
@@ -71,6 +72,16 @@ PASS = os.environ.get("MIYORI_PASS", "")
 HUB_SCHEMA_VERSION = 1
 _DB_LOCK = threading.Lock()
 _INITIALIZED_DBS: set[str] = set()
+_BENCH_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = weakref.WeakKeyDictionary()
+
+
+def _bench_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    lock = _BENCH_LOCKS.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _BENCH_LOCKS[loop] = lock
+    return lock
 
 # Targets are declared, never discovered: a board that benchmarks whatever it
 # finds will happily hammer a production model. The list comes from
@@ -235,6 +246,38 @@ def _target_headers(target: dict) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"} if token else {}
 
 
+def _last_run_row(target_id: str) -> tuple | None:
+    with closing(db()) as con:
+        return con.execute(
+            "select ts, prompt_tps, gen_tps, ttft_ms, gen_tokens, ok from runs "
+            "where target=? and ok=1 order by ts desc limit 1", (target_id,)
+        ).fetchone()
+
+
+def _store_bench_run(
+    target_id: str,
+    model_name: str,
+    prompt_tps: float | None,
+    gen_tps: float | None,
+    ttft: float | None,
+    gen_tokens: int,
+    err: str,
+) -> None:
+    with closing(db()) as con:
+        con.execute(
+            "insert into runs values(?,?,?,?,?,?,?,?,?)",
+            (time.time(), target_id, model_name, prompt_tps, gen_tps,
+             ttft, gen_tokens, 0 if err else 1, err or None),
+        )
+        con.execute(
+            "delete from runs where target=? and rowid not in ("
+            "  select rowid from runs where target=? order by ts desc, rowid desc limit 500"
+            ")",
+            (target_id, target_id),
+        )
+        con.commit()
+
+
 async def probe(target: dict) -> dict:
     info = {"id": target["id"], "title": target.get("title", target["id"]),
             "kind": target.get("kind", "custom"), "model": target.get("model", ""),
@@ -258,15 +301,17 @@ async def probe(target: dict) -> dict:
                     info["slots"] = props.get("total_slots")
     except (httpx.HTTPError, ValueError):
         pass
-    with closing(db()) as con:
-        row = con.execute(
-            "select ts, prompt_tps, gen_tps, ttft_ms, gen_tokens, ok from runs "
-            "where target=? and ok=1 order by ts desc limit 1", (target["id"],)
-        ).fetchone()
+    row = await asyncio.to_thread(_last_run_row, target["id"])
     if row:
         info["last"] = {"ts": row[0], "prompt_tps": row[1], "gen_tps": row[2],
                         "ttft_ms": row[3], "gen_tokens": row[4]}
     return info
+
+
+class _BenchHttpError(RuntimeError):
+    def __init__(self, status: int, body: str) -> None:
+        super().__init__(f"HTTP {status}: {body}")
+        self.status = status
 
 
 async def bench(target: dict) -> dict:
@@ -278,27 +323,33 @@ async def bench(target: dict) -> dict:
     chunks = 0
     text = 0
     prompt_tps = None
+    predicted_tps = None
+    usage: dict = {}
     err = ""
     if not model_name:
         err = "target has no model configured"
     else:
-        payload = {
+        payload: dict = {
             "model": model_name,
             "messages": [{"role": "user", "content": BENCH_PROMPT}],
             "max_tokens": 160,
             "temperature": 0.0,
             "stream": True,
+            "stream_options": {"include_usage": True},
+            "chat_template_kwargs": {"enable_thinking": False},
         }
-        try:
+
+        async def _stream_once(req_payload: dict) -> None:
+            nonlocal ttft, chunks, text, prompt_tps, predicted_tps, usage
             async with httpx.AsyncClient(
                 timeout=httpx.Timeout(10, read=240),
                 trust_env=not _is_local_url(base),
             ) as cli:
                 async with cli.stream("POST", f"{base}/v1/chat/completions",
-                                      json=payload, headers=headers) as resp:
+                                      json=req_payload, headers=headers) as resp:
                     if resp.status_code != 200:
                         body = (await resp.aread())[:200].decode("utf-8", "replace")
-                        raise RuntimeError(f"HTTP {resp.status_code}: {body}")
+                        raise _BenchHttpError(resp.status_code, body)
                     async for line in resp.aiter_lines():
                         if not line or not line.startswith("data:"):
                             continue
@@ -309,9 +360,16 @@ async def bench(target: dict) -> dict:
                             obj = json.loads(data)
                         except ValueError:
                             continue
+                        if not isinstance(obj, dict):
+                            continue
                         tim = obj.get("timings") or {}
-                        if tim.get("prompt_per_second"):
-                            prompt_tps = round(float(tim["prompt_per_second"]), 2)
+                        if isinstance(tim, dict):
+                            if tim.get("prompt_per_second"):
+                                prompt_tps = round(float(tim["prompt_per_second"]), 2)
+                            if tim.get("predicted_per_second"):
+                                predicted_tps = round(float(tim["predicted_per_second"]), 2)
+                        if isinstance(obj.get("usage"), dict) and obj["usage"]:
+                            usage = obj["usage"]
                         for ch in obj.get("choices", []):
                             d = ch.get("delta") or {}
                             piece = (d.get("content") or "") + (d.get("reasoning_content") or "")
@@ -320,28 +378,46 @@ async def bench(target: dict) -> dict:
                                     ttft = (time.perf_counter() - started) * 1000
                                 text += len(piece)
                                 chunks += 1
+
+        try:
+            try:
+                await _stream_once(payload)
+            except _BenchHttpError as exc:
+                if exc.status != 400:
+                    raise
+                payload.pop("chat_template_kwargs", None)
+                payload.pop("stream_options", None)
+                started = time.perf_counter()
+                ttft = None
+                chunks = 0
+                text = 0
+                prompt_tps = None
+                predicted_tps = None
+                usage = {}
+                await _stream_once(payload)
         except (httpx.HTTPError, RuntimeError, ValueError) as exc:
             err = f"{type(exc).__name__}: {exc}"[:300]
     elapsed = time.perf_counter() - started
-    gen_tps = round(chunks / elapsed, 2) if chunks and elapsed > 0 else None
-    if ttft and elapsed > (ttft / 1000):
-        gen_tps = round(chunks / (elapsed - ttft / 1000), 2)
-    with closing(db()) as con:
-        con.execute(
-            "insert into runs values(?,?,?,?,?,?,?,?,?)",
-            (time.time(), target["id"], model_name, prompt_tps, gen_tps,
-             ttft, chunks, 0 if err else 1, err or None),
-        )
-        con.execute(
-            "delete from runs where target=? and rowid not in ("
-            "  select rowid from runs where target=? order by ts desc, rowid desc limit 500"
-            ")",
-            (target["id"], target["id"]),
-        )
-        con.commit()
+    try:
+        comp_tokens = int(usage.get("completion_tokens") or 0)
+    except (TypeError, ValueError):
+        comp_tokens = 0
+    gen_tokens = comp_tokens if comp_tokens > 0 else chunks
+    if predicted_tps and predicted_tps > 0:
+        gen_tps = predicted_tps
+    elif gen_tokens and elapsed > 0:
+        if ttft and elapsed > (ttft / 1000):
+            gen_tps = round(gen_tokens / (elapsed - ttft / 1000), 2)
+        else:
+            gen_tps = round(gen_tokens / elapsed, 2)
+    else:
+        gen_tps = None
+    await asyncio.to_thread(
+        _store_bench_run, target["id"], model_name, prompt_tps, gen_tps, ttft, gen_tokens, err
+    )
     return {"target": target["id"], "ok": not err, "error": err, "prompt_tps": prompt_tps,
             "gen_tps": gen_tps, "ttft_ms": round(ttft, 1) if ttft else None,
-            "gen_tokens": chunks, "chars": text, "wall_s": round(elapsed, 2)}
+            "gen_tokens": gen_tokens, "chars": text, "wall_s": round(elapsed, 2)}
 
 
 def history(target_id: str, limit: int = 12) -> list[dict]:
@@ -374,16 +450,18 @@ async def api_bench(target_id: str, _: str = Depends(auth)) -> JSONResponse:
         raise HTTPException(404, "unknown target")
     if not str(target.get("model") or "").strip():
         raise HTTPException(400, "target has no model configured")
-    return JSONResponse(await bench(target))
+    async with _bench_lock():
+        return JSONResponse(await bench(target))
 
 
 @app.post("/api/bench")
 async def api_bench_all(_: str = Depends(auth)) -> JSONResponse:
-    out = []
-    for t in TARGETS:
-        if t.get("bench") and str(t.get("model") or "").strip():
-            out.append(await bench(t))
-    return JSONResponse({"runs": out})
+    async with _bench_lock():
+        out = []
+        for t in TARGETS:
+            if t.get("bench") and str(t.get("model") or "").strip():
+                out.append(await bench(t))
+        return JSONResponse({"runs": out})
 
 
 def test_runs(model: str, limit: int = 200) -> dict:
@@ -468,9 +546,10 @@ async def api_tests_run(body: TestsIn, _: str = Depends(auth)) -> JSONResponse:
         raise HTTPException(400, f"unknown tests: {', '.join(bad)}")
     if not online:
         raise HTTPException(409, f"{body.model} is not running - miyori-model start {body.model}")
-    out = await model_tests.run(base, api_model, body.tests or None, token=token)
-    out["model"] = body.model
-    await asyncio.to_thread(store_tests, body.model, out["results"])
+    async with _bench_lock():
+        out = await model_tests.run(base, api_model, body.tests or None, token=token)
+        out["model"] = body.model
+        await asyncio.to_thread(store_tests, body.model, out["results"])
     return JSONResponse(out)
 
 
@@ -540,8 +619,6 @@ PAGE = """<!doctype html>
   <div id="tsum" class="tsum"></div>
   <div id="tests" class="tgrid"></div>
 </section>
-<section class="panel"><h2>Hardware</h2><div id="gpu" class="gpu"></div>
-<div id="ws" class="ws"></div></section>
 <section class="panel"><h2>Entry points</h2><div id="links" class="links"></div></section>
 </main>
 <footer>harness: llama.cpp / vLLM · model catalog · agent daemon</footer>
@@ -626,7 +703,7 @@ function renderSwitch(opts){
 function renderGpus(){
   $('gpus').innerHTML = (M.gpu||[]).map(g => {
     const pinned = (M.models||[]).filter(m => (m.gpus||[]).includes(g.index));
-    const pct = Math.max(0, Math.min(100, Math.round(g.used_mib / g.total_mib * 100)));
+    const pct = g.total_mib > 0 ? Math.max(0, Math.min(100, Math.round(g.used_mib / g.total_mib * 100))) : 0;
     return `<div class="gpucard">
       <div class="gttl"><b>GPU ${g.index}</b> ${esc(gpuName(g.index))} <span class="chip ${pct>5?'ok':''}">${pct}%</span></div>
       <div class="bar"><i style="width:${pct}%"></i></div>
@@ -677,6 +754,46 @@ function renderRoles(){
   };
 }
 
+function formatArgs(arr){
+  return (arr || []).map(raw => {
+    const s = String(raw == null ? '' : raw);
+    if (!s || /[\\s"'\\\\]/.test(s)){
+      return '"' + s.replace(/\\\\/g, '\\\\\\\\').replace(/"/g, '\\\\"') + '"';
+    }
+    return s;
+  }).join(' ');
+}
+
+function parseArgs(raw){
+  const out = [];
+  let cur = '';
+  let quote = null;
+  let hasTok = false;
+  for (let i = 0; i < raw.length; i++){
+    const ch = raw[i];
+    if (quote){
+      if (ch === '\\\\' && quote === '"' && i + 1 < raw.length){
+        cur += raw[++i];
+      } else if (ch === quote){
+        quote = null;
+      } else {
+        cur += ch;
+      }
+      hasTok = true;
+    } else if (ch === '"' || ch === "'"){
+      quote = ch;
+      hasTok = true;
+    } else if (/\\s/.test(ch)){
+      if (hasTok){ out.push(cur); cur = ''; hasTok = false; }
+    } else {
+      cur += ch;
+      hasTok = true;
+    }
+  }
+  if (hasTok) out.push(cur);
+  return out;
+}
+
 function collectCard(card, m){
   const int = (v, dflt) => { const n = parseInt(v, 10); return isNaN(n) ? dflt : n; };
   const spec = {
@@ -695,14 +812,25 @@ function collectCard(card, m){
     const kv = card.querySelector('.f-kvoff');
     if (kv) spec.kv_offload = kv.checked;
     spec.autostart = card.querySelector('.f-auto').checked;
-    const pathEl = card.querySelector('.f-path');
-    if (pathEl && pathEl.value.trim()) spec.model_path = pathEl.value.trim();
-    const cwdEl = card.querySelector('.f-cwd');
-    if (cwdEl && cwdEl.value.trim()) spec.cwd = cwdEl.value.trim();
+    const isCommand = m.backend === 'command';
+    if (!isCommand){
+      const pathEl = card.querySelector('.f-path');
+      if (pathEl){
+        const pval = pathEl.value.trim();
+        if (pval) spec.model_path = pval;
+        else if (m.backend === 'seppia') spec.model_path = null;
+      }
+      const cwdEl = card.querySelector('.f-cwd');
+      if (cwdEl && cwdEl.value.trim()) spec.cwd = cwdEl.value.trim();
+      spec.args = parseArgs(card.querySelector('.f-args').value.trim());
+    }
     const mm = card.querySelector('.f-mmproj');
     if (mm) spec.mmproj = mm.value.trim();
-    spec.gpus = [...card.querySelectorAll('input[data-gpu]:checked')].map(x => parseInt(x.dataset.gpu, 10));
-    spec.args = card.querySelector('.f-args').value.trim().split(/\\s+/).filter(Boolean);
+    if ((M && M.gpu || []).length === 0){
+      spec.gpus = Array.isArray(m.gpus) ? m.gpus.slice() : [];
+    } else {
+      spec.gpus = [...card.querySelectorAll('input[data-gpu]:checked')].map(x => parseInt(x.dataset.gpu, 10));
+    }
     if (m.subcmd) spec.subcmd = m.subcmd;
   } else {
     spec.base = card.querySelector('.f-base').value.trim();
@@ -728,7 +856,8 @@ function renderProfileCardHtml(m){
   const isExternal = m.backend === 'external';
   const isLlama = m.backend === 'llamacpp';
   const isSeppia = m.backend === 'seppia';
-  const existsWarn = (isLlama || m.backend === 'vllm' || m.backend === 'command') && m.model_exists === false ? '<span class="bad">model file missing</span>' : '';
+  const isCommand = m.backend === 'command';
+  const existsWarn = (isLlama || m.backend === 'vllm' || isCommand) && m.model_exists === false ? '<span class="bad">model file missing</span>' : '';
   return `<article class="mcard ${m.online?'on':(m.running?'load':'off')}" data-id="${esc(m.id)}">
     <div class="mttl"><div class="mtop"><input class="f-label" aria-label="Display label for ${esc(m.id)}" value="${esc(m.label)}">${status}</div>
       <div class="mid">${esc(m.id)} · ${esc(m.backend)} ${existsWarn}</div></div>
@@ -747,9 +876,9 @@ function renderProfileCardHtml(m){
       </div>
       <div class="hint">context: 16-32k fits one card · 100k+ needs both cards (leave GPU layers empty for --fit) or uncheck "KV cache in VRAM" to keep the cache in RAM · after editing: save then restart</div>` : ''}
       ${isSeppia ? `<label class="wide">weights dir (cwd)<input class="f-cwd" value="${esc(m.cwd||'')}" spellcheck="false"></label>` : ''}
-      <label class="wide">model file${isSeppia ? ' (optional)' : ''}<input class="f-path" value="${esc(m.model_path||'')}" spellcheck="false"></label>
+      <label class="wide">model file${isSeppia ? ' (optional)' : ''}<input class="f-path" value="${esc(m.model_path||'')}" spellcheck="false"${isCommand ? ' readonly disabled title="Locked on disk for command backend"' : ''}></label>
       ${(isLlama || isSeppia) ? `<label class="wide">mmproj<input class="f-mmproj" value="${esc(m.mmproj||'')}" spellcheck="false"></label>` : ''}
-      <div class="frow"><span class="flab">flags</span><textarea class="f-args" aria-label="Launch flags for ${esc(m.id)}" rows="2" spellcheck="false">${esc((m.args||[]).join(' '))}</textarea></div>
+      <div class="frow"><span class="flab">flags</span><textarea class="f-args" aria-label="Launch flags for ${esc(m.id)}" rows="2" spellcheck="false"${isCommand ? ' readonly disabled title="Locked on disk for command backend"' : ''}>${esc(formatArgs(m.args||[]))}</textarea></div>
       <label class="chk"><input type="checkbox" class="f-auto" ${m.autostart?'checked':''}> start with the server</label>
     ` : `
       <div class="frow"><span class="flab">GPUs</span>${(m.gpus||[]).length
@@ -763,7 +892,7 @@ function renderProfileCardHtml(m){
     <div class="mroles">${rolesChips}</div>
     <div class="mbtns">
       <button class="primary" data-save="${esc(m.id)}">save</button>
-      ${!isExternal ? (m.running
+      ${!isExternal ? ((m.running || m.online)
         ? `<button class="ghost" data-restart="${esc(m.id)}">restart</button>
            <button class="ghost" data-stop="${esc(m.id)}">stop</button>`
         : `<button class="primary2" data-start="${esc(m.id)}">start</button>`) : ''}
@@ -868,35 +997,6 @@ function renderProfiles(preserveDirty){
 }
 
 function cards(){
-  $('cards') && ($('cards').innerHTML = (S.cards||[]).map(c => `
-    <article class="card ${c.online?'on':'off'}">
-      <div class="ttl"><i class="dot"></i>${esc(c.title)}</div>
-      <div class="kind">${esc(c.kind)}${c.ctx? ' · ctx '+esc(c.ctx) : ''}</div>
-      <div class="model">${esc(c.model)}</div>
-      <div class="note">${esc(c.note||'')}</div>
-      <div class="metrics">
-        <div><b>${c.last?fmt(c.last.gen_tps):'—'}</b><span>tok/s</span></div>
-        <div><b>${c.last?fmt(c.last.ttft_ms,0):'—'}</b><span>ttft, ms</span></div>
-        <div><b>${c.last?fmt(c.last.prompt_tps):'—'}</b><span>prompt t/s</span></div>
-      </div>
-      ${c.online && c.bench ? `<a class="go" href="api/bench/${esc(encodeURIComponent(c.id))}" onclick="return false">bench</a>`:''}
-    </article>`).join(''));
-  document.querySelectorAll('.go').forEach(el => {
-    el.onclick = async () => {
-      const id = el.getAttribute('href').split('/').pop();
-      el.textContent='…';
-      const r = await fetch('api/bench/'+id,{method:'POST', headers:{'X-Miyori-Request':'1'}});
-      const d = await r.json();
-      el.textContent = d.ok ? fmt(d.gen_tps)+' tok/s' : 'error';
-      setTimeout(()=>location.reload(), 800);
-    };
-  });
-  $('gpu').innerHTML = (S.gpu||[]).map(g =>
-    `<div class="gpucard"><b>GPU ${esc(g.index)}</b> ${esc(g.name)}<div class="bar"><i style="width:${Math.max(0,Math.min(100,Math.round(g.used/Math.max(1,g.total)*100)))}%"></i></div>
-     <span>${esc(g.used)}/${esc(g.total)} MiB · ${esc(g.util)}%</span></div>`).join('');
-  $('ws').innerHTML = S.workspace && Object.keys(S.workspace).length
-    ? Object.entries(S.workspace).map(([k,v])=>`<span class="chip">${esc(k)}: <b>${esc(v)}</b></span>`).join('')
-    : '<span class="chip dim">workspace is empty</span>';
   $('links').innerHTML = (S.links||[]).map(l => {
     const rawUrl = String(l.url||'').trim();
     const lowUrl = rawUrl.toLowerCase();

@@ -11,6 +11,7 @@ API model name. The board passes `registry.base_for()` and the profile alias.
 from __future__ import annotations
 
 import ast
+import ipaddress
 import json
 import re
 import time
@@ -24,8 +25,24 @@ SYSTEM = "You are a local assistant. Answer briefly and to the point."
 
 
 def _is_local_url(url: str) -> bool:
-    host = (urlsplit(url).hostname or "").lower()
-    return host in ("127.0.0.1", "localhost", "::1") or host.startswith(("192.168.", "10."))
+    try:
+        parts = urlsplit((url or "").strip())
+    except ValueError:
+        return False
+    if parts.scheme.lower() not in ("http", "https"):
+        return False
+    host = (parts.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return False
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+        addr = addr.ipv4_mapped
+    return bool(addr.is_loopback or (addr.is_private and not addr.is_link_local))
 
 
 # ---------------------------------------------------------------- validators
@@ -207,6 +224,7 @@ async def _post(base: str, body: dict, token: str, timeout: float) -> dict:
     calls: dict[int, dict] = {}
     chunks = 0
     timings: dict[str, Any] = {}
+    usage: dict[str, Any] = {}
     async with httpx.AsyncClient(
         timeout=httpx.Timeout(10.0, read=timeout),
         trust_env=not _is_local_url(url),
@@ -226,8 +244,12 @@ async def _post(base: str, body: dict, token: str, timeout: float) -> dict:
                     obj = json.loads(data)
                 except ValueError:
                     continue
+                if not isinstance(obj, dict):
+                    continue
                 if isinstance(obj.get("timings"), dict):
                     timings = obj["timings"]
+                if isinstance(obj.get("usage"), dict) and obj["usage"]:
+                    usage = obj["usage"]
                 for choice in obj.get("choices") or []:
                     delta = choice.get("delta") or {}
                     piece = delta.get("content") or ""
@@ -247,7 +269,18 @@ async def _post(base: str, body: dict, token: str, timeout: float) -> dict:
     elapsed = time.perf_counter() - started
     return {"text": "".join(parts), "calls": [calls[k] for k in sorted(calls)],
             "ttft": ttft or None, "chunks": chunks, "timings": timings,
-            "elapsed": elapsed}
+            "usage": usage, "elapsed": elapsed}
+
+
+def _gen_tokens(res: dict) -> int:
+    usage = res.get("usage") or {}
+    try:
+        comp = int(usage.get("completion_tokens") or 0)
+    except (TypeError, ValueError):
+        comp = 0
+    if comp > 0:
+        return comp
+    return int(res.get("chunks") or 0)
 
 
 def _gen_tps(res: dict) -> float | None:
@@ -258,12 +291,12 @@ def _gen_tps(res: dict) -> float | None:
         rate = 0.0
     if rate > 0:
         return round(rate, 2)
-    chunks = int(res.get("chunks") or 0)
+    tokens = _gen_tokens(res)
     elapsed = float(res.get("elapsed") or 0)
-    if chunks and elapsed > 0:
-        base = elapsed - (float(res.get("ttft") or 0) / 1000)
-        if base > 0:
-            return round(chunks / base, 2)
+    if tokens and elapsed > 0:
+        decode_s = elapsed - (float(res.get("ttft") or 0) / 1000)
+        denom = decode_s if decode_s > 0 else elapsed
+        return round(tokens / denom, 2)
     return None
 
 
@@ -309,7 +342,7 @@ async def _run_one(base: str, model: str, test: Test, token: str,
     return {"id": test.id, "title": test.title, "ok": bool(ok),
             "detail": "" if ok else str(detail)[:300], "answer": text[:1200],
             "ttft_ms": round(res["ttft"], 1) if res.get("ttft") else None,
-            "gen_tps": _gen_tps(res), "tokens": res.get("chunks") or 0,
+            "gen_tps": _gen_tps(res), "tokens": _gen_tokens(res),
             "wall_s": round(res["elapsed"], 2)}
 
 

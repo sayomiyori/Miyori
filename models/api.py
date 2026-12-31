@@ -72,18 +72,18 @@ async def api_check() -> dict:
     return await _run(registry.switch_check)
 
 
-@router.get("/api/models/context/{model}")
-async def api_context(model: str) -> dict:
-    return await _run(registry.context_limits, model)
-
-
-@router.post("/api/models/context/{model}/fits")
+@router.post("/api/models/context/{model:path}/fits")
 async def api_fits(model: str, body: ContextIn) -> dict:
     try:
         allowed = await _run(registry.assert_fits, model, body.prompt_tokens, body.max_tokens)
     except HTTPException as exc:
         return {"ok": False, "error": exc.detail}
     return {"ok": True, "max_tokens": allowed}
+
+
+@router.get("/api/models/context/{model:path}")
+async def api_context(model: str) -> dict:
+    return await _run(registry.context_limits, model)
 
 
 @router.post("/api/models/switch")
@@ -116,6 +116,6 @@ async def api_profile(body: ProfileIn) -> dict:
     return await _run(registry.upsert_profile, body.model, body.spec, from_http=True)
 
 
-@router.delete("/api/models/profile/{model}")
+@router.delete("/api/models/profile/{model:path}")
 async def api_drop(model: str) -> dict:
     return await _run(registry.drop_profile, model)

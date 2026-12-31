@@ -35,22 +35,28 @@ Miyori/
 ├── constraints.txt            pinned Python dependencies
 ├── agent/
 │   ├── app.py                 FastAPI surface: auth, sessions, SSE chat, OpenAI shim, workflows, devices, projects, skills, telemetry
+│   ├── catalog_filters.py     deterministic EIS catalog filters (size, brand, price, category) and conflict checks
 │   ├── core.py                model loop, 512K budget, two-tier compaction, orchestrator/auto-review, MCP bootstrap
-│   ├── tools.py               built-in tool belt (shell, files, grep, http_fetch, web_search, models, gpu, skills, ctx_*, memory_graph_*, device_exec)
-│   ├── mcp.py                 stdio + persistent Streamable-HTTP (2025-06-18) MCP client + declarative widget validator
-│   ├── providers.py           external API providers (openai, anthropic, gemini, openrouter, opencode, etc.) + delegation + review lane
 │   ├── ctx_index.py           SQLite FTS5 BM25 + optional vector/reranker RRF Context Vault with page/line citations
-│   ├── memory_graph.py        SQLite bi-temporal Knowledge Graph (`kg_entities`, `kg_facts`, `as_of`)
-│   ├── workflows.py           SQLite durable workflows & `BoundedSubagentPool`
 │   ├── devices.py             outbound HTTP long-poll Device Agent registry & command broker
-│   ├── observability.py       W3C `traceparent`, secret-redacted `MIYORI_TURN_LOG`, async OTLP/HTTP exporter
+│   ├── doc_ingest.py          server-side PDF/DOCX/PPTX/XLSX/OCR ingestion pipeline for Context Vault
+│   ├── eis_catalog.py         EIS catalog query planner, attribute guards and response formatter
+│   ├── mcp.py                 stdio + persistent Streamable-HTTP (2025-06-18) MCP client + declarative widget validator
+│   ├── memory_graph.py        SQLite bi-temporal Knowledge Graph (`kg_entities`, `kg_facts`, `as_of`)
+│   ├── observability.py       W3C `traceparent`, secret-redacted `MIYORI_TURN_LOG`, async OTLP/HTTP exporter & Langfuse sink
 │   ├── office_preview.py      server-side `.pptx`/`.docx`/`.xlsx`/`.csv`/`.zip` preview parser
-│   ├── telemetry.py           live seppia / NVML / proc stats + `>3%` regression alert + Prometheus metrics
+│   ├── prompts.py             role/account and per-model system prompt adapters & overrides
+│   ├── providers.py           external API providers (openai, anthropic, gemini, openrouter, opencode, etc.) + delegation + review lane
 │   ├── security.py            CSRF/Origin guard + `AuthRateLimiter` + SSRF DNS-pinning transport
 │   ├── skills.py              SKILL.md front-matter index, CRUD, and git/subtree versioning
-│   ├── store.py               SQLite WAL store (users, turns, sessions, messages, memories, projects, snapshots)
 │   ├── status_report.py       read-only host report helper
-│   └── ui.html                zero-build dual-theme chat fallback UI
+│   ├── store.py               SQLite WAL store (users, turns, sessions, messages, memories, projects, snapshots)
+│   ├── telemetry.py           live seppia / NVML / proc stats + `>3%` regression alert + Prometheus metrics
+│   ├── temporal_bridge.py     optional Temporal workflow engine bridge for durable executions
+│   ├── tools.py               built-in tool belt (20 tools: shell, files, grep, http_fetch, web_search, models, gpu, skills, ctx_*, doc_ingest, memory_graph_*, device_exec)
+│   ├── ui.html                zero-build dual-theme chat fallback UI (live delta streaming)
+│   ├── voice.py               ASR/TTS audio routing helpers
+│   └── workflows.py           SQLite durable workflows & `BoundedSubagentPool`
 ├── web/                       Miyori Studio PWA (Next.js 15 + @assistant-ui/react + Tailwind v4)
 │   ├── package.json           Node dependencies (recharts, mermaid, lucide-react, @assistant-ui/react)
 │   ├── next.config.ts         Next.js config
@@ -75,23 +81,32 @@ Miyori/
 │   ├── aggregator.py          multi-upstream model router
 │   └── run.sh                 standalone launcher
 ├── bin/
-│   ├── miyori-model.py        CLI over models.registry (check, list, start, stop, autostart, test)
 │   ├── miyori-bench.py        benchmark CLI (T-4.2): raw/agent/mcp median & p95 JSON/MD reports
+│   ├── miyori-bg-worker.py    GPU/CPU BiRefNet background removal worker (:8189, ADR-0009 GPU pinning)
 │   ├── miyori-device.py       outbound HTTP long-poll Device Agent CLI (`--root` sandbox, T-5.1)
+│   ├── miyori-gvisor-setup.sh helper script for optional gVisor container runtime setup
+│   ├── miyori-library-import.py skills, plugin packs, DESIGN.md & MCP catalog importer
+│   ├── miyori-model.py        CLI over models.registry (check, list, start, stop, autostart, test)
+│   ├── miyori-reindex.py      CLI to reindex Context Vault sources
 │   ├── miyori-skills.py       CLI for git/subtree skills history & rollback
-│   └── sync-mcp.sh            generates agent/mcp.json from config/mcp/servers.json
+│   ├── miyori-studioflow-worker.py GPU StudioFlow-2K restoration HTTP worker (:8190)
+│   ├── miyori-temporal-worker.py durable workflow Temporal worker runner
+│   └── sync-mcp.sh            generates agent/mcp.json from config/mcp/servers.json with Bearer auth
 ├── config/
 │   ├── miyori/                rig profiles.json (GPU 0 + GPU 2, GPU 1 excluded) & miyori.env.example
-│   ├── mcp/                   hardened docker-compose.yml (127.0.0.1:9100..9105), servers.json, Dockerfile, miyori_mcp/*
+│   ├── mcp/                   hardened docker-compose.yml (127.0.0.1:9100..9106, incl. mcp-eis :9106), servers.json, Dockerfile, miyori_mcp/*
 │   ├── observability/         loopback Prometheus (:9091), Jaeger OTLP (:4318/:16686), Grafana (:3001) compose
 │   ├── grafana/               miyori-observability.json dashboard
+│   ├── langfuse/              optional self-hosted Langfuse LLM observability compose
+│   ├── retrieval/             optional Qdrant + vector/reranker retrieval sidecar
+│   ├── temporal/              optional pinned Temporal server compose (1.10.2)
 │   ├── litellm/               optional API review-lane config
 │   └── librechat/             historical/optional OpenAI-client compose template
 ├── examples/
 │   ├── miyori.env.example     documented MIYORI_* environment variables
 │   ├── mcp.example.json       example stdio MCP config
 │   └── systemd/               miyori-agent.service, miyori-hub.service, miyori-web.service, miyori-gateway.service
-├── tests/                     39 test files (244 tests: 240 pass / 4 skip on Win; no GPU/network)
+├── tests/                     79 test files (500+ automated unit/integration/UI-contract tests; no GPU/network)
 ├── benchmarks/0.2/            ab-three-way, mcp-transport, t19-after-ab, t111-comparative-eval reports + raw JSONs
 ├── experiments/02-three-way/  tap.py, bench_three.py, ui_bench.py, run-c.sh, report_c.py
 ├── docs/

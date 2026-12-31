@@ -14,6 +14,7 @@ import binascii
 from contextlib import ExitStack
 import gc
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import importlib.util
 from io import BytesIO
 import json
 import math
@@ -26,6 +27,7 @@ import re
 import sys
 import threading
 import time
+import types
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -54,6 +56,10 @@ def _validate_hf_revision(revision: str, *, default_sha: str, label: str) -> str
 
 class _PixelLimitError(ValueError):
     """Raised when an input image exceeds the configured pixel safety cap."""
+
+
+class _ConfigError(ValueError):
+    """Raised on server GPU/worker misconfiguration (mapped to HTTP 500)."""
 
 
 def _visible_physical_gpu_ids() -> list[int] | None:
@@ -114,6 +120,17 @@ def _env_int(name: str, default: int) -> int:
         return int(_env(name, str(default)))
     except ValueError:
         return default
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = _env(name, "")
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+    except ValueError:
+        return default
+    return val if math.isfinite(val) else default
 
 
 def _env_bool(name: str, default: bool = False) -> bool:
@@ -186,9 +203,9 @@ def _pick_device(
         try:
             want_phys = int(pref)
         except ValueError as exc:
-            raise ValueError(f"Invalid GPU selector: {preferred_gpu!r}") from exc
+            raise _ConfigError(f"Invalid GPU selector: {preferred_gpu!r}") from exc
         if want_phys == 1 and not allow_gpu1:
-            raise ValueError("GPU 1 is excluded by ADR-0009; set MIYORI_STUDIOFLOW_ALLOW_GPU1=1 to override")
+            raise _ConfigError("GPU 1 is excluded by ADR-0009; set MIYORI_STUDIOFLOW_ALLOW_GPU1=1 to override")
         if want_phys == 0 and not allow_gpu0:
             return "cpu"
         if visible_ids is not None:
@@ -286,11 +303,17 @@ def _matte_with_birefnet(pil_img: Any, birefnet_model: Any, device: str) -> Any:
             transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
         ]
     )
-    model_dtype = next(birefnet_model.parameters()).dtype
-    inp = tfm(rgb).unsqueeze(0).to(device=device, dtype=model_dtype)
+    inp = tfm(rgb).unsqueeze(0).to(device=device, dtype=torch.float32)
     with torch.inference_mode():
-        preds = birefnet_model(inp)[-1].sigmoid().cpu()
-    mask_1024 = preds[0].squeeze(0).unsqueeze(0).unsqueeze(0).float()
+        if device.startswith("cuda"):
+            with torch.amp.autocast("cuda", dtype=torch.float16):
+                preds = birefnet_model(inp)
+        else:
+            preds = birefnet_model(inp)
+    out = preds[-1] if isinstance(preds, (list, tuple)) else preds
+    mask_1024 = out.sigmoid().detach().cpu().float().squeeze(0).unsqueeze(0)
+    if mask_1024.ndim == 3:
+        mask_1024 = mask_1024.unsqueeze(0)
     mask_orig = F.interpolate(mask_1024, size=(orig_h, orig_w), mode="bilinear", align_corners=False)
     alpha = (mask_orig.squeeze().clamp(0.0, 1.0).numpy() * 255.0).round().astype(np.uint8)
     rgba = np.dstack([np.asarray(rgb, dtype=np.uint8), alpha])
@@ -525,6 +548,7 @@ class _StudioFlowEngine:
         self._device: str = "unloaded"
         self._last_used: float = 0.0
         self._birefnet: Any = None
+        self._birefnet_local_dir: Path | None = None
         self._sr_model: Any = None
         self._sr_dtype: Any = None
         self._sr_track: str = ""
@@ -591,17 +615,76 @@ class _StudioFlowEngine:
             )
         return self._device
 
+    def _ensure_birefnet_snapshot(self) -> Path:
+        if self._birefnet_local_dir is not None and self._birefnet_local_dir.is_dir():
+            return self._birefnet_local_dir
+        from huggingface_hub import snapshot_download
+
+        local = snapshot_download(repo_id=self.birefnet_id, revision=self.birefnet_revision)
+        self._birefnet_local_dir = Path(local)
+        return self._birefnet_local_dir
+
+    @staticmethod
+    def _load_direct_birefnet(local_dir: Path, torch_mod: Any) -> Any:
+        cfg_path = local_dir / "BiRefNet_config.py"
+        mod_path = local_dir / "birefnet.py"
+        weights_path = local_dir / "model.safetensors"
+        if not (cfg_path.is_file() and mod_path.is_file() and weights_path.is_file()):
+            raise FileNotFoundError(f"Missing BiRefNet files in {local_dir}")
+
+        pkg_name = "_miyori_sf_birefnet_pkg"
+        if str(local_dir) not in sys.path:
+            sys.path.insert(0, str(local_dir))
+
+        pkg = types.ModuleType(pkg_name)
+        pkg.__path__ = [str(local_dir)]
+        sys.modules[pkg_name] = pkg
+
+        cfg_name = f"{pkg_name}.BiRefNet_config"
+        cfg_spec = importlib.util.spec_from_file_location(cfg_name, cfg_path)
+        if not (cfg_spec and cfg_spec.loader):
+            raise RuntimeError(f"Unable to load BiRefNet config module from {cfg_path}")
+        cfg_mod = importlib.util.module_from_spec(cfg_spec)
+        sys.modules[cfg_name] = cfg_mod
+        cfg_spec.loader.exec_module(cfg_mod)
+        sys.modules.setdefault("BiRefNet_config", cfg_mod)
+
+        mod_name = f"{pkg_name}.birefnet"
+        mod_spec = importlib.util.spec_from_file_location(mod_name, mod_path)
+        if not (mod_spec and mod_spec.loader):
+            raise RuntimeError(f"Unable to load BiRefNet model module from {mod_path}")
+        net_mod = importlib.util.module_from_spec(mod_spec)
+        sys.modules[mod_name] = net_mod
+        mod_spec.loader.exec_module(net_mod)
+
+        from safetensors.torch import load_file
+
+        cfg = cfg_mod.BiRefNetConfig(bb_pretrained=False)
+        model = net_mod.BiRefNet(cfg)
+        state = load_file(str(weights_path), device="cpu")
+        model.load_state_dict(state, strict=True)
+        return model
+
     def _ensure_birefnet(self, torch_mod: Any, device: str) -> Any:
         if self._birefnet is None:
-            from transformers import AutoModelForImageSegmentation
+            local_dir = self._ensure_birefnet_snapshot()
+            try:
+                from transformers import AutoModelForImageSegmentation
 
-            dtype = torch_mod.float16 if device.startswith("cuda") else torch_mod.float32
-            model = AutoModelForImageSegmentation.from_pretrained(
-                self.birefnet_id,
-                trust_remote_code=True,
-                revision=self.birefnet_revision,
-            )
-            self._birefnet = model.to(device=device, dtype=dtype).eval()
+                model = AutoModelForImageSegmentation.from_pretrained(
+                    str(local_dir),
+                    trust_remote_code=True,
+                    low_cpu_mem_usage=False,
+                    local_files_only=True,
+                )
+            except Exception:
+                model = self._load_direct_birefnet(local_dir, torch_mod)
+            model.eval()
+            if device == "cpu":
+                model = model.to(device=device, dtype=torch_mod.float32)
+            else:
+                model = model.to(device=device)
+            self._birefnet = model
         return self._birefnet
 
     def _ensure_track(self, torch_mod: Any, track: str, device: str) -> None:
@@ -822,10 +905,24 @@ class _StudioFlowEngine:
         }
 
 
-def _make_handler(engine: _StudioFlowEngine) -> type[BaseHTTPRequestHandler]:
+DEFAULT_MAX_CONCURRENT = max(1, _env_int("MIYORI_STUDIOFLOW_MAX_CONCURRENT", 2))
+DEFAULT_QUEUE_TIMEOUT_S = max(0.05, _env_float("MIYORI_STUDIOFLOW_QUEUE_TIMEOUT_S", 15.0))
+
+
+def _make_handler(
+    engine: _StudioFlowEngine,
+    *,
+    max_concurrent: int | None = None,
+    acquire_timeout: float | None = None,
+) -> type[BaseHTTPRequestHandler]:
+    limit = max(1, int(max_concurrent if max_concurrent is not None else DEFAULT_MAX_CONCURRENT))
+    wait_s = max(0.01, float(acquire_timeout if acquire_timeout is not None else DEFAULT_QUEUE_TIMEOUT_S))
+    req_sem = threading.BoundedSemaphore(limit)
+
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
         timeout = 30
+        _request_semaphore = req_sem
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
@@ -871,74 +968,83 @@ def _make_handler(engine: _StudioFlowEngine) -> type[BaseHTTPRequestHandler]:
                 self._send_json(413, {"ok": False, "error": "Payload exceeds limit"}, close=True)
                 return
 
-            raw = self.rfile.read(content_len)
-            if len(raw) != content_len:
-                self._send_json(400, {"ok": False, "error": "Truncated request body"}, close=True)
+            if not req_sem.acquire(timeout=wait_s):
+                self._send_json(503, {"ok": False, "error": "Worker busy, retry later"}, close=True)
                 return
             try:
-                payload = json.loads(raw.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                self._send_json(400, {"ok": False, "error": f"Invalid JSON: {exc}"})
-                return
-            if not isinstance(payload, dict):
-                self._send_json(400, {"ok": False, "error": "Expected JSON object"})
-                return
+                raw = self.rfile.read(content_len)
+                if len(raw) != content_len:
+                    self._send_json(400, {"ok": False, "error": "Truncated request body"}, close=True)
+                    return
+                try:
+                    payload = json.loads(raw.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    self._send_json(400, {"ok": False, "error": f"Invalid JSON: {exc}"})
+                    return
+                if not isinstance(payload, dict):
+                    self._send_json(400, {"ok": False, "error": "Expected JSON object"})
+                    return
 
-            track = str(payload.get("track") or "dat2_iclight_studio").strip()
-            matting = str(payload.get("matting") or "birefnet").strip()
-            if track not in VALID_TRACKS:
-                self._send_json(400, {"ok": False, "error": f"Invalid track: {track}"})
-                return
-            if matting not in VALID_MATTINGS:
-                self._send_json(400, {"ok": False, "error": f"Invalid matting: {matting}"})
-                return
+                track = str(payload.get("track") or "dat2_iclight_studio").strip()
+                matting = str(payload.get("matting") or "birefnet").strip()
+                if track not in VALID_TRACKS:
+                    self._send_json(400, {"ok": False, "error": f"Invalid track: {track}"})
+                    return
+                if matting not in VALID_MATTINGS:
+                    self._send_json(400, {"ok": False, "error": f"Invalid matting: {matting}"})
+                    return
 
-            b64_raw = str(payload.get("image_b64") or "").strip()
-            if not b64_raw:
-                self._send_json(400, {"ok": False, "error": "Missing image_b64"})
-                return
-            if "," in b64_raw and b64_raw.startswith("data:"):
-                b64_raw = b64_raw.split(",", 1)[1]
-            try:
-                raw_bytes = base64.b64decode(b64_raw, validate=True)
-            except (binascii.Error, ValueError):
-                self._send_json(400, {"ok": False, "error": "Invalid base64 image"})
-                return
-            if len(raw_bytes) > _MAX_IMAGE_BYTES:
-                self._send_json(413, {"ok": False, "error": "Image exceeds 15 MB limit"})
-                return
+                b64_raw = str(payload.get("image_b64") or "").strip()
+                if not b64_raw:
+                    self._send_json(400, {"ok": False, "error": "Missing image_b64"})
+                    return
+                if "," in b64_raw and b64_raw.startswith("data:"):
+                    b64_raw = b64_raw.split(",", 1)[1]
+                try:
+                    raw_bytes = base64.b64decode(b64_raw, validate=True)
+                except (binascii.Error, ValueError):
+                    self._send_json(400, {"ok": False, "error": "Invalid base64 image"})
+                    return
+                if len(raw_bytes) > _MAX_IMAGE_BYTES:
+                    self._send_json(413, {"ok": False, "error": "Image exceeds 15 MB limit"})
+                    return
 
-            try:
-                target_size = _parse_num_param(payload, "target_size", 2048, int, 512, 4096)
-                light_mix = _parse_num_param(payload, "light_mix", 0.45, float, 0.0, 1.0)
-                occupancy = _parse_num_param(payload, "occupancy", 0.82, float, 0.5, 0.95)
-                creativity = _parse_num_param(payload, "creativity", 2, int, 1, 5)
-            except ValueError as exc:
-                self._send_json(400, {"ok": False, "error": str(exc)})
-                return
-            auto_level = bool(payload.get("auto_level", True))
-            add_contact_shadow = bool(payload.get("add_contact_shadow", True))
+                try:
+                    target_size = _parse_num_param(payload, "target_size", 2048, int, 512, 4096)
+                    light_mix = _parse_num_param(payload, "light_mix", 0.45, float, 0.0, 1.0)
+                    occupancy = _parse_num_param(payload, "occupancy", 0.82, float, 0.5, 0.95)
+                    creativity = _parse_num_param(payload, "creativity", 2, int, 1, 5)
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+                auto_level = bool(payload.get("auto_level", True))
+                add_contact_shadow = bool(payload.get("add_contact_shadow", True))
 
-            try:
-                result = engine.process_image(
-                    raw_bytes,
-                    track=track,
-                    target_size=target_size,
-                    matting=matting,
-                    auto_level=auto_level,
-                    light_mix=light_mix,
-                    occupancy=occupancy,
-                    add_contact_shadow=add_contact_shadow,
-                    creativity=creativity,
-                )
-            except ValueError as exc:
-                self._send_json(400, {"ok": False, "error": str(exc)})
-                return
-            except Exception as exc:
-                self._send_json(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"}, close=True)
-                return
+                try:
+                    result = engine.process_image(
+                        raw_bytes,
+                        track=track,
+                        target_size=target_size,
+                        matting=matting,
+                        auto_level=auto_level,
+                        light_mix=light_mix,
+                        occupancy=occupancy,
+                        add_contact_shadow=add_contact_shadow,
+                        creativity=creativity,
+                    )
+                except _ConfigError as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)}, close=True)
+                    return
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"}, close=True)
+                    return
 
-            self._send_json(200, result)
+                self._send_json(200, result)
+            finally:
+                req_sem.release()
 
     return Handler
 
