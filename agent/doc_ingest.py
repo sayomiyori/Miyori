@@ -539,7 +539,7 @@ def _extract_office_pages(path: Path) -> tuple[list[tuple[int, str]], str]:
                     for p in el.get("paragraphs") or []:
                         txt = "".join(r.get("text", "") for r in p.get("runs") or []).strip()
                         if txt:
-                            lines.append(f"- {txt}" if p.get("list") else txt)
+                            lines.append(f"- {txt}" if (p.get("list") or p.get("bullet")) else txt)
                 elif el.get("type") == "table":
                     md = _table_to_markdown(el.get("rows") or [])
                     if md:

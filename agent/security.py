@@ -589,10 +589,28 @@ def guarded_get(url: str, max_bytes: int = 512_000, timeout: float = 30.0,
                 return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
             return {"ok": status_code < 400, "status": status_code,
-                    "url": resp_url, "text": body.decode(encoding, "replace"),
+                    "url": resp_url, "text": _decode_http_body(body, encoding),
                     "final_url": current,
                     "content_type": ctype}
         return {"ok": False, "error": f"more than {MAX_REDIRECTS} redirects"}
+
+
+_CHARSET_ALIASES = {
+    "win-1251": "cp1251",
+    "windows-1251": "cp1251",
+    "win1251": "cp1251",
+    "win-1252": "cp1252",
+    "utf8": "utf-8",
+}
+
+
+def _decode_http_body(body: bytes, encoding: str | None) -> str:
+    enc = (encoding or "utf-8").strip().strip('"').strip("'").lower()
+    enc = _CHARSET_ALIASES.get(enc, enc or "utf-8")
+    try:
+        return body.decode(enc, "replace")
+    except (LookupError, UnicodeDecodeError):
+        return body.decode("utf-8", "replace")
 
 
 def _is_literal_ip(host: str) -> bool:

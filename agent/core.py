@@ -1082,6 +1082,117 @@ class _InlineThinkSplitter:
         return "", rem
 
 
+def _merge_msg_content(a: Any, b: Any) -> Any:
+    a_val = "" if a is None else a
+    b_val = "" if b is None else b
+    if isinstance(a_val, str) and isinstance(b_val, str):
+        if not a_val:
+            return b_val
+        if not b_val:
+            return a_val
+        return f"{a_val}\n\n{b_val}"
+    parts: list[Any] = []
+    for val in (a_val, b_val):
+        if isinstance(val, list):
+            parts.extend(val)
+        elif isinstance(val, str) and val:
+            parts.append({"type": "text", "text": val})
+    return parts
+
+
+def _normalize_openai_messages(messages: list[dict]) -> list[dict]:
+    """Ensure strict role alternation and valid tool_call pairing without mutating caller dicts."""
+    system_msgs: list[dict] = []
+    body_msgs: list[dict] = []
+    for m in messages:
+        if not isinstance(m, dict):
+            continue
+        cleaned = {k: v for k, v in m.items() if k != "thinking_blocks"} if "thinking_blocks" in m else dict(m)
+        if cleaned.get("role") == "system" and not body_msgs:
+            system_msgs.append(cleaned)
+        else:
+            body_msgs.append(cleaned)
+
+    out: list[dict] = list(system_msgs)
+    pending_call_ids: list[str] = []
+    matched_call_ids: set[str] = set()
+    pending_asst_idx: int = -1
+
+    def _extract_call_ids(tcalls: Any) -> list[str]:
+        ids: list[str] = []
+        if isinstance(tcalls, list):
+            for tc in tcalls:
+                if isinstance(tc, dict) and tc.get("id"):
+                    ids.append(str(tc["id"]))
+        return ids
+
+    def _close_unanswered_tool_calls() -> None:
+        nonlocal pending_call_ids, matched_call_ids, pending_asst_idx
+        if not pending_call_ids:
+            return
+        missing = [cid for cid in pending_call_ids if cid not in matched_call_ids]
+        if missing:
+            if not matched_call_ids and 0 <= pending_asst_idx < len(out):
+                out[pending_asst_idx].pop("tool_calls", None)
+                if not out[pending_asst_idx].get("content"):
+                    out[pending_asst_idx]["content"] = "[Tool call interrupted]"
+            else:
+                for cid in missing:
+                    out.append({
+                        "role": "tool",
+                        "tool_call_id": cid,
+                        "content": '{"ok": false, "error": "interrupted"}',
+                    })
+        pending_call_ids = []
+        matched_call_ids = set()
+        pending_asst_idx = -1
+
+    for msg in body_msgs:
+        role = msg.get("role")
+        if role == "tool":
+            tcid = str(msg.get("tool_call_id") or "")
+            if not pending_call_ids:
+                continue
+            if tcid and tcid in pending_call_ids and tcid not in matched_call_ids:
+                matched_call_ids.add(tcid)
+                out.append(msg)
+            elif not tcid and len(matched_call_ids) < len(pending_call_ids):
+                # Legacy tool message without explicit id while calls remain open
+                next_cid = next(c for c in pending_call_ids if c not in matched_call_ids)
+                matched_call_ids.add(next_cid)
+                out.append({**msg, "tool_call_id": next_cid})
+            continue
+
+        _close_unanswered_tool_calls()
+        has_body = len(out) > len(system_msgs)
+        if not has_body and role == "assistant":
+            out.append({"role": "user", "content": "[Conversation history checkpoint]"})
+
+        prev = out[-1] if len(out) > len(system_msgs) else None
+        if prev is not None and role == "user" and prev.get("role") == "user":
+            prev["content"] = _merge_msg_content(prev.get("content"), msg.get("content"))
+            continue
+        if prev is not None and role == "assistant" and prev.get("role") == "assistant":
+            if prev.get("tool_calls") or msg.get("tool_calls"):
+                out.append({"role": "user", "content": "[Continue]"})
+                out.append(msg)
+            else:
+                prev["content"] = _merge_msg_content(prev.get("content"), msg.get("content"))
+            if msg.get("tool_calls"):
+                pending_call_ids = _extract_call_ids(msg.get("tool_calls"))
+                matched_call_ids = set()
+                pending_asst_idx = len(out) - 1
+            continue
+        out.append(msg)
+        if role == "assistant" and msg.get("tool_calls"):
+            pending_call_ids = _extract_call_ids(msg.get("tool_calls"))
+            matched_call_ids = set()
+            pending_asst_idx = len(out) - 1
+
+    _close_unanswered_tool_calls()
+    return out
+
+
 async def _chat_stream(messages: list[dict], schema: list[dict],
                        base: str, name: str, token: str = "",
                        max_tokens: int | None = None,
@@ -1162,10 +1273,7 @@ async def _chat_stream(messages: list[dict], schema: list[dict],
     eff_temp = TEMPERATURE if opt_temp is None else max(0.0, min(2.0, float(opt_temp)))
     eff_top_p = 0.95 if opt_top_p is None else max(0.05, min(1.0, float(opt_top_p)))
 
-    outbound_messages = [
-        ({k: v for k, v in m.items() if k != "thinking_blocks"} if isinstance(m, dict) and "thinking_blocks" in m else m)
-        for m in messages
-    ]
+    outbound_messages = _normalize_openai_messages(messages)
     body: dict[str, Any] = {
         "model": name,
         "messages": outbound_messages,
@@ -1559,14 +1667,26 @@ async def _ensure_model_ready(name: str) -> str | None:
 
 
 def _split_preserving_tool_pairs(items: list[dict], keep_tail: int) -> tuple[list[dict], list[dict]]:
-    """Split non-system history into (older, tail) without orphaning tool-result messages."""
+    """Split non-system history into (older, tail) without orphaning tool-result or assistant turns."""
     n = len(items)
     if n <= keep_tail + 1:
         return [], items
     split = max(0, n - max(1, keep_tail))
     while split > 0 and items[split].get("role") == "tool":
         split -= 1
-    if split < 2:
+    if split < n and items[split].get("role") == "assistant":
+        back = split - 1
+        while back >= 2 and items[back].get("role") != "user":
+            back -= 1
+        if back >= 2:
+            split = back
+        else:
+            fwd = split + 1
+            while fwd < n and items[fwd].get("role") != "user":
+                fwd += 1
+            if fwd < n:
+                split = fwd
+    if split < 2 or split >= n:
         return [], items
     return items[:split], items[split:]
 

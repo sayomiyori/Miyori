@@ -177,12 +177,20 @@ if sdk_installed():
         @_t_workflow.run
         async def run(self, payload: dict[str, Any]) -> dict[str, Any]:
             wf_id = str(payload.get("workflow_id") or "")
+            owner = str(payload.get("owner") or "")
+            session_id = str(payload.get("session_id") or "")
             steps = list(payload.get("steps") or [])
             results: list[dict[str, Any]] = []
             policy = _T_RetryPolicy(maximum_attempts=3)
             for idx, st in enumerate(steps):
                 step_payload = st if isinstance(st, dict) else {"name": str(st)}
-                step_payload = {"step_idx": idx, **step_payload}
+                step_payload = {
+                    **step_payload,
+                    "workflow_id": wf_id,
+                    "owner": owner,
+                    "session_id": session_id,
+                    "step_idx": idx,
+                }
                 res = await _t_workflow.execute_activity(
                     run_miyori_step,
                     step_payload,

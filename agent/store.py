@@ -877,6 +877,29 @@ def history(session_id: str, limit: int | None = None, *, eis_chat: bool = False
     return [msg for msg, _, _ in resolved]
 
 
+def _align_split_to_user(roles: list[str], split: int, *, min_older: int = 2, blocked_mask: list[bool] | None = None) -> int:
+    """Keep split off tool/blocked messages and prefer starting tail on a user turn."""
+    n = len(roles)
+    if split <= 0 or split >= n:
+        return split
+    def _blocked(idx: int) -> bool:
+        return roles[idx] == "tool" or bool(blocked_mask and blocked_mask[idx])
+    while split > 0 and _blocked(split):
+        split -= 1
+    if split < n and roles[split] == "assistant":
+        back = split - 1
+        while back >= min_older and (_blocked(back) or roles[back] != "user"):
+            back -= 1
+        if back >= min_older and not _blocked(back):
+            return back
+        fwd = split + 1
+        while fwd < n and (_blocked(fwd) or roles[fwd] != "user"):
+            fwd += 1
+        if fwd < n and not _blocked(fwd):
+            return fwd
+    return split
+
+
 def save_eis_compaction_checkpoint(
     session_id: str,
     summary_text: str,
@@ -901,8 +924,12 @@ def save_eis_compaction_checkpoint(
                     "upto_message_id": prev_upto_id,
                 }
             split = max(0, total - max(0, keep_tail))
-            while split > 0 and (resolved[split][0].get("role") == "tool" or resolved[split][2]):
-                split -= 1
+            split = _align_split_to_user(
+                [str(m.get("role") or "") for m, _, _ in resolved],
+                split,
+                min_older=2,
+                blocked_mask=[bool(is_w) for _, _, is_w in resolved],
+            )
             if split <= 1:
                 con.rollback()
                 return {
@@ -971,12 +998,35 @@ def sessions(limit: int = 50, project_id: str | None = None,
     } for r in rows]
 
 
-def messages(session_id: str, limit: int = 200) -> list[dict]:
+def messages(session_id: str, limit: int | None = 500, before_id: int | None = None) -> list[dict]:
+    lim = max(1, min(500 if limit is None else int(limit), 2000))
     with closing(_con()) as con:
-        rows = con.execute("select role, content, extra, created from messages where session_id=? "
-                           "order by id limit ?", (session_id, limit)).fetchall()
-    return [{"role": r["role"], "content": r["content"], "extra": _parse_extra(r["extra"]),
-             "created": r["created"]} for r in rows]
+        if before_id is not None:
+            bid = int(before_id)
+            if bid <= 0:
+                return []
+            rows = con.execute(
+                "select id, role, content, extra, created from messages "
+                "where session_id=? and id<? order by id desc limit ?",
+                (session_id, bid, lim),
+            ).fetchall()
+        else:
+            rows = con.execute(
+                "select id, role, content, extra, created from messages "
+                "where session_id=? order by id desc limit ?",
+                (session_id, lim),
+            ).fetchall()
+    rows.reverse()
+    return [
+        {
+            "id": r["id"],
+            "role": r["role"],
+            "content": r["content"],
+            "extra": _parse_extra(r["extra"]),
+            "created": r["created"],
+        }
+        for r in rows
+    ]
 
 
 def last_catalog_reply(session_id: str, owner: str) -> dict:
@@ -1017,8 +1067,11 @@ def replace_with_summary(session_id: str, summary_text: str, keep_tail: int = 4,
                 con.rollback()
                 return {"before": len(rows), "after": len(rows), "compacted": False}
             split = max(0, len(eligible) - max(0, keep_tail))
-            while split > 0 and eligible[split]["role"] == "tool":
-                split -= 1
+            split = _align_split_to_user(
+                [str(r["role"] or "") for r in eligible],
+                split,
+                min_older=2,
+            )
             if split <= 1:
                 con.rollback()
                 return {"before": len(rows), "after": len(rows), "compacted": False}

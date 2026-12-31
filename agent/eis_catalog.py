@@ -12,7 +12,7 @@ from urllib.parse import urlencode, urlsplit
 import httpx
 
 from . import mcp, observability, security, store, tools
-from .catalog_filters import Filters, ModelUnavailable, conflicts, model_filters, resolve, rules
+from .catalog_filters import Filters, ModelUnavailable, conflicts, invalid_bounds, model_filters, resolve, rules
 
 CITIES = {"simferopol": "Симферополь", "sevastopol": "Севастополь"}
 REASONS = {
@@ -185,6 +185,10 @@ async def answer(text: str, previous: dict, extract, read) -> dict:
         return _result("clarify_size", "Укажите один размер перчаток для проверки.",
                        filters=resolve(change, previous.get("filters", {}), text, check=check).model_dump(
                            exclude_none=True, exclude={"oz"}), for_check=check)
+    bad_bounds = invalid_bounds(text)
+    if bad_bounds:
+        return _result("clarify_filters", "Условия содержат недопустимые значения. Уточните запрос перед поиском.",
+                       filters=parsed, parsed=parsed, conflicts=bad_bounds)
     lost = conflicts(text, change)
     if lost:
         return _result("clarify_filters", "Условия распознаны неоднозначно. Уточните запрос перед поиском.",
@@ -195,7 +199,17 @@ async def answer(text: str, previous: dict, extract, read) -> dict:
         index = int(ordinal[1].lower() == "втор")
         if index >= len(choices):
             return _result("clarify_model", "Уточните, какую модель вы имеете в виду.")
-        change = Filters.model_validate({**choices[index], **parsed})
+        raw_choice = choices[index] if isinstance(choices[index], dict) else {}
+        choice_fields: dict[str, object] = {}
+        c_model = str(raw_choice.get("model") or "").strip()
+        if c_model and len(c_model) <= 200 and not any(ord(ch) < 32 or ord(ch) == 127 for ch in c_model):
+            choice_fields["model"] = c_model
+        c_oz = raw_choice.get("oz")
+        if isinstance(c_oz, int) and not isinstance(c_oz, bool) and 1 <= c_oz <= 100:
+            choice_fields["oz"] = c_oz
+        if "model" not in choice_fields:
+            return _result("clarify_model", "Уточните, какую модель вы имеете в виду.")
+        change = Filters.model_validate({**choice_fields, **parsed})
     filters = resolve(change, previous.get("filters", {}), text, check=check)
     if re.search(r"где магазин|адрес|контакт", text, re.I):
         result = _result("contacts", f"Контакты магазина · {CITIES[filters.city]}")

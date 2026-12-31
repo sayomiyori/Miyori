@@ -1725,10 +1725,10 @@ async def api_voice_turn(request: Request, user: str = Depends(auth)) -> JSONRes
     audio_b64 = ""
     media_type = ""
     if body.get("speak") and reply and voice_mod.voice_status()["tts_configured"]:
-        first_chunk = (voice_mod.split_sentences(reply) or [reply])[0]
+        spoken_text = " ".join(voice_mod.split_sentences(reply)) or reply
         tts_res = await asyncio.to_thread(
             voice_mod.synthesize_speech,
-            first_chunk,
+            spoken_text,
             voice=str(body.get("voice") or ""),
         )
         if tts_res.get("ok"):
@@ -1867,7 +1867,12 @@ async def api_drop(sid: str, user: str = Depends(auth)) -> JSONResponse:
 
 
 @app.get("/api/sessions/{sid}/messages")
-async def api_msgs(sid: str, user: str = Depends(auth)) -> JSONResponse:
+async def api_msgs(
+    sid: str,
+    limit: int = 500,
+    before_id: int | None = None,
+    user: str = Depends(auth),
+) -> JSONResponse:
     allow_leg = _allow_legacy(user)
     if not store.get_session(sid, owner=user, allow_legacy=allow_leg):
         raise HTTPException(404, "session not found")
@@ -1879,7 +1884,7 @@ async def api_msgs(sid: str, user: str = Depends(auth)) -> JSONResponse:
             if stage:
                 active_turn["stage"] = stage
             break
-    return JSONResponse({"messages": store.messages(sid), "active_turn": active_turn})
+    return JSONResponse({"messages": store.messages(sid, limit=limit, before_id=before_id), "active_turn": active_turn})
 
 
 # ---------------------------------------------------------------- projects & filesystem
@@ -3074,13 +3079,42 @@ async def api_workflow_cancel(wf_id: str, user: str = Depends(auth)) -> JSONResp
 
 
 @app.post("/api/workflows/{wf_id}/resume")
-async def api_workflow_resume(wf_id: str, user: str = Depends(auth)) -> JSONResponse:
-    wf = await workflows_mod.resume_workflow(
+async def api_workflow_resume(wf_id: str, wait: bool = True, user: str = Depends(auth)) -> JSONResponse:
+    allow_leg = _allow_legacy(user)
+    existing = await asyncio.to_thread(
+        workflows_mod.get_workflow,
         wf_id,
-        executor=None,
-        owner=user,
-        allow_legacy=_allow_legacy(user),
+        user,
+        allow_legacy=allow_leg,
     )
+    if existing is None:
+        raise HTTPException(404, "workflow not found")
+    executor = workflows_mod.make_default_executor(
+        owner=user,
+        admin_user=USER,
+        session_id=str(existing.get("session_id") or ""),
+        allow_legacy=allow_leg,
+        workflow_id=wf_id,
+    )
+    task = workflows_mod.start_or_attach_resume(
+        wf_id,
+        executor=executor,
+        owner=user,
+        allow_legacy=allow_leg,
+    )
+    if not wait:
+        await asyncio.sleep(0)
+        cur = await asyncio.to_thread(workflows_mod.get_workflow, wf_id, user, allow_legacy=allow_leg)
+        return JSONResponse({"ok": True, "workflow": cur or existing})
+    try:
+        wf = await asyncio.shield(task)
+    except asyncio.CancelledError:
+        if task.cancelled():
+            cur = await asyncio.to_thread(workflows_mod.get_workflow, wf_id, user, allow_legacy=allow_leg)
+            if cur is None:
+                raise HTTPException(404, "workflow not found")
+            return JSONResponse({"ok": True, "workflow": cur})
+        raise
     if wf is None:
         raise HTTPException(404, "workflow not found")
     return JSONResponse({"ok": True, "workflow": wf})
@@ -3102,10 +3136,13 @@ async def api_temporal_start(wf_id: str, request: Request, user: str = Depends(a
     )
     if wf is None:
         raise HTTPException(404, "workflow not found")
+    if wf.get("status") in workflows_mod.TERMINAL_WORKFLOW_STATES:
+        raise HTTPException(409, f"workflow is already {wf.get('status')}")
+    pending_steps = [s for s in (wf.get("steps") or []) if s.get("status") != "completed"]
     res = await temporal_bridge.start_temporal_workflow(
         wf_id,
         str(wf.get("title") or "Workflow"),
-        list(wf.get("steps") or []),
+        pending_steps,
         owner=user,
         session_id=str(wf.get("session_id") or ""),
     )

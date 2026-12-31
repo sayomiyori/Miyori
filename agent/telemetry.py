@@ -253,9 +253,13 @@ def _read_system_info(seppia_sys: dict[str, Any] | None = None) -> dict[str, Any
 
 def _probe_engine() -> tuple[dict[str, Any], dict[str, Any] | None]:
     """Probe active local inference engine (/v1/stats for seppia, /health fallback)."""
-    default_id = core.default_model()
+    default_id = ""
     candidates: list[tuple[str, str, str, str]] = []
-    base, mname, _, proto, _ = core.endpoint_info(default_id)
+    try:
+        default_id = core.default_model()
+        base, mname, _, proto, _ = core.endpoint_info(default_id)
+    except RuntimeError:
+        base, mname, proto = "", "", ""
     cards: list[dict[str, Any]] = []
     if model_registry is not None:
         try:
