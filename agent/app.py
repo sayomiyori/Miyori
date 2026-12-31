@@ -3079,7 +3079,7 @@ async def api_workflow_cancel(wf_id: str, user: str = Depends(auth)) -> JSONResp
 
 
 @app.post("/api/workflows/{wf_id}/resume")
-async def api_workflow_resume(wf_id: str, user: str = Depends(auth)) -> JSONResponse:
+async def api_workflow_resume(wf_id: str, wait: bool = True, user: str = Depends(auth)) -> JSONResponse:
     allow_leg = _allow_legacy(user)
     existing = await asyncio.to_thread(
         workflows_mod.get_workflow,
@@ -3094,13 +3094,19 @@ async def api_workflow_resume(wf_id: str, user: str = Depends(auth)) -> JSONResp
         admin_user=USER,
         session_id=str(existing.get("session_id") or ""),
         allow_legacy=allow_leg,
+        workflow_id=wf_id,
     )
-    wf = await workflows_mod.resume_workflow(
+    task = workflows_mod.start_or_attach_resume(
         wf_id,
         executor=executor,
         owner=user,
         allow_legacy=allow_leg,
     )
+    if not wait:
+        await asyncio.sleep(0)
+        cur = await asyncio.to_thread(workflows_mod.get_workflow, wf_id, user, allow_legacy=allow_leg)
+        return JSONResponse({"ok": True, "workflow": cur or existing})
+    wf = await asyncio.shield(task)
     if wf is None:
         raise HTTPException(404, "workflow not found")
     return JSONResponse({"ok": True, "workflow": wf})
@@ -3122,10 +3128,13 @@ async def api_temporal_start(wf_id: str, request: Request, user: str = Depends(a
     )
     if wf is None:
         raise HTTPException(404, "workflow not found")
+    if wf.get("status") in workflows_mod.TERMINAL_WORKFLOW_STATES:
+        raise HTTPException(409, f"workflow is already {wf.get('status')}")
+    pending_steps = [s for s in (wf.get("steps") or []) if s.get("status") != "completed"]
     res = await temporal_bridge.start_temporal_workflow(
         wf_id,
         str(wf.get("title") or "Workflow"),
-        list(wf.get("steps") or []),
+        pending_steps,
         owner=user,
         session_id=str(wf.get("session_id") or ""),
     )

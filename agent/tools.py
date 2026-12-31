@@ -896,31 +896,13 @@ def ctx_index_tool(path_or_text: str, label: str = "") -> dict:
     raw = path_or_text or ""
     eff_label = label.strip()
     if "\n" not in raw and len(raw) < 400:
-        try:
-            p = _resolve(raw)
-        except Exception:
-            p = None
-        if p is not None and p.is_file() and _doc_ingest.is_rich_document(p):
-            return _doc_ingest.ingest_and_index(
-                p,
-                label=eff_label or p.name,
-                session_id=scope.get("session_id", ""),
-                owner=scope.get("owner", ""),
-            )
-        if p is not None and p.is_file():
-            try:
-                with p.open("rb") as fh:
-                    raw_bytes = fh.read(_MAX_READ_FILE_BYTES + 1)
-            except OSError as exc:
-                return {"ok": False, "error": str(exc)}
-            if len(raw_bytes) > _MAX_READ_FILE_BYTES:
-                return {"ok": False, "error": f"file exceeded {_MAX_READ_FILE_BYTES} byte read limit"}
-            raw = raw_bytes.decode("utf-8", errors="replace")
-            eff_label = eff_label or p.name
-        elif _remote_ctx():
-            host, rroot = _remote_ctx()
+        rc = _remote_ctx()
+        if rc:
+            host, rroot = rc
             try:
                 rpath = _resolve_remote_path(rroot, raw)
+            except PermissionError as exc:
+                return {"ok": False, "error": str(exc)}
             except Exception:
                 rpath = ""
             if rpath:
@@ -940,15 +922,45 @@ def ctx_index_tool(path_or_text: str, label: str = "") -> dict:
                     "  print(json.dumps({'kind': 'error', 'error': str(exc)}))\n"
                 )
                 proc = _ssh_exec(host, f"python3 -c {shlex.quote(py)} {shlex.quote(rpath)} {_MAX_READ_FILE_BYTES}")
+                if proc.returncode != 0:
+                    return {"ok": False, "error": (proc.stderr or proc.stdout or f"remote ssh error ({proc.returncode})").strip()[:300]}
                 try:
                     rf = json.loads((proc.stdout or "").strip())
                 except ValueError:
-                    rf = {}
+                    return {"ok": False, "error": "invalid remote ctx_index response"}
+                if not isinstance(rf, dict):
+                    return {"ok": False, "error": "invalid remote ctx_index response"}
                 if rf.get("kind") == "ok" and isinstance(rf.get("content"), str):
                     raw = rf["content"]
                     eff_label = eff_label or Path(path_or_text).name
                 elif rf.get("kind") == "error":
                     return {"ok": False, "error": str(rf.get("error") or "remote read failed")}
+                elif rf.get("kind") != "missing":
+                    return {"ok": False, "error": "unexpected remote ctx_index status"}
+        else:
+            try:
+                p = _resolve(raw)
+            except PermissionError as exc:
+                return {"ok": False, "error": str(exc)}
+            except Exception:
+                p = None
+            if p is not None and p.is_file() and _doc_ingest.is_rich_document(p):
+                return _doc_ingest.ingest_and_index(
+                    p,
+                    label=eff_label or p.name,
+                    session_id=scope.get("session_id", ""),
+                    owner=scope.get("owner", ""),
+                )
+            if p is not None and p.is_file():
+                try:
+                    with p.open("rb") as fh:
+                        raw_bytes = fh.read(_MAX_READ_FILE_BYTES + 1)
+                except OSError as exc:
+                    return {"ok": False, "error": str(exc)}
+                if len(raw_bytes) > _MAX_READ_FILE_BYTES:
+                    return {"ok": False, "error": f"file exceeded {_MAX_READ_FILE_BYTES} byte read limit"}
+                raw = raw_bytes.decode("utf-8", errors="replace")
+                eff_label = eff_label or p.name
     return _ctx_idx.index_text(
         raw,
         label=eff_label or "indexed_text",

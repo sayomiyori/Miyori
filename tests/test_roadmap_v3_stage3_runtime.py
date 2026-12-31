@@ -40,6 +40,7 @@ def test_store_messages_returns_tail_and_supports_before_id_pagination(
 
     assert store.messages(sid, limit=10, before_id=0) == []
     assert store.messages(sid, limit=10, before_id=-5) == []
+    assert len(store.messages(sid, limit=0)) == 1
 
     agent_app.app.dependency_overrides[agent_app.auth] = lambda: "alice"
     try:
@@ -155,7 +156,7 @@ def test_compaction_role_alternation_and_openai_message_normalization(
 ) -> None:
     from agent import core, store
 
-    # 1. _split_preserving_tool_pairs moves off assistant onto user boundary
+    # 1. _split_preserving_tool_pairs prefers stepping backward onto user boundary to preserve tail
     items = [
         {"role": "user", "content": "u0"},
         {"role": "assistant", "content": "a0"},
@@ -164,8 +165,8 @@ def test_compaction_role_alternation_and_openai_message_normalization(
         {"role": "user", "content": "u2"},
     ]
     older, tail = core._split_preserving_tool_pairs(items, keep_tail=2)
-    assert tail == [{"role": "user", "content": "u2"}]
-    assert len(older) == 4
+    assert tail[0]["role"] == "user" and tail[0]["content"] == "u1"
+    assert len(older) == 2
 
     # When no user exists after split, steps back to nearest user with >=2 older msgs
     items_end_asst = [
@@ -193,8 +194,8 @@ def test_compaction_role_alternation_and_openai_message_normalization(
     res = store.replace_with_summary(sid, "[Manual /compact checkpoint]\nSum", keep_tail=2)
     assert res["compacted"] is True
     after = store.messages(sid)
-    assert [m["role"] for m in after] == ["assistant", "user"]
-    assert after[1]["content"] == "u2"
+    assert [m["role"] for m in after] == ["assistant", "user", "assistant", "user"]
+    assert after[1]["content"] == "u1"
 
     # 3. _normalize_openai_messages produces strict system, user, assistant, user alternation
     raw_msgs = [
@@ -400,3 +401,143 @@ def test_voice_full_reply_tts_guarded_get_charset_telemetry_and_eis_filters(
     assert ans["filters"]["model"] == "Перчатки Hard-Pro (кожа/2026)"
     assert ans["filters"]["oz"] == 14
     assert captured_queries and captured_queries[0]["args"]["q"] == "Перчатки Hard-Pro (кожа/2026)"
+
+
+def test_stage3_round1_adversarial_fixes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent import catalog_filters as cf, core, ctx_index, eis_catalog, store, tools, workflows
+
+    monkeypatch.setattr(store, "DB", tmp_path / "r1_s3.sqlite")
+    monkeypatch.setattr(store, "_INITIALIZED_DBS", set())
+    monkeypatch.setattr(workflows, "_INITIALIZED_DBS", set())
+    monkeypatch.setattr(ctx_index, "_INITIALIZED_DBS", set())
+
+    # 1. Fail-closed on empty owner in make_default_executor and default_temporal_step_handler
+    with pytest.raises(PermissionError):
+        workflows.make_default_executor(owner="", admin_user="admin")
+    with pytest.raises(PermissionError):
+        asyncio.run(workflows.default_temporal_step_handler({"owner": "", "name": "s1"}))
+
+    # 2. default_temporal_step_handler skips cancelled workflow steps without running executor
+    wf_canc = workflows.create_workflow("alice", "Cancelled", [{"name": "s1", "input": {"prompt": "hi"}}])
+    step_id = wf_canc["steps"][0]["id"]
+    workflows.cancel_workflow(wf_canc["id"], owner="alice")
+    res_skip = asyncio.run(
+        workflows.default_temporal_step_handler(
+            {"id": step_id, "workflow_id": wf_canc["id"], "owner": "alice", "name": "s1", "input": {"prompt": "hi"}}
+        )
+    )
+    assert res_skip["ok"] is False and res_skip.get("cancelled") is True
+
+    # 3. Deepcopy isolates nested dicts/lists in shared_state and prevents failed step leak
+    wf_nested = workflows.create_workflow(
+        "alice",
+        "Nested State",
+        [{"name": "fail_step", "max_attempts": 1}, {"name": "ok_step"}],
+        max_concurrency=2,
+        state={"items": ["init"]},
+    )
+
+    async def _nested_exec(step: dict, st: dict) -> dict:
+        if step["name"] == "fail_step":
+            st["items"].append("leaked")
+            raise RuntimeError("boom")
+        await asyncio.sleep(0.02)
+        st["ok_flag"] = True
+        return {"ok": True}
+
+    wf_after = asyncio.run(workflows.resume_workflow(wf_nested["id"], executor=_nested_exec, owner="alice"))
+    assert wf_after is not None and wf_after["status"] == "failed"
+    assert wf_after["state"]["items"] == ["init"]
+    assert wf_after["state"].get("ok_flag") is True
+
+    # 4. ctx_index_tool checks _remote_ctx BEFORE local files, propagates PermissionError, and surfaces SSH errors
+    ws = tmp_path / "ws_r1"
+    ws.mkdir()
+    (ws / "shared.txt").write_text("LOCAL_HOST_SECRET", encoding="utf-8")
+    monkeypatch.setattr(tools, "WORKSPACE", ws)
+    tok = ctx_index.set_ctx_scope(session_id="s_r1", owner="alice", allow_legacy=False)
+    try:
+        monkeypatch.setattr(tools, "_remote_ctx", lambda: ("rem-host", "/srv/app"))
+
+        def _ssh_err(_host, _cmd, input_text=None):
+            return subprocess.CompletedProcess(args=["ssh"], returncode=255, stdout="", stderr="Permission denied")
+
+        monkeypatch.setattr(tools, "_ssh_exec", _ssh_err)
+        r_err = tools.ctx_index_tool("shared.txt")
+        assert r_err["ok"] is False and "Permission denied" in r_err["error"]
+
+        def _ssh_ok(_host, _cmd, input_text=None):
+            import json
+            return subprocess.CompletedProcess(
+                args=["ssh"], returncode=0, stdout=json.dumps({"kind": "ok", "content": "REMOTE_ONLY_VALUE"}), stderr=""
+            )
+
+        monkeypatch.setattr(tools, "_ssh_exec", _ssh_ok)
+        r_rem = tools.ctx_index_tool("shared.txt")
+        assert r_rem["ok"] is True
+        assert any("REMOTE_ONLY_VALUE" in str(h.get("snippet") or "") for h in tools.ctx_search("REMOTE_ONLY_VALUE")["hits"])
+        assert not tools.ctx_search("LOCAL_HOST_SECRET")["hits"]
+
+        # SSH edit_file rejects oversize remote file
+        def _ssh_edit_cap(_host, _cmd, input_text=None):
+            import json
+            return subprocess.CompletedProcess(
+                args=["ssh"],
+                returncode=0,
+                stdout=json.dumps({"ok": False, "error": "file exceeded 1024 byte edit limit"}),
+                stderr="",
+            )
+
+        monkeypatch.setattr(tools, "_ssh_exec", _ssh_edit_cap)
+        r_ed = tools.edit_file("huge.log", "a", "b")
+        assert r_ed["ok"] is False and "exceeded" in r_ed["error"]
+
+        # Local PermissionError is returned as error, not indexed as text
+        monkeypatch.setattr(tools, "_remote_ctx", lambda: None)
+        monkeypatch.setattr(tools, "_resolve", lambda _p: (_ for _ in ()).throw(PermissionError("sandbox denied")))
+        r_perm = tools.ctx_index_tool("../secret.env")
+        assert r_perm["ok"] is False and "sandbox denied" in r_perm["error"]
+    finally:
+        ctx_index.reset_ctx_scope(tok)
+
+    # 5. _normalize_openai_messages handles content=None, mid-stream orphaned tool, and unclosed tool_calls
+    assert core._merge_msg_content(None, "hello") == "hello"
+    assert core._merge_msg_content(None, None) == ""
+    tricky = [
+        {"role": "system", "content": "sys"},
+        {"role": "assistant", "content": "[Auto-compact checkpoint]"},
+        {"role": "tool", "tool_call_id": "orphan_1", "content": "stale tool"},
+        {"role": "user", "content": "next"},
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "c_unclosed", "type": "function", "function": {"name": "ls", "arguments": "{}"}}]},
+        {"role": "user", "content": "follow up"},
+    ]
+    norm = core._normalize_openai_messages(tricky)
+    assert [m["role"] for m in norm] == ["system", "user", "assistant", "user", "assistant", "user"]
+    assert all(m.get("role") != "tool" for m in norm)
+    assert "tool_calls" not in norm[4] and norm[4]["content"] == "[Tool call interrupted]"
+
+    # 6. EIS invalid bounds returns clarify_filters (never broad search), Cyrillic conflicts(), empty ordinal -> clarify_model
+    broad_calls: list[str] = []
+
+    async def _extract(txt: str):
+        return cf.rules(txt)
+
+    async def _read(name: str, args: dict):
+        broad_calls.append(name)
+        return {"items": []}
+
+    bad_ans = asyncio.run(eis_catalog.answer("Перчатки 0 oz до 0 руб", {}, _extract, _read))
+    assert bad_ans["action"] == "clarify_filters"
+    assert "oz" in bad_ans["conflicts"] and "max_rub" in bad_ans["conflicts"]
+    assert broad_calls == []
+
+    # Cyrillic model passes conflicts() when present in text
+    assert cf.conflicts("Перчатки Hard-Pro", cf.Filters(model="Перчатки Hard-Pro")) == []
+
+    # Empty/invalid choice model returns clarify_model instead of broad search
+    empty_ord = asyncio.run(eis_catalog.answer("Покажи первые", {"choices": [{"model": "   ", "oz": 14}]}, _extract, _read))
+    assert empty_ord["action"] == "clarify_model"
+    assert broad_calls == []
+

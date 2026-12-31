@@ -46,7 +46,11 @@ async def _run(check_only: bool = False) -> int:
 
     from temporalio.worker import Worker  # type: ignore
 
-    client = await _connect_with_retry(st["address"], st["namespace"], check_only=check_only)
+    try:
+        client = await _connect_with_retry(st["address"], st["namespace"], check_only=check_only)
+    except Exception as exc:  # noqa: BLE001
+        print(json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}))
+        return 1
     if check_only:
         print(json.dumps({"ok": True, **st}))
         return 0
@@ -59,7 +63,14 @@ async def _run(check_only: bool = False) -> int:
         workflows=[wf_cls],
         activities=[act_fn],
     )
-    await worker.run()
+    try:
+        await worker.run()
+    finally:
+        try:
+            from agent import core as agent_core
+            await agent_core.shutdown_mcp()
+        except Exception:
+            pass
     return 0
 
 

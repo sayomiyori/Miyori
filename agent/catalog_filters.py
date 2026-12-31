@@ -96,32 +96,46 @@ async def model_filters(text: str, model: str, cancel: asyncio.Event) -> Filters
     return Filters.model_validate_json(content)
 
 
+_SIZE_RE = re.compile(r"(\d+)\s*(?:oz\b|унци\w*)", re.I)
+_WEIGHT_RE = re.compile(r"(\d+)\s*(?:кг|kg)\b", re.I)
+
+
+def invalid_bounds(text: str) -> list[str]:
+    """Return constraint keys explicitly mentioned outside allowed numeric ranges."""
+    bad: list[str] = []
+    oz_vals = [int(m[1]) for m in _SIZE_RE.finditer(text)]
+    if oz_vals and not any(1 <= v <= 100 for v in oz_vals):
+        bad.append("oz")
+    price_vals = [int("".join(m[1].split())) for m in _BUDGET.finditer(text)]
+    if price_vals and not any(1 <= v <= 100_000_000 for v in price_vals):
+        bad.append("max_rub")
+    weight_vals = [int(m[1]) for m in _WEIGHT_RE.finditer(text)]
+    if weight_vals and not any(1 <= v <= 500 for v in weight_vals):
+        bad.append("weight_kg")
+    return sorted(bad)
+
+
 def rules(text: str) -> Filters:
     cities = re.findall(r"\b(симферопол|севастопол)\w*", text.lower())
     models = re.findall(r"\b[A-Za-z]+(?:-?[0-9]+[A-Za-z0-9.-]*| +[0-9]+\.[0-9]+)\b", text)
     ordinal = re.search(r"\b(перв|втор)\w*", text.lower())
     index = int(ordinal[1] == "втор") if ordinal and len(models) > 1 else -1
-    size = re.search(r"(\d+)\s*(?:oz\b|унци\w*)", text, re.I)
-    price = _BUDGET.search(text)
-    weight = re.search(r"(\d+)\s*(?:кг|kg)\b", text, re.I)
-    oz_val = int(size[1]) if size else None
-    if oz_val is not None and not (1 <= oz_val <= 100):
-        oz_val = None
-    price_val = int("".join(price[1].split())) if price else None
-    if price_val is not None and not (1 <= price_val <= 100_000_000):
-        price_val = None
-    weight_val = int(weight[1]) if weight else None
-    if weight_val is not None and not (1 <= weight_val <= 500):
-        weight_val = None
+    oz_valid = [int(m[1]) for m in _SIZE_RE.finditer(text) if 1 <= int(m[1]) <= 100]
+    price_valid = [
+        int("".join(m[1].split()))
+        for m in _BUDGET.finditer(text)
+        if 1 <= int("".join(m[1].split())) <= 100_000_000
+    ]
+    weight_valid = [int(m[1]) for m in _WEIGHT_RE.finditer(text) if 1 <= int(m[1]) <= 500]
     chosen_model = models[index].strip() if models and index < len(models) else None
     if chosen_model and (len(chosen_model) > 200 or any(ord(ch) < 32 or ord(ch) == 127 for ch in chosen_model)):
         chosen_model = None
     return Filters(
         city=("simferopol" if cities[-1] == "симферопол" else "sevastopol") if cities else None,
         model=chosen_model,
-        oz=oz_val,
-        max_rub=price_val,
-        weight_kg=weight_val,
+        oz=oz_valid[-1] if oz_valid else None,
+        max_rub=price_valid[-1] if price_valid else None,
+        weight_kg=weight_valid[-1] if weight_valid else None,
         usage="bag" if re.search(r"\bмеш(?:ок|к\w*)\b", text, re.I) else None,
     )
 
@@ -143,7 +157,7 @@ def conflicts(text: str, change: Filters) -> list[str]:
               if str(getattr(change, key)).casefold() != str(value).casefold()}
     if change.city and "city" not in stated:
         errors.add("city")
-    if change.model and (change.model.casefold() not in text.casefold() or not re.match(r"[a-z]", change.model, re.I)):
+    if change.model and (change.model.casefold() not in text.casefold() or not re.search(r"[A-Za-zА-Яа-яЁё0-9]", change.model)):
         errors.add("model")
     for key in ("oz", "weight_kg", "max_rub"):
         if getattr(change, key) and key not in stated:

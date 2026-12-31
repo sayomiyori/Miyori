@@ -887,16 +887,16 @@ def _align_split_to_user(roles: list[str], split: int, *, min_older: int = 2, bl
     while split > 0 and _blocked(split):
         split -= 1
     if split < n and roles[split] == "assistant":
-        fwd = split + 1
-        while fwd < n and (_blocked(fwd) or roles[fwd] != "user"):
-            fwd += 1
-        if fwd < n and not _blocked(fwd):
-            return fwd
         back = split - 1
         while back >= min_older and (_blocked(back) or roles[back] != "user"):
             back -= 1
         if back >= min_older and not _blocked(back):
             return back
+        fwd = split + 1
+        while fwd < n and (_blocked(fwd) or roles[fwd] != "user"):
+            fwd += 1
+        if fwd < n and not _blocked(fwd):
+            return fwd
     return split
 
 
@@ -998,8 +998,8 @@ def sessions(limit: int = 50, project_id: str | None = None,
     } for r in rows]
 
 
-def messages(session_id: str, limit: int = 500, before_id: int | None = None) -> list[dict]:
-    lim = max(1, min(int(limit or 500), 2000))
+def messages(session_id: str, limit: int | None = 500, before_id: int | None = None) -> list[dict]:
+    lim = max(1, min(500 if limit is None else int(limit), 2000))
     with closing(_con()) as con:
         if before_id is not None:
             bid = int(before_id)

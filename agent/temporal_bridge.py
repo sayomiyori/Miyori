@@ -185,11 +185,11 @@ if sdk_installed():
             for idx, st in enumerate(steps):
                 step_payload = st if isinstance(st, dict) else {"name": str(st)}
                 step_payload = {
+                    **step_payload,
                     "workflow_id": wf_id,
                     "owner": owner,
                     "session_id": session_id,
                     "step_idx": idx,
-                    **step_payload,
                 }
                 res = await _t_workflow.execute_activity(
                     run_miyori_step,

@@ -1083,14 +1083,16 @@ class _InlineThinkSplitter:
 
 
 def _merge_msg_content(a: Any, b: Any) -> Any:
-    if isinstance(a, str) and isinstance(b, str):
-        if not a:
-            return b
-        if not b:
-            return a
-        return f"{a}\n\n{b}"
+    a_val = "" if a is None else a
+    b_val = "" if b is None else b
+    if isinstance(a_val, str) and isinstance(b_val, str):
+        if not a_val:
+            return b_val
+        if not b_val:
+            return a_val
+        return f"{a_val}\n\n{b_val}"
     parts: list[Any] = []
-    for val in (a, b):
+    for val in (a_val, b_val):
         if isinstance(val, list):
             parts.extend(val)
         elif isinstance(val, str) and val:
@@ -1099,7 +1101,7 @@ def _merge_msg_content(a: Any, b: Any) -> Any:
 
 
 def _normalize_openai_messages(messages: list[dict]) -> list[dict]:
-    """Ensure strict role alternation for OpenAI/Jinja templates without mutating caller dicts."""
+    """Ensure strict role alternation and valid tool_call pairing without mutating caller dicts."""
     system_msgs: list[dict] = []
     body_msgs: list[dict] = []
     for m in messages:
@@ -1111,28 +1113,51 @@ def _normalize_openai_messages(messages: list[dict]) -> list[dict]:
         else:
             body_msgs.append(cleaned)
 
-    # Drop orphaned leading tool outputs before any assistant tool_calls turn
-    while body_msgs and body_msgs[0].get("role") == "tool":
-        body_msgs.pop(0)
-
     out: list[dict] = list(system_msgs)
-    if body_msgs and body_msgs[0].get("role") == "assistant":
-        out.append({"role": "user", "content": "[Conversation history checkpoint]"})
+    pending_tool_calls = False
+    saw_tool_result = False
+
+    def _close_unanswered_tool_calls() -> None:
+        nonlocal pending_tool_calls, saw_tool_result
+        if pending_tool_calls and not saw_tool_result and out and out[-1].get("role") == "assistant" and out[-1].get("tool_calls"):
+            out[-1].pop("tool_calls", None)
+            if not out[-1].get("content"):
+                out[-1]["content"] = "[Tool call interrupted]"
+        pending_tool_calls = False
+        saw_tool_result = False
 
     for msg in body_msgs:
         role = msg.get("role")
-        prev = out[-1] if out and out[-1].get("role") != "system" else None
+        if role == "tool":
+            if not pending_tool_calls:
+                continue
+            out.append(msg)
+            saw_tool_result = True
+            continue
+
+        _close_unanswered_tool_calls()
+        has_body = len(out) > len(system_msgs)
+        if not has_body and role == "assistant":
+            out.append({"role": "user", "content": "[Conversation history checkpoint]"})
+
+        prev = out[-1] if len(out) > len(system_msgs) else None
         if prev is not None and role == "user" and prev.get("role") == "user":
-            prev["content"] = _merge_msg_content(prev.get("content", ""), msg.get("content", ""))
+            prev["content"] = _merge_msg_content(prev.get("content"), msg.get("content"))
             continue
         if prev is not None and role == "assistant" and prev.get("role") == "assistant":
             if prev.get("tool_calls") or msg.get("tool_calls"):
                 out.append({"role": "user", "content": "[Continue]"})
                 out.append(msg)
             else:
-                prev["content"] = _merge_msg_content(prev.get("content", ""), msg.get("content", ""))
+                prev["content"] = _merge_msg_content(prev.get("content"), msg.get("content"))
+            if msg.get("tool_calls"):
+                pending_tool_calls = True
+                saw_tool_result = False
             continue
         out.append(msg)
+        if role == "assistant" and msg.get("tool_calls"):
+            pending_tool_calls = True
+            saw_tool_result = False
     return out
 
 
@@ -1618,17 +1643,17 @@ def _split_preserving_tool_pairs(items: list[dict], keep_tail: int) -> tuple[lis
     while split > 0 and items[split].get("role") == "tool":
         split -= 1
     if split < n and items[split].get("role") == "assistant":
-        fwd = split + 1
-        while fwd < n and items[fwd].get("role") != "user":
-            fwd += 1
-        if fwd < n:
-            split = fwd
+        back = split - 1
+        while back >= 2 and items[back].get("role") != "user":
+            back -= 1
+        if back >= 2:
+            split = back
         else:
-            back = split - 1
-            while back >= 2 and items[back].get("role") != "user":
-                back -= 1
-            if back >= 2:
-                split = back
+            fwd = split + 1
+            while fwd < n and items[fwd].get("role") != "user":
+                fwd += 1
+            if fwd < n:
+                split = fwd
     if split < 2 or split >= n:
         return [], items
     return items[:split], items[split:]
