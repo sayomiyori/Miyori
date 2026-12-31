@@ -93,6 +93,9 @@ async def lifespan(_app: FastAPI):
         with suppress(asyncio.CancelledError):
             await retention_task
         await core.cancel_all_active_turns()
+        await core.shutdown_http_clients()
+        await providers_mod.shutdown_http_clients()
+        ctx_index_mod.shutdown_http_clients()
         core.shutdown_mcp()
         core._shutdown_tool_pool()
 
@@ -157,10 +160,10 @@ def auth_info(request: Request, cred: HTTPBasicCredentials | None = Depends(secu
         raise HTTPException(503, "password is not configured")
     tok = request.cookies.get(COOKIE_NAME) or ""
     if tok:
-        uname = store.resolve_auth_token(tok)
-        if uname:
+        user_obj = store.resolve_auth_user(tok, admin_user=USER, include_prefs=False)
+        if user_obj is not None:
             check_csrf(request)
-            return store.get_user_public(uname, admin_user=USER)
+            return user_obj
     if cred is not None:
         auth_limiter.check(request, cred.username)
         user_obj = store.verify_user_credentials(cred.username, cred.password, admin_user=USER, admin_pass=PASS)
@@ -607,6 +610,9 @@ async def api_logout(request: Request) -> JSONResponse:
 
 @app.get("/api/auth/me")
 async def api_me(info: dict[str, Any] = Depends(auth_info)) -> JSONResponse:
+    if not info.get("prefs"):
+        prefs = await asyncio.to_thread(store.get_user_prefs, str(info["username"]))
+        info = {**info, "prefs": prefs}
     return JSONResponse({"user": _web_user(info)})
 
 
@@ -694,21 +700,26 @@ async def api_delete_user(username: str, info: dict[str, Any] = Depends(auth_inf
         raise HTTPException(400, "cannot delete bootstrap admin")
     # 1. Atomically revoke credentials, auth sessions, and pairing codes first so no new
     # turns or device pairings can start while active turns drain.
-    if not store.revoke_user_account(username):
+    revoked = await asyncio.to_thread(store.revoke_user_account, username)
+    if not revoked:
         raise HTTPException(404, "user not found")
-    devices_mod.purge_owner_devices(username)
+    await asyncio.to_thread(devices_mod.purge_owner_devices, username)
     # 2. Cooperatively cancel and wait for in-flight turns before purging data/files.
     await core.cancel_owner_turns_and_wait(owner=username, allow_legacy=False, timeout=5.0)
+
     # 3. Purge remaining SQLite rows, devices, Context Vault chunks, and workspace dirs.
-    store.purge_owner_data(username)
-    devices_mod.purge_owner_devices(username)
-    await asyncio.to_thread(ctx_index_mod.purge, username)
-    if store._VALID_USER_RE.fullmatch(username):
-        ws_root = core.WORKSPACE.resolve()
-        for rel_parent in ("users", "projects"):
-            target_dir = (ws_root / rel_parent / username).resolve()
-            if ws_root in target_dir.parents and target_dir.is_dir():
-                shutil.rmtree(target_dir, ignore_errors=True)
+    def _purge_deleted_user() -> None:
+        store.purge_owner_data(username)
+        devices_mod.purge_owner_devices(username)
+        ctx_index_mod.purge(username)
+        if store._VALID_USER_RE.fullmatch(username):
+            ws_root = core.WORKSPACE.resolve()
+            for rel_parent in ("users", "projects"):
+                target_dir = (ws_root / rel_parent / username).resolve()
+                if ws_root in target_dir.parents and target_dir.is_dir():
+                    shutil.rmtree(target_dir, ignore_errors=True)
+
+    await asyncio.to_thread(_purge_deleted_user)
     return JSONResponse({"ok": True})
 
 
@@ -1342,36 +1353,40 @@ async def api_plugins_toggle(
 
 @app.get("/api/mcp/catalog")
 async def api_mcp_catalog(_: str = Depends(auth)) -> JSONResponse:
-    src = _mcp_catalog_source()
-    try:
-        servers = (json.loads(src.read_text(encoding="utf-8")).get("servers") or {}) if src.is_file() else {}
-    except (OSError, ValueError):
-        servers = {}
-    ext_path = _extended_tool_path()
     snaps = {s.name: s.snapshot() for s in core._mcp_servers}
-    items: list[dict[str, Any]] = []
-    for name, spec in servers.items():
-        if not isinstance(spec, dict):
-            continue
-        url = str(spec.get("url") or "").strip()
-        cmd = str(spec.get("command") or "").strip()
-        unsupported = str(spec.get("unsupported_platform") or "").strip()
-        bin_ok = bool(url) or bool(cmd and (shutil.which(cmd, path=ext_path) or Path(cmd).is_file()))
-        snap = snaps.get(name)
-        items.append({
-            "name": name,
-            "transport": spec.get("transport") or ("streamable-http" if url else "stdio"),
-            "purpose": str(spec.get("purpose") or spec.get("reason") or ""),
-            "plugin": str(spec.get("plugin") or ""),
-            "enabled": not bool(spec.get("disabled")),
-            "available": bin_ok and not unsupported,
-            "unsupported_platform": unsupported,
-            "env_required": list(spec.get("env_required") or []),
-            "active": snap is not None and bool(snap.get("initialized")),
-            "tools_count": int(snap.get("tools_count") or 0) if snap else 0,
-            "circuit_state": str(snap.get("circuit_state") or "") if snap else "",
-        })
-    return JSONResponse({"ok": True, "source": str(src), "servers": items})
+
+    def _build_catalog() -> dict[str, Any]:
+        src = _mcp_catalog_source()
+        try:
+            servers = (json.loads(src.read_text(encoding="utf-8")).get("servers") or {}) if src.is_file() else {}
+        except (OSError, ValueError):
+            servers = {}
+        ext_path = _extended_tool_path()
+        items: list[dict[str, Any]] = []
+        for name, spec in servers.items():
+            if not isinstance(spec, dict):
+                continue
+            url = str(spec.get("url") or "").strip()
+            cmd = str(spec.get("command") or "").strip()
+            unsupported = str(spec.get("unsupported_platform") or "").strip()
+            bin_ok = bool(url) or bool(cmd and (shutil.which(cmd, path=ext_path) or Path(cmd).is_file()))
+            snap = snaps.get(name)
+            items.append({
+                "name": name,
+                "transport": spec.get("transport") or ("streamable-http" if url else "stdio"),
+                "purpose": str(spec.get("purpose") or spec.get("reason") or ""),
+                "plugin": str(spec.get("plugin") or ""),
+                "enabled": not bool(spec.get("disabled")),
+                "available": bin_ok and not unsupported,
+                "unsupported_platform": unsupported,
+                "env_required": list(spec.get("env_required") or []),
+                "active": snap is not None and bool(snap.get("initialized")),
+                "tools_count": int(snap.get("tools_count") or 0) if snap else 0,
+                "circuit_state": str(snap.get("circuit_state") or "") if snap else "",
+            })
+        return {"ok": True, "source": str(src), "servers": items}
+
+    return JSONResponse(await asyncio.to_thread(_build_catalog))
 
 
 @app.post("/api/mcp/catalog/{name}/toggle")
@@ -1381,28 +1396,32 @@ async def api_mcp_catalog_toggle(
     info: dict[str, Any] = Depends(auth_info_checked),
 ) -> JSONResponse:
     _require_admin(info)
-    ws_cfg = core.WORKSPACE / "mcp" / "servers.json"
-    src = _mcp_catalog_source()
-    if not src.is_file():
-        raise HTTPException(404, "mcp catalog not found")
-    try:
-        data = json.loads(src.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        raise HTTPException(500, f"failed to read mcp catalog: {exc}") from exc
-    servers = data.get("servers") or {}
-    spec = servers.get(name)
-    if not isinstance(spec, dict):
-        raise HTTPException(404, f"unknown mcp server: {name}")
-    if body.enabled and spec.get("unsupported_platform"):
-        raise HTTPException(400, f"{name} requires {spec['unsupported_platform']} (not supported on this host)")
-    spec["disabled"] = not body.enabled
-    ws_cfg.parent.mkdir(parents=True, exist_ok=True)
-    tmp = ws_cfg.with_name(f".{ws_cfg.name}.{os.getpid()}.{os.urandom(4).hex()}.tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    if os.name != "nt":
-        os.chmod(tmp, 0o600)
-    os.replace(tmp, ws_cfg)
-    enabled_names = _sync_mcp_config_from_catalog(ws_cfg, core.MCP_CONFIG)
+
+    def _toggle_catalog_file() -> list[str]:
+        ws_cfg = core.WORKSPACE / "mcp" / "servers.json"
+        src = _mcp_catalog_source()
+        if not src.is_file():
+            raise HTTPException(404, "mcp catalog not found")
+        try:
+            data = json.loads(src.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise HTTPException(500, f"failed to read mcp catalog: {exc}") from exc
+        servers = data.get("servers") or {}
+        spec = servers.get(name)
+        if not isinstance(spec, dict):
+            raise HTTPException(404, f"unknown mcp server: {name}")
+        if body.enabled and spec.get("unsupported_platform"):
+            raise HTTPException(400, f"{name} requires {spec['unsupported_platform']} (not supported on this host)")
+        spec["disabled"] = not body.enabled
+        ws_cfg.parent.mkdir(parents=True, exist_ok=True)
+        tmp = ws_cfg.with_name(f".{ws_cfg.name}.{os.getpid()}.{os.urandom(4).hex()}.tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        if os.name != "nt":
+            os.chmod(tmp, 0o600)
+        os.replace(tmp, ws_cfg)
+        return _sync_mcp_config_from_catalog(ws_cfg, core.MCP_CONFIG)
+
+    enabled_names = await asyncio.to_thread(_toggle_catalog_file)
     mcp_info = await core.reload_mcp()
     return JSONResponse({"ok": True, "name": name, "enabled": body.enabled, "configured": enabled_names, "mcp": mcp_info})
 
