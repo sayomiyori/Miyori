@@ -47,7 +47,7 @@ Miyori runs as a self-hosted single-host AI workspace behind a TLS/loopback reve
 
 ### 3.5 Supply Chain
 - `web/package.json` pins exact semver ranges (zero `"latest"`) with `postcss` security override `>= 8.5.23`.
-- All Dockerfiles and `docker-compose.yml` files under `config/` pin images by immutable `@sha256` digests; the 6 Miyori Python MCP sidecars run non-root with `cap_drop: [ALL]`, `no-new-privileges`, `mem_limit`, `pids_limit`, and `healthcheck`, while `mcp-browser` uses the digest-pinned upstream Playwright MCP image with capability and resource limits.
+- All Dockerfiles and `docker-compose.yml` files under `config/` pin images by immutable `@sha256` digests; the 6 Miyori Python MCP sidecars run non-root with `cap_drop: [ALL]`, `no-new-privileges`, `mem_limit`, `pids_limit`, and `healthcheck`, while `mcp-browser` uses the digest-pinned `h4ckf0r0day/obscura` headless Rust image with read-only rootfs, capability, and resource limits.
 - `config/mcp/servers.json` avoids host runtime `npx -y` package downloads.
 - Secret redaction covers case-insensitive env/token patterns across logs, approvals, and `.gitguardian.yaml` tracks repository scanning hygiene.
 
