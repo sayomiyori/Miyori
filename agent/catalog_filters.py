@@ -17,7 +17,7 @@ class Filters(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     city: Literal["simferopol", "sevastopol"] | None = None
-    model: str | None = Field(default=None, pattern=r"^[A-Za-z0-9][A-Za-z0-9 .-]{0,59}$")
+    model: str | None = Field(default=None, pattern=r"^\S(?:[^\x00-\x1f\x7f]{0,198}\S)?$")
     oz: int | None = Field(default=None, ge=1, le=100)
     max_rub: int | None = Field(default=None, ge=1, le=100_000_000)
     weight_kg: int | None = Field(default=None, ge=1, le=500)
@@ -104,12 +104,24 @@ def rules(text: str) -> Filters:
     size = re.search(r"(\d+)\s*(?:oz\b|унци\w*)", text, re.I)
     price = _BUDGET.search(text)
     weight = re.search(r"(\d+)\s*(?:кг|kg)\b", text, re.I)
+    oz_val = int(size[1]) if size else None
+    if oz_val is not None and not (1 <= oz_val <= 100):
+        oz_val = None
+    price_val = int("".join(price[1].split())) if price else None
+    if price_val is not None and not (1 <= price_val <= 100_000_000):
+        price_val = None
+    weight_val = int(weight[1]) if weight else None
+    if weight_val is not None and not (1 <= weight_val <= 500):
+        weight_val = None
+    chosen_model = models[index].strip() if models and index < len(models) else None
+    if chosen_model and (len(chosen_model) > 200 or any(ord(ch) < 32 or ord(ch) == 127 for ch in chosen_model)):
+        chosen_model = None
     return Filters(
         city=("simferopol" if cities[-1] == "симферопол" else "sevastopol") if cities else None,
-        model=models[index] if models and index < len(models) else None,
-        oz=int(size[1]) if size else None,
-        max_rub=int("".join(price[1].split())) if price else None,
-        weight_kg=int(weight[1]) if weight else None,
+        model=chosen_model,
+        oz=oz_val,
+        max_rub=price_val,
+        weight_kg=weight_val,
         usage="bag" if re.search(r"\bмеш(?:ок|к\w*)\b", text, re.I) else None,
     )
 

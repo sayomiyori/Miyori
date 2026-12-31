@@ -1725,10 +1725,10 @@ async def api_voice_turn(request: Request, user: str = Depends(auth)) -> JSONRes
     audio_b64 = ""
     media_type = ""
     if body.get("speak") and reply and voice_mod.voice_status()["tts_configured"]:
-        first_chunk = (voice_mod.split_sentences(reply) or [reply])[0]
+        spoken_text = " ".join(voice_mod.split_sentences(reply)) or reply
         tts_res = await asyncio.to_thread(
             voice_mod.synthesize_speech,
-            first_chunk,
+            spoken_text,
             voice=str(body.get("voice") or ""),
         )
         if tts_res.get("ok"):
@@ -1867,7 +1867,12 @@ async def api_drop(sid: str, user: str = Depends(auth)) -> JSONResponse:
 
 
 @app.get("/api/sessions/{sid}/messages")
-async def api_msgs(sid: str, user: str = Depends(auth)) -> JSONResponse:
+async def api_msgs(
+    sid: str,
+    limit: int = 500,
+    before_id: int | None = None,
+    user: str = Depends(auth),
+) -> JSONResponse:
     allow_leg = _allow_legacy(user)
     if not store.get_session(sid, owner=user, allow_legacy=allow_leg):
         raise HTTPException(404, "session not found")
@@ -1879,7 +1884,7 @@ async def api_msgs(sid: str, user: str = Depends(auth)) -> JSONResponse:
             if stage:
                 active_turn["stage"] = stage
             break
-    return JSONResponse({"messages": store.messages(sid), "active_turn": active_turn})
+    return JSONResponse({"messages": store.messages(sid, limit=limit, before_id=before_id), "active_turn": active_turn})
 
 
 # ---------------------------------------------------------------- projects & filesystem
@@ -3075,11 +3080,26 @@ async def api_workflow_cancel(wf_id: str, user: str = Depends(auth)) -> JSONResp
 
 @app.post("/api/workflows/{wf_id}/resume")
 async def api_workflow_resume(wf_id: str, user: str = Depends(auth)) -> JSONResponse:
+    allow_leg = _allow_legacy(user)
+    existing = await asyncio.to_thread(
+        workflows_mod.get_workflow,
+        wf_id,
+        user,
+        allow_legacy=allow_leg,
+    )
+    if existing is None:
+        raise HTTPException(404, "workflow not found")
+    executor = workflows_mod.make_default_executor(
+        owner=user,
+        admin_user=USER,
+        session_id=str(existing.get("session_id") or ""),
+        allow_legacy=allow_leg,
+    )
     wf = await workflows_mod.resume_workflow(
         wf_id,
-        executor=None,
+        executor=executor,
         owner=user,
-        allow_legacy=_allow_legacy(user),
+        allow_legacy=allow_leg,
     )
     if wf is None:
         raise HTTPException(404, "workflow not found")
