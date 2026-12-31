@@ -22,6 +22,7 @@ import {
   Ghost,
   Globe,
   Image as ImageIcon,
+  Loader2,
   LogOut,
   Menu,
   MessageSquare,
@@ -290,9 +291,12 @@ export function AppShell() {
 
   const [sid, setSid] = useState<string>("");
   const [messages, setMessages] = useState<UiChatMessage[]>([]);
+  const [loadingSession, setLoadingSession] = useState<SessionSummary | null>(null);
+  const [sessionLoadError, setSessionLoadError] = useState<{ session: SessionSummary; message: string } | null>(null);
   const [isRunning, setIsRunning] = useState(false);
   const [bgTurnId, setBgTurnId] = useState<string>("");
-  const [isCompacting, setIsCompacting] = useState(false);
+  const [compactingSids, setCompactingSids] = useState<string[]>([]);
+  const isCompacting = Boolean(sid && compactingSids.includes(sid));
   const [promptTokens, setPromptTokens] = useState(0);
   const [queuedFollowUp, setQueuedFollowUp] = useState("");
   const queuedPayloadRef = useRef<{ text: string; images: string[]; attachments: ChatAttachment[] } | null>(null);
@@ -328,7 +332,7 @@ export function AppShell() {
   const mobileDrawerRef = useRef<HTMLElement>(null);
   const restoredSidRef = useRef(false);
 
-  useFocusTrap(mobileDrawerRef, drawerOpen && !prefs.zenMode);
+  useFocusTrap(mobileDrawerRef, drawerOpen && !prefs.zenMode && !settingsOpen && !projectModalOpen && pendingApprovals.length === 0);
 
   useEffect(() => {
     if (!drawerOpen || typeof window === "undefined" || typeof window.matchMedia !== "function") return;
@@ -665,6 +669,7 @@ export function AppShell() {
       }
     };
     const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || settingsOpen || projectModalOpen || pendingApprovals.length > 0) return;
       if (e.key === "Escape") {
         setProjectMenuOpen(false);
         setMobileHeaderMenuOpen(false);
@@ -677,7 +682,7 @@ export function AppShell() {
       document.removeEventListener("mousedown", onDown);
       window.removeEventListener("keydown", onKey);
     };
-  }, [projectMenuOpen, mobileHeaderMenuOpen, drawerOpen]);
+  }, [projectMenuOpen, mobileHeaderMenuOpen, drawerOpen, settingsOpen, projectModalOpen, pendingApprovals.length]);
 
   // Initial auth check
   useEffect(() => {
@@ -875,6 +880,9 @@ export function AppShell() {
     setUser(null);
     setSid("");
     setMessages([]);
+    setLoadingSession(null);
+    setSessionLoadError(null);
+    setCompactingSids([]);
     setSessions([]);
     setProjects([]);
     setMemories([]);
@@ -970,6 +978,8 @@ export function AppShell() {
     setQueuedFollowUp("");
     detachActiveStream();
     setIsRunning(false);
+    setLoadingSession(null);
+    setSessionLoadError(null);
     setSid("");
     setMessages([]);
     setPromptTokens(0);
@@ -988,6 +998,11 @@ export function AppShell() {
     setTab("chat");
     setDrawerOpen(false);
     setSid(session.id);
+    setMessages([]);
+    setPromptTokens(0);
+    setPendingApprovals([]);
+    setSessionLoadError(null);
+    setLoadingSession(session);
     if (session.model) setSelectedModel(session.model);
     if (session.project_id) {
       prefs.setPref("activeProjectId", session.project_id);
@@ -999,6 +1014,8 @@ export function AppShell() {
         api.listApprovals(session.id).catch(() => ({ approvals: null as PendingApproval[] | null })),
       ]);
       if (runIdRef.current !== openRun) return;
+      setLoadingSession(null);
+      setSessionLoadError(null);
       const mapped = mapStoredMessages(res.messages || []);
       if (res.active_turn?.id) {
         setMessages(applyBackgroundStatus(mapped, res.active_turn));
@@ -1017,7 +1034,10 @@ export function AppShell() {
       }
     } catch (err) {
       if (runIdRef.current === openRun) {
-        toast.error(err instanceof Error ? err.message : "Failed to load session");
+        const msg = err instanceof Error ? err.message : ru ? "Не удалось загрузить диалог" : "Failed to load session";
+        setLoadingSession(null);
+        setSessionLoadError({ session, message: msg });
+        toast.error(msg);
       }
     }
   };
@@ -1031,6 +1051,8 @@ export function AppShell() {
       queueFollowUp("");
       await cancelActiveRun();
       setIsRunning(false);
+      setLoadingSession(null);
+      setSessionLoadError(null);
     }
     try {
       await api.deleteSession(sessionId);
@@ -1042,7 +1064,7 @@ export function AppShell() {
       await refreshSessions();
       broadcastSync("sessions_changed");
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Delete failed");
+      toast.error(err instanceof Error ? err.message : ru ? "Не удалось удалить диалог" : "Delete failed");
     }
   };
 
@@ -1055,7 +1077,7 @@ export function AppShell() {
       await refreshSessions();
       broadcastSync("sessions_changed");
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Rename failed");
+      toast.error(err instanceof Error ? err.message : ru ? "Не удалось переименовать диалог" : "Rename failed");
     }
   };
 
@@ -1064,18 +1086,17 @@ export function AppShell() {
       toast.info(ru ? "Сначала откройте или начните диалог." : "Open or start a thread before compacting.");
       return;
     }
-    if (isRunning || isCompacting) return;
+    if (isRunning || compactingSids.includes(sid)) return;
     const targetSid = sid;
-    const startRun = runIdRef.current;
-    setIsCompacting(true);
+    setCompactingSids((prev) => (prev.includes(targetSid) ? prev : [...prev, targetSid]));
     try {
       const res = await api.compactSession(targetSid, selectedModel);
-      if (sidRef.current !== targetSid || runIdRef.current !== startRun) return;
+      if (sidRef.current !== targetSid) return;
       if (!res.compacted) {
         toast.info(ru ? "Диалог ещё короткий — сжимать нечего." : "Thread is still short; nothing to compact yet.");
       } else {
         const refreshed = await api.getMessages(targetSid);
-        if (sidRef.current !== targetSid || runIdRef.current !== startRun) return;
+        if (sidRef.current !== targetSid) return;
         setMessages(mapStoredMessages(refreshed.messages || []));
         setPromptTokens(res.after_tokens || 0);
         await refreshMemories();
@@ -1086,9 +1107,9 @@ export function AppShell() {
         );
       }
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Compact failed");
+      toast.error(err instanceof Error ? err.message : ru ? "Не удалось сжать контекст" : "Compact failed");
     } finally {
-      setIsCompacting(false);
+      setCompactingSids((prev) => prev.filter((id) => id !== targetSid));
     }
   };
 
@@ -1204,6 +1225,8 @@ export function AppShell() {
     setQueuedFollowUp("");
     setEphemeralChat(next);
     setIsRunning(false);
+    setLoadingSession(null);
+    setSessionLoadError(null);
     setSid("");
     setMessages([]);
     setPromptTokens(0);
@@ -1349,6 +1372,9 @@ export function AppShell() {
               setQueuedFollowUp("");
               await cancelActiveRun();
               setIsRunning(false);
+              setLoadingSession(null);
+              setSessionLoadError(null);
+              setCompactingSids([]);
               setSid("");
               setMessages([]);
               await refreshSessions();
@@ -1388,9 +1414,9 @@ export function AppShell() {
           />
           <button
             type="button"
-            aria-label="Save thread title"
+            aria-label={ru ? "Сохранить название диалога" : "Save thread title"}
             onClick={() => void handleSaveRename(s.id)}
-            className="cursor-pointer text-[var(--ok)]"
+            className="inline-flex min-h-6 min-w-6 cursor-pointer items-center justify-center rounded text-[var(--ok)]"
           >
             <Check className="h-3.5 w-3.5" />
           </button>
@@ -1680,7 +1706,7 @@ export function AppShell() {
                               toast.error(e instanceof Error ? e.message : String(e));
                             }
                           }}
-                          className="cursor-pointer p-1 text-[var(--muted)] hover:text-[var(--danger)]"
+                          className="inline-flex min-h-6 min-w-6 cursor-pointer items-center justify-center rounded p-1 text-[var(--muted)] hover:text-[var(--danger)]"
                         >
                           <Trash2 className="h-3 w-3" />
                         </button>
@@ -1832,7 +1858,7 @@ export function AppShell() {
         <button
           type="button"
           onClick={() => prefs.setPref("zenMode", false)}
-          className="fixed right-3 top-3 z-50 cursor-pointer rounded-full border border-[var(--accent-border)] bg-[var(--surface)] px-3 py-1 text-xs font-medium text-[var(--accent)] shadow-lg"
+          className="fixed right-[max(0.75rem,env(safe-area-inset-right))] top-[max(0.75rem,env(safe-area-inset-top))] z-50 cursor-pointer rounded-full border border-[var(--accent-border)] bg-[var(--surface)] px-3 py-1 text-xs font-medium text-[var(--accent)] shadow-lg"
         >
           {t.zenExitBtn}
         </button>
@@ -2219,7 +2245,7 @@ export function AppShell() {
             <button
               type="button"
               onClick={() => void loadWorkspaceData()}
-              className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--text)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+              className="inline-flex min-h-6 shrink-0 cursor-pointer items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--text)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
             >
               <RefreshCw className="h-3 w-3" />
               <span>{ru ? "Повторить" : "Retry"}</span>
@@ -2227,15 +2253,49 @@ export function AppShell() {
           </div>
         )}
 
-        <main id="main-content" tabIndex={-1} className="flex min-h-0 flex-1 overflow-hidden focus:outline-none">
-          <div className="min-w-0 flex-1 overflow-hidden">
+        <main
+          id="main-content"
+          tabIndex={-1}
+          className="flex min-h-0 flex-1 overflow-hidden focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[var(--accent)]"
+        >
+          <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
+            {tab === "chat" && loadingSession && (
+              <div
+                role="status"
+                className="flex shrink-0 items-center justify-center gap-2 border-b border-[var(--border)] bg-[var(--surface-2)]/70 px-3 py-1.5 text-xs text-[var(--muted)]"
+              >
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
+                <span className="truncate">
+                  {ru ? `Загрузка диалога «${loadingSession.title}»…` : `Loading thread "${loadingSession.title}"…`}
+                </span>
+              </div>
+            )}
+            {tab === "chat" && sessionLoadError && (
+              <div
+                role="alert"
+                className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--danger)]/35 bg-[var(--accent-soft)] px-3 py-2 text-xs text-[var(--danger)]"
+              >
+                <span className="min-w-0 truncate">
+                  {ru ? "Не удалось загрузить диалог:" : "Failed to load thread:"} {sessionLoadError.message}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void handleOpenSession(sessionLoadError.session)}
+                  className="inline-flex min-h-6 shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-[var(--danger)]/40 bg-[var(--surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--text)] hover:border-[var(--accent)]"
+                >
+                  <RefreshCw className="h-3 w-3" />
+                  <span>{ru ? "Повторить" : "Retry"}</span>
+                </button>
+              </div>
+            )}
+            <div className="min-h-0 min-w-0 flex-1 overflow-hidden">
             {tab === "chat" && (
               <ChatView
                 catalogUrl={user?.eis_catalog}
                 sessionKey={sid || `proj:${effectiveProjectId || "root"}`}
                 messages={messages}
                 isRunning={isRunning}
-                isCompacting={isCompacting}
+                isCompacting={isCompacting || Boolean(loadingSession)}
                 models={models}
                 selectedModel={selectedModel}
                 onSelectModel={setSelectedModel}
@@ -2255,8 +2315,12 @@ export function AppShell() {
                 }}
                 queuedFollowUp={queuedFollowUp}
                 onQueueFollowUp={queueFollowUp}
-                onSendNow={(txt) => void handleSendNow(txt)}
-                onSendMessage={handleSendMessage}
+                onSendNow={(txt, imgs, atts) => void handleSendNow(txt, imgs, atts)}
+                onSendMessage={async (text, images, attachments) => {
+                  setLoadingSession(null);
+                  setSessionLoadError(null);
+                  await handleSendMessage(text, images, attachments);
+                }}
                 onCancelRun={() => void cancelActiveRun()}
                 onRegenerate={handleRegenerate}
                 onPinMemory={handlePinMemory}
@@ -2320,24 +2384,29 @@ export function AppShell() {
                 }}
               />
             )}
+            </div>
           </div>
 
-          {tab === "chat" && artifactDrawerOpen && (
-            <ArtifactDrawer
-              open={artifactDrawerOpen}
-              lang={prefs.lang}
-              mode={artifactMode}
-              onModeChange={setArtifactMode}
-              artifact={activeArtifact}
-              project={activeProject}
-              refreshSignal={filesRefreshTick}
-              targetPath={artifactTargetPath}
-              targetPathNonce={artifactTargetNonce}
-              onClose={() => {
-                setArtifactDrawerOpen(false);
-                setArtifactTargetPath("");
-              }}
-            />
+          {artifactDrawerOpen && (
+            <div className={tab === "chat" ? "contents" : "hidden"}>
+              <ArtifactDrawer
+                open={artifactDrawerOpen}
+                visible={tab === "chat"}
+                escapeDisabled={settingsOpen || projectModalOpen || pendingApprovals.length > 0}
+                lang={prefs.lang}
+                mode={artifactMode}
+                onModeChange={setArtifactMode}
+                artifact={activeArtifact}
+                project={activeProject}
+                refreshSignal={filesRefreshTick}
+                targetPath={artifactTargetPath}
+                targetPathNonce={artifactTargetNonce}
+                onClose={() => {
+                  setArtifactDrawerOpen(false);
+                  setArtifactTargetPath("");
+                }}
+              />
+            </div>
           )}
         </main>
       </div>
@@ -2382,6 +2451,9 @@ export function AppShell() {
             setQueuedFollowUp("");
             await cancelActiveRun();
             setIsRunning(false);
+            setLoadingSession(null);
+            setSessionLoadError(null);
+            setCompactingSids([]);
             setSid("");
             setMessages([]);
             await refreshSessions();

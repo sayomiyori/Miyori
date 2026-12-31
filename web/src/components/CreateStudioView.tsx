@@ -22,10 +22,10 @@ function StudioThumbnail({ item, ru }: { item: MediaItem; ru: boolean }) {
         </span>
       ) : item.kind === "video" ? (
         <video src={mediaHref(item.url)} muted playsInline preload="none"
-          className="h-full w-full object-contain" onError={() => setUnavailable(true)} />
+          className="h-full w-full object-contain p-2" onError={() => setUnavailable(true)} />
       ) : (
         <img src={mediaHref(item.url)} alt="" loading="lazy" decoding="async"
-          className="h-full w-full object-contain" onError={() => setUnavailable(true)} />
+          className="h-full w-full object-contain p-2" onError={() => setUnavailable(true)} />
       )}
     </div>
   );
@@ -65,6 +65,7 @@ export function CreateStudioView({
   const [variants, setVariants] = useState<1 | 2 | 3 | 4>(1);
   const [sourceImage, setSourceImage] = useState("");
   const [running, setRunning] = useState(false);
+  const [askingAgent, setAskingAgent] = useState(false);
   const [lastOutput, setLastOutput] = useState("");
   const [previewItem, setPreviewItem] = useState<MediaItem | null>(null);
   const previewDialogRef = useRef<HTMLDivElement>(null);
@@ -111,7 +112,11 @@ export function CreateStudioView({
   useEffect(() => {
     if (!previewItem) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setPreviewItem(null);
+      if (e.defaultPrevented) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setPreviewItem(null);
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -119,12 +124,12 @@ export function CreateStudioView({
 
   const modelChoices: Record<"image" | "video" | "upscale", { id: string; label: string }[]> = {
     image: [
-      { id: "", label: ru ? "Авто (router default)" : "Auto (router default)" },
+      { id: "", label: ru ? "Авто (по умолчанию)" : "Auto (router default)" },
       { id: "flux2-klein", label: "flux2-klein" },
       { id: "z-image-turbo", label: "z-image-turbo" },
     ],
     video: [
-      { id: "", label: ru ? "Авто (router default)" : "Auto (router default)" },
+      { id: "", label: ru ? "Авто (по умолчанию)" : "Auto (router default)" },
       { id: "minimax-h3", label: "minimax-h3" },
       { id: "minimax-h3-fast", label: "minimax-h3-fast" },
       { id: "minimax-h3-full", label: ru ? "minimax-h3-full (24GB HQ, без сжатия)" : "minimax-h3-full (24GB HQ)" },
@@ -144,6 +149,7 @@ export function CreateStudioView({
 
   const switchMode = (next: "image" | "video" | "upscale" | "studio2k") => {
     setMode(next);
+    setLastOutput("");
     if (next !== "studio2k") {
       const valid = modelChoices[next].some((m) => m.id === modelPreset);
       if (!valid) setModelPreset("");
@@ -373,35 +379,41 @@ export function CreateStudioView({
   };
 
   const handleAskAgent = async () => {
-    if (mode === "upscale") {
-      if (!sourceImage.trim()) return;
-      let targetPath = sourceImage;
-      if (sourceImage.startsWith("data:")) {
-        try {
-          const resp = await fetch(sourceImage);
-          const blob = await resp.blob();
-          const ext = blob.type.split("/")[1]?.replace("jpeg", "jpg") || "png";
-          const file = new File([blob], `studio-source-${Date.now()}.${ext}`, { type: blob.type || "image/png" });
-          const uploaded = await api.uploadWorkspaceFile(file);
-          targetPath = uploaded.workspace_path;
-        } catch (e) {
-          toast.error(e instanceof Error ? e.message : ru ? "Не удалось загрузить исходник" : "Failed to upload source image");
-          return;
+    if (askingAgent || running) return;
+    setAskingAgent(true);
+    try {
+      if (mode === "upscale") {
+        if (!sourceImage.trim()) return;
+        let targetPath = sourceImage;
+        if (sourceImage.startsWith("data:")) {
+          try {
+            const resp = await fetch(sourceImage);
+            const blob = await resp.blob();
+            const ext = blob.type.split("/")[1]?.replace("jpeg", "jpg") || "png";
+            const file = new File([blob], `studio-source-${Date.now()}.${ext}`, { type: blob.type || "image/png" });
+            const uploaded = await api.uploadWorkspaceFile(file);
+            targetPath = uploaded.workspace_path;
+          } catch (e) {
+            toast.error(e instanceof Error ? e.message : ru ? "Не удалось загрузить исходник" : "Failed to upload source image");
+            return;
+          }
         }
+        onSendPromptToChat(
+          ru
+            ? `Выполни апскейл изображения (${scale}x${modelPreset ? `, модель ${modelPreset}` : ""}) через mcp__comfy__upscale_image для: ${targetPath}`
+            : `Upscale image (${scale}x${modelPreset ? `, model ${modelPreset}` : ""}) via mcp__comfy__upscale_image for path: ${targetPath}`,
+        );
+        return;
       }
+      if (!prompt.trim()) return;
       onSendPromptToChat(
         ru
-          ? `Выполни апскейл изображения (${scale}x${modelPreset ? `, модель ${modelPreset}` : ""}) через mcp__comfy__upscale_image для: ${targetPath}`
-          : `Upscale image (${scale}x${modelPreset ? `, model ${modelPreset}` : ""}) via mcp__comfy__upscale_image for path: ${targetPath}`,
+          ? `Доработай и запусти генерацию (${mode}) на GPU 2 через mcp__comfy по описанию: ${prompt}`
+          : `Refine and run this ${mode} job on GPU 2 via mcp__comfy: ${prompt}`,
       );
-      return;
+    } finally {
+      setAskingAgent(false);
     }
-    if (!prompt.trim()) return;
-    onSendPromptToChat(
-      ru
-        ? `Доработай и запусти генерацию (${mode}) на GPU 2 через mcp__comfy по описанию: ${prompt}`
-        : `Refine and run this ${mode} job on GPU 2 via mcp__comfy: ${prompt}`,
-    );
   };
 
   return (
@@ -542,7 +554,7 @@ export function CreateStudioView({
                           {ru ? "Очистить всё" : "Clear all"}
                         </button>
                       </div>
-                      <div className="grid grid-cols-3 gap-2 sm:grid-cols-4">
+                      <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
                         {studioSources.map((srcItem) => (
                           <div
                             key={srcItem.id}
@@ -559,7 +571,7 @@ export function CreateStudioView({
                                 setStudioSources((prev) => prev.filter((x) => x.id !== srcItem.id))
                               }
                               aria-label={ru ? "Удалить" : "Remove"}
-                              className="absolute top-0.5 right-0.5 cursor-pointer rounded-full bg-black/70 p-0.5 text-white hover:bg-black"
+                              className="absolute top-0.5 right-0.5 inline-flex min-h-6 min-w-6 cursor-pointer items-center justify-center rounded-full bg-black/70 p-0.5 text-white hover:bg-black"
                             >
                               <X className="h-3 w-3" />
                             </button>
@@ -609,7 +621,7 @@ export function CreateStudioView({
                   </p>
                 </div>
 
-                <div className="grid grid-cols-3 gap-2">
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
                   <div>
                     <label htmlFor="sf-size" className="mb-1 block text-[11px] text-[var(--muted)]">
                       {ru ? "Холст" : "Canvas"}
@@ -750,7 +762,7 @@ export function CreateStudioView({
                   />
                 </div>
 
-                <div className="grid grid-cols-3 gap-2">
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
                   <div>
                     <label htmlFor="studio-ratio" className="mb-1 block text-[11px] text-[var(--muted)]">{ru ? "Формат" : "Aspect"}</label>
                     <select
@@ -918,11 +930,11 @@ export function CreateStudioView({
               {mode !== "studio2k" && (
               <button
                 type="button"
-                disabled={mode === "upscale" ? !sourceImage.trim() : !prompt.trim()}
+                disabled={askingAgent || running || (mode === "upscale" ? !sourceImage.trim() : !prompt.trim())}
                 onClick={() => void handleAskAgent()}
                 className="cursor-pointer rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 text-xs font-medium text-[var(--text-2)] hover:border-[var(--accent)] disabled:opacity-45"
               >
-                {ru ? "Через агента" : "Ask Agent"}
+                {askingAgent ? (ru ? "Отправка…" : "Sending…") : ru ? "Через агента" : "Ask Agent"}
               </button>
               )}
             </div>
@@ -957,11 +969,22 @@ export function CreateStudioView({
               </div>
             </div>
             {gallery.length === 0 ? (
-              <p className="grid min-h-48 place-items-center rounded-xl border border-dashed border-[var(--border)] p-4 text-center text-sm text-[var(--muted)]">
-                {galleryFilter === "all"
-                  ? (ru ? "Здесь появятся созданные и обработанные файлы" : "Generated and processed files will appear here")
-                  : (ru ? "В этой категории пока нет результатов" : "No results in this category yet")}
-              </p>
+              <div className="flex min-h-48 flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-[var(--border)] p-4 text-center text-sm text-[var(--muted)]">
+                <p>
+                  {galleryFilter === "all"
+                    ? (ru ? "Здесь появятся созданные и обработанные файлы" : "Generated and processed files will appear here")
+                    : (ru ? "В этой категории пока нет результатов" : "No results in this category yet")}
+                </p>
+                {galleryFilter !== "all" && (
+                  <button
+                    type="button"
+                    onClick={() => setGalleryFilter("all")}
+                    className="cursor-pointer rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium text-[var(--text)] hover:border-[var(--accent)]"
+                  >
+                    {ru ? "Сбросить фильтр" : "Reset filter"}
+                  </button>
+                )}
+              </div>
             ) : (
               <div className="grid gap-4" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(min(100%, 228px), 1fr))" }}>
                 {gallery.map((item) => {
@@ -1012,17 +1035,20 @@ export function CreateStudioView({
       </div>
 
       {previewItem && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-xs"
-          onClick={() => setPreviewItem(null)}
-        >
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+          <button
+            type="button"
+            tabIndex={-1}
+            aria-label={ru ? "Закрыть предпросмотр" : "Close preview"}
+            onClick={() => setPreviewItem(null)}
+            className="absolute inset-0 cursor-default bg-black/80 backdrop-blur-xs"
+          />
           <div
             ref={previewDialogRef}
             role="dialog"
             aria-modal="true"
             aria-label={previewItem.name}
-            className="flex max-h-[92vh] max-w-[92vw] flex-col overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface)] shadow-2xl"
-            onClick={(e) => e.stopPropagation()}
+            className="relative z-10 flex max-h-[92vh] max-w-[92vw] flex-col overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface)] shadow-2xl"
           >
             <div className="flex items-center justify-between gap-3 border-b border-[var(--border)] px-4 py-2.5 text-xs">
               <span className="truncate font-mono text-[var(--text)]">{previewItem.name}</span>
@@ -1048,7 +1074,7 @@ export function CreateStudioView({
                   type="button"
                   onClick={() => setPreviewItem(null)}
                   aria-label={ru ? "Закрыть" : "Close"}
-                  className="cursor-pointer rounded-lg p-1 text-[var(--muted)] hover:bg-[var(--surface-2)] hover:text-[var(--text)]"
+                  className="inline-flex min-h-6 min-w-6 cursor-pointer items-center justify-center rounded-lg p-1 text-[var(--muted)] hover:bg-[var(--surface-2)] hover:text-[var(--text)]"
                 >
                   <X className="h-4 w-4" />
                 </button>

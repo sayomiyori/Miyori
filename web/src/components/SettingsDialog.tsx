@@ -251,7 +251,7 @@ export function SettingsDialog({
           </nav>
 
           {/* Right Content Pane — each tab mounts and fetches data lazily only when active */}
-          <div className="min-w-0 flex-1 overflow-y-auto p-4 text-sm sm:p-6">
+          <div className="min-w-0 flex-1 overflow-y-auto overscroll-contain p-4 text-sm sm:p-6">
             {q && (
               <div className="mb-4 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-3 text-xs">
                 {matchingTabs.length > 0 ? (

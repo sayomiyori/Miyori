@@ -98,7 +98,7 @@ interface ChatViewProps {
   onOpenPermissionSettings: () => void;
   queuedFollowUp: string;
   onQueueFollowUp: (txt: string, images?: string[], attachments?: ChatAttachment[]) => void;
-  onSendNow?: (text?: string) => void;
+  onSendNow?: (text?: string, images?: string[], attachments?: ChatAttachment[]) => void;
   onSendMessage: (text: string, images: string[], attachments?: ChatAttachment[]) => Promise<void>;
   onCancelRun: () => void;
   onRegenerate: (assistantMsgId: string) => void;
@@ -713,7 +713,7 @@ const MiyoriAssistantMessage = React.memo(function MiyoriAssistantMessage({
                     rel="noopener noreferrer"
                     aria-label={ru ? "Открыть в браузере" : "Open in browser"}
                     title={ru ? "Открыть в браузере" : "Open in browser"}
-                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[var(--text-2)] hover:bg-[var(--surface-2)] hover:text-[var(--accent)]"
+                    className="inline-flex min-h-6 min-w-6 items-center justify-center gap-1 rounded px-1.5 py-0.5 text-[var(--text-2)] hover:bg-[var(--surface-2)] hover:text-[var(--accent)]"
                   >
                     <Eye className="h-3 w-3" />
                   </a>
@@ -721,7 +721,7 @@ const MiyoriAssistantMessage = React.memo(function MiyoriAssistantMessage({
                     href={m.downloadUrl}
                     download={m.name}
                     aria-label={ru ? `Скачать ${m.name}` : `Download ${m.name}`}
-                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[var(--text-2)] hover:bg-[var(--surface-2)] hover:text-[var(--accent)]"
+                    className="inline-flex min-h-6 min-w-6 items-center justify-center gap-1 rounded px-1.5 py-0.5 text-[var(--text-2)] hover:bg-[var(--surface-2)] hover:text-[var(--accent)]"
                     title={ru ? "Скачать" : "Download"}
                   >
                     <Download className="h-3 w-3" />
@@ -978,9 +978,9 @@ const MiyoriAssistantMessage = React.memo(function MiyoriAssistantMessage({
 
       {/* Actions row */}
       <div className="flex flex-wrap items-center justify-end gap-1 px-1 text-[11px] text-[var(--muted)] sm:text-xs">
-        {!isStreaming && msg.text.trim() && (
+        {!isStreaming && (msg.text.trim() || msg.error) && (
           <div className="flex flex-wrap items-center gap-0.5 sm:gap-1">
-            {ttsEnabled && (
+            {msg.text.trim() && ttsEnabled && (
               <button
                 type="button"
                 onClick={toggleSpeak}
@@ -994,20 +994,22 @@ const MiyoriAssistantMessage = React.memo(function MiyoriAssistantMessage({
                 <span className="hidden sm:inline">{speaking ? (ru ? "Стоп" : "Stop") : ru ? "Озвучить" : "Read"}</span>
               </button>
             )}
-            <button
-              type="button"
-              onClick={async () => {
-                const ok = await copyText(msg.text);
-                if (ok) toast.success(String(t.copied));
-                else toast.error(ru ? "Не удалось скопировать" : "Copy failed");
-              }}
-              aria-label={String(t.copy)}
-              title={String(t.copy)}
-              className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-1.5 text-[11px] hover:bg-[var(--surface-2)] hover:text-[var(--text)] sm:py-1"
-            >
-              <Copy className="h-3.5 w-3.5 sm:h-3 sm:w-3" />
-              <span className="hidden sm:inline">{t.copy}</span>
-            </button>
+            {msg.text.trim() && (
+              <button
+                type="button"
+                onClick={async () => {
+                  const ok = await copyText(msg.text);
+                  if (ok) toast.success(String(t.copied));
+                  else toast.error(ru ? "Не удалось скопировать" : "Copy failed");
+                }}
+                aria-label={String(t.copy)}
+                title={String(t.copy)}
+                className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-1.5 text-[11px] hover:bg-[var(--surface-2)] hover:text-[var(--text)] sm:py-1"
+              >
+                <Copy className="h-3.5 w-3.5 sm:h-3 sm:w-3" />
+                <span className="hidden sm:inline">{t.copy}</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() => onRegenerate(msg.id)}
@@ -1018,32 +1020,36 @@ const MiyoriAssistantMessage = React.memo(function MiyoriAssistantMessage({
               <RefreshCw className="h-3.5 w-3.5 sm:h-3 sm:w-3" />
               <span className="hidden sm:inline">{t.regenerate}</span>
             </button>
-            <button
-              type="button"
-              onClick={() => onPinMemory(msg.text)}
-              aria-label={String(t.pinMemory)}
-              title={String(t.pinMemory)}
-              className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-1.5 text-[11px] hover:bg-[var(--surface-2)] hover:text-[var(--text)] sm:py-1"
-            >
-              <BookmarkPlus className="h-3.5 w-3.5 sm:h-3 sm:w-3" />
-              <span className="hidden sm:inline">{t.pinMemory}</span>
-            </button>
-            <button
-              type="button"
-              onClick={() =>
-                onOpenArtifact({
-                  title: "response.md",
-                  language: "markdown",
-                  content: msg.text,
-                })
-              }
-              aria-label={String(t.toCanvas)}
-              title={String(t.toCanvas)}
-              className="hidden cursor-pointer items-center gap-1 rounded-lg px-2 py-1 text-[11px] hover:bg-[var(--surface-2)] hover:text-[var(--text)] sm:inline-flex"
-            >
-              <Code2 className="h-3 w-3" />
-              <span>{t.toCanvas}</span>
-            </button>
+            {msg.text.trim() && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => onPinMemory(msg.text)}
+                  aria-label={String(t.pinMemory)}
+                  title={String(t.pinMemory)}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-1.5 text-[11px] hover:bg-[var(--surface-2)] hover:text-[var(--text)] sm:py-1"
+                >
+                  <BookmarkPlus className="h-3.5 w-3.5 sm:h-3 sm:w-3" />
+                  <span className="hidden sm:inline">{t.pinMemory}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onOpenArtifact({
+                      title: "response.md",
+                      language: "markdown",
+                      content: msg.text,
+                    })
+                  }
+                  aria-label={String(t.toCanvas)}
+                  title={String(t.toCanvas)}
+                  className="hidden cursor-pointer items-center gap-1 rounded-lg px-2 py-1 text-[11px] hover:bg-[var(--surface-2)] hover:text-[var(--text)] sm:inline-flex"
+                >
+                  <Code2 className="h-3 w-3" />
+                  <span>{t.toCanvas}</span>
+                </button>
+              </>
+            )}
           </div>
         )}
       </div>
@@ -1473,6 +1479,7 @@ export function ChatView(props: ChatViewProps) {
   const fileRef = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const agentMenuRef = useRef<HTMLDivElement>(null);
+  const agentPopoverRef = useRef<HTMLDivElement>(null);
   const historyRef = useRef<HTMLDivElement>(null);
   const mobileToolsRef = useRef<HTMLDivElement>(null);
   const heroStageWrapRef = useRef<HTMLDivElement>(null);
@@ -1581,7 +1588,12 @@ export function ChatView(props: ChatViewProps) {
     if (!agentMenuOpen && !historyOpen && !mobileToolsOpen) return;
     const onDown = (e: MouseEvent) => {
       const target = e.target as Node;
-      if (agentMenuOpen && agentMenuRef.current && !agentMenuRef.current.contains(target)) {
+      if (
+        agentMenuOpen &&
+        agentMenuRef.current &&
+        !agentMenuRef.current.contains(target) &&
+        (!agentPopoverRef.current || !agentPopoverRef.current.contains(target))
+      ) {
         setAgentMenuOpen(false);
       }
       if (historyOpen && historyRef.current && !historyRef.current.contains(target)) {
@@ -2376,7 +2388,7 @@ export function ChatView(props: ChatViewProps) {
                     type="button"
                     onClick={() => onQueueFollowUp("")}
                     aria-label={ru ? "Убрать из очереди" : "Remove from queue"}
-                    className="cursor-pointer text-[var(--muted)] hover:text-[var(--danger)]"
+                    className="inline-flex min-h-6 min-w-6 cursor-pointer items-center justify-center rounded text-[var(--muted)] hover:text-[var(--danger)]"
                   >
                     <X className="h-3.5 w-3.5" />
                   </button>
@@ -2468,7 +2480,7 @@ export function ChatView(props: ChatViewProps) {
                     <button
                       type="button"
                       onClick={() => setPendingAttachments((p) => p.filter((_, i) => i !== idx))}
-                      className="cursor-pointer rounded-full p-0.5 text-[var(--muted)] hover:text-[var(--danger)]"
+                      className="inline-flex min-h-6 min-w-6 cursor-pointer items-center justify-center rounded-full p-0.5 text-[var(--muted)] hover:text-[var(--danger)]"
                       aria-label={ru ? "Убрать файл" : "Remove file"}
                     >
                       <X className="h-3 w-3" />
@@ -2513,6 +2525,190 @@ export function ChatView(props: ChatViewProps) {
                     </button>
                   </div>
                 ))}
+              </div>
+            )}
+
+            {/* Agent Mode / Orchestrator / Auto-Review Popover (outside .miyori-card to avoid backdrop-filter containing block) */}
+            {agentMenuOpen && (
+              <div
+                ref={agentPopoverRef}
+                className="miyori-pop-up-right absolute bottom-full left-0 right-0 z-40 mb-2 max-h-[70dvh] overflow-y-auto overscroll-contain rounded-2xl border border-[var(--border-strong)] bg-[var(--surface)] p-3 text-xs shadow-2xl sm:left-auto sm:w-80 sm:max-w-[92vw]"
+              >
+                <div className="mb-2 flex items-center justify-between">
+                  <span className="font-semibold text-[var(--text)]">
+                    {ru ? "Режим работы агента" : "Agent Mode"}
+                  </span>
+                  <button
+                    type="button"
+                    aria-label={ru ? "Закрыть меню режима агента" : "Close agent mode menu"}
+                    onClick={() => setAgentMenuOpen(false)}
+                    className="inline-flex min-h-6 min-w-6 cursor-pointer items-center justify-center rounded p-0.5 text-[var(--muted)] hover:text-[var(--text)]"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-3 gap-1 rounded-xl bg-[var(--surface-2)] p-1">
+                  {(
+                    [
+                      ["direct", ru ? "Обычный" : "Direct"],
+                      ["orchestrator", ru ? "Оркестратор" : "Orchestrator"],
+                      ["auto_review", ru ? "Авто-ревью" : "Auto-Review"],
+                    ] as const
+                  ).map(([id, label]) => (
+                    <button
+                      key={id}
+                      type="button"
+                      onClick={() => switchAgentMode(id)}
+                      className={`cursor-pointer rounded-lg px-2 py-1.5 text-[11px] font-medium transition-colors ${
+                        agentMode === id
+                          ? "bg-[var(--surface)] text-[var(--accent)] shadow-xs"
+                          : "text-[var(--muted)] hover:text-[var(--text)]"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+
+                {agentMode === "direct" && (
+                  <p className="mt-2.5 text-[11px] leading-relaxed text-[var(--muted)]">
+                    {ru
+                      ? "Выбранная модель отвечает напрямую и сама вызывает инструменты без субагентов и пост-ревью."
+                      : "The selected model handles the turn directly with tools."}
+                  </p>
+                )}
+
+                {agentMode === "orchestrator" && (
+                  <div className="mt-2.5 space-y-2">
+                    <div className="rounded-lg border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--accent)]">
+                      {ru
+                        ? "Лид (план) · Субагент (файлы, Shell, MCP)"
+                        : "Lead (plan) · Subagent (files, Shell, MCP)"}
+                    </div>
+                    <label className="block space-y-1">
+                      <span className="text-[11px] text-[var(--muted)]">
+                        {ru ? "Оркестратор (Лид)" : "Orchestrator (Lead)"}
+                      </span>
+                      <select
+                        value={orchestratorModel}
+                        disabled={!isAdmin}
+                        onChange={(e) => onChangeOrchestratorModel(e.target.value)}
+                        className="h-8 w-full rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 text-xs text-[var(--text)] disabled:opacity-50"
+                      >
+                        <option value="">{ru ? "— Выберите модель —" : "— Select model —"}</option>
+                        {models.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.label}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="block space-y-1">
+                      <span className="text-[11px] text-[var(--muted)]">
+                        {ru ? "Субагент (Воркер)" : "Subagent (Worker)"}
+                      </span>
+                      <select
+                        value={workerModel || defaultLocalId}
+                        onChange={(e) => onChangeWorkerModel(e.target.value)}
+                        className="h-8 w-full rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 text-xs text-[var(--text)]"
+                      >
+                        {models.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.label}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
+                )}
+
+                {agentMode === "auto_review" && (
+                  <div className="mt-2.5 space-y-2">
+                    <div className="rounded-lg border border-[var(--ok)]/40 bg-[var(--ok)]/10 px-2.5 py-1.5 text-[11px] font-medium text-[var(--ok)]">
+                      {ru
+                        ? "Исполнитель · Ревьюер · Исправления"
+                        : "Worker · Reviewer · Fixes"}
+                    </div>
+                    <label className="block space-y-1">
+                      <span className="text-[11px] text-[var(--muted)]">
+                        {ru ? "Модель-ревьюер" : "Reviewer model"}
+                      </span>
+                      <select
+                        value={reviewModel}
+                        disabled={!isAdmin}
+                        onChange={(e) => onChangeReviewModel(e.target.value)}
+                        className="h-8 w-full rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 text-xs text-[var(--text)] disabled:opacity-50"
+                      >
+                        <option value="">{ru ? "— Выберите ревьюера —" : "— Select reviewer —"}</option>
+                        {models.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.label}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] text-[var(--muted)]">{ru ? "Запуск:" : "Trigger:"}</span>
+                      <div className="flex rounded-lg bg-[var(--surface-2)] p-0.5 text-[11px]">
+                        <button
+                          type="button"
+                          onClick={() => onChangeAutoReviewTrigger("after_edits")}
+                          className={`cursor-pointer rounded-md px-2 py-0.5 ${
+                            autoReviewTrigger === "after_edits"
+                              ? "bg-[var(--surface)] text-[var(--accent)] font-medium"
+                              : "text-[var(--muted)]"
+                          }`}
+                        >
+                          {ru ? "После правок" : "After edits"}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onChangeAutoReviewTrigger("always")}
+                          className={`cursor-pointer rounded-md px-2 py-0.5 ${
+                            autoReviewTrigger === "always"
+                              ? "bg-[var(--surface)] text-[var(--accent)] font-medium"
+                              : "text-[var(--muted)]"
+                          }`}
+                        >
+                          {ru ? "Всегда" : "Always"}
+                        </button>
+                      </div>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] text-[var(--muted)]">{ru ? "Макс. кругов:" : "Max rounds:"}</span>
+                      <div className="flex rounded-lg bg-[var(--surface-2)] p-0.5 text-[11px]">
+                        {([1, 2, 3] as const).map((r) => (
+                          <button
+                            key={r}
+                            type="button"
+                            onClick={() => onChangeAutoReviewMaxRounds(r)}
+                            className={`cursor-pointer rounded-md px-2 py-0.5 ${
+                              autoReviewMaxRounds === r
+                                ? "bg-[var(--surface)] text-[var(--accent)] font-medium"
+                                : "text-[var(--muted)]"
+                            }`}
+                          >
+                            {r} {ru ? (r === 1 ? "круг" : "круга") : r === 1 ? "round" : "rounds"}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                <div className="mt-2.5 border-t border-[var(--border)] pt-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAgentMenuOpen(false);
+                      onOpenProvidersSettings();
+                    }}
+                    className="cursor-pointer rounded-md px-1.5 py-0.5 text-[11px] font-medium text-[var(--accent)] transition-colors hover:bg-[var(--accent-soft)]"
+                  >
+                    {ru ? "Настроить API-провайдеры…" : "Configure API providers…"}
+                  </button>
+                </div>
               </div>
             )}
 
@@ -2590,186 +2786,6 @@ export function ChatView(props: ChatViewProps) {
                               : "Direct"}
                       </span>
                     </button>
-
-                    {agentMenuOpen && (
-                      <div className="miyori-pop-up-right absolute bottom-full right-0 z-40 mb-2 w-80 max-w-[92vw] rounded-2xl border border-[var(--border-strong)] bg-[var(--surface)] p-3 text-xs shadow-2xl">
-                        <div className="mb-2 flex items-center justify-between">
-                          <span className="font-semibold text-[var(--text)]">
-                            {ru ? "Режим работы агента" : "Agent Mode"}
-                          </span>
-                          <button
-                            type="button"
-                            aria-label={ru ? "Закрыть меню режима агента" : "Close agent mode menu"}
-                            onClick={() => setAgentMenuOpen(false)}
-                            className="inline-flex min-h-6 min-w-6 cursor-pointer items-center justify-center rounded p-0.5 text-[var(--muted)] hover:text-[var(--text)]"
-                          >
-                            <X className="h-3.5 w-3.5" />
-                          </button>
-                        </div>
-
-                        <div className="grid grid-cols-3 gap-1 rounded-xl bg-[var(--surface-2)] p-1">
-                          {(
-                            [
-                              ["direct", ru ? "Обычный" : "Direct"],
-                              ["orchestrator", ru ? "Оркестратор" : "Orchestrator"],
-                              ["auto_review", ru ? "Авто-ревью" : "Auto-Review"],
-                            ] as const
-                          ).map(([id, label]) => (
-                            <button
-                              key={id}
-                              type="button"
-                              onClick={() => switchAgentMode(id)}
-                              className={`cursor-pointer rounded-lg px-2 py-1.5 text-[11px] font-medium transition-colors ${
-                                agentMode === id
-                                  ? "bg-[var(--surface)] text-[var(--accent)] shadow-xs"
-                                  : "text-[var(--muted)] hover:text-[var(--text)]"
-                              }`}
-                            >
-                              {label}
-                            </button>
-                          ))}
-                        </div>
-
-                        {agentMode === "direct" && (
-                          <p className="mt-2.5 text-[11px] leading-relaxed text-[var(--muted)]">
-                            {ru
-                              ? "Выбранная модель отвечает напрямую и сама вызывает инструменты без субагентов и пост-ревью."
-                              : "The selected model handles the turn directly with tools."}
-                          </p>
-                        )}
-
-                        {agentMode === "orchestrator" && (
-                          <div className="mt-2.5 space-y-2">
-                            <div className="rounded-lg border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--accent)]">
-                              {ru
-                                ? "Лид (план) · Субагент (файлы, Shell, MCP)"
-                                : "Lead (plan) · Subagent (files, Shell, MCP)"}
-                            </div>
-                            <label className="block space-y-1">
-                              <span className="text-[11px] text-[var(--muted)]">
-                                {ru ? "Оркестратор (Лид)" : "Orchestrator (Lead)"}
-                              </span>
-                              <select
-                                value={orchestratorModel}
-                                disabled={!isAdmin}
-                                onChange={(e) => onChangeOrchestratorModel(e.target.value)}
-                                className="h-8 w-full rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 text-xs text-[var(--text)] disabled:opacity-50"
-                              >
-                                <option value="">{ru ? "— Выберите модель —" : "— Select model —"}</option>
-                                {models.map((m) => (
-                                  <option key={m.id} value={m.id}>
-                                    {m.label}
-                                  </option>
-                                ))}
-                              </select>
-                            </label>
-                            <label className="block space-y-1">
-                              <span className="text-[11px] text-[var(--muted)]">
-                                {ru ? "Субагент (Воркер)" : "Subagent (Worker)"}
-                              </span>
-                              <select
-                                value={workerModel || defaultLocalId}
-                                onChange={(e) => onChangeWorkerModel(e.target.value)}
-                                className="h-8 w-full rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 text-xs text-[var(--text)]"
-                              >
-                                {models.map((m) => (
-                                  <option key={m.id} value={m.id}>
-                                    {m.label}
-                                  </option>
-                                ))}
-                              </select>
-                            </label>
-                          </div>
-                        )}
-
-                        {agentMode === "auto_review" && (
-                          <div className="mt-2.5 space-y-2">
-                            <div className="rounded-lg border border-[var(--ok)]/40 bg-[var(--ok)]/10 px-2.5 py-1.5 text-[11px] font-medium text-[var(--ok)]">
-                              {ru
-                                ? "Исполнитель · Ревьюер · Исправления"
-                                : "Worker · Reviewer · Fixes"}
-                            </div>
-                            <label className="block space-y-1">
-                              <span className="text-[11px] text-[var(--muted)]">
-                                {ru ? "Модель-ревьюер" : "Reviewer model"}
-                              </span>
-                              <select
-                                value={reviewModel}
-                                disabled={!isAdmin}
-                                onChange={(e) => onChangeReviewModel(e.target.value)}
-                                className="h-8 w-full rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 text-xs text-[var(--text)] disabled:opacity-50"
-                              >
-                                <option value="">{ru ? "— Выберите ревьюера —" : "— Select reviewer —"}</option>
-                                {models.map((m) => (
-                                  <option key={m.id} value={m.id}>
-                                    {m.label}
-                                  </option>
-                                ))}
-                              </select>
-                            </label>
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="text-[11px] text-[var(--muted)]">{ru ? "Запуск:" : "Trigger:"}</span>
-                              <div className="flex rounded-lg bg-[var(--surface-2)] p-0.5 text-[11px]">
-                                <button
-                                  type="button"
-                                  onClick={() => onChangeAutoReviewTrigger("after_edits")}
-                                  className={`cursor-pointer rounded-md px-2 py-0.5 ${
-                                    autoReviewTrigger === "after_edits"
-                                      ? "bg-[var(--surface)] text-[var(--accent)] font-medium"
-                                      : "text-[var(--muted)]"
-                                  }`}
-                                >
-                                  {ru ? "После правок" : "After edits"}
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => onChangeAutoReviewTrigger("always")}
-                                  className={`cursor-pointer rounded-md px-2 py-0.5 ${
-                                    autoReviewTrigger === "always"
-                                      ? "bg-[var(--surface)] text-[var(--accent)] font-medium"
-                                      : "text-[var(--muted)]"
-                                  }`}
-                                >
-                                  {ru ? "Всегда" : "Always"}
-                                </button>
-                              </div>
-                            </div>
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="text-[11px] text-[var(--muted)]">{ru ? "Макс. кругов:" : "Max rounds:"}</span>
-                              <div className="flex rounded-lg bg-[var(--surface-2)] p-0.5 text-[11px]">
-                                {([1, 2, 3] as const).map((r) => (
-                                  <button
-                                    key={r}
-                                    type="button"
-                                    onClick={() => onChangeAutoReviewMaxRounds(r)}
-                                    className={`cursor-pointer rounded-md px-2 py-0.5 ${
-                                      autoReviewMaxRounds === r
-                                        ? "bg-[var(--surface)] text-[var(--accent)] font-medium"
-                                        : "text-[var(--muted)]"
-                                    }`}
-                                  >
-                                    {r} {ru ? (r === 1 ? "круг" : "круга") : r === 1 ? "round" : "rounds"}
-                                  </button>
-                                ))}
-                              </div>
-                            </div>
-                          </div>
-                        )}
-
-                        <div className="mt-2.5 border-t border-[var(--border)] pt-2">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setAgentMenuOpen(false);
-                              onOpenProvidersSettings();
-                            }}
-                            className="cursor-pointer rounded-md px-1.5 py-0.5 text-[11px] font-medium text-[var(--accent)] transition-colors hover:bg-[var(--accent-soft)]"
-                          >
-                            {ru ? "Настроить API-провайдеры…" : "Configure API providers…"}
-                          </button>
-                        </div>
-                      </div>
-                    )}
                   </div>
 
                   {ephemeralChat && (
@@ -3045,13 +3061,14 @@ export function ChatView(props: ChatViewProps) {
                 <div className="ml-auto flex shrink-0 items-center gap-1.5">
                   {isRunning ? (
                     <>
-                      {draft.trim() && (
+                      {(draft.trim() || pendingImages.length > 0 || pendingAttachments.length > 0) && (
                         <>
                           <button
                             type="button"
+                            disabled={uploadingCount > 0}
                             aria-label={String(t.queueBtn)}
                             onClick={() => void triggerSend()}
-                            className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg border border-[var(--accent)] bg-[var(--accent-soft)] px-2 text-xs font-medium text-[var(--accent)] @sm:px-2.5"
+                            className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg border border-[var(--accent)] bg-[var(--accent-soft)] px-2 text-xs font-medium text-[var(--accent)] disabled:opacity-45 @sm:px-2.5"
                           >
                             <ListPlus className="h-3.5 w-3.5" />
                             <span className="hidden @sm:inline">{t.queueBtn}</span>
@@ -3059,14 +3076,19 @@ export function ChatView(props: ChatViewProps) {
                           {onSendNow && (
                             <button
                               type="button"
+                              disabled={uploadingCount > 0}
                               aria-label={ru ? "Отправить сейчас" : "Send now"}
                               onClick={() => {
                                 const txt = draft.trim();
-                                if (!txt) return;
+                                const imgs = [...pendingImages];
+                                const atts = [...pendingAttachments];
+                                if (!txt && imgs.length === 0 && atts.length === 0) return;
                                 updateDraft("");
-                                onSendNow(txt);
+                                setPendingImages([]);
+                                setPendingAttachments([]);
+                                onSendNow(txt, imgs, atts);
                               }}
-                              className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg bg-[var(--accent)] px-2 text-xs font-medium text-[var(--on-accent)] transition-transform duration-100 hover:bg-[var(--accent-hover)] active:scale-[0.97] @sm:px-2.5"
+                              className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg bg-[var(--accent)] px-2 text-xs font-medium text-[var(--on-accent)] transition-transform duration-100 hover:bg-[var(--accent-hover)] active:scale-[0.97] disabled:opacity-45 @sm:px-2.5"
                             >
                               <Zap className="h-3.5 w-3.5" />
                               <span className="hidden @sm:inline">{ru ? "Сейчас" : "Now"}</span>

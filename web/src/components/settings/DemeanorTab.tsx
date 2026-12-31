@@ -142,7 +142,7 @@ export function DemeanorTab({ models, isAdmin }: DemeanorTabProps) {
                 ? "Дополнительные инструкции именно для этой модели (стиль, формат вывода, ограничения)..."
                 : "Extra instructions specifically for this model..."
             }
-            className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] p-2.5 text-xs text-[var(--text)] focus:border-[var(--accent)] focus:outline-none"
+            className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] p-2.5 text-xs text-[var(--text)] focus:border-[var(--accent)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
           />
           <div className="flex flex-wrap items-center gap-2">
             {(prefs.modelPrompts[promptModelId] || "").trim() && (

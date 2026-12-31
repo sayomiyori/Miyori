@@ -65,6 +65,7 @@ export function ProjectCreateModal({
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
       if (e.key === "Escape") {
         e.preventDefault();
         onClose();
@@ -161,7 +162,7 @@ export function ProjectCreateModal({
         role="dialog"
         aria-modal="true"
         aria-labelledby="project-modal-title"
-        className="miyori-card w-full max-w-lg border border-[var(--border)] bg-[var(--surface)] p-5 shadow-2xl"
+        className="miyori-card max-h-[90dvh] w-full max-w-lg overflow-y-auto overscroll-contain border border-[var(--border)] bg-[var(--surface)] p-5 shadow-2xl"
       >
         <div className="flex items-center justify-between pb-3">
           <h2 id="project-modal-title" className="text-base font-semibold text-[var(--text)]">

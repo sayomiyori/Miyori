@@ -60,7 +60,16 @@ export function ProvidersTab({ isAdmin, models, onRefreshModels }: ProvidersTabP
       const nextReview = res.review_model || "";
       const patch: Partial<ReturnType<typeof extractSyncablePrefs>> = {};
       if (nextModel !== st.orchestratorModel) patch.orchestratorModel = nextModel;
-      if (nextEnabled !== st.useOrchestrator) patch.useOrchestrator = nextEnabled;
+      if (st.agentMode !== "auto_review") {
+        if (nextEnabled !== st.useOrchestrator) patch.useOrchestrator = nextEnabled;
+        if (nextEnabled && st.agentMode === "direct") {
+          patch.agentMode = "orchestrator";
+        } else if (!nextEnabled && st.agentMode === "orchestrator") {
+          patch.agentMode = "direct";
+        }
+      } else if (!nextEnabled && st.useOrchestrator) {
+        patch.useOrchestrator = false;
+      }
       if (nextReview !== st.reviewModel) patch.reviewModel = nextReview;
       if (Object.keys(patch).length > 0) st.patchPrefs(patch);
     } catch {
@@ -272,7 +281,13 @@ export function ProvidersTab({ isAdmin, models, onRefreshModels }: ProvidersTabP
       </div>
 
       {isAdmin && (
-        <div className="space-y-3 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-4">
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!provBusy && provBase.trim()) void handleSaveProvider();
+          }}
+          className="space-y-3 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-4"
+        >
           <div className="text-xs font-medium text-[var(--muted)]">
             {ru ? "Подключить нового API-провайдера" : "Connect External API Provider"}
           </div>
@@ -331,6 +346,7 @@ export function ProvidersTab({ isAdmin, models, onRefreshModels }: ProvidersTabP
             <input
               aria-label={ru ? "API-ключ провайдера" : "Provider API Key"}
               type="password"
+              autoComplete="off"
               value={provKey}
               onChange={(e) => setProvKey(e.target.value)}
               placeholder={ru ? "API-ключ (sk-...)" : "API Key (sk-...)"}
@@ -348,16 +364,15 @@ export function ProvidersTab({ isAdmin, models, onRefreshModels }: ProvidersTabP
 
           <div className="flex justify-end">
             <button
-              type="button"
+              type="submit"
               disabled={provBusy || !provBase.trim()}
-              onClick={() => void handleSaveProvider()}
               className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-[var(--accent)] px-4 py-2 text-xs font-medium text-[var(--on-accent)] hover:bg-[var(--accent-hover)] disabled:opacity-45"
             >
               {provBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plus className="h-3.5 w-3.5" />}
               <span>{ru ? "Сохранить провайдера" : "Save provider"}</span>
             </button>
           </div>
-        </div>
+        </form>
       )}
 
       {!isAdmin && (

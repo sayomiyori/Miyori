@@ -201,7 +201,7 @@ export function ApprovalDialog({ approvals, lang, onResolved, onCancelTurn }: Ap
           onChange={(e) => setReason(e.target.value)}
           aria-label={ru ? "Причина отказа" : "Optional denial reason"}
           placeholder={ru ? "Причина отказа (необязательно)" : "Optional denial reason"}
-          className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2 text-xs text-[var(--text)] outline-none focus:border-[var(--accent)]"
+          className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2 text-xs text-[var(--text)] outline-none focus:border-[var(--accent)] focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
           disabled={submitting}
         />
 
