@@ -11,7 +11,7 @@ moved to another host, or replaced without touching the rest.
 |---|---|---|---|
 | 1 | Entry point | `gateway/gateway.py` | single TCP entry (`:8775`), path-prefix routing (`/`, `/agent/*`, `/hub/*`, `/grafana/*`), `Connection: close`, WebSocket pass-through |
 | 2 | Primary UI | `web/` (Miyori Studio PWA), `agent/ui.html` (fallback) | Next.js 15 + `@assistant-ui/react` PWA (`:8080`, runtime `/agent/*` & `/hub/*` proxy routes with `Range`/`206`), RU/EN, Rudex themes, Recharts/Mermaid, `HoloProgressBar`, `OfficePreview`, `McpWidgetRenderer`, `ModelPicker`, `BrandProvider`, Seppia HUD; `agent/ui.html` fallback |
-| 3 | Agent runtime | `agent/core.py`, `agent/workflows.py`, `agent/tools.py`, `agent/mcp.py`, `agent/providers.py`, `agent/ctx_index.py`, `agent/memory_graph.py`, `agent/devices.py`, `agent/skills.py`, `agent/office_preview.py` | streaming turn loop (`enable_thinking=false`, `reasoning_delta`), Orchestrator/Auto-Review, durable SQLite workflows & `BoundedSubagentPool`, tool belt (18 tools), `stdio` + `Streamable-HTTP` MCP + declarative widgets, outbound long-poll Device Agent, hybrid vector+BM25 Context Vault, SQLite Temporal KG, git/subtree `SKILL.md` |
+| 3 | Agent runtime | `agent/core.py`, `agent/workflows.py`, `agent/tools.py`, `agent/mcp.py`, `agent/providers.py`, `agent/ctx_index.py`, `agent/memory_graph.py`, `agent/devices.py`, `agent/skills.py`, `agent/office_preview.py`, `agent/doc_ingest.py`, `agent/voice.py` | streaming turn loop (`enable_thinking=false`, `reasoning_delta`), Orchestrator/Auto-Review, durable SQLite workflows & `BoundedSubagentPool`, tool belt (20 built-in tools), `stdio` + `Streamable-HTTP` MCP (Bearer auth) + declarative widgets, outbound long-poll Device Agent, hybrid vector+BM25 Context Vault, SQLite Temporal KG, git/subtree `SKILL.md` |
 | 4 | HTTP & Auth surface | `agent/app.py`, `agent/security.py`, `hub/app.py` | FastAPI endpoints (`:9444` agent, `:9443` hub), OpenAI-compatible `/v1/chat/completions` (`usage`), PBKDF2-HMAC-SHA256 + HttpOnly `miyori_session` cookie + Basic/Bearer auth, `AuthRateLimiter`, CSRF `X-Miyori-Request` + `Origin` guard, SSRF IP pinning (`http_fetch`) |
 | 5 | State | `agent/store.py`, `agent/workflows.py`, `agent/ctx_index.py`, `agent/memory_graph.py`, `agent/devices.py`, `models/state.json` | SQLite WAL (`users`, `turns`, `workflows`, `workflow_steps`, `sessions`, `messages`, `memories`, `compaction_snapshots`, `devices`, `kg_entities`, `kg_facts`, strict `owner` isolation), FTS5 BM25 + `ctx_chunk_vec` + `ctx_chunk_meta`, `flock`-guarded running process state |
 | 6 | Model control | `models/registry.py`, `models/api.py`, `config/miyori/profiles.json` | profiles, strict 3-GPU pinning (`seppia`, `vllm`, `llama.cpp`, `external`, `systemd_unit`), start/stop with PID start-time verification, 512K context policy |
@@ -36,8 +36,8 @@ here by default; it is an opt-in observability tap (`ADR-0003`).
 ```
 client -> gateway:8775 -> web:8080 / agent:9444 -> seppia:8003 (GPU 0)
                                       ├──> built-in tools / skills / FTS5 vault
-                                      ├──> Streamable-HTTP MCP (127.0.0.1:9100..9105) / stdio MCP
-                                      └──> GPU 2 ComfyUI (:8188 via mcp-comfy / media routes)
+                                      ├──> Streamable-HTTP MCP (127.0.0.1:9100..9106, incl. mcp-eis :9106) / stdio MCP
+                                      └──> GPU 2 Media Router (:8180), ComfyUI (:8188), BG (:8189), StudioFlow (:8190)
 ```
 
 The agent emits typed SSE events (`status`, `orchestrator`, `assistant`, `reasoning`,
@@ -64,8 +64,7 @@ policy, not auto-discovery. On `3x RTX 3090` (reference installation):
   native `--vision <mmproj>` (`vision=int8`) in Pinned Host RAM (`+0 MiB` permanent VRAM).
 - **`GPU 1` (Reserved):** independently managed workload. Miyori can report hardware
   telemetry for this card. Its model lifecycle stays outside the registry.
-- **`GPU 2` (Content Generator):** `ComfyUI` (`127.0.0.1:8188`, `backend: "external"`,
-  `health_path: "/system_stats"`, `context: {default: 0, max: 0}`).
+- **`GPU 2` (Content Generator & Media Workers):** GPU 2 Media Router (`127.0.0.1:8180`, `backend: "external"`, `health_path: "/health"`, `context: {default: 0, max: 0}`), ComfyUI (`127.0.0.1:8188`), BG removal worker (`127.0.0.1:8189`), StudioFlow-2K worker (`127.0.0.1:8190`), and on-demand voice endpoints (`qwen3-tts :8191`, `qwen3-asr :8193`).
 
 Registry invariants:
 

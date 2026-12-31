@@ -56,7 +56,7 @@ Rules that keep the two trees from fighting:
 ## Tests
 
 ```bash
-python -m pytest -q          # 159 tests: 155 pass, 4 skipped on Windows; 157 pass, 2 skipped on Linux (2026-12-13)
+python -m pytest -q          # full offline unit/integration suite (500+ tests; no GPU/network)
 python -m compileall -q agent gateway models hub traceproxy bin
 cd web && npm run build
 ```
@@ -160,7 +160,7 @@ a style preference.
 Verification before claiming a platform fix:
 
 ```bash
-python -m pytest -q                     # expect 155 passed, 4 skipped on Windows
+python -m pytest -q                     # expect full suite passing (platform-only tests skipped on other OS)
 python -m compileall -q agent gateway models hub traceproxy bin tests
 ```
 
