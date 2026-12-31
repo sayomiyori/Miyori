@@ -59,8 +59,6 @@ AGENT_TOKEN = os.environ.get("MIYORI_TA_AGENT_TOKEN", "")
 
 DEFAULT_UPSTREAMS = ";".join([
     "http://127.0.0.1:8003",
-    "http://127.0.0.1:8081",
-    "http://127.0.0.1:8083",
     "http://127.0.0.1:9444|" + AGENT_TOKEN,
 ])
 RAW_UPSTREAMS = os.environ.get("MIYORI_TA_UPSTREAMS", DEFAULT_UPSTREAMS)
@@ -426,7 +424,9 @@ async def passthrough(path: str, request: Request) -> Any:
     else:
         raise HTTPException(503, "no upstream configured")
     headers = {k: v for k, v in request.headers.items()
-               if k.lower() not in _STRIPPED_HEADERS}
+               if k.lower() not in _STRIPPED_HEADERS and k.lower() != "authorization"}
+    if up.get("token"):
+        headers["Authorization"] = f"Bearer {up['token']}"
     cli, owned = _shared_client(not _is_local_url(up["base"]))
     try:
         resp = await cli.request(request.method, f"{up['base']}/{clean_path}",

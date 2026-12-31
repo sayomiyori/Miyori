@@ -91,6 +91,8 @@ DEFAULT_MODEL_REVISION = _env("MIYORI_BG_REVISION", _env("HF_HUB_REVISION", PINN
 DEFAULT_GPU = _env("MIYORI_BG_GPU", "2")
 DEFAULT_IDLE_SECONDS = max(30, _env_int("MIYORI_BG_IDLE_SECONDS", 300))
 DEFAULT_MIN_FREE_MIB = max(512, _env_int("MIYORI_BG_MIN_FREE_MIB", 2500))
+DEFAULT_MAX_CONCURRENT = max(1, _env_int("MIYORI_BG_MAX_CONCURRENT", 2))
+DEFAULT_QUEUE_TIMEOUT_S = max(0.05, float(_env("MIYORI_BG_QUEUE_TIMEOUT_S", "15.0") or "15.0"))
 
 
 class _BgEngine:
@@ -479,10 +481,20 @@ def remove_background_bytes(
     return buf.getvalue(), True, device
 
 
-def _make_handler(engine: _BgEngine) -> type[BaseHTTPRequestHandler]:
+def _make_handler(
+    engine: _BgEngine,
+    *,
+    max_concurrent: int | None = None,
+    acquire_timeout: float | None = None,
+) -> type[BaseHTTPRequestHandler]:
+    limit = max(1, int(max_concurrent if max_concurrent is not None else DEFAULT_MAX_CONCURRENT))
+    wait_s = max(0.01, float(acquire_timeout if acquire_timeout is not None else DEFAULT_QUEUE_TIMEOUT_S))
+    req_sem = threading.BoundedSemaphore(limit)
+
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
         timeout = 30
+        _request_semaphore = req_sem
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
@@ -529,38 +541,44 @@ def _make_handler(engine: _BgEngine) -> type[BaseHTTPRequestHandler]:
             if content_len > _MAX_BODY_BYTES:
                 self._send_json(413, {"error": "Image too large"}, close=True)
                 return
-            raw = self.rfile.read(content_len)
-            if len(raw) != content_len:
-                self._send_json(400, {"error": "Truncated request body"}, close=True)
+            if not req_sem.acquire(timeout=wait_s):
+                self._send_json(503, {"error": "Worker busy, retry later"}, close=True)
                 return
-            qs = parse_qs(parsed.query)
-            pad = qs.get("pad", ["1"])[0] != "0"
             try:
-                pad_ratio = float(qs.get("pad_ratio", ["0.07"])[0])
-            except ValueError:
-                pad_ratio = 0.07
+                raw = self.rfile.read(content_len)
+                if len(raw) != content_len:
+                    self._send_json(400, {"error": "Truncated request body"}, close=True)
+                    return
+                qs = parse_qs(parsed.query)
+                pad = qs.get("pad", ["1"])[0] != "0"
+                try:
+                    pad_ratio = float(qs.get("pad_ratio", ["0.07"])[0])
+                except ValueError:
+                    pad_ratio = 0.07
 
-            t0 = time.monotonic()
-            try:
-                out_bytes, removed, device = remove_background_bytes(
-                    engine, raw, pad=pad, pad_ratio=pad_ratio
-                )
-            except ValueError as exc:
-                self._send_json(422, {"error": str(exc)})
-                return
-            except Exception as exc:
-                self._send_json(500, {"error": f"{type(exc).__name__}: {exc}"}, close=True)
-                return
+                t0 = time.monotonic()
+                try:
+                    out_bytes, removed, device = remove_background_bytes(
+                        engine, raw, pad=pad, pad_ratio=pad_ratio
+                    )
+                except ValueError as exc:
+                    self._send_json(422, {"error": str(exc)})
+                    return
+                except Exception as exc:
+                    self._send_json(500, {"error": f"{type(exc).__name__}: {exc}"}, close=True)
+                    return
 
-            elapsed_ms = int((time.monotonic() - t0) * 1000)
-            self.send_response(200)
-            self.send_header("Content-Type", "image/png")
-            self.send_header("Content-Length", str(len(out_bytes)))
-            self.send_header("X-BG-Removed", "1" if removed else "0")
-            self.send_header("X-BG-Device", device)
-            self.send_header("X-BG-Elapsed-Ms", str(elapsed_ms))
-            self.end_headers()
-            self.wfile.write(out_bytes)
+                elapsed_ms = int((time.monotonic() - t0) * 1000)
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Content-Length", str(len(out_bytes)))
+                self.send_header("X-BG-Removed", "1" if removed else "0")
+                self.send_header("X-BG-Device", device)
+                self.send_header("X-BG-Elapsed-Ms", str(elapsed_ms))
+                self.end_headers()
+                self.wfile.write(out_bytes)
+            finally:
+                req_sem.release()
 
     return Handler
 
