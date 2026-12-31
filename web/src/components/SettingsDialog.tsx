@@ -292,8 +292,16 @@ export function SettingsDialog({
   }, [open, loadProviders, loadToolsAndSkills, loadUsers]);
 
   useEffect(() => {
+    const selectable = models.filter((m) => m.id.startsWith("api:") || m.backend !== "external");
+    if (selectable.length > 0 && !selectable.some((m) => m.id === promptModelId)) {
+      setPromptModelId(selectable[0].id);
+    }
+  }, [models, promptModelId]);
+
+  useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
       if (e.key === "Escape") {
         e.preventDefault();
         onClose();
@@ -306,7 +314,6 @@ export function SettingsDialog({
   if (!open) return null;
 
   const q = search.trim().toLowerCase();
-  const match = (...terms: string[]) => !q || terms.some((x) => x.toLowerCase().includes(q));
 
   const applyProviderPreset = (kind: string) => {
     const p = presets[kind];
@@ -575,6 +582,8 @@ export function SettingsDialog({
   const matchingTabs = q
     ? allNavItems.filter((item) => item.label.toLowerCase().includes(q) || item.keywords.toLowerCase().includes(q))
     : allNavItems;
+  const currentTabMatches = !q || matchingTabs.some((tItem) => tItem.id === tab);
+  const match = (...terms: string[]) => !q || !currentTabMatches || terms.some((x) => x.toLowerCase().includes(q));
   const apiOrAllModels = models.filter((m) => m.id.startsWith("api:") || m.backend !== "external");
 
   return (
@@ -665,6 +674,7 @@ export function SettingsDialog({
                         <button
                           key={item.id}
                           type="button"
+                          aria-current={active ? "page" : undefined}
                           onClick={() => setTab(item.id)}
                           className={`flex w-full cursor-pointer items-center gap-2 rounded-xl px-2.5 py-2 text-left text-xs font-medium transition-colors ${
                             active
@@ -2460,14 +2470,17 @@ export function SettingsDialog({
                     <Download className="h-3.5 w-3.5" />
                     <span>{ru ? "Экспорт профиля (.json)" : "Export profile (.json)"}</span>
                   </button>
-                  <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2 text-[var(--text)]">
+                  <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2 text-[var(--text)] focus-within:ring-2 focus-within:ring-[var(--accent)]">
                     <Upload className="h-3.5 w-3.5" />
                     <span>{ru ? "Импорт (.json)" : "Import (.json)"}</span>
                     <input
                       type="file"
                       accept="application/json,.json"
-                      className="hidden"
-                      onChange={(e) => handleImportProfile(e.target.files?.[0])}
+                      className="sr-only"
+                      onChange={(e) => {
+                        handleImportProfile(e.target.files?.[0]);
+                        e.currentTarget.value = "";
+                      }}
                     />
                   </label>
                   <button

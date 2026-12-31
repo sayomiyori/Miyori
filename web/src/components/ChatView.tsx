@@ -52,6 +52,7 @@ import {
   Zap,
 } from "lucide-react";
 import { toast } from "sonner";
+import { copyText } from "@/lib/clipboard";
 import { api } from "@/lib/api";
 import { dict, effortLabel, humanToolName } from "@/lib/i18n";
 import type {
@@ -86,6 +87,7 @@ interface ChatViewProps {
   lang: UiLang;
   messages: UiChatMessage[];
   isRunning: boolean;
+  isCompacting?: boolean;
   models: ModelCard[];
   selectedModel: string;
   onSelectModel: (m: string) => void;
@@ -494,6 +496,18 @@ const MiyoriAssistantMessage = React.memo(function MiyoriAssistantMessage({
         return;
       }
     } catch {
+      if (speakAudioRef.current) {
+        try {
+          speakAudioRef.current.pause();
+        } catch {
+          // ignore pause errors
+        }
+        speakAudioRef.current = null;
+      }
+      if (speakBlobUrlRef.current) {
+        URL.revokeObjectURL(speakBlobUrlRef.current);
+        speakBlobUrlRef.current = "";
+      }
       if (ac.signal.aborted) return;
       // Fall back to browser Web Speech API when server TTS is not configured
     }
@@ -635,6 +649,7 @@ const MiyoriAssistantMessage = React.memo(function MiyoriAssistantMessage({
                         <a
                           href={item.url}
                           download={item.name}
+                          aria-label={ru ? `Скачать ${item.name}` : `Download ${item.name}`}
                           title={ru ? "Скачать" : "Download"}
                           className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[var(--text-2)] hover:bg-[var(--surface)] hover:text-[var(--accent)]"
                         >
@@ -733,6 +748,7 @@ const MiyoriAssistantMessage = React.memo(function MiyoriAssistantMessage({
                   <a
                     href={m.downloadUrl}
                     download={m.name}
+                    aria-label={ru ? `Скачать ${m.name}` : `Download ${m.name}`}
                     className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[var(--text-2)] hover:bg-[var(--surface-2)] hover:text-[var(--accent)]"
                     title={ru ? "Скачать" : "Download"}
                   >
@@ -1008,9 +1024,10 @@ const MiyoriAssistantMessage = React.memo(function MiyoriAssistantMessage({
             )}
             <button
               type="button"
-              onClick={() => {
-                navigator.clipboard?.writeText(msg.text);
-                toast.success(String(t.copied));
+              onClick={async () => {
+                const ok = await copyText(msg.text);
+                if (ok) toast.success(String(t.copied));
+                else toast.error(ru ? "Не удалось скопировать" : "Copy failed");
               }}
               aria-label={String(t.copy)}
               title={String(t.copy)}
@@ -1240,9 +1257,10 @@ const StableUserMessage = React.memo(function StableUserMessage() {
       <div className="flex items-center gap-1 opacity-100 transition-opacity lg:opacity-0 lg:group-hover:opacity-100 lg:group-focus-within:opacity-100">
         <button
           type="button"
-          onClick={() => {
-            navigator.clipboard?.writeText(cleanText);
-            toast.success(String(ctx.t.copied));
+          onClick={async () => {
+            const ok = await copyText(cleanText);
+            if (ok) toast.success(String(ctx.t.copied));
+            else toast.error(ctx.lang !== "en" ? "Не удалось скопировать" : "Copy failed");
           }}
           aria-label={String(ctx.t.copy)}
           title={String(ctx.t.copy)}
@@ -1344,6 +1362,7 @@ export function ChatView(props: ChatViewProps) {
     lang,
     messages,
     isRunning,
+    isCompacting = false,
     models,
     selectedModel,
     onSelectModel,
@@ -1430,6 +1449,18 @@ export function ChatView(props: ChatViewProps) {
     endScale: number;
   } | null>(null);
   const recognitionRef = useRef<{ stop: () => void } | null>(null);
+  const voiceStartingRef = useRef(false);
+  const voiceCancelledRef = useRef(false);
+  const mountedRef = useRef(true);
+  const sessionKeyRef = useRef(sessionKey);
+  sessionKeyRef.current = sessionKey;
+  const isRunningRef = useRef(isRunning);
+  isRunningRef.current = isRunning;
+  const isCompactingRef = useRef(isCompacting);
+  isCompactingRef.current = isCompacting;
+  const sttAutoSendRef = useRef(sttAutoSend);
+  sttAutoSendRef.current = sttAutoSend;
+  const triggerSendRef = useRef<(overrideText?: string) => Promise<void>>(async () => {});
   const fileRef = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const agentMenuRef = useRef<HTMLDivElement>(null);
@@ -1612,7 +1643,11 @@ export function ChatView(props: ChatViewProps) {
   }, [draftStorageKey]);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
+      voiceCancelledRef.current = true;
+      voiceStartingRef.current = false;
       if (recognitionRef.current) {
         try {
           recognitionRef.current.stop();
@@ -1755,6 +1790,11 @@ export function ChatView(props: ChatViewProps) {
       }
     }
 
+    if (isCompacting) {
+      toast.info(ru ? "Дождитесь завершения сжатия истории" : "Wait for history compaction to finish");
+      return;
+    }
+
     if (isRunning) {
       if (raw || imgs.length > 0 || atts.length > 0) {
         onQueueFollowUp(raw, imgs, atts);
@@ -1776,6 +1816,7 @@ export function ChatView(props: ChatViewProps) {
     setPendingAttachments([]);
     await onSendMessage(raw, imgs, atts);
   };
+  triggerSendRef.current = triggerSend;
 
   const captureHeroAndSend = async (prompt: string) => {
     if (isHeroStage) {
@@ -1874,17 +1915,30 @@ export function ChatView(props: ChatViewProps) {
   const toggleVoice = async () => {
     // Barge-in: starting mic or stopping mic cancels any active speech synthesis
     stopGlobalTts();
+    if (voiceStartingRef.current) {
+      voiceCancelledRef.current = true;
+      return;
+    }
     if (listening && recognitionRef.current) {
       recognitionRef.current.stop();
       setListening(false);
       return;
     }
+    const startSessionKey = sessionKeyRef.current;
+    voiceStartingRef.current = true;
+    voiceCancelledRef.current = false;
     try {
       const st = await fetch("/agent/api/voice/status", { credentials: "include" });
+      if (!mountedRef.current || voiceCancelledRef.current) return;
       if (st.ok) {
         const info = (await st.json()) as { asr_configured?: boolean };
+        if (!mountedRef.current || voiceCancelledRef.current) return;
         if (info.asr_configured && typeof MediaRecorder !== "undefined" && navigator.mediaDevices?.getUserMedia) {
           const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+          if (!mountedRef.current || voiceCancelledRef.current) {
+            stream.getTracks().forEach((tr) => tr.stop());
+            return;
+          }
           const rec = new MediaRecorder(stream);
           const chunks: BlobPart[] = [];
           rec.ondataavailable = (ev) => {
@@ -1892,9 +1946,9 @@ export function ChatView(props: ChatViewProps) {
           };
           rec.onstop = async () => {
             stream.getTracks().forEach((tr) => tr.stop());
-            setListening(false);
+            if (mountedRef.current) setListening(false);
             const blob = new Blob(chunks, { type: rec.mimeType || "audio/webm" });
-            if (blob.size === 0) return;
+            if (blob.size === 0 || !mountedRef.current) return;
             try {
               const res = await fetch(`/agent/api/voice/transcribe?filename=voice.webm&language=${ru ? "ru" : "en"}`, {
                 method: "POST",
@@ -1905,16 +1959,34 @@ export function ChatView(props: ChatViewProps) {
                 },
                 body: blob,
               });
+              if (!mountedRef.current) return;
               if (res.ok) {
                 const body = (await res.json()) as { text?: string };
                 const said = (body.text || "").trim();
                 if (said) {
-                  if (sttAutoSend && !isRunning) void triggerSend(said);
-                  else updateDraft((draftRef.current ? `${draftRef.current} ` : "") + said);
+                  if (
+                    sttAutoSendRef.current &&
+                    !isRunningRef.current &&
+                    !isCompactingRef.current &&
+                    sessionKeyRef.current === startSessionKey
+                  ) {
+                    void triggerSendRef.current(said);
+                  } else {
+                    updateDraft((draftRef.current ? `${draftRef.current} ` : "") + said);
+                  }
                 }
+              } else {
+                let errDetail = `HTTP ${res.status}`;
+                try {
+                  const errBody = (await res.json()) as { detail?: string; error?: string };
+                  if (errBody?.detail || errBody?.error) errDetail = String(errBody.detail || errBody.error);
+                } catch {
+                  // keep HTTP status
+                }
+                toast.error(ru ? `Ошибка распознавания речи: ${errDetail}` : `Speech transcription failed: ${errDetail}`);
               }
             } catch {
-              toast.error(String(t.voiceUnsupported));
+              toast.error(ru ? "Не удалось отправить запись на распознавание речи" : "Failed to transcribe speech");
             }
           };
           recognitionRef.current = {
@@ -1933,8 +2005,12 @@ export function ChatView(props: ChatViewProps) {
         }
       }
     } catch {
+      if (!mountedRef.current || voiceCancelledRef.current) return;
       // Fall back to Web Speech API
+    } finally {
+      voiceStartingRef.current = false;
     }
+    if (!mountedRef.current || voiceCancelledRef.current) return;
     const w = window as unknown as {
       SpeechRecognition?: new () => {
         lang: string;
@@ -1969,8 +2045,13 @@ export function ChatView(props: ChatViewProps) {
         .join(" ")
         .trim();
       if (said) {
-        if (sttAutoSend && !isRunning) {
-          void triggerSend(said);
+        if (
+          sttAutoSendRef.current &&
+          !isRunningRef.current &&
+          !isCompactingRef.current &&
+          sessionKeyRef.current === startSessionKey
+        ) {
+          void triggerSendRef.current(said);
         } else {
           const cur = draftRef.current;
           updateDraft((cur ? `${cur} ` : "") + said);
@@ -2273,7 +2354,12 @@ export function ChatView(props: ChatViewProps) {
               <div ref={historyRef} className="miyori-pop-up-left absolute bottom-full left-0 z-30 mb-2 w-80 max-w-full rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] p-2 shadow-xl">
                 <div className="mb-1 flex items-center justify-between px-2 text-xs font-medium text-[var(--muted)]">
                   <span>{ru ? "Недавние запросы" : "Prompt history"}</span>
-                  <button type="button" onClick={() => setHistoryOpen(false)} className="cursor-pointer">
+                  <button
+                    type="button"
+                    aria-label={ru ? "Закрыть историю запросов" : "Close prompt history"}
+                    onClick={() => setHistoryOpen(false)}
+                    className="inline-flex min-h-6 min-w-6 cursor-pointer items-center justify-center rounded p-1 text-[var(--muted)] hover:text-[var(--text)]"
+                  >
                     <X className="h-3.5 w-3.5" />
                   </button>
                 </div>
@@ -2401,6 +2487,7 @@ export function ChatView(props: ChatViewProps) {
                   <div ref={agentMenuRef} className="relative">
                     <button
                       type="button"
+                      aria-expanded={agentMenuOpen}
                       onClick={() => {
                         bumpHolo();
                         setAgentMenuOpen((v) => !v);
@@ -2503,8 +2590,9 @@ export function ChatView(props: ChatViewProps) {
                               </span>
                               <select
                                 value={orchestratorModel}
+                                disabled={!isAdmin}
                                 onChange={(e) => onChangeOrchestratorModel(e.target.value)}
-                                className="h-8 w-full rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 text-xs text-[var(--text)]"
+                                className="h-8 w-full rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 text-xs text-[var(--text)] disabled:opacity-50"
                               >
                                 <option value="">{ru ? "— Выберите модель —" : "— Select model —"}</option>
                                 {models.map((m) => (
@@ -2546,8 +2634,9 @@ export function ChatView(props: ChatViewProps) {
                               </span>
                               <select
                                 value={reviewModel}
+                                disabled={!isAdmin}
                                 onChange={(e) => onChangeReviewModel(e.target.value)}
-                                className="h-8 w-full rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 text-xs text-[var(--text)]"
+                                className="h-8 w-full rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 text-xs text-[var(--text)] disabled:opacity-50"
                               >
                                 <option value="">{ru ? "— Выберите ревьюера —" : "— Select reviewer —"}</option>
                                 {models.map((m) => (
@@ -2835,6 +2924,8 @@ export function ChatView(props: ChatViewProps) {
                   {/* Desktop History & Files */}
                   <button
                     type="button"
+                    aria-label={String(t.historyBtn)}
+                    aria-expanded={historyOpen}
                     onClick={() => setHistoryOpen((v) => !v)}
                     title={String(t.historyBtn)}
                     className="hidden h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-[var(--border)] text-[var(--text-2)] hover:border-[var(--accent)] @sm:inline-flex"
@@ -2937,6 +3028,7 @@ export function ChatView(props: ChatViewProps) {
                       type="button"
                       aria-label={String(t.sendBtn)}
                       disabled={
+                        isCompacting ||
                         uploadingCount > 0 ||
                         (!draft.trim() && pendingImages.length === 0 && pendingAttachments.length === 0)
                       }

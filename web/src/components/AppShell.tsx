@@ -608,11 +608,30 @@ export function AppShell() {
     !telemetryPaused &&
     (prefs.telemetryHudEnabled || tab === "telemetry" || tab === "models" || standaloneTelemetry);
 
+  const telemetryInFlightRef = useRef(false);
+
   useEffect(() => {
     if (!needTelemetryPoll) return;
-    void refreshTelemetry();
-    const id = setInterval(() => void refreshTelemetry(), 3000);
-    return () => clearInterval(id);
+    const tick = async () => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      if (telemetryInFlightRef.current) return;
+      telemetryInFlightRef.current = true;
+      try {
+        await refreshTelemetry();
+      } finally {
+        telemetryInFlightRef.current = false;
+      }
+    };
+    void tick();
+    const id = setInterval(() => void tick(), 3000);
+    const onVis = () => {
+      if (!document.hidden) void tick();
+    };
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      clearInterval(id);
+      document.removeEventListener("visibilitychange", onVis);
+    };
   }, [needTelemetryPoll, refreshTelemetry]);
 
   const loadWorkspaceData = useCallback(async () => {
@@ -984,16 +1003,18 @@ export function AppShell() {
       toast.info(ru ? "Сначала откройте или начните диалог." : "Open or start a thread before compacting.");
       return;
     }
+    if (isRunning || isCompacting) return;
     const targetSid = sid;
+    const startRun = runIdRef.current;
     setIsCompacting(true);
     try {
       const res = await api.compactSession(targetSid, selectedModel);
-      if (sidRef.current !== targetSid) return;
+      if (sidRef.current !== targetSid || runIdRef.current !== startRun) return;
       if (!res.compacted) {
         toast.info(ru ? "Диалог ещё короткий — сжимать нечего." : "Thread is still short; nothing to compact yet.");
       } else {
         const refreshed = await api.getMessages(targetSid);
-        if (sidRef.current !== targetSid) return;
+        if (sidRef.current !== targetSid || runIdRef.current !== startRun) return;
         setMessages(mapStoredMessages(refreshed.messages || []));
         setPromptTokens(res.after_tokens || 0);
         await refreshMemories();
@@ -1042,7 +1063,7 @@ export function AppShell() {
   };
 
   const handleSendMessage = async (text: string, images: string[], attachments: ChatAttachment[] = []) => {
-    if (isRunning) return;
+    if (isRunning || isCompacting) return;
     if (text.trim()) prefs.pushPromptHistory(text.trim());
     const myRun = ++runIdRef.current;
     const isEphem = ephemeralChat;
@@ -1607,7 +1628,10 @@ export function AppShell() {
   useEffect(() => {
     if (!user || !sid || !bgTurnId || abortRef.current) return;
     let cancelled = false;
+    let inFlight = false;
     const poll = async () => {
+      if (cancelled || inFlight || (typeof document !== "undefined" && document.hidden)) return;
+      inFlight = true;
       try {
         const res = await api.getMessages(sid);
         if (cancelled) return;
@@ -1637,14 +1661,42 @@ export function AppShell() {
         }
       } catch {
         // retry on next interval
+      } finally {
+        inFlight = false;
       }
     };
     const timer = setInterval(() => void poll(), 3000);
+    const onVis = () => {
+      if (!document.hidden) void poll();
+    };
+    document.addEventListener("visibilitychange", onVis);
     return () => {
       cancelled = true;
       clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVis);
     };
   }, [user, sid, bgTurnId, applyBackgroundStatus, refreshSessions, prefs.soundOnDone]);
+
+  const handleToggleEphemeralChat = async (next: boolean) => {
+    runIdRef.current += 1;
+    setQueuedFollowUp("");
+    queuedPayloadRef.current = null;
+    await cancelActiveRun();
+    setEphemeralChat(next);
+    setIsRunning(false);
+    setSid("");
+    setMessages([]);
+    setPromptTokens(0);
+    toast.info(
+      next
+        ? ru
+          ? "Включён временный чат (без записи в историю)"
+          : "Temporary chat ON"
+        : ru
+          ? "Обычный режим (история сохраняется, временный чат очищен)"
+          : "Normal history mode (incognito thread cleared)",
+    );
+  };
 
   // Auto-dispatch queued follow-up once streaming ends
   useEffect(() => {
@@ -1812,7 +1864,7 @@ export function AppShell() {
             ephemeralChat={ephemeralChat}
             onToggleEphemeral={(val) => {
               setEphemeralChat(val);
-              if (val) handleNewThread();
+              if (val !== ephemeralChat) void handleToggleEphemeralChat(val);
             }}
             telemetrySnapshot={telemetrySnapshot}
             onOpenTelemetryPage={() => setTab("telemetry")}
@@ -1972,6 +2024,7 @@ export function AppShell() {
             <button
               key={item.id}
               type="button"
+              aria-current={active ? "page" : undefined}
               onClick={() => {
                 setTab(item.id);
                 setDrawerOpen(false);
@@ -2002,6 +2055,7 @@ export function AppShell() {
         <div ref={projectMenuRef} className="relative mb-1.5 flex items-center justify-between px-1">
           <button
             type="button"
+            aria-expanded={projectsOpen}
             onClick={() => setProjectsOpen((v) => !v)}
             className="flex cursor-pointer items-center gap-1 text-xs font-medium text-[var(--muted)] hover:text-[var(--text)]"
           >
@@ -2013,6 +2067,7 @@ export function AppShell() {
             type="button"
             title={String(t.createNewProjectTooltip)}
             aria-label={String(t.createNewProjectTooltip)}
+            aria-expanded={projectMenuOpen}
             onClick={() => setProjectMenuOpen((v) => !v)}
             className="cursor-pointer rounded-lg p-1 text-[var(--muted)] hover:bg-[var(--surface-2)] hover:text-[var(--accent)]"
           >
@@ -2092,17 +2147,19 @@ export function AppShell() {
                         <span className="truncate">{p.name}</span>
                       </button>
 
-                      <div className="ml-1 flex items-center gap-0.5 opacity-100 lg:opacity-0 lg:group-hover:opacity-100 lg:group-focus-within:opacity-100">
+                      <div className="ml-1 flex items-center gap-1 opacity-100 lg:opacity-0 lg:group-hover:opacity-100 lg:group-focus-within:opacity-100">
                         <button
                           type="button"
+                          aria-label={`${String(t.newChat)}: ${p.name}`}
                           title={String(t.newChat)}
                           onClick={() => handleNewThread(p.id)}
-                          className="cursor-pointer p-1 text-[var(--muted)] hover:text-[var(--accent)]"
+                          className="inline-flex min-h-6 min-w-6 cursor-pointer items-center justify-center rounded p-1 text-[var(--muted)] hover:text-[var(--accent)]"
                         >
                           <Plus className="h-3 w-3" />
                         </button>
                         <button
                           type="button"
+                          aria-label={`${String(t.filesDrawerBtn)}: ${p.name}`}
                           title={String(t.filesDrawerBtn)}
                           onClick={() => {
                             prefs.setPref("activeProjectId", p.id);
@@ -2111,24 +2168,26 @@ export function AppShell() {
                             setArtifactDrawerOpen(true);
                             setDrawerOpen(false);
                           }}
-                          className="cursor-pointer p-1 text-[var(--muted)] hover:text-[var(--accent)]"
+                          className="inline-flex min-h-6 min-w-6 cursor-pointer items-center justify-center rounded p-1 text-[var(--muted)] hover:text-[var(--accent)]"
                         >
                           <FolderArchive className="h-3 w-3" />
                         </button>
                         <button
                           type="button"
+                          aria-label={ru ? `Настройки проекта ${p.name}` : `Edit project ${p.name}`}
                           title={ru ? "Настройки проекта" : "Edit project"}
                           onClick={() => {
                             setEditingProject(p);
                             setProjectModalKind(p.kind === "remote" ? "remote" : "local");
                             setProjectModalOpen(true);
                           }}
-                          className="cursor-pointer p-1 text-[var(--muted)] hover:text-[var(--text)]"
+                          className="inline-flex min-h-6 min-w-6 cursor-pointer items-center justify-center rounded p-1 text-[var(--muted)] hover:text-[var(--text)]"
                         >
                           <Settings2 className="h-3 w-3" />
                         </button>
                         <button
                           type="button"
+                          aria-label={ru ? `Удалить проект ${p.name}` : `Delete project ${p.name}`}
                           title={ru ? "Удалить проект" : "Delete project"}
                           onClick={async () => {
                             if (typeof window !== "undefined" && !window.confirm(ru ? `Удалить проект «${p.name}»?` : `Delete project "${p.name}"?`)) {
@@ -2411,22 +2470,8 @@ export function AppShell() {
                 <button
                   type="button"
                   aria-pressed={ephemeralChat}
-                  onClick={() => {
-                    const next = !ephemeralChat;
-                    setEphemeralChat(next);
-                    if (next) {
-                      runIdRef.current += 1;
-                      setQueuedFollowUp("");
-                      detachActiveStream();
-                      setIsRunning(false);
-                      setSid("");
-                      setMessages([]);
-                      setPromptTokens(0);
-                      toast.info(ru ? "Включён временный чат (без записи в историю)" : "Temporary chat ON");
-                    } else {
-                      toast.info(ru ? "Обычный режим (история сохраняется)" : "Normal history mode");
-                    }
-                  }}
+                  aria-label={ru ? "Временный чат (режим инкогнито)" : "Temporary chat (incognito)"}
+                  onClick={() => void handleToggleEphemeralChat(!ephemeralChat)}
                   title={ru ? "Временный чат (не сохраняется в историю и память)" : "Temporary chat (incognito)"}
                   className={`hidden h-8 cursor-pointer items-center gap-1 rounded-lg border px-2 text-xs sm:inline-flex ${
                     ephemeralChat
@@ -2443,6 +2488,7 @@ export function AppShell() {
               <button
                 type="button"
                 aria-pressed={prefs.telemetryHudEnabled}
+                aria-label={ru ? "Показать или скрыть виджет телеметрии сервера" : "Toggle server telemetry HUD"}
                 onClick={() => prefs.setPref("telemetryHudEnabled", !prefs.telemetryHudEnabled)}
                 title={ru ? "Показать / скрыть виджет телеметрии сервера" : "Toggle server telemetry HUD"}
                 className={`hidden h-8 cursor-pointer items-center gap-1 rounded-lg border px-2 text-xs sm:inline-flex ${
@@ -2483,6 +2529,7 @@ export function AppShell() {
                 <>
                   <button
                     type="button"
+                    aria-label={String(t.filesDrawerBtn)}
                     onClick={() => {
                       setArtifactMode("files");
                       setArtifactDrawerOpen((v) => !v);
@@ -2500,6 +2547,7 @@ export function AppShell() {
 
                   <button
                     type="button"
+                    aria-label={String(t.exportMdBtn)}
                     onClick={handleExportMarkdown}
                     disabled={messages.length === 0}
                     title={String(t.exportMdBtn)}
@@ -2510,6 +2558,8 @@ export function AppShell() {
 
                   <button
                     type="button"
+                    aria-label={String(isCompacting ? t.compactingBtn : t.compactBtn)}
+                    title={String(isCompacting ? t.compactingBtn : t.compactBtn)}
                     onClick={() => void handleCompact()}
                     disabled={isCompacting || isRunning || !sid || ephemeralChat}
                     className="hidden h-8 cursor-pointer items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 text-xs text-[var(--text-2)] hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:opacity-45 sm:inline-flex"
@@ -2520,6 +2570,7 @@ export function AppShell() {
 
                   <button
                     type="button"
+                    aria-label={String(t.zenEnterBtn)}
                     onClick={() => prefs.setPref("zenMode", true)}
                     title={String(t.zenEnterBtn)}
                     className="hidden h-8 cursor-pointer items-center rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 text-xs text-[var(--text-2)] hover:border-[var(--accent)] md:inline-flex"
@@ -2569,20 +2620,7 @@ export function AppShell() {
                       type="button"
                       onClick={() => {
                         setMobileHeaderMenuOpen(false);
-                        const next = !ephemeralChat;
-                        setEphemeralChat(next);
-                        if (next) {
-                          runIdRef.current += 1;
-                          setQueuedFollowUp("");
-                          detachActiveStream();
-                          setIsRunning(false);
-                          setSid("");
-                          setMessages([]);
-                          setPromptTokens(0);
-                          toast.info(ru ? "Включён временный чат (без записи в историю)" : "Temporary chat ON");
-                        } else {
-                          toast.info(ru ? "Обычный режим (история сохраняется)" : "Normal history mode");
-                        }
+                        void handleToggleEphemeralChat(!ephemeralChat);
                       }}
                       className={`flex w-full cursor-pointer items-center justify-between rounded-lg px-2.5 py-2 text-left hover:bg-[var(--surface-2)] ${
                         ephemeralChat ? "bg-[var(--accent-soft)] text-[var(--accent)]" : "text-[var(--text)]"
@@ -2723,6 +2761,7 @@ export function AppShell() {
                 lang={prefs.lang}
                 messages={messages}
                 isRunning={isRunning}
+                isCompacting={isCompacting}
                 models={models}
                 selectedModel={selectedModel}
                 onSelectModel={setSelectedModel}
@@ -2743,13 +2782,17 @@ export function AppShell() {
                     useOrchestrator: m === "orchestrator",
                   });
                   if (user?.role === "admin" && prefs.orchestratorModel) {
-                    void api.setOrchestrator(prefs.orchestratorModel, m === "orchestrator").catch(() => {});
+                    void api.setOrchestrator(prefs.orchestratorModel, m === "orchestrator").catch((err) => {
+                      toast.error(err instanceof Error ? err.message : (ru ? "Ошибка сохранения оркестратора" : "Failed to save orchestrator"));
+                    });
                   }
                 }}
                 onChangeOrchestratorModel={(m) => {
                   prefs.setPref("orchestratorModel", m);
-                  if (user?.role === "admin" && m) {
-                    void api.setOrchestrator(m, prefs.agentMode === "orchestrator").catch(() => {});
+                  if (user?.role === "admin") {
+                    void api.setOrchestrator(m, Boolean(m) && prefs.agentMode === "orchestrator").catch((err) => {
+                      toast.error(err instanceof Error ? err.message : (ru ? "Ошибка сохранения оркестратора" : "Failed to save orchestrator"));
+                    });
                   }
                 }}
                 workerModel={prefs.workerModel}
@@ -2758,7 +2801,9 @@ export function AppShell() {
                 onChangeReviewModel={(m) => {
                   prefs.setPref("reviewModel", m);
                   if (user?.role === "admin") {
-                    void api.setReviewModel(m).catch(() => {});
+                    void api.setReviewModel(m).catch((err) => {
+                      toast.error(err instanceof Error ? err.message : (ru ? "Ошибка сохранения ревьюера" : "Failed to save reviewer"));
+                    });
                   }
                 }}
                 autoReviewTrigger={prefs.autoReviewTrigger}
@@ -2806,7 +2851,12 @@ export function AppShell() {
                 }}
                 onSendPromptToChat={(p) => {
                   setTab("chat");
-                  void handleSendMessage(p, []);
+                  if (isRunning || isCompacting) {
+                    queueFollowUp(p);
+                    toast.info(ru ? "Запрос добавлен в очередь на следующий ход" : "Queued for next turn");
+                  } else {
+                    void handleSendMessage(p, []);
+                  }
                 }}
               />
             )}
@@ -2908,8 +2958,7 @@ export function AppShell() {
           models={models}
           ephemeralChat={ephemeralChat}
           onToggleEphemeral={(val) => {
-            setEphemeralChat(val);
-            if (val) handleNewThread();
+            if (val !== ephemeralChat) void handleToggleEphemeralChat(val);
           }}
           telemetrySnapshot={telemetrySnapshot}
           onOpenTelemetryPage={() => setTab("telemetry")}

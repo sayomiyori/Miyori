@@ -5,6 +5,7 @@ import dynamic from "next/dynamic";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Check, Code2, Copy, FileText, ImageOff } from "lucide-react";
+import { copyText } from "@/lib/clipboard";
 import { closeOpenMarkdown, resolveChatImageSrc, splitStreamingMarkdownBlocks } from "@/lib/streaming-markdown";
 import { useSmoothStream } from "@/lib/smooth-stream";
 import type { ArtifactItem, UiLang } from "@/lib/types";
@@ -115,10 +116,12 @@ const CodeBlock = React.memo(function CodeBlock({
           )}
           <button
             type="button"
-            onClick={() => {
-              navigator.clipboard?.writeText(text);
-              setCopied(true);
-              setTimeout(() => setCopied(false), 1500);
+            onClick={async () => {
+              const ok = await copyText(text);
+              if (ok) {
+                setCopied(true);
+                setTimeout(() => setCopied(false), 1500);
+              }
             }}
             className="inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 hover:text-[var(--text)]"
           >

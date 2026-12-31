@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   Area,
   AreaChart,
@@ -35,6 +35,7 @@ import type {
   TelemetrySnapshot,
   UiLang,
 } from "@/lib/types";
+import { copyText } from "@/lib/clipboard";
 import { usePrefsStore } from "@/store/prefs";
 
 interface TelemetryViewProps {
@@ -69,6 +70,16 @@ export function TelemetryView({
   const ru = lang !== "en";
   const prefs = usePrefsStore();
   const [showGrafana, setShowGrafana] = useState(Boolean(prefs.grafanaEmbedUrl));
+  const prevGrafanaRef = useRef(prefs.grafanaEmbedUrl);
+
+  useEffect(() => {
+    const prev = (prevGrafanaRef.current || "").trim();
+    const cur = (prefs.grafanaEmbedUrl || "").trim();
+    prevGrafanaRef.current = prefs.grafanaEmbedUrl;
+    if (!prev && cur) {
+      setShowGrafana(true);
+    }
+  }, [prefs.grafanaEmbedUrl]);
 
   const eng = snapshot?.engine;
   const lr = eng?.last_request;
@@ -95,7 +106,7 @@ export function TelemetryView({
       ? prefs.grafanaEmbedUrl.trim()
       : "";
 
-  const copyPromConfig = () => {
+  const copyPromConfig = async () => {
     const origin = typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1:8775";
     const scheme = origin.startsWith("https") ? "https" : "http";
     const snippet = [
@@ -107,8 +118,12 @@ export function TelemetryView({
       "    authorization:",
       "      credentials: '<MIYORI_PASS>'",
     ].join("\n");
-    navigator.clipboard?.writeText(snippet);
-    toast.success(ru ? "Prometheus конфиг скопирован" : "Prometheus config copied");
+    const ok = await copyText(snippet);
+    if (ok) {
+      toast.success(ru ? "Prometheus конфиг скопирован" : "Prometheus config copied");
+    } else {
+      toast.error(ru ? "Не удалось скопировать в буфер обмена" : "Copy to clipboard failed");
+    }
   };
 
   return (
