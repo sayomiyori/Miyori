@@ -174,19 +174,18 @@ export function useChatStream({
   );
 
   const handleSendNow = useCallback(
-    async (explicitText?: string) => {
+    async (explicitText?: string, explicitImages?: string[], explicitAttachments?: ChatAttachment[]) => {
+      const hasExplicit =
+        explicitText !== undefined || explicitImages !== undefined || explicitAttachments !== undefined;
       const target = (explicitText !== undefined ? explicitText : queuedFollowUp).trim();
       const prev = queuedPayloadRef.current;
-      if (!target && !(prev && (prev.images.length > 0 || prev.attachments.length > 0))) return;
-      if (explicitText !== undefined) {
-        queuedPayloadRef.current = { text: target, images: [], attachments: [] };
-        setQueuedFollowUp(target);
-      } else if (prev) {
-        setQueuedFollowUp(prev.text || "[image]");
-      } else {
-        queuedPayloadRef.current = { text: target, images: [], attachments: [] };
-        setQueuedFollowUp(target);
-      }
+      const imgs = hasExplicit ? (explicitImages ?? []) : (prev?.images ?? []);
+      const atts = hasExplicit ? (explicitAttachments ?? []) : (prev?.attachments ?? []);
+      if (!target && imgs.length === 0 && atts.length === 0) return;
+      const label =
+        target || (atts.length > 0 ? atts.map((a) => a.name).join(", ") : "[image]");
+      queuedPayloadRef.current = { text: target, images: imgs, attachments: atts };
+      setQueuedFollowUp(label);
       await cancelActiveRun(true);
     },
     [queuedFollowUp, queuedPayloadRef, setQueuedFollowUp, cancelActiveRun],
@@ -791,12 +790,12 @@ export function useChatStream({
             broadcastSync("sessions_changed");
           }
         } else if (httpRejected) {
-          const msg = err instanceof Error ? err.message : "Request failed";
+          const msg = err instanceof Error ? err.message : ru ? "Ошибка запроса" : "Request failed";
           patchAssistant((cur) => ({ ...cur, error: cur.error || msg, statusNote: undefined }));
         } else {
           const rec = await reconcileInterruptedTurn(streamSid);
           if (rec === "none" && runIdRef.current === myRun) {
-            const msg = err instanceof Error ? err.message : "Request failed";
+            const msg = err instanceof Error ? err.message : ru ? "Ошибка запроса" : "Request failed";
             patchAssistant((cur) => ({ ...cur, error: cur.error || msg, statusNote: undefined }));
           } else if (rec === "synced" && !isEphem) {
             void refreshSessions();

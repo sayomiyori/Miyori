@@ -45,6 +45,8 @@ const OfficePreview = dynamic(() => import("./OfficePreview").then((m) => m.Offi
 
 interface ArtifactDrawerProps {
   open: boolean;
+  visible?: boolean;
+  escapeDisabled?: boolean;
   lang: UiLang;
   mode: "files" | "snippet";
   onModeChange: (m: "files" | "snippet") => void;
@@ -93,6 +95,8 @@ function FileTypeIcon({ path, kind }: { path: string; kind: FileKind }) {
 
 export function ArtifactDrawer({
   open,
+  visible = true,
+  escapeDisabled = false,
   lang,
   mode,
   onModeChange,
@@ -117,6 +121,9 @@ export function ArtifactDrawer({
 
   const [selectedPath, setSelectedPath] = useState("");
   const [fileContent, setFileContent] = useState("");
+  const [fileLoading, setFileLoading] = useState(false);
+  const [fileLoadError, setFileLoadError] = useState("");
+  const [savingFile, setSavingFile] = useState(false);
   const [dirty, setDirty] = useState(false);
   const [viewTab, setViewTab] = useState<"preview" | "code">("code");
   const [previewNonce, setPreviewNonce] = useState(0);
@@ -149,6 +156,7 @@ export function ArtifactDrawer({
   const appliedNonceRef = useRef(-1);
 
   const refreshSeqRef = useRef(0);
+  const fileReadSeqRef = useRef(0);
   const dirtyRef = useRef(false);
   dirtyRef.current = dirty;
   const loadedFileKeyRef = useRef("");
@@ -165,7 +173,7 @@ export function ArtifactDrawer({
   }, [ru]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open || !visible || escapeDisabled) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.key !== "Escape") return;
       if (isMaximized) setIsMaximized(false);
@@ -177,7 +185,7 @@ export function ArtifactDrawer({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [open, isMaximized, onClose, confirmDiscardIfDirty]);
+  }, [open, visible, escapeDisabled, isMaximized, onClose, confirmDiscardIfDirty]);
 
   useEffect(() => {
     return () => {
@@ -346,15 +354,26 @@ export function ArtifactDrawer({
     const reqPath = selectedPath;
     const reqPid = pid;
     if (!reqPath || isBinaryMedia) return;
+    const readSeq = ++fileReadSeqRef.current;
+    setFileLoading(true);
+    setFileLoadError("");
     try {
       const res = await api.readProjectFile(reqPath, reqPid || undefined);
-      if (selectedPathRef.current !== reqPath) return;
+      if (readSeq !== fileReadSeqRef.current || selectedPathRef.current !== reqPath) return;
       setFileContent(res.content || "");
       setDirty(false);
       setDiskUpdateNotice(false);
+      setFileLoadError("");
       loadedFileKeyRef.current = `${reqPid}:${reqPath}`;
-    } catch {
-      toast.error(ru ? "Не удалось перечитать файл" : "Failed to reload file");
+    } catch (err) {
+      if (readSeq !== fileReadSeqRef.current || selectedPathRef.current !== reqPath) return;
+      const msg = err instanceof Error ? err.message : ru ? "Не удалось перечитать файл" : "Failed to reload file";
+      setFileLoadError(msg);
+      toast.error(msg);
+    } finally {
+      if (readSeq === fileReadSeqRef.current) {
+        setFileLoading(false);
+      }
     }
   }, [selectedPath, isBinaryMedia, pid, ru]);
 
@@ -362,6 +381,8 @@ export function ArtifactDrawer({
     if (!open || mode !== "files" || !selectedPath || isBinaryMedia) {
       if (isBinaryMedia) {
         setFileContent("");
+        setFileLoading(false);
+        setFileLoadError("");
         setDirty(false);
         setDiskUpdateNotice(false);
       }
@@ -372,24 +393,35 @@ export function ArtifactDrawer({
       setDiskUpdateNotice(true);
       return;
     }
+    const readSeq = ++fileReadSeqRef.current;
+    if (loadedFileKeyRef.current !== fileKey) {
+      setFileContent("");
+    }
+    setFileLoading(true);
+    setFileLoadError("");
     let cancelled = false;
     api
       .readProjectFile(selectedPath, pid || undefined)
       .then((res) => {
-        if (!cancelled) {
-          setFileContent(res.content || "");
-          setDirty(false);
-          setDiskUpdateNotice(false);
-          loadedFileKeyRef.current = fileKey;
-        }
+        if (cancelled || readSeq !== fileReadSeqRef.current) return;
+        setFileContent(res.content || "");
+        setDirty(false);
+        setDiskUpdateNotice(false);
+        setFileLoadError("");
+        setFileLoading(false);
+        loadedFileKeyRef.current = fileKey;
       })
-      .catch(() => {
-        if (!cancelled) setFileContent("");
+      .catch((err) => {
+        if (cancelled || readSeq !== fileReadSeqRef.current) return;
+        setFileLoading(false);
+        setFileLoadError(
+          err instanceof Error ? err.message : ru ? "Не удалось загрузить файл" : "Failed to load file",
+        );
       });
     return () => {
       cancelled = true;
     };
-  }, [open, mode, selectedPath, isBinaryMedia, pid, refreshSignal]);
+  }, [open, mode, selectedPath, isBinaryMedia, pid, refreshSignal, ru]);
 
   const counts = useMemo(() => {
     let media = 0;
@@ -492,7 +524,8 @@ export function ArtifactDrawer({
   };
 
   const handleSaveEditedFile = async () => {
-    if (!selectedPath) return;
+    if (!selectedPath || savingFile || fileLoading || fileLoadError) return;
+    setSavingFile(true);
     try {
       await api.saveProjectFile(selectedPath, fileContent, pid || undefined);
       setDirty(false);
@@ -501,6 +534,8 @@ export function ArtifactDrawer({
       await refreshFiles();
     } catch (e) {
       toast.error(e instanceof Error ? e.message : String(e));
+    } finally {
+      setSavingFile(false);
     }
   };
 
@@ -714,9 +749,17 @@ export function ArtifactDrawer({
           </div>
 
           {filesError ? (
-            <div className="m-4 rounded-xl border border-[var(--danger)]/40 bg-[var(--accent-soft)] p-4 text-xs text-[var(--danger)]">
+            <div className="m-4 space-y-2 rounded-xl border border-[var(--danger)]/40 bg-[var(--accent-soft)] p-4 text-xs text-[var(--danger)]">
               <div className="font-semibold">{ru ? "Не удалось загрузить файлы проекта" : "Failed to load project files"}</div>
-              <div className="mt-1 font-mono break-all">{filesError}</div>
+              <div className="font-mono break-all">{filesError}</div>
+              <button
+                type="button"
+                onClick={() => void refreshFiles()}
+                className="inline-flex min-h-6 cursor-pointer items-center gap-1 rounded-lg border border-[var(--danger)]/40 bg-[var(--surface)] px-2.5 py-1 text-xs font-medium text-[var(--text)] hover:border-[var(--accent)]"
+              >
+                <RefreshCw className="h-3 w-3" />
+                <span>{ru ? "Повторить" : "Retry"}</span>
+              </button>
             </div>
           ) : files.length === 0 ? (
             <div className="flex flex-1 flex-col items-center justify-center p-6 text-center text-sm text-[var(--muted)]">
@@ -774,7 +817,7 @@ export function ArtifactDrawer({
                           value={searchQuery}
                           onChange={(e) => setSearchQuery(e.target.value)}
                           placeholder={ru ? "Поиск по файлам…" : "Search files…"}
-                          className="h-7 w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] pl-7 pr-2 text-xs text-[var(--text)] placeholder:text-[var(--muted)] focus:border-[var(--accent)] focus:outline-none"
+                          className="h-7 w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] pl-7 pr-2 text-xs text-[var(--text)] placeholder:text-[var(--muted)] focus:border-[var(--accent)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
                         />
                       </div>
                       <div className="flex items-center gap-1 text-[11px]">
@@ -803,10 +846,22 @@ export function ArtifactDrawer({
                     </div>
 
                     {/* Grouped Vertical File List */}
-                    <div className={splitMode ? "min-h-0 flex-1 space-y-2 overflow-y-auto pr-1" : "max-h-52 space-y-2 overflow-y-auto pr-1"}>
+                    <div className={splitMode ? "min-h-0 flex-1 space-y-2 overflow-y-auto overscroll-contain pr-1" : "max-h-52 space-y-2 overflow-y-auto overscroll-contain pr-1"}>
                       {groupedFiles.length === 0 ? (
-                        <div className="py-3 text-center text-xs text-[var(--muted)]">
-                          {ru ? "Файлы по фильтру не найдены" : "No matching files"}
+                        <div className="flex flex-col items-center gap-2 py-3 text-center text-xs text-[var(--muted)]">
+                          <span>{ru ? "Файлы по фильтру не найдены" : "No matching files"}</span>
+                          {(searchQuery || filterKind !== "all") && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSearchQuery("");
+                                setFilterKind("all");
+                              }}
+                              className="cursor-pointer rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--text)] hover:border-[var(--accent)]"
+                            >
+                              {ru ? "Сбросить фильтр" : "Reset filter"}
+                            </button>
+                          )}
                         </div>
                       ) : (
                         groupedFiles.map(([folder, items]) => (
@@ -872,8 +927,8 @@ export function ArtifactDrawer({
               {/* Preview & Source Column */}
               <div className="flex min-w-0 min-h-0 flex-1 flex-col">
               {/* View mode switch + Download/Save */}
-              <div className="flex items-center justify-between border-b border-[var(--border)] px-3 py-1.5 text-xs">
-                <div className="flex items-center gap-1">
+              <div className="flex flex-wrap items-center justify-between gap-1.5 border-b border-[var(--border)] px-3 py-1.5 text-xs">
+                <div className="flex flex-wrap items-center gap-1">
                   {canPreview && (
                     <button
                       type="button"
@@ -909,7 +964,7 @@ export function ArtifactDrawer({
                   )}
                 </div>
 
-                <div className="flex items-center gap-1.5">
+                <div className="flex flex-wrap items-center gap-1.5">
                   {diskUpdateNotice && dirty && !isBinaryMedia && (
                     <button
                       type="button"
@@ -921,14 +976,15 @@ export function ArtifactDrawer({
                       <span>{ru ? "Обновлён на диске · Перечитать" : "Updated on disk · Reload"}</span>
                     </button>
                   )}
-                  {dirty && !isBinaryMedia && (
+                  {dirty && !isBinaryMedia && !fileLoadError && !fileLoading && (
                     <button
                       type="button"
+                      disabled={savingFile}
                       onClick={handleSaveEditedFile}
-                      className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-[var(--ok)] px-2 py-1 font-medium text-[var(--on-ok,#111318)]"
+                      className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-[var(--ok)] px-2 py-1 font-medium text-[var(--on-ok,#111318)] disabled:cursor-not-allowed disabled:opacity-60"
                     >
                       <Save className="h-3.5 w-3.5" />
-                      <span>{ru ? "Сохранить" : "Save"}</span>
+                      <span>{savingFile ? (ru ? "Сохранение…" : "Saving…") : ru ? "Сохранить" : "Save"}</span>
                     </button>
                   )}
                   {previewUrl && (
@@ -950,7 +1006,7 @@ export function ArtifactDrawer({
                       className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 py-1 text-[var(--text-2)] hover:border-[var(--accent)]"
                     >
                       <Download className="h-3.5 w-3.5" />
-                      <span className="max-w-[140px] truncate">{selectedPath.split("/").pop()}</span>
+                      <span className="max-w-[110px] truncate sm:max-w-[140px]">{selectedPath.split("/").pop()}</span>
                     </a>
                   )}
                 </div>
@@ -1104,6 +1160,26 @@ export function ArtifactDrawer({
                     sandbox="allow-scripts allow-forms"
                     className="h-full w-full border-0 bg-white"
                   />
+                ) : fileLoadError ? (
+                  <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center text-xs">
+                    <p className="font-semibold text-[var(--danger)]">
+                      {ru ? "Не удалось прочитать файл" : "Failed to load file"}
+                    </p>
+                    <p className="max-w-md font-mono break-all text-[var(--muted)]">{fileLoadError}</p>
+                    <button
+                      type="button"
+                      onClick={() => void reloadCurrentFile()}
+                      className="inline-flex min-h-6 cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-3 py-1.5 font-medium text-[var(--text)] hover:border-[var(--accent)]"
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" />
+                      <span>{ru ? "Повторить" : "Retry"}</span>
+                    </button>
+                  </div>
+                ) : fileLoading ? (
+                  <div className="flex h-full items-center justify-center gap-2 text-xs text-[var(--muted)]">
+                    <RefreshCw className="h-4 w-4 animate-spin text-[var(--accent)]" />
+                    <span>{ru ? "Загрузка файла…" : "Loading file…"}</span>
+                  </div>
                 ) : (
                   <textarea
                     aria-label={ru ? "Редактор кода файла" : "File source editor"}
@@ -1134,11 +1210,11 @@ export function ArtifactDrawer({
             </div>
           ) : (
             <>
-              <div className="flex items-center justify-between border-b border-[var(--border)] bg-[var(--surface-2)] px-3.5 py-2 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-1.5 border-b border-[var(--border)] bg-[var(--surface-2)] px-3.5 py-2 text-xs">
                 <div className="min-w-0 truncate font-mono font-medium text-[var(--text)]">
                   {artifact.title} · {artifact.language || "text"}
                 </div>
-                <div className="flex items-center gap-1.5">
+                <div className="flex flex-wrap items-center gap-1.5">
                   <button
                     type="button"
                     onClick={async () => {

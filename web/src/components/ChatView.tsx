@@ -98,7 +98,7 @@ interface ChatViewProps {
   onOpenPermissionSettings: () => void;
   queuedFollowUp: string;
   onQueueFollowUp: (txt: string, images?: string[], attachments?: ChatAttachment[]) => void;
-  onSendNow?: (text?: string) => void;
+  onSendNow?: (text?: string, images?: string[], attachments?: ChatAttachment[]) => void;
   onSendMessage: (text: string, images: string[], attachments?: ChatAttachment[]) => Promise<void>;
   onCancelRun: () => void;
   onRegenerate: (assistantMsgId: string) => void;
@@ -713,7 +713,7 @@ const MiyoriAssistantMessage = React.memo(function MiyoriAssistantMessage({
                     rel="noopener noreferrer"
                     aria-label={ru ? "Открыть в браузере" : "Open in browser"}
                     title={ru ? "Открыть в браузере" : "Open in browser"}
-                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[var(--text-2)] hover:bg-[var(--surface-2)] hover:text-[var(--accent)]"
+                    className="inline-flex min-h-6 min-w-6 items-center justify-center gap-1 rounded px-1.5 py-0.5 text-[var(--text-2)] hover:bg-[var(--surface-2)] hover:text-[var(--accent)]"
                   >
                     <Eye className="h-3 w-3" />
                   </a>
@@ -721,7 +721,7 @@ const MiyoriAssistantMessage = React.memo(function MiyoriAssistantMessage({
                     href={m.downloadUrl}
                     download={m.name}
                     aria-label={ru ? `Скачать ${m.name}` : `Download ${m.name}`}
-                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[var(--text-2)] hover:bg-[var(--surface-2)] hover:text-[var(--accent)]"
+                    className="inline-flex min-h-6 min-w-6 items-center justify-center gap-1 rounded px-1.5 py-0.5 text-[var(--text-2)] hover:bg-[var(--surface-2)] hover:text-[var(--accent)]"
                     title={ru ? "Скачать" : "Download"}
                   >
                     <Download className="h-3 w-3" />
@@ -978,9 +978,9 @@ const MiyoriAssistantMessage = React.memo(function MiyoriAssistantMessage({
 
       {/* Actions row */}
       <div className="flex flex-wrap items-center justify-end gap-1 px-1 text-[11px] text-[var(--muted)] sm:text-xs">
-        {!isStreaming && msg.text.trim() && (
+        {!isStreaming && (msg.text.trim() || msg.error) && (
           <div className="flex flex-wrap items-center gap-0.5 sm:gap-1">
-            {ttsEnabled && (
+            {msg.text.trim() && ttsEnabled && (
               <button
                 type="button"
                 onClick={toggleSpeak}
@@ -994,20 +994,22 @@ const MiyoriAssistantMessage = React.memo(function MiyoriAssistantMessage({
                 <span className="hidden sm:inline">{speaking ? (ru ? "Стоп" : "Stop") : ru ? "Озвучить" : "Read"}</span>
               </button>
             )}
-            <button
-              type="button"
-              onClick={async () => {
-                const ok = await copyText(msg.text);
-                if (ok) toast.success(String(t.copied));
-                else toast.error(ru ? "Не удалось скопировать" : "Copy failed");
-              }}
-              aria-label={String(t.copy)}
-              title={String(t.copy)}
-              className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-1.5 text-[11px] hover:bg-[var(--surface-2)] hover:text-[var(--text)] sm:py-1"
-            >
-              <Copy className="h-3.5 w-3.5 sm:h-3 sm:w-3" />
-              <span className="hidden sm:inline">{t.copy}</span>
-            </button>
+            {msg.text.trim() && (
+              <button
+                type="button"
+                onClick={async () => {
+                  const ok = await copyText(msg.text);
+                  if (ok) toast.success(String(t.copied));
+                  else toast.error(ru ? "Не удалось скопировать" : "Copy failed");
+                }}
+                aria-label={String(t.copy)}
+                title={String(t.copy)}
+                className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-1.5 text-[11px] hover:bg-[var(--surface-2)] hover:text-[var(--text)] sm:py-1"
+              >
+                <Copy className="h-3.5 w-3.5 sm:h-3 sm:w-3" />
+                <span className="hidden sm:inline">{t.copy}</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() => onRegenerate(msg.id)}
@@ -1018,32 +1020,36 @@ const MiyoriAssistantMessage = React.memo(function MiyoriAssistantMessage({
               <RefreshCw className="h-3.5 w-3.5 sm:h-3 sm:w-3" />
               <span className="hidden sm:inline">{t.regenerate}</span>
             </button>
-            <button
-              type="button"
-              onClick={() => onPinMemory(msg.text)}
-              aria-label={String(t.pinMemory)}
-              title={String(t.pinMemory)}
-              className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-1.5 text-[11px] hover:bg-[var(--surface-2)] hover:text-[var(--text)] sm:py-1"
-            >
-              <BookmarkPlus className="h-3.5 w-3.5 sm:h-3 sm:w-3" />
-              <span className="hidden sm:inline">{t.pinMemory}</span>
-            </button>
-            <button
-              type="button"
-              onClick={() =>
-                onOpenArtifact({
-                  title: "response.md",
-                  language: "markdown",
-                  content: msg.text,
-                })
-              }
-              aria-label={String(t.toCanvas)}
-              title={String(t.toCanvas)}
-              className="hidden cursor-pointer items-center gap-1 rounded-lg px-2 py-1 text-[11px] hover:bg-[var(--surface-2)] hover:text-[var(--text)] sm:inline-flex"
-            >
-              <Code2 className="h-3 w-3" />
-              <span>{t.toCanvas}</span>
-            </button>
+            {msg.text.trim() && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => onPinMemory(msg.text)}
+                  aria-label={String(t.pinMemory)}
+                  title={String(t.pinMemory)}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-1.5 text-[11px] hover:bg-[var(--surface-2)] hover:text-[var(--text)] sm:py-1"
+                >
+                  <BookmarkPlus className="h-3.5 w-3.5 sm:h-3 sm:w-3" />
+                  <span className="hidden sm:inline">{t.pinMemory}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onOpenArtifact({
+                      title: "response.md",
+                      language: "markdown",
+                      content: msg.text,
+                    })
+                  }
+                  aria-label={String(t.toCanvas)}
+                  title={String(t.toCanvas)}
+                  className="hidden cursor-pointer items-center gap-1 rounded-lg px-2 py-1 text-[11px] hover:bg-[var(--surface-2)] hover:text-[var(--text)] sm:inline-flex"
+                >
+                  <Code2 className="h-3 w-3" />
+                  <span>{t.toCanvas}</span>
+                </button>
+              </>
+            )}
           </div>
         )}
       </div>
@@ -2376,7 +2382,7 @@ export function ChatView(props: ChatViewProps) {
                     type="button"
                     onClick={() => onQueueFollowUp("")}
                     aria-label={ru ? "Убрать из очереди" : "Remove from queue"}
-                    className="cursor-pointer text-[var(--muted)] hover:text-[var(--danger)]"
+                    className="inline-flex min-h-6 min-w-6 cursor-pointer items-center justify-center rounded text-[var(--muted)] hover:text-[var(--danger)]"
                   >
                     <X className="h-3.5 w-3.5" />
                   </button>
@@ -2468,7 +2474,7 @@ export function ChatView(props: ChatViewProps) {
                     <button
                       type="button"
                       onClick={() => setPendingAttachments((p) => p.filter((_, i) => i !== idx))}
-                      className="cursor-pointer rounded-full p-0.5 text-[var(--muted)] hover:text-[var(--danger)]"
+                      className="inline-flex min-h-6 min-w-6 cursor-pointer items-center justify-center rounded-full p-0.5 text-[var(--muted)] hover:text-[var(--danger)]"
                       aria-label={ru ? "Убрать файл" : "Remove file"}
                     >
                       <X className="h-3 w-3" />
@@ -2592,7 +2598,7 @@ export function ChatView(props: ChatViewProps) {
                     </button>
 
                     {agentMenuOpen && (
-                      <div className="miyori-pop-up-right absolute bottom-full right-0 z-40 mb-2 w-80 max-w-[92vw] rounded-2xl border border-[var(--border-strong)] bg-[var(--surface)] p-3 text-xs shadow-2xl">
+                      <div className="miyori-pop-up-right fixed inset-x-3 bottom-20 z-50 max-h-[70dvh] w-auto overflow-y-auto overscroll-contain rounded-2xl border border-[var(--border-strong)] bg-[var(--surface)] p-3 text-xs shadow-2xl sm:absolute sm:inset-x-auto sm:bottom-full sm:right-0 sm:mb-2 sm:w-80 sm:max-w-[92vw]">
                         <div className="mb-2 flex items-center justify-between">
                           <span className="font-semibold text-[var(--text)]">
                             {ru ? "Режим работы агента" : "Agent Mode"}
@@ -3045,7 +3051,7 @@ export function ChatView(props: ChatViewProps) {
                 <div className="ml-auto flex shrink-0 items-center gap-1.5">
                   {isRunning ? (
                     <>
-                      {draft.trim() && (
+                      {(draft.trim() || pendingImages.length > 0 || pendingAttachments.length > 0) && (
                         <>
                           <button
                             type="button"
@@ -3062,9 +3068,13 @@ export function ChatView(props: ChatViewProps) {
                               aria-label={ru ? "Отправить сейчас" : "Send now"}
                               onClick={() => {
                                 const txt = draft.trim();
-                                if (!txt) return;
+                                const imgs = [...pendingImages];
+                                const atts = [...pendingAttachments];
+                                if (!txt && imgs.length === 0 && atts.length === 0) return;
                                 updateDraft("");
-                                onSendNow(txt);
+                                setPendingImages([]);
+                                setPendingAttachments([]);
+                                onSendNow(txt, imgs, atts);
                               }}
                               className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg bg-[var(--accent)] px-2 text-xs font-medium text-[var(--on-accent)] transition-transform duration-100 hover:bg-[var(--accent-hover)] active:scale-[0.97] @sm:px-2.5"
                             >

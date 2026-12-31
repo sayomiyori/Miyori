@@ -413,8 +413,24 @@ async function refreshSessions(){
 }
 
 let openSessionSeq = 0;
+let streamSeq = 0;
+
+function abortActiveStream(){
+  streamSeq += 1;
+  if (ctrl) {
+    try { ctrl.abort(); } catch(e){}
+    ctrl = null;
+  }
+  activeTurnId = '';
+  working = false;
+  const sBtn = document.getElementById('send');
+  const stBtn = document.getElementById('stop');
+  if (sBtn) sBtn.disabled = false;
+  if (stBtn) stBtn.disabled = true;
+}
 
 async function openSession(id){
+  abortActiveStream();
   const reqSeq = ++openSessionSeq;
   sid = id;
   feed.innerHTML = '';
@@ -466,11 +482,14 @@ async function send(){
   document.getElementById('send').disabled = true;
   document.getElementById('stop').disabled = false;
   stateEl.textContent = 'working';
-  ctrl = new AbortController();
+  const mySeq = ++streamSeq;
+  const myCtrl = new AbortController();
+  ctrl = myCtrl;
   let lastAssistantEl = null, lastUsageObj = null;
   let liveAssistantEl = null, liveAssistantBuf = '';
   let liveThinkEl = null, liveThinkBuf = '';
   const processPart = (part) => {
+    if (mySeq !== streamSeq || myCtrl.signal.aborted) return;
     const line = part.split(/\r?\n/).find(l=>l.startsWith('data:'));
     if (!line) return;
     let ev; try { ev = JSON.parse(line.slice(5).trim()); } catch(e){ return; }
@@ -610,10 +629,11 @@ async function send(){
   };
   try {
     const r = await fetch('api/chat', {
-      method:'POST', signal: ctrl.signal,
+      method:'POST', signal: myCtrl.signal,
       headers:{'Content-Type':'application/json', 'X-Miyori-Request':'1'},
       body: JSON.stringify({text, session_id: sid, model: document.getElementById('model').value})
     });
+    if (mySeq !== streamSeq || myCtrl.signal.aborted) return;
     if (!r.ok) {
       let msg = 'HTTP ' + r.status;
       try { const errD = await r.json(); if (errD && errD.detail) msg = errD.detail; } catch(e){}
@@ -623,7 +643,9 @@ async function send(){
     const dec = new TextDecoder();
     let buf = '';
     while (true){
+      if (mySeq !== streamSeq || myCtrl.signal.aborted) break;
       const {value, done} = await reader.read();
+      if (mySeq !== streamSeq || myCtrl.signal.aborted) break;
       if (done) {
         buf += dec.decode();
         if (buf.trim()) {
@@ -641,15 +663,17 @@ async function send(){
       }
     }
   } catch(e){
-    if (e.name !== 'AbortError') add('err','failure', String(e));
+    if (e.name !== 'AbortError' && mySeq === streamSeq) add('err','failure', String(e));
   } finally {
-    working = false;
-    activeTurnId = '';
-    document.getElementById('send').disabled = false;
-    document.getElementById('stop').disabled = true;
-    ctrl = null;
-    updateJumpBeacon();
-    refreshSessions();
+    if (mySeq === streamSeq) {
+      working = false;
+      activeTurnId = '';
+      document.getElementById('send').disabled = false;
+      document.getElementById('stop').disabled = true;
+      if (ctrl === myCtrl) ctrl = null;
+      updateJumpBeacon();
+      refreshSessions();
+    }
   }
 }
 
@@ -676,6 +700,8 @@ document.getElementById('text').addEventListener('keydown', e=>{
   if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) send();
 });
 document.getElementById('new').onclick = ()=>{
+  abortActiveStream();
+  openSessionSeq += 1;
   sid = null; feed.innerHTML = ''; currentBand = null;
   showEmptyHero(); updateContextMeter(0); stateEl.textContent='ready';
   sidebarEl.classList.remove('open'); refreshSessions();
