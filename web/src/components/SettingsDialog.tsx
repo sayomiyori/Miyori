@@ -584,15 +584,15 @@ export function SettingsDialog({
     : allNavItems;
   const currentTabMatches = !q || matchingTabs.some((tItem) => tItem.id === tab);
   const appearanceBlockTerms = [
-    ["тема", "цвет", "цвета", "theme", "color", "claude", "codex", "opencode", "dark", "light", "оформление", "rudex", "appearance"],
-    ["стиль", "style", "antigravity", "claude", "codex", "opencode", "оформление", "rudex", "appearance"],
-    ["скругл", "radius", "corner", "градиент", "gradient", "обои", "wallpaper", "blur", "размыт", "стекло", "оформление", "rudex", "appearance"],
-    ["шрифт", "шрифты", "font", "size", "размер", "ширина", "width", "дзен", "zen", "снег", "snow", "оформление", "rudex", "appearance"],
+    ["тема", "цвет", "цвета", "theme", "color", "claude", "codex", "opencode", "tokyo", "miyori", "dark", "light", "hex"],
+    ["стиль", "style", "layout", "antigravity", "claude", "codex", "opencode"],
+    ["радиус", "скругл", "radius", "corner", "градиент", "граф", "gradient", "фон", "стекло", "glass", "обои", "wallpaper", "blur", "размыт", "плотность", "opacity", "снег", "snow", "дзен", "zen", "atmosphere", "атмосфера"],
+    ["шрифт", "шрифты", "font", "size", "размер", "ширина", "width"],
   ];
   const appearanceHasTermMatch =
     !q || appearanceBlockTerms.some((terms) => terms.some((x) => x.toLowerCase().includes(q)));
-  const match = (...terms: string[]) =>
-    !q || !currentTabMatches || !appearanceHasTermMatch || terms.some((x) => x.toLowerCase().includes(q));
+  const matchAppearanceBlock = (idx: number) =>
+    !q || !currentTabMatches || !appearanceHasTermMatch || appearanceBlockTerms[idx].some((x) => x.toLowerCase().includes(q));
   const apiOrAllModels = models.filter((m) => m.id.startsWith("api:") || m.backend !== "external");
 
   return (
@@ -2072,7 +2072,7 @@ export function SettingsDialog({
             {/* 7. APPEARANCE (RUDEX STUDIO) */}
             {tab === "appearance" && (
               <div className="space-y-6">
-                {match("тема", "theme", "color", "claude", "codex", "tokyo", "miyori", "цвет") && (
+                {matchAppearanceBlock(0) && (
                   <div>
                     <div className="mb-2 flex items-center justify-between">
                       <span className="text-xs font-medium text-[var(--muted)]">
@@ -2142,7 +2142,7 @@ export function SettingsDialog({
                   </div>
                 )}
 
-                {match("стиль", "style", "antigravity", "claude", "codex", "opencode") && (
+                {matchAppearanceBlock(1) && (
                   <div>
                     <div className="mb-2 block text-xs font-medium text-[var(--muted)]">
                       {ru ? "Стиль интерфейса (UI Layout)" : "UI Layout Style"}
@@ -2170,7 +2170,7 @@ export function SettingsDialog({
                   </div>
                 )}
 
-                {match("радиус", "скругление", "граф", "фон", "стекло", "обои", "снег", "дзен", "zen", "atmosphere", "radius", "glass", "gradient") && (
+                {matchAppearanceBlock(2) && (
                   <div className="grid grid-cols-1 gap-4 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-3.5 sm:grid-cols-2">
                     <div>
                       <label className="mb-1.5 block text-xs font-medium text-[var(--text-2)]">
@@ -2268,7 +2268,7 @@ export function SettingsDialog({
                   </div>
                 )}
 
-                {match("шрифт", "font", "ширина", "width", "size") && (
+                {matchAppearanceBlock(3) && (
                   <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
                     <div>
                       <label className="mb-1 block text-xs text-[var(--text-2)]">{ru ? "Шрифт UI" : "UI Font"}</label>

@@ -308,7 +308,7 @@ function PptxViewer({ data, ru }: { data: Extract<OfficePreviewPayload, { kind: 
             const thumbW = 112;
             const thumbScale = thumbW / virtualW;
             const thumbH = Math.round(virtualH * thumbScale);
-            const active = sIdx === idx;
+            const active = sIdx === safeIdx;
             return (
               <button
                 key={s.index}

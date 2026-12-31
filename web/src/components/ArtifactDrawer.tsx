@@ -264,7 +264,6 @@ export function ArtifactDrawer({
     setFileContent("");
     setDirty(false);
     setFilesError("");
-    setDirty(false);
     setDiskUpdateNotice(false);
     loadedFileKeyRef.current = "";
   }, [pid]);
