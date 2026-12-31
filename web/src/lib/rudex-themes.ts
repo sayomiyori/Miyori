@@ -366,9 +366,9 @@ export function fontStack(choice: FontChoice): string {
   return 'var(--font-ibm), "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
 }
 
-export function onAccentColor(hex: string): string {
+export function hexRelativeLuminance(hex: string): number | null {
   const clean = hex.trim().replace(/^#/, "");
-  if (!/^[0-9a-fA-F]{6}$/.test(clean)) return "#ffffff";
+  if (!/^[0-9a-fA-F]{6}$/.test(clean)) return null;
   const linearize = (v: number) => {
     const c = v / 255;
     return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
@@ -376,7 +376,12 @@ export function onAccentColor(hex: string): string {
   const r = linearize(parseInt(clean.slice(0, 2), 16));
   const g = linearize(parseInt(clean.slice(2, 4), 16));
   const b = linearize(parseInt(clean.slice(4, 6), 16));
-  const L = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+export function onAccentColor(hex: string): string {
+  const L = hexRelativeLuminance(hex);
+  if (L === null) return "#ffffff";
   const darkL = 0.00651; // relative luminance of #111318
   const contrastDark = (L + 0.05) / (darkL + 0.05);
   const contrastLight = 1.05 / (L + 0.05);
@@ -420,7 +425,8 @@ export function applyRudexDomTheme(input: RudexDomInput, resolvedNextTheme?: str
 
   let vars: RudexThemeDef | undefined = RUDEX_THEMES.find((t) => t.id === presetId);
   if (presetId === "custom") {
-    const isDark = resolvedNextTheme === "dark";
+    const bgLum = hexRelativeLuminance(input.customBg);
+    const isDark = bgLum !== null ? bgLum < 0.35 : resolvedNextTheme === "dark";
     vars = {
       ...(isDark ? RUDEX_THEMES[1] : RUDEX_THEMES[0]),
       id: "custom",

@@ -291,7 +291,7 @@ export function TelemetryHud({
         onPointerUp={handlePointerUp}
         onPointerCancel={handlePointerUp}
         style={{ left: `${pos.x}px`, top: `${pos.y}px` }}
-        className="fixed z-40 flex touch-none select-none items-center gap-2 rounded-full border border-[var(--border-strong)] bg-[var(--surface)]/95 px-3 py-1.5 font-mono text-xs shadow-xl backdrop-blur-md"
+        className="fixed z-30 flex touch-none select-none items-center gap-2 rounded-full border border-[var(--border-strong)] bg-[var(--surface)]/95 px-3 py-1.5 font-mono text-xs shadow-xl backdrop-blur-md"
       >
         <span className={`h-2 w-2 rounded-full ${statusTone}`} />
         <span className="cursor-move font-semibold tabular-nums text-[var(--text)]">
@@ -521,7 +521,7 @@ export function TelemetryHud({
           tone="ok"
         />}
         {gpus.length ? (
-          <div className="max-h-[min(35vh,360px)] space-y-2 overflow-y-auto">
+          <div className="max-h-[min(35vh,360px)] space-y-2 overflow-y-auto overscroll-contain">
             {gpus.map((gpu) => <div key={gpu.index}>
             <MiniBar
               label={`GPU ${gpu.index} ${gpu.name.replace(/^NVIDIA GeForce /, "")}`}
@@ -560,7 +560,7 @@ export function TelemetryHud({
       <div
         ref={cardRef}
         style={{ left: `${pos.x}px`, top: `${pos.y}px` }}
-        className="fixed z-40 w-[264px] rounded-2xl border border-[var(--border-strong)] bg-[var(--surface)]/95 shadow-2xl backdrop-blur-md"
+        className="fixed z-30 w-[264px] rounded-2xl border border-[var(--border-strong)] bg-[var(--surface)]/95 shadow-2xl backdrop-blur-md"
       >
         {cardBody}
       </div>
@@ -568,7 +568,7 @@ export function TelemetryHud({
   }
 
   return (
-    <div className="mx-2 mb-2 max-h-[32vh] overflow-y-auto rounded-xl border border-[var(--border)] bg-[var(--surface)] shadow-xs">
+    <div className="mx-2 mb-2 max-h-[32vh] overflow-y-auto overscroll-contain rounded-xl border border-[var(--border)] bg-[var(--surface)] shadow-xs">
       {cardBody}
     </div>
   );

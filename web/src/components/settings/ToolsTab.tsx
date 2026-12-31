@@ -549,7 +549,7 @@ export function ToolsTab({ isAdmin }: ToolsTabProps) {
                             toast.error(e instanceof Error ? e.message : String(e));
                           }
                         }}
-                        className="cursor-pointer p-1 text-[var(--muted)] hover:text-[var(--danger)]"
+                        className="inline-flex min-h-6 min-w-6 cursor-pointer items-center justify-center rounded p-1 text-[var(--muted)] hover:text-[var(--danger)]"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </button>

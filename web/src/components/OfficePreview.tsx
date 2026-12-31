@@ -236,6 +236,8 @@ function PptxViewer({ data, ru }: { data: Extract<OfficePreviewPayload, { kind: 
     return () => ro.disconnect();
   }, []);
 
+  const viewerRef = useRef<HTMLDivElement>(null);
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented) return;
@@ -243,6 +245,10 @@ function PptxViewer({ data, ru }: { data: Extract<OfficePreviewPayload, { kind: 
       const target = e.target as HTMLElement | null;
       const tag = target?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target?.isContentEditable) return;
+      const activeEl = document.activeElement as HTMLElement | null;
+      const insideViewer = Boolean(viewerRef.current && activeEl && viewerRef.current.contains(activeEl));
+      const modalOpen = Boolean(document.querySelector('[role="dialog"][aria-modal="true"]'));
+      if (!insideViewer && (modalOpen || (activeEl && activeEl !== document.body))) return;
       if (e.key === "ArrowLeft") setIdx((i) => Math.max(0, Math.min(i, slideCount - 1) - 1));
       if (e.key === "ArrowRight") setIdx((i) => Math.min(slideCount - 1, Math.min(i, slideCount - 1) + 1));
     };
@@ -255,7 +261,7 @@ function PptxViewer({ data, ru }: { data: Extract<OfficePreviewPayload, { kind: 
   }
 
   return (
-    <div className="flex flex-col h-full min-h-0 bg-[var(--bg)]">
+    <div ref={viewerRef} tabIndex={-1} className="flex flex-col h-full min-h-0 bg-[var(--bg)]">
       <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-[var(--border)] bg-[var(--surface-2)]/60">
         <span className="text-xs font-medium text-[var(--muted)]">
           {ru ? `Слайд ${safeIdx + 1} из ${slideCount}` : `Slide ${safeIdx + 1} of ${slideCount}`}
@@ -313,6 +319,8 @@ function PptxViewer({ data, ru }: { data: Extract<OfficePreviewPayload, { kind: 
               <button
                 key={s.index}
                 type="button"
+                aria-label={ru ? `Слайд ${s.index}` : `Slide ${s.index}`}
+                aria-current={active ? "true" : undefined}
                 onClick={() => setIdx(sIdx)}
                 className={`relative shrink-0 rounded overflow-hidden border transition-opacity duration-150 ${
                   active
@@ -476,7 +484,7 @@ function SpreadsheetViewer({ data, ru }: { data: Extract<OfficePreviewPayload, {
             </button>
           ))}
         </div>
-        <div className="relative">
+        <div className="relative min-w-0 flex-1 sm:flex-none">
           <Search className="w-3.5 h-3.5 absolute left-2 top-1/2 -translate-y-1/2 text-[var(--muted)]" />
           <input
             aria-label={ru ? "Фильтр строк таблицы" : "Filter spreadsheet rows"}
@@ -486,7 +494,7 @@ function SpreadsheetViewer({ data, ru }: { data: Extract<OfficePreviewPayload, {
               setActiveCell({ r: 0, c: 0 });
             }}
             placeholder={ru ? "Фильтр строк…" : "Filter rows…"}
-            className="pl-7 pr-2.5 py-1 rounded-md text-xs bg-[var(--surface)] border border-[var(--border)] text-[var(--text)] outline-none focus:border-[var(--accent)]"
+            className="w-full pl-7 pr-2.5 py-1 rounded-md text-xs bg-[var(--surface)] border border-[var(--border)] text-[var(--text)] outline-none focus:border-[var(--accent)] focus-visible:ring-2 focus-visible:ring-[var(--accent)] sm:w-44"
           />
         </div>
       </div>
@@ -543,7 +551,13 @@ function SpreadsheetViewer({ data, ru }: { data: Extract<OfficePreviewPayload, {
                           void copyCell(cell);
                         }
                       }}
-                      title={ru ? "Нажмите, Enter или Ctrl+C для копирования; стрелки для навигации" : "Click, Enter or Ctrl+C to copy; arrows to navigate"}
+                      title={
+                        cell
+                          ? `${cell} — ${ru ? "нажмите, Enter или Ctrl+C для копирования" : "click, Enter or Ctrl+C to copy"}`
+                          : ru
+                            ? "Нажмите, Enter или Ctrl+C для копирования; стрелки для навигации"
+                            : "Click, Enter or Ctrl+C to copy; arrows to navigate"
+                      }
                       className="border-b border-r border-[var(--border)] px-2.5 py-1.5 text-left max-w-[260px] truncate cursor-pointer hover:bg-[var(--accent)]/10 focus-visible:bg-[var(--accent)]/15 focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
                     >
                       {cell}
@@ -569,19 +583,19 @@ function ArchiveViewer({ data, ru }: { data: Extract<OfficePreviewPayload, { kin
 
   return (
     <div className="flex flex-col h-full min-h-0">
-      <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-[var(--border)] bg-[var(--surface-2)]/60">
+      <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 border-b border-[var(--border)] bg-[var(--surface-2)]/60">
         <span className="inline-flex items-center gap-1.5 text-xs text-[var(--muted)]">
           <FileArchive className="w-3.5 h-3.5" />
           {ru ? `Файлов в архиве: ${data.total}` : `Files in archive: ${data.total}`}
         </span>
-        <div className="relative">
+        <div className="relative min-w-0 flex-1 sm:flex-none">
           <Search className="w-3.5 h-3.5 absolute left-2 top-1/2 -translate-y-1/2 text-[var(--muted)]" />
           <input
             aria-label={ru ? "Поиск в архиве" : "Search archive"}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder={ru ? "Поиск в архиве…" : "Search archive…"}
-            className="pl-7 pr-2.5 py-1 rounded-md text-xs bg-[var(--surface)] border border-[var(--border)] text-[var(--text)] outline-none focus:border-[var(--accent)]"
+            className="w-full pl-7 pr-2.5 py-1 rounded-md text-xs bg-[var(--surface)] border border-[var(--border)] text-[var(--text)] outline-none focus:border-[var(--accent)] focus-visible:ring-2 focus-visible:ring-[var(--accent)] sm:w-44"
           />
         </div>
       </div>
@@ -616,6 +630,7 @@ export function OfficePreview({
   const ru = lang !== "en";
   const [data, setData] = useState<OfficePreviewPayload | null>(null);
   const [loading, setLoading] = useState(true);
+  const [retryTick, setRetryTick] = useState(0);
 
   useEffect(() => {
     let cancelled = false;
@@ -635,7 +650,7 @@ export function OfficePreview({
     return () => {
       cancelled = true;
     };
-  }, [path, projectId]);
+  }, [path, projectId, retryTick]);
 
   if (loading) {
     return (
@@ -651,16 +666,25 @@ export function OfficePreview({
       <div className="flex-1 h-full flex flex-col items-center justify-center gap-3 p-6 text-center">
         <p className="text-sm font-medium text-[var(--text)]">{ru ? "Не удалось построить предпросмотр" : "Preview unavailable"}</p>
         <p className="text-xs text-[var(--muted)] max-w-md">{data?.error || (ru ? "Неизвестная ошибка" : "Unknown error")}</p>
-        {onDownload ? (
+        <div className="flex flex-wrap items-center justify-center gap-2">
           <button
             type="button"
-            onClick={onDownload}
-            className="inline-flex cursor-pointer items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--accent)] text-[var(--on-accent)] text-xs font-medium"
+            onClick={() => setRetryTick((n) => n + 1)}
+            className="inline-flex min-h-6 cursor-pointer items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] text-[var(--text)] text-xs font-medium hover:border-[var(--accent)]"
           >
-            <Download className="w-3.5 h-3.5" />
-            {ru ? "Скачать файл" : "Download file"}
+            {ru ? "Повторить" : "Retry"}
           </button>
-        ) : null}
+          {onDownload ? (
+            <button
+              type="button"
+              onClick={onDownload}
+              className="inline-flex min-h-6 cursor-pointer items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--accent)] text-[var(--on-accent)] text-xs font-medium"
+            >
+              <Download className="w-3.5 h-3.5" />
+              {ru ? "Скачать файл" : "Download file"}
+            </button>
+          ) : null}
+        </div>
       </div>
     );
   }
