@@ -22,6 +22,7 @@ from . import store
 
 _INIT_LOCK = threading.Lock()
 _INITIALIZED_DBS: set[str] = set()
+_INITIALIZED_TOKENS: dict[str, Any] = {}
 _ACTIVE_WF_LOCK = threading.Lock()
 _ACTIVE_WORKFLOW_TASKS: dict[str, tuple[asyncio.AbstractEventLoop, asyncio.Task[Any]]] = {}
 _ACTIVE_WORKFLOW_TURNS: dict[str, set[tuple[asyncio.AbstractEventLoop, str]]] = {}
@@ -74,12 +75,12 @@ def cancel_active_workflow(wf_id: str) -> None:
 def _con() -> sqlite3.Connection | store._PooledConn:
     db_path = Path(store.DB)
     resolved = str(db_path.resolve())
-    existed = db_path.exists()
     con = store._con()
+    cur_tok = store.db_init_token(resolved)
     try:
-        if resolved not in _INITIALIZED_DBS or not existed:
+        if resolved not in _INITIALIZED_DBS or _INITIALIZED_TOKENS.get(resolved) != cur_tok:
             with _INIT_LOCK:
-                if resolved not in _INITIALIZED_DBS or not existed:
+                if resolved not in _INITIALIZED_DBS or _INITIALIZED_TOKENS.get(resolved) != cur_tok:
                     con.execute("""CREATE TABLE IF NOT EXISTS workflows(
                         id TEXT PRIMARY KEY,
                         owner TEXT NOT NULL DEFAULT '',
@@ -108,6 +109,7 @@ def _con() -> sqlite3.Connection | store._PooledConn:
                     con.execute("CREATE INDEX IF NOT EXISTS wf_steps_idx ON workflow_steps(workflow_id, step_idx)")
                     con.commit()
                     _INITIALIZED_DBS.add(resolved)
+                    _INITIALIZED_TOKENS[resolved] = cur_tok
     except Exception:
         con.close()
         raise

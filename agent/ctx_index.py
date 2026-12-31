@@ -54,6 +54,7 @@ def current_ctx_scope() -> dict[str, Any]:
 
 _INIT_LOCK = threading.Lock()
 _INITIALIZED_DBS: set[str] = set()
+_INITIALIZED_TOKENS: dict[str, Any] = {}
 _ORIG_SYNC_CLIENT = httpx.Client
 _SYNC_HTTP_LOCK = threading.Lock()
 _SYNC_HTTP_CLIENTS: dict[tuple[bool, float], httpx.Client] = {}
@@ -74,6 +75,7 @@ def _sync_http_client(url: str, *, timeout: float = 15.0):
             cli = _ORIG_SYNC_CLIENT(
                 trust_env=trust_env,
                 timeout=eff_timeout,
+                cookies=security.noop_cookie_jar(),
                 limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
             )
             _SYNC_HTTP_CLIENTS[key] = cli
@@ -132,12 +134,12 @@ def __getattr__(name: str):
 def _con():
     db_path = Path(store.DB)
     resolved = str(db_path.resolve())
-    existed = db_path.exists()
     con = store._con()
+    cur_tok = store.db_init_token(resolved)
     try:
-        if resolved not in _INITIALIZED_DBS or not existed:
+        if resolved not in _INITIALIZED_DBS or _INITIALIZED_TOKENS.get(resolved) != cur_tok:
             with _INIT_LOCK:
-                if resolved not in _INITIALIZED_DBS or not existed:
+                if resolved not in _INITIALIZED_DBS or _INITIALIZED_TOKENS.get(resolved) != cur_tok:
                     con.execute("""CREATE TABLE IF NOT EXISTS ctx_sources(
                         id TEXT PRIMARY KEY,
                         session_id TEXT NOT NULL DEFAULT '',
@@ -171,6 +173,7 @@ def _con():
                         vec_blob BLOB,
                         PRIMARY KEY(source_id, chunk_idx))""")
                     vec_cols = {r[1] for r in con.execute("PRAGMA table_info(ctx_chunk_vec)").fetchall()}
+                    added_scope_col = False
                     for col, ddl in (
                         ("owner", "TEXT NOT NULL DEFAULT ''"),
                         ("session_id", "TEXT NOT NULL DEFAULT ''"),
@@ -178,16 +181,20 @@ def _con():
                     ):
                         if col not in vec_cols:
                             con.execute(f"ALTER TABLE ctx_chunk_vec ADD COLUMN {col} {ddl}")
-                    con.execute(
-                        "UPDATE ctx_chunk_vec "
-                        "SET owner = COALESCE((SELECT s.owner FROM ctx_sources s WHERE s.id = ctx_chunk_vec.source_id), ''), "
-                        "    session_id = COALESCE((SELECT s.session_id FROM ctx_sources s WHERE s.id = ctx_chunk_vec.source_id), '') "
-                        "WHERE owner = '' AND session_id = '' "
-                        "  AND EXISTS (SELECT 1 FROM ctx_sources s WHERE s.id = ctx_chunk_vec.source_id AND (s.owner != '' OR s.session_id != ''))"
-                    )
+                            if col in ("owner", "session_id"):
+                                added_scope_col = True
+                    if added_scope_col:
+                        con.execute(
+                            "UPDATE ctx_chunk_vec "
+                            "SET owner = COALESCE((SELECT s.owner FROM ctx_sources s WHERE s.id = ctx_chunk_vec.source_id), ''), "
+                            "    session_id = COALESCE((SELECT s.session_id FROM ctx_sources s WHERE s.id = ctx_chunk_vec.source_id), '') "
+                            "WHERE owner = '' AND session_id = '' "
+                            "  AND EXISTS (SELECT 1 FROM ctx_sources s WHERE s.id = ctx_chunk_vec.source_id AND (s.owner != '' OR s.session_id != ''))"
+                        )
                     con.execute("CREATE INDEX IF NOT EXISTS ctx_vec_scope ON ctx_chunk_vec(owner, session_id, source_id)")
                     con.commit()
                     _INITIALIZED_DBS.add(resolved)
+                    _INITIALIZED_TOKENS[resolved] = cur_tok
         return con
     except Exception:
         con.close()

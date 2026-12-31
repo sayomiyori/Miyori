@@ -22,6 +22,7 @@ destination, and it must be set explicitly by the operator.
 from __future__ import annotations
 
 from collections import deque
+import http.cookiejar
 import ipaddress
 import math
 import os
@@ -662,3 +663,16 @@ def _is_literal_ip(host: str) -> bool:
         return True
     except ValueError:
         return False
+
+
+class _NoopCookiePolicy(http.cookiejar.DefaultCookiePolicy):
+    def set_ok(self, cookie: Any, request: Any) -> bool:
+        return False
+
+    def return_ok(self, cookie: Any, request: Any) -> bool:
+        return False
+
+
+def noop_cookie_jar() -> http.cookiejar.CookieJar:
+    """Return a CookieJar that never stores or replays cookies across pooled clients."""
+    return http.cookiejar.CookieJar(policy=_NoopCookiePolicy())

@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager, closing, suppress
 import hmac
+import http.cookiejar
 import ipaddress
 import json
 import os
@@ -38,13 +39,23 @@ except ImportError:  # running as a script, outside the package
     import model_tests  # type: ignore[no-redef]
 
 try:
-    from agent.security import auth_limiter, check_csrf, is_local_url as _is_local_url
+    from agent.security import auth_limiter, check_csrf, is_local_url as _is_local_url, noop_cookie_jar as _noop_cookie_jar
 except ImportError:  # running as a script from hub/, not as a module
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     try:
-        from agent.security import auth_limiter, check_csrf, is_local_url as _is_local_url  # type: ignore[no-redef]
+        from agent.security import auth_limiter, check_csrf, is_local_url as _is_local_url, noop_cookie_jar as _noop_cookie_jar  # type: ignore[no-redef]
     except ImportError:
         from agent.security import auth_limiter, check_csrf  # type: ignore[no-redef]
+
+        class _LocalNoopCookiePolicy(http.cookiejar.DefaultCookiePolicy):
+            def set_ok(self, cookie, request) -> bool:
+                return False
+
+            def return_ok(self, cookie, request) -> bool:
+                return False
+
+        def _noop_cookie_jar() -> http.cookiejar.CookieJar:
+            return http.cookiejar.CookieJar(policy=_LocalNoopCookiePolicy())
 
         def _is_local_url(url: str) -> bool:
             try:
@@ -98,6 +109,7 @@ async def _http_client(base: str, kind: str = "probe"):
         cli = _ORIG_ASYNC_CLIENT(
             timeout=timeout,
             trust_env=trust_env,
+            cookies=_noop_cookie_jar(),
             limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
         )
         pool[key] = cli

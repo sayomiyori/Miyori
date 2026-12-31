@@ -13,6 +13,7 @@ Covers:
 from __future__ import annotations
 
 import asyncio
+from contextlib import closing
 import json
 import secrets
 import sqlite3
@@ -265,7 +266,7 @@ def test_ctx_index_migrates_legacy_vec_table_and_backfills_scope(monkeypatch, tm
         raw.commit()
 
     ctx_index._INITIALIZED_DBS.clear()
-    with ctx_index._con() as con:
+    with closing(ctx_index._con()) as con:
         row = con.execute(
             "SELECT owner, session_id, vec_blob FROM ctx_chunk_vec WHERE source_id='s_old'"
         ).fetchone()
@@ -666,3 +667,126 @@ def test_sync_heavy_handlers_offload_to_worker_thread(monkeypatch, tmp_path: Pat
     )
     assert tog_resp.status_code == 200
     assert observed["mcp_toggle_sync"] != main_tid
+
+
+# ---------------------------------------------------------------- 9. Adversarial review regressions
+
+def test_db_recreate_reinitializes_submodules_and_evicts_stale_pool(monkeypatch, tmp_path: Path) -> None:
+    db_path = _reset_db(monkeypatch, tmp_path)
+    monkeypatch.setattr(store, "_SQLITE_POOL_ENABLED", True)
+    try:
+        # 1. Initialize all 5 modules on the first DB file
+        store.new_session("qwen-test", owner="alice")
+        ctx_index.index_text("first db text", label="a.txt", session_id="s1", owner="alice")
+        memory_graph.assert_fact("alice", "Node", "role", "primary")
+        devices.list_devices(owner="alice")
+        workflows.list_workflows(owner="alice")
+
+        # 2. Close pool so Windows allows deleting/replacing the DB file, then remove DB file
+        # WITHOUT clearing submodule _INITIALIZED_DBS sets
+        store.close_thread_connections()
+        for suf in ("", "-wal", "-shm"):
+            p = Path(f"{db_path}{suf}")
+            if p.exists():
+                p.unlink()
+
+        # 3. Call store._con() FIRST so db_path.exists() is already True before submodules run
+        store.new_session("qwen-test", owner="bob")
+        assert db_path.exists()
+
+        # 4. Every dependent module must detect the new DB generation/inode and create its tables
+        assert devices.list_devices(owner="bob") == []
+        assert workflows.list_workflows(owner="bob") == []
+        fact = memory_graph.assert_fact("bob", "Node", "role", "secondary")
+        assert fact["ok"] is True
+        idx = ctx_index.index_text("second db text", label="b.txt", session_id="s2", owner="bob")
+        assert idx["ok"] is True
+    finally:
+        store.close_thread_connections()
+
+
+def test_pooled_http_clients_do_not_leak_cookies_across_requests() -> None:
+    from agent import security
+
+    seen_cookie_headers: list[str | None] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        seen_cookie_headers.append(request.headers.get("cookie"))
+        return httpx.Response(
+            200,
+            headers={"Set-Cookie": "session_affinity=userA_secret_cookie; Path=/; HttpOnly"},
+            json={"ok": True},
+        )
+
+    transport = httpx.MockTransport(_handler)
+    with httpx.Client(transport=transport, cookies=security.noop_cookie_jar()) as cli:
+        r1 = cli.get("https://api.example.com/v1/test")
+        r2 = cli.get("https://api.example.com/v1/test")
+        assert r1.status_code == 200 and r2.status_code == 200
+        assert len(cli.cookies) == 0
+    assert seen_cookie_headers == [None, None]
+
+    # Verify pooled factories also wire noop cookie policy
+    async def _check_factory_jars() -> None:
+        async with core._http_client("http://127.0.0.1:8003/v1/chat/completions") as c:
+            assert isinstance(c.cookies.jar._policy, security._NoopCookiePolicy)
+        async with providers._http_client("http://127.0.0.1:8003", "stream") as p:
+            assert isinstance(p.cookies.jar._policy, security._NoopCookiePolicy)
+        async with hub_app._http_client("http://127.0.0.1:8003", "probe") as h:
+            assert hasattr(h.cookies.jar._policy, "set_ok")
+            assert h.cookies.jar._policy.set_ok(None, None) is False
+        await core.shutdown_http_clients()
+        await providers.shutdown_http_clients()
+        await hub_app.shutdown_http_clients()
+
+    asyncio.run(_check_factory_jars())
+    with ctx_index._sync_http_client("http://127.0.0.1:6333", timeout=15.0) as sc:
+        assert isinstance(sc.cookies.jar._policy, security._NoopCookiePolicy)
+    ctx_index.shutdown_http_clients()
+
+
+def test_concurrent_api_mcp_catalog_toggle_has_no_lost_updates_or_tmp_leaks(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(agent_app, "USER", "admin")
+    monkeypatch.setattr(core, "WORKSPACE", tmp_path / "ws")
+    mcp_dir = tmp_path / "ws" / "mcp"
+    mcp_dir.mkdir(parents=True, exist_ok=True)
+    cat_file = mcp_dir / "servers.json"
+    cat_file.write_text(
+        json.dumps({
+            "servers": {
+                "srv_a": {"url": "http://127.0.0.1:9901/mcp", "disabled": True},
+                "srv_b": {"url": "http://127.0.0.1:9902/mcp", "disabled": True},
+            }
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(agent_app, "_mcp_catalog_source", lambda: cat_file)
+    mcp_cfg = tmp_path / "mcp.json"
+    monkeypatch.setattr(core, "MCP_CONFIG", mcp_cfg)
+
+    async def _fake_reload_mcp():
+        await asyncio.sleep(0.02)
+        return {"servers": []}
+
+    monkeypatch.setattr(core, "reload_mcp", _fake_reload_mcp)
+
+    async def _run_concurrent() -> None:
+        r1, r2 = await asyncio.gather(
+            agent_app.api_mcp_catalog_toggle(
+                "srv_a", agent_app.ToggleIn(enabled=True), info={"username": "admin", "role": "admin"},
+            ),
+            agent_app.api_mcp_catalog_toggle(
+                "srv_b", agent_app.ToggleIn(enabled=True), info={"username": "admin", "role": "admin"},
+            ),
+        )
+        assert r1.status_code == 200 and r2.status_code == 200
+
+    asyncio.run(_run_concurrent())
+    final_catalog = json.loads(cat_file.read_text(encoding="utf-8"))["servers"]
+    assert final_catalog["srv_a"]["disabled"] is False
+    assert final_catalog["srv_b"]["disabled"] is False
+    final_mcp = json.loads(mcp_cfg.read_text(encoding="utf-8"))["servers"]
+    assert "srv_a" in final_mcp and "srv_b" in final_mcp
+    assert list(mcp_dir.glob("*.tmp")) == []
+    assert list(tmp_path.glob("*.tmp")) == []
+

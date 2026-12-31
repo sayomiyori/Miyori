@@ -18,17 +18,18 @@ from . import store
 
 _INIT_LOCK = threading.Lock()
 _INITIALIZED_DBS: set[str] = set()
+_INITIALIZED_TOKENS: dict[str, Any] = {}
 
 
 def _con() -> sqlite3.Connection | store._PooledConn:
     db_path = Path(store.DB)
     resolved = str(db_path.resolve())
-    existed = db_path.exists()
     con = store._con()
+    cur_tok = store.db_init_token(resolved)
     try:
-        if resolved not in _INITIALIZED_DBS or not existed:
+        if resolved not in _INITIALIZED_DBS or _INITIALIZED_TOKENS.get(resolved) != cur_tok:
             with _INIT_LOCK:
-                if resolved not in _INITIALIZED_DBS or not existed:
+                if resolved not in _INITIALIZED_DBS or _INITIALIZED_TOKENS.get(resolved) != cur_tok:
                     con.execute("""CREATE TABLE IF NOT EXISTS kg_entities(
                         id TEXT PRIMARY KEY,
                         owner TEXT NOT NULL DEFAULT '',
@@ -42,7 +43,7 @@ def _con() -> sqlite3.Connection | store._PooledConn:
                     ent_cols = {r[1] for r in con.execute("PRAGMA table_info(kg_entities)").fetchall()}
                     if "name_cf" not in ent_cols:
                         con.execute("ALTER TABLE kg_entities ADD COLUMN name_cf TEXT NOT NULL DEFAULT ''")
-                    con.execute("UPDATE kg_entities SET name_cf = CFOLD(name) WHERE name_cf = '' AND name != ''")
+                        con.execute("UPDATE kg_entities SET name_cf = CFOLD(name) WHERE name_cf = '' AND name != ''")
                     con.execute("CREATE INDEX IF NOT EXISTS kg_ent_owner_cf ON kg_entities(owner, name_cf)")
 
                     con.execute("""CREATE TABLE IF NOT EXISTS kg_facts(
@@ -61,19 +62,24 @@ def _con() -> sqlite3.Connection | store._PooledConn:
                         superseded_by TEXT NOT NULL DEFAULT '',
                         created REAL NOT NULL)""")
                     fact_cols = {r[1] for r in con.execute("PRAGMA table_info(kg_facts)").fetchall()}
+                    added_fact_cf = False
                     if "subject_cf" not in fact_cols:
                         con.execute("ALTER TABLE kg_facts ADD COLUMN subject_cf TEXT NOT NULL DEFAULT ''")
+                        added_fact_cf = True
                     if "predicate_cf" not in fact_cols:
                         con.execute("ALTER TABLE kg_facts ADD COLUMN predicate_cf TEXT NOT NULL DEFAULT ''")
-                    con.execute(
-                        "UPDATE kg_facts SET subject_cf = CFOLD(subject_name), predicate_cf = CFOLD(predicate) "
-                        "WHERE (subject_cf = '' AND subject_name != '') OR (predicate_cf = '' AND predicate != '')"
-                    )
+                        added_fact_cf = True
+                    if added_fact_cf:
+                        con.execute(
+                            "UPDATE kg_facts SET subject_cf = CFOLD(subject_name), predicate_cf = CFOLD(predicate) "
+                            "WHERE (subject_cf = '' AND subject_name != '') OR (predicate_cf = '' AND predicate != '')"
+                        )
                     con.execute("CREATE INDEX IF NOT EXISTS kg_facts_subj ON kg_facts(owner, subject_name, predicate)")
                     con.execute("CREATE INDEX IF NOT EXISTS kg_facts_time ON kg_facts(owner, valid_from, valid_to)")
                     con.execute("CREATE INDEX IF NOT EXISTS kg_facts_owner_cf ON kg_facts(owner, subject_cf, predicate_cf, valid_to)")
                     con.commit()
                     _INITIALIZED_DBS.add(resolved)
+                    _INITIALIZED_TOKENS[resolved] = cur_tok
     except Exception:
         con.close()
         raise

@@ -80,6 +80,7 @@ async def _http_client(url: str):
         cli = _ORIG_ASYNC_CLIENT(
             timeout=httpx.Timeout(20, read=900),
             trust_env=trust_env,
+            cookies=providers_mod.security.noop_cookie_jar(),
             limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
         )
         pool[trust_env] = cli

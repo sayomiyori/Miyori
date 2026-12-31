@@ -45,6 +45,7 @@ async def _http_client(base: str, kind: str = "stream"):
         cli = _ORIG_ASYNC_CLIENT(
             timeout=timeout,
             trust_env=trust_env,
+            cookies=security.noop_cookie_jar(),
             limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
         )
         pool[key] = cli
@@ -854,6 +855,8 @@ async def stream_anthropic(
                         thinking_chunks[idx] = [init_thinking] if init_thinking else []
                         signature_chunks[idx] = [init_sig] if init_sig else []
                     elif cb_type == "redacted_thinking":
+                        thinking_chunks.pop(idx, None)
+                        signature_chunks.pop(idx, None)
                         thinking_blocks_map[idx] = {
                             "type": "redacted_thinking",
                             "data": str(cb.get("data") or ""),

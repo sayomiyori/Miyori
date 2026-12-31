@@ -32,18 +32,19 @@ _INFLIGHT: dict[str, dict[str, Any]] = {}
 
 VALID_ACTIONS = frozenset({"list_dir", "read_file", "write_file", "run_shell"})
 _INITIALIZED_DBS: set[str] = set()
+_INITIALIZED_TOKENS: dict[str, Any] = {}
 ONLINE_TTL_S = 90.0
 
 
 def _con() -> sqlite3.Connection | store._PooledConn:
     db_path = Path(store.DB)
     resolved = str(db_path.resolve())
-    existed = db_path.exists()
     con = store._con()
+    cur_tok = store.db_init_token(resolved)
     try:
-        if resolved not in _INITIALIZED_DBS or not existed:
+        if resolved not in _INITIALIZED_DBS or _INITIALIZED_TOKENS.get(resolved) != cur_tok:
             with _INIT_LOCK:
-                if resolved not in _INITIALIZED_DBS or not existed:
+                if resolved not in _INITIALIZED_DBS or _INITIALIZED_TOKENS.get(resolved) != cur_tok:
                     con.execute("""CREATE TABLE IF NOT EXISTS devices(
                         id TEXT PRIMARY KEY,
                         name TEXT NOT NULL,
@@ -66,6 +67,7 @@ def _con() -> sqlite3.Connection | store._PooledConn:
                         used INTEGER NOT NULL DEFAULT 0)""")
                     con.commit()
                     _INITIALIZED_DBS.add(resolved)
+                    _INITIALIZED_TOKENS[resolved] = cur_tok
     except Exception:
         con.close()
         raise

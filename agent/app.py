@@ -22,8 +22,10 @@ import mimetypes
 import os
 import re
 import shutil
+import threading
 import time
 import uuid
+import weakref
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, unquote
@@ -609,8 +611,8 @@ async def api_logout(request: Request) -> JSONResponse:
 
 
 @app.get("/api/auth/me")
-async def api_me(info: dict[str, Any] = Depends(auth_info)) -> JSONResponse:
-    if not info.get("prefs"):
+async def api_me(request: Request, info: dict[str, Any] = Depends(auth_info)) -> JSONResponse:
+    if request.cookies.get(COOKIE_NAME) and not info.get("prefs"):
         prefs = await asyncio.to_thread(store.get_user_prefs, str(info["username"]))
         info = {**info, "prefs": prefs}
     return JSONResponse({"user": _web_user(info)})
@@ -1253,6 +1255,19 @@ def _mcp_catalog_source() -> Path:
     return core.ROOT / "config" / "mcp" / "servers.json"
 
 
+_MCP_CATALOG_THREAD_LOCK = threading.Lock()
+_MCP_CATALOG_ASYNC_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = weakref.WeakKeyDictionary()
+
+
+def _mcp_catalog_async_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    lock = _MCP_CATALOG_ASYNC_LOCKS.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _MCP_CATALOG_ASYNC_LOCKS[loop] = lock
+    return lock
+
+
 def _sync_mcp_config_from_catalog(catalog_path: Path, dst_path: Path) -> list[str]:
     try:
         servers = (json.loads(catalog_path.read_text(encoding="utf-8")).get("servers") or {})
@@ -1286,10 +1301,15 @@ def _sync_mcp_config_from_catalog(catalog_path: Path, dst_path: Path) -> list[st
         out["servers"][name] = entry
     dst_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst_path.with_name(f".{dst_path.name}.{os.getpid()}.{os.urandom(4).hex()}.tmp")
-    tmp.write_text(json.dumps(out, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    if os.name != "nt":
-        os.chmod(tmp, 0o600)
-    os.replace(tmp, dst_path)
+    try:
+        tmp.write_text(json.dumps(out, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        if os.name != "nt":
+            os.chmod(tmp, 0o600)
+        os.replace(tmp, dst_path)
+    except BaseException:
+        with suppress(OSError):
+            tmp.unlink(missing_ok=True)
+        raise
     return list(out["servers"].keys())
 
 
@@ -1353,14 +1373,16 @@ async def api_plugins_toggle(
 
 @app.get("/api/mcp/catalog")
 async def api_mcp_catalog(_: str = Depends(auth)) -> JSONResponse:
-    snaps = {s.name: s.snapshot() for s in core._mcp_servers}
+    async with core._mcp_lock():
+        snaps = {s.name: s.snapshot() for s in list(core._mcp_servers)}
 
     def _build_catalog() -> dict[str, Any]:
-        src = _mcp_catalog_source()
-        try:
-            servers = (json.loads(src.read_text(encoding="utf-8")).get("servers") or {}) if src.is_file() else {}
-        except (OSError, ValueError):
-            servers = {}
+        with _MCP_CATALOG_THREAD_LOCK:
+            src = _mcp_catalog_source()
+            try:
+                servers = (json.loads(src.read_text(encoding="utf-8")).get("servers") or {}) if src.is_file() else {}
+            except (OSError, ValueError):
+                servers = {}
         ext_path = _extended_tool_path()
         items: list[dict[str, Any]] = []
         for name, spec in servers.items():
@@ -1398,31 +1420,38 @@ async def api_mcp_catalog_toggle(
     _require_admin(info)
 
     def _toggle_catalog_file() -> list[str]:
-        ws_cfg = core.WORKSPACE / "mcp" / "servers.json"
-        src = _mcp_catalog_source()
-        if not src.is_file():
-            raise HTTPException(404, "mcp catalog not found")
-        try:
-            data = json.loads(src.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            raise HTTPException(500, f"failed to read mcp catalog: {exc}") from exc
-        servers = data.get("servers") or {}
-        spec = servers.get(name)
-        if not isinstance(spec, dict):
-            raise HTTPException(404, f"unknown mcp server: {name}")
-        if body.enabled and spec.get("unsupported_platform"):
-            raise HTTPException(400, f"{name} requires {spec['unsupported_platform']} (not supported on this host)")
-        spec["disabled"] = not body.enabled
-        ws_cfg.parent.mkdir(parents=True, exist_ok=True)
-        tmp = ws_cfg.with_name(f".{ws_cfg.name}.{os.getpid()}.{os.urandom(4).hex()}.tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        if os.name != "nt":
-            os.chmod(tmp, 0o600)
-        os.replace(tmp, ws_cfg)
-        return _sync_mcp_config_from_catalog(ws_cfg, core.MCP_CONFIG)
+        with _MCP_CATALOG_THREAD_LOCK:
+            ws_cfg = core.WORKSPACE / "mcp" / "servers.json"
+            src = _mcp_catalog_source()
+            if not src.is_file():
+                raise HTTPException(404, "mcp catalog not found")
+            try:
+                data = json.loads(src.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise HTTPException(500, f"failed to read mcp catalog: {exc}") from exc
+            servers = data.get("servers") or {}
+            spec = servers.get(name)
+            if not isinstance(spec, dict):
+                raise HTTPException(404, f"unknown mcp server: {name}")
+            if body.enabled and spec.get("unsupported_platform"):
+                raise HTTPException(400, f"{name} requires {spec['unsupported_platform']} (not supported on this host)")
+            spec["disabled"] = not body.enabled
+            ws_cfg.parent.mkdir(parents=True, exist_ok=True)
+            tmp = ws_cfg.with_name(f".{ws_cfg.name}.{os.getpid()}.{os.urandom(4).hex()}.tmp")
+            try:
+                tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                if os.name != "nt":
+                    os.chmod(tmp, 0o600)
+                os.replace(tmp, ws_cfg)
+            except BaseException:
+                with suppress(OSError):
+                    tmp.unlink(missing_ok=True)
+                raise
+            return _sync_mcp_config_from_catalog(ws_cfg, core.MCP_CONFIG)
 
-    enabled_names = await asyncio.to_thread(_toggle_catalog_file)
-    mcp_info = await core.reload_mcp()
+    async with _mcp_catalog_async_lock():
+        enabled_names = await asyncio.to_thread(_toggle_catalog_file)
+        mcp_info = await core.reload_mcp()
     return JSONResponse({"ok": True, "name": name, "enabled": body.enabled, "configured": enabled_names, "mcp": mcp_info})
 
 
