@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Bot, Plus, RefreshCw, Shield, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { useShallow } from "zustand/react/shallow";
@@ -51,6 +51,14 @@ export function ToolsTab({ isAdmin }: ToolsTabProps) {
   const [pluginBusyId, setPluginBusyId] = useState("");
   const [mcpCatalog, setMcpCatalog] = useState<McpCatalogEntry[]>([]);
   const [mcpCatalogBusy, setMcpCatalogBusy] = useState("");
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const loadToolsAndSkills = useCallback(async () => {
     try {
@@ -60,6 +68,7 @@ export function ToolsTab({ isAdmin }: ToolsTabProps) {
         api.getPlugins().catch(() => ({ plugins: [] as PluginEntry[] })),
         api.getMcpCatalog().catch(() => ({ servers: [] as McpCatalogEntry[] })),
       ]);
+      if (!mountedRef.current) return;
       setToolsList(tr.tools || []);
       setMcpServers(tr.mcp?.servers || []);
       setMcpConfigured(tr.mcp?.configured || []);

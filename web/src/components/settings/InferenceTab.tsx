@@ -155,7 +155,7 @@ export function InferenceTab() {
           </div>
           <div>
             <label className="mb-1 block text-[11px] text-[var(--muted)]">
-              {ru ? "Выгрузка больших выводов в FTS5 при >" : "Externalize tool output to FTS5 above"}
+              {ru ? "Выгрузка больших выводов в FTS5 свыше" : "Externalize tool output to FTS5 above"}
             </label>
             <select
               aria-label={ru ? "Порог выгрузки в FTS5" : "Externalize tool output to FTS5 above"}

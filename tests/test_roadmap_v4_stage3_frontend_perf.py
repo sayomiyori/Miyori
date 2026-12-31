@@ -46,6 +46,7 @@ def test_runtime_store_and_chat_stream_hook_batch_deltas():
     assert "telemetrySnapshot" in runtime_src
     assert "telemetryHistory" in runtime_src
     assert "telemetryPaused" in runtime_src
+    assert "resetRuntime" in runtime_src
 
     hook_src = (SRC_DIR / "hooks" / "useChatStream.ts").read_text(encoding="utf-8")
     assert "LIVE_STREAM_THROTTLE_MS = 250" in hook_src
@@ -53,6 +54,12 @@ def test_runtime_store_and_chat_stream_hook_batch_deltas():
     assert "scheduleDeltaFlush" in hook_src
     assert "requestAnimationFrame" in hook_src
     assert "useRuntimeStore" in hook_src
+    # Round 1 adversarial fixes: preserve buffered deltas on user cancel, clear liveStream on detach/cancel, use streamSid
+    flush_body = hook_src.split("const flushPendingDeltas = () => {", 1)[1].split("const scheduleDeltaFlush", 1)[0]
+    assert "ac.signal.aborted" not in flush_body
+    assert "if (runIdRef.current !== myRun)" in flush_body
+    assert "ev.session_id || streamSid || sid" in hook_src
+    assert hook_src.count("patchLiveStream({ active: false })") >= 3
 
 
 def test_app_shell_avoids_waterfalls_and_render_body_serialization():
@@ -67,9 +74,12 @@ def test_app_shell_avoids_waterfalls_and_render_body_serialization():
     assert 'import("./LoginView")' in shell
     assert "pendingApprovals.length > 0" in shell
 
-    # Lazy tab loading for memories/media + concurrent session open
+    # Lazy tab loading for memories/media + concurrent session open + retry-safe flags + logout reset
     assert "memoriesLoadedRef" in shell
+    assert "memoriesInFlightRef" in shell
     assert "mediaLoadedRef" in shell
+    assert "mediaInFlightRef" in shell
+    assert "resetRuntime()" in shell
     assert "Promise.all([" in shell
     assert "api.getMessages(" in shell
     assert "api.listApprovals(" in shell
@@ -135,13 +145,23 @@ def test_settings_dialog_decomposed_into_lazy_tabs():
     dialog = (SRC_DIR / "components" / "SettingsDialog.tsx").read_text(encoding="utf-8")
     assert len(dialog.splitlines()) <= 400
     assert dialog.count("useState(") + dialog.count("useState<") <= 5
-    # Root dialog must not eagerly fetch tab-specific endpoints on open
+    # Root dialog must not eagerly fetch tab-specific endpoints on open (real api.get* methods)
     for forbidden in (
-        "api.listProviders(",
-        "api.listMcpCatalog(",
-        "api.listMcpServers(",
-        "api.listSkills(",
-        "api.listUsers(",
-        "api.listSnapshots(",
+        "api.getProviders(",
+        "api.getMcpCatalog(",
+        "api.getTools(",
+        "api.getMcpStatus(",
+        "api.getSkills(",
+        "api.getPlugins(",
+        "api.getUsers(",
+        "api.getCtxStats(",
+        "api.getPromptsCatalog(",
     ):
         assert forbidden not in dialog, f"SettingsDialog should not eagerly call {forbidden}"
+
+    # Every API-fetching settings tab guards async completions against unmount
+    for tab_file in ("ProvidersTab.tsx", "DemeanorTab.tsx", "ToolsTab.tsx", "DataTab.tsx", "AccountTab.tsx"):
+        tab_src = (settings_dir / tab_file).read_text(encoding="utf-8")
+        assert "mountedRef" in tab_src, f"{tab_file} missing unmount mountedRef guard"
+    inference_src = (settings_dir / "InferenceTab.tsx").read_text(encoding="utf-8")
+    assert "Выгрузка больших выводов в FTS5 при >" not in inference_src

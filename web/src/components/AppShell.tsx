@@ -314,11 +314,16 @@ export function AppShell() {
   const workspaceErrorRef = useRef<string>(workspaceError);
   workspaceErrorRef.current = workspaceError;
   const lastSyncedPrefsRef = useRef<string>("");
+  const prefsSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const syncChannelRef = useRef<BroadcastChannel | null>(null);
   const runIdRef = useRef(0);
   const hydratedRef = useRef(false);
   const memoriesLoadedRef = useRef(false);
+  const memoriesInFlightRef = useRef(false);
   const mediaLoadedRef = useRef(false);
+  const mediaInFlightRef = useRef(false);
+  const tabRef = useRef<NavTab>(tab);
+  tabRef.current = tab;
   const projectMenuRef = useRef<HTMLDivElement>(null);
   const mobileDrawerRef = useRef<HTMLElement>(null);
   const restoredSidRef = useRef(false);
@@ -618,17 +623,36 @@ export function AppShell() {
     } else {
       setWorkspaceError("");
     }
-  }, [refreshModels, refreshProjects, refreshSessions, ru]);
+    if (tabRef.current === "memory" && !memoriesLoadedRef.current && !memoriesInFlightRef.current) {
+      memoriesInFlightRef.current = true;
+      void refreshMemories().then((ok) => {
+        memoriesInFlightRef.current = false;
+        if (ok) memoriesLoadedRef.current = true;
+      });
+    } else if (tabRef.current === "create" && !mediaLoadedRef.current && !mediaInFlightRef.current) {
+      mediaInFlightRef.current = true;
+      void refreshMedia().then((ok) => {
+        mediaInFlightRef.current = false;
+        if (ok) mediaLoadedRef.current = true;
+      });
+    }
+  }, [refreshModels, refreshProjects, refreshSessions, refreshMemories, refreshMedia, ru]);
 
   // Lazy-load Memory and Create Media tabs only when the user actually navigates to them
   useEffect(() => {
     if (!user) return;
-    if (tab === "memory" && !memoriesLoadedRef.current) {
-      memoriesLoadedRef.current = true;
-      void refreshMemories();
-    } else if (tab === "create" && !mediaLoadedRef.current) {
-      mediaLoadedRef.current = true;
-      void refreshMedia();
+    if (tab === "memory" && !memoriesLoadedRef.current && !memoriesInFlightRef.current) {
+      memoriesInFlightRef.current = true;
+      void refreshMemories().then((ok) => {
+        memoriesInFlightRef.current = false;
+        if (ok) memoriesLoadedRef.current = true;
+      });
+    } else if (tab === "create" && !mediaLoadedRef.current && !mediaInFlightRef.current) {
+      mediaInFlightRef.current = true;
+      void refreshMedia().then((ok) => {
+        mediaInFlightRef.current = false;
+        if (ok) mediaLoadedRef.current = true;
+      });
     }
   }, [user, tab, refreshMemories, refreshMedia]);
 
@@ -685,22 +709,29 @@ export function AppShell() {
   // Cross-device account preference sync via Zustand store subscription (zero render-body JSON.stringify)
   useEffect(() => {
     if (!user) return;
-    let timer: ReturnType<typeof setTimeout> | null = null;
     const unsubscribe = usePrefsStore.subscribe((state) => {
       if (!hydratedRef.current) return;
       const nextKey = JSON.stringify(extractSyncablePrefs(state));
       if (nextKey === lastSyncedPrefsRef.current) return;
-      if (timer) clearTimeout(timer);
-      timer = setTimeout(() => {
-        timer = null;
-        if (nextKey === lastSyncedPrefsRef.current) return;
+      if (prefsSyncTimerRef.current) clearTimeout(prefsSyncTimerRef.current);
+      prefsSyncTimerRef.current = setTimeout(() => {
+        prefsSyncTimerRef.current = null;
+        if (!hydratedRef.current || nextKey === lastSyncedPrefsRef.current) return;
+        const prevKey = lastSyncedPrefsRef.current;
         lastSyncedPrefsRef.current = nextKey;
-        void api.saveUserPrefs(JSON.parse(nextKey)).catch(() => {});
+        void api.saveUserPrefs(JSON.parse(nextKey)).catch(() => {
+          if (lastSyncedPrefsRef.current === nextKey) {
+            lastSyncedPrefsRef.current = prevKey;
+          }
+        });
       }, 900);
     });
     return () => {
       unsubscribe();
-      if (timer) clearTimeout(timer);
+      if (prefsSyncTimerRef.current) {
+        clearTimeout(prefsSyncTimerRef.current);
+        prefsSyncTimerRef.current = null;
+      }
     };
   }, [user]);
 
@@ -821,19 +852,26 @@ export function AppShell() {
   };
 
   const handleLogout = async () => {
+    hydratedRef.current = false;
+    if (prefsSyncTimerRef.current) {
+      clearTimeout(prefsSyncTimerRef.current);
+      prefsSyncTimerRef.current = null;
+    }
     runIdRef.current += 1;
     queuedPayloadRef.current = null;
     setQueuedFollowUp("");
     await cancelActiveRun();
+    useRuntimeStore.getState().resetRuntime();
     setIsRunning(false);
     try {
       await api.logout();
     } catch {
       // ignore
     }
-    hydratedRef.current = false;
     memoriesLoadedRef.current = false;
+    memoriesInFlightRef.current = false;
     mediaLoadedRef.current = false;
+    mediaInFlightRef.current = false;
     setUser(null);
     setSid("");
     setMessages([]);

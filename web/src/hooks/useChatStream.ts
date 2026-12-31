@@ -95,12 +95,14 @@ export function useChatStream({
   );
 
   const detachActiveStream = useCallback(() => {
+    runIdRef.current += 1;
     abortRef.current?.abort();
     abortRef.current = null;
     activeTurnIdRef.current = "";
     setBgTurnId("");
     setPendingApprovals([]);
-  }, [abortRef, activeTurnIdRef, setBgTurnId, setPendingApprovals]);
+    useRuntimeStore.getState().patchLiveStream({ active: false });
+  }, [abortRef, activeTurnIdRef, runIdRef, setBgTurnId, setPendingApprovals]);
 
   const cancelActiveRun = useCallback(
     async (keepQueue = false) => {
@@ -113,10 +115,10 @@ export function useChatStream({
         setQueuedFollowUp("");
       }
       setPendingApprovals([]);
+      useRuntimeStore.getState().patchLiveStream({ active: false });
       abortRef.current?.abort();
       if (!hadLocalStream) {
         abortRef.current = null;
-        useRuntimeStore.getState().patchLiveStream({ active: false });
         setIsRunning(false);
         setMessages((prev) => {
           const last = prev[prev.length - 1];
@@ -299,7 +301,7 @@ export function useChatStream({
     const flushPendingDeltas = () => {
       cancelDeltaRaf();
       if (!pendingText && !pendingReasoning) return;
-      if (runIdRef.current !== myRun || ac.signal.aborted) {
+      if (runIdRef.current !== myRun) {
         pendingText = "";
         pendingTextBreak = false;
         pendingReasoning = "";
@@ -522,7 +524,7 @@ export function useChatStream({
               const approval: PendingApproval = {
                 id: ev.id,
                 turn_id: String(ev.turn_id || activeTurnIdRef.current || ""),
-                session_id: String(ev.session_id || sid || ""),
+                session_id: String(ev.session_id || streamSid || sid || ""),
                 tool: String(ev.tool || "tool"),
                 risk: String(ev.risk || "write"),
                 args_preview: String(ev.args_preview || "{}"),

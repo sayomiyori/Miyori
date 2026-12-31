@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { useShallow } from "zustand/react/shallow";
 import { api } from "@/lib/api";
@@ -33,10 +33,19 @@ export function DemeanorTab({ models, isAdmin }: DemeanorTabProps) {
   const [promptCatalog, setPromptCatalog] = useState<PromptCatalogResponse | null>(null);
   const [promptModelId, setPromptModelId] = useState("qwen4-35b-a3b");
   const [promptSaveBusy, setPromptSaveBusy] = useState(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const loadPromptsCatalog = useCallback(async () => {
     try {
       const res = await api.getPromptsCatalog();
+      if (!mountedRef.current) return;
       setPromptCatalog(res);
     } catch {
       // ignore offline races

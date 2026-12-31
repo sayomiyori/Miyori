@@ -19,6 +19,7 @@ interface RuntimeStoreState {
   setLiveStream: (next: LiveStreamStats | ((prev: LiveStreamStats) => LiveStreamStats)) => void;
   patchLiveStream: (patch: Partial<LiveStreamStats>) => void;
   resetLiveStream: () => void;
+  resetRuntime: () => void;
   setTelemetrySnapshot: (snap: TelemetrySnapshot | null) => void;
   pushTelemetrySample: (sample: TelemetrySample) => void;
   setTelemetryPaused: (paused: boolean) => void;
@@ -39,6 +40,13 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set) => ({
       liveStream: { ...state.liveStream, ...patch },
     })),
   resetLiveStream: () => set({ liveStream: INITIAL_LIVE_STREAM }),
+  resetRuntime: () =>
+    set({
+      liveStream: INITIAL_LIVE_STREAM,
+      telemetrySnapshot: null,
+      telemetryHistory: [],
+      telemetryPaused: false,
+    }),
   setTelemetrySnapshot: (telemetrySnapshot) => set({ telemetrySnapshot }),
   pushTelemetrySample: (sample) =>
     set((state) => ({

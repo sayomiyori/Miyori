@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Loader2, Plus, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { useShallow } from "zustand/react/shallow";
@@ -38,10 +38,19 @@ export function ProvidersTab({ isAdmin, models, onRefreshModels }: ProvidersTabP
   const [provBusy, setProvBusy] = useState(false);
   const [testingPid, setTestingPid] = useState("");
   const [reviewModel, setReviewModel] = useState("");
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const loadProviders = useCallback(async () => {
     try {
       const res = await api.getProviders();
+      if (!mountedRef.current) return;
       setProviders(res.providers || []);
       setPresets(res.presets || {});
       setReviewModel(res.review_model || "");

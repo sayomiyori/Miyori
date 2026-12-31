@@ -1266,20 +1266,7 @@ const StableAssistantMessage = React.memo(function StableAssistantMessage({ id }
   const raw = snap.msg;
   const isStreaming = snap.isStreaming;
   const isDeferred = !snap.isLast && !isStreaming;
-  if (!raw) {
-    return (
-      <div className={`mb-3 sm:mb-4 ${isDeferred ? "miyori-msg-deferred" : ""}`}>
-        <div className="miyori-card border border-[var(--border)] border-l-2 border-l-[var(--accent)] bg-[var(--surface)] px-4 py-3">
-          <MarkdownView
-            text=""
-            streaming={isStreaming}
-            lang={ctx.lang}
-            onOpenArtifact={ctx.onOpenArtifact}
-          />
-        </div>
-      </div>
-    );
-  }
+  if (!raw) return null;
   return (
     <div className={`mb-3 sm:mb-4 ${isDeferred ? "miyori-msg-deferred" : ""}`}>
       <MiyoriAssistantMessage
@@ -1490,7 +1477,7 @@ export function ChatView(props: ChatViewProps) {
   const mobileToolsRef = useRef<HTMLDivElement>(null);
   const heroStageWrapRef = useRef<HTMLDivElement>(null);
   const heroMetricsRef = useRef<HoloSphereMetrics | null>(null);
-  const composerOrbSlotRef = useRef<HTMLDivElement>(null);
+  const [composerOrbSlotEl, setComposerOrbSlotEl] = useState<HTMLDivElement | null>(null);
   const flightElRef = useRef<HTMLDivElement>(null);
   const lastHeroSphereRef = useRef<{ cx: number; cy: number; r: number } | null>(null);
   const pendingHeroFlightRef = useRef(false);
@@ -1531,11 +1518,19 @@ export function ChatView(props: ChatViewProps) {
   }, [isHeroStage, captureFullStageOrigin, draft.length, pendingImages.length, pendingAttachments.length]);
 
   useLayoutEffect(() => {
-    if (isHeroStage || !pendingHeroFlightRef.current) return;
+    if (isHeroStage) {
+      pendingHeroFlightRef.current = false;
+      return;
+    }
+    if (!pendingHeroFlightRef.current) return;
+    if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
+      pendingHeroFlightRef.current = false;
+      return;
+    }
+    if (!composerOrbSlotEl) return;
     pendingHeroFlightRef.current = false;
-    if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
     const from = lastHeroSphereRef.current;
-    const to = composerOrbSlotRef.current?.getBoundingClientRect();
+    const to = composerOrbSlotEl.getBoundingClientRect();
     if (!from || !to || from.r <= 0 || to.width <= 0) return;
     const canvasSize = Math.min(620, Math.max(240, Math.round(from.r / 0.34)));
     const flyBaseR = canvasSize * 0.34;
@@ -1550,7 +1545,7 @@ export function ChatView(props: ChatViewProps) {
       toY: to.top + to.height / 2,
       endScale: toR / flyBaseR,
     });
-  }, [isHeroStage]);
+  }, [isHeroStage, composerOrbSlotEl]);
 
   useLayoutEffect(() => {
     if (!flightState || !flightElRef.current) return;
@@ -2118,6 +2113,9 @@ export function ChatView(props: ChatViewProps) {
     if (!autoScroll || !viewportRef.current) return;
     const addedMessage = messages.length > prevCount;
     if (!addedMessage && !(isRunning && isNearBottomRef.current)) return;
+    if (addedMessage) {
+      isNearBottomRef.current = true;
+    }
     if (isRunning) {
       if (scrollRafRef.current === null) {
         scrollRafRef.current = requestAnimationFrame(() => {
@@ -2522,7 +2520,7 @@ export function ChatView(props: ChatViewProps) {
               {!isHeroStage && (
                 <DynamicHoloProgressBar
                   embedded
-                  orbSlotRef={composerOrbSlotRef}
+                  orbSlotRef={setComposerOrbSlotEl}
                   orbHidden={Boolean(flightState)}
                   reaction={holoReaction}
                   activeMsg={messages.length > 0 && messages[messages.length - 1]?.role === "assistant" ? messages[messages.length - 1] : null}

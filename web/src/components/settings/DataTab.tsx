@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Download, Ghost } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "@/lib/api";
@@ -18,10 +18,19 @@ export function DataTab({ ephemeralChat, onToggleEphemeral, onDataChanged }: Dat
   const ru = lang !== "en";
   const [ctxStats, setCtxStats] = useState<CtxVaultStats | null>(null);
   const [confirmClearChats, setConfirmClearChats] = useState(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const loadCtxStats = useCallback(async () => {
     try {
       const res = await api.getCtxStats();
+      if (!mountedRef.current) return;
       setCtxStats(res);
     } catch {
       // ignore offline races

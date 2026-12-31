@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { KeyRound, Trash2, UserPlus } from "lucide-react";
 import { toast } from "sonner";
 import { useShallow } from "zustand/react/shallow";
@@ -27,14 +27,23 @@ export function AccountTab({ user }: AccountTabProps) {
   const [newUserDisplay, setNewUserDisplay] = useState("");
   const [curPass, setCurPass] = useState("");
   const [nextPass, setNextPass] = useState("");
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const loadUsers = useCallback(async () => {
     if (user?.role !== "admin") return;
     try {
       const res = await api.getUsers();
+      if (!mountedRef.current) return;
       setUsers(res.users || []);
     } catch {
-      setUsers([]);
+      if (mountedRef.current) setUsers([]);
     }
   }, [user?.role]);
 
