@@ -123,6 +123,7 @@ def test_ui_html_and_hub_send_csrf_header_and_support_seppia(monkeypatch, tmp_pa
 
     import hub.app as hub
     importlib.reload(hub)
-    assert hub.PAGE.count("X-Miyori-Request") >= 3
+    assert hub.PAGE.count("X-Miyori-Request") >= 2
+    assert hub.PAGE.count("X-Miyori-Request") >= hub.PAGE.count("fetch(")
     assert '"delete</button>' not in hub.PAGE
     assert "m.backend !== 'external'" in hub.PAGE
