@@ -99,22 +99,13 @@ def model_lines() -> list[str]:
 
 
 def gpu_lines() -> list[str]:
-    data = subprocess.run(
-        ["nvidia-smi", "--query-gpu=index,name,memory.free,memory.total",
-         "--format=csv,noheader,nounits"],
-        check=True, capture_output=True, text=True, timeout=6,
-    )
-    lines = []
-    for row in data.stdout.splitlines():
-        if not row.strip() or "," not in row:
-            continue
-        idx_part, rest = row.split(",", 1)
-        tail_parts = rest.rsplit(",", 2)
-        if len(tail_parts) != 3:
-            continue
-        name, free, total = (p.strip() for p in tail_parts)
-        lines.append(f"• GPU {idx_part.strip()} · {name}: {int(free) / 1024:.2f} free of "
-                     f"{int(total) / 1024:.2f} GiB")
+    from models import gpu_info
+
+    rows = gpu_info.query_nvidia_gpus(timeout=6.0, extended=True, raise_on_error=True, runner=subprocess.run)
+    lines = [
+        f"• GPU {g['index']} · {g['name']}: {g['free_mib'] / 1024:.2f} free of {g['total_mib'] / 1024:.2f} GiB"
+        for g in rows
+    ]
     return lines or ["• No data"]
 
 

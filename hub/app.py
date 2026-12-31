@@ -276,30 +276,21 @@ def db() -> sqlite3.Connection:
 
 def gpu() -> list[dict]:
     if registry is not None:
-        return [
-            {
-                "index": str(g["index"]),
-                "name": g["name"],
-                "used": str(g["used_mib"]),
-                "total": str(g["total_mib"]),
-                "util": str(g["util"]),
-            }
-            for g in registry.gpus()
-        ]
-    try:
-        out = subprocess.run(
-            ["nvidia-smi", "--query-gpu=index,name,memory.used,memory.total,utilization.gpu",
-             "--format=csv,noheader,nounits"],
-            capture_output=True, text=True, timeout=5,
-        ).stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        return []
-    rows = []
-    for line in out.splitlines():
-        p = [x.strip() for x in line.split(",")]
-        if len(p) == 5:
-            rows.append({"index": p[0], "name": p[1], "used": p[2], "total": p[3], "util": p[4]})
-    return rows
+        source = registry.gpus()
+    else:
+        from models import gpu_info
+
+        source = gpu_info.query_nvidia_gpus(timeout=5.0, extended=False, runner=subprocess.run)
+    return [
+        {
+            "index": str(g["index"]),
+            "name": g["name"],
+            "used": str(g["used_mib"]),
+            "total": str(g["total_mib"]),
+            "util": str(g["util"]),
+        }
+        for g in source
+    ]
 
 
 def _target_headers(target: dict) -> dict[str, str]:

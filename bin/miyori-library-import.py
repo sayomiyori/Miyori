@@ -226,8 +226,8 @@ def _default_mcp_library() -> dict[str, Any]:
             "transport": "stdio",
             "disabled": True,
             "plugin": "web-quality-skills",
-            "command": "npx",
-            "args": ["-y", "@playwright/mcp@0.0.86", "--headless"],
+            "command": "playwright-mcp",
+            "args": ["--headless"],
             "purpose": "Full Playwright Chromium browser (opt-in; prefer browser-fast for low token overhead)",
             "timeout_ms": 60000,
         },
@@ -462,7 +462,7 @@ def export_bundle(
         )
 
         # Include plugin entries for all plugins that contributed skills or MCPs.
-        for pid, (desc, mcps) in _PLUGIN_DESCRIPTIONS.items():
+        for pid, (_desc, mcps) in _PLUGIN_DESCRIPTIONS.items():
             if pid not in plugin_skills and mcps:
                 plugin_skills[pid] = []
         plugins_catalog = {

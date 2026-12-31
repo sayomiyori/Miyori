@@ -553,7 +553,7 @@ class _StudioFlowEngine:
         self._sr_dtype: Any = None
         self._sr_track: str = ""
         self._iclight_pipe: Any = None
-        self._softbox_map: np.ndarray | None = None
+        self._softbox_map: Any = None
         self._kandinsky_pipe: Any = None
 
     def status(self) -> dict[str, Any]:

@@ -22,7 +22,6 @@ import concurrent.futures
 import contextlib
 import ipaddress
 import json
-import math
 import os
 import re
 import shutil
@@ -163,9 +162,9 @@ def _acquire_file_lock(lock_path: Path, timeout: float = 30.0) -> Iterator[None]
                     msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
                     locked = True
                     break
-                except OSError:
+                except OSError as exc:
                     if time.monotonic() >= deadline:
-                        raise RegistryError(f"timed out waiting for registry lock {lock_path}")
+                        raise RegistryError(f"timed out waiting for registry lock {lock_path}") from exc
                     time.sleep(0.02)
             try:
                 yield
@@ -184,9 +183,9 @@ def _acquire_file_lock(lock_path: Path, timeout: float = 30.0) -> Iterator[None]
                     fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                     locked = True
                     break
-                except BlockingIOError:
+                except BlockingIOError as exc:
                     if time.monotonic() >= deadline:
-                        raise RegistryError(f"timed out waiting for registry lock {lock_path}")
+                        raise RegistryError(f"timed out waiting for registry lock {lock_path}") from exc
                     time.sleep(0.02)
             try:
                 yield
@@ -1084,47 +1083,23 @@ def running() -> dict[str, dict]:
 
 # ---------------------------------------------------------------- gpu
 
-def _parse_gpu_int(raw: str, *, required: bool = False) -> int | None:
-    tok = (raw or "").strip()
-    if not tok or tok.lower() in ("[n/a]", "n/a", "not supported", "[not supported]"):
-        return None if required else 0
-    try:
-        val = float(tok)
-        if not math.isfinite(val):
-            return None if required else 0
-        return int(round(val))
-    except (ValueError, OverflowError):
-        return None if required else 0
+from models import gpu_info as _gpu_info
+
+_parse_gpu_int = _gpu_info.parse_gpu_int
 
 
 def gpus() -> list[dict]:
-    try:
-        out = subprocess.run(
-            ["nvidia-smi", "--query-gpu=index,name,memory.used,memory.total,"
-                             "utilization.gpu,temperature.gpu",
-             "--format=csv,noheader,nounits"],
-            capture_output=True, text=True, timeout=6,
-        ).stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        return []
-    rows: list[dict] = []
-    for line in out.splitlines():
-        p = [x.strip() for x in line.split(",")]
-        if len(p) != 6:
-            continue
-        idx = _parse_gpu_int(p[0], required=True)
-        total = _parse_gpu_int(p[3], required=True)
-        if idx is None or total is None:
-            continue
-        rows.append({
-            "index": idx,
-            "name": p[1],
-            "used_mib": _parse_gpu_int(p[2], required=False) or 0,
-            "total_mib": total,
-            "util": _parse_gpu_int(p[4], required=False) or 0,
-            "temp": _parse_gpu_int(p[5], required=False) or 0,
-        })
-    return rows
+    return [
+        {
+            "index": g["index"],
+            "name": g["name"],
+            "used_mib": g["used_mib"],
+            "total_mib": g["total_mib"],
+            "util": g["util"],
+            "temp": g["temp"],
+        }
+        for g in _gpu_info.query_nvidia_gpus(timeout=6.0, extended=False, runner=subprocess.run)
+    ]
 
 
 def _vram_check(prof: dict) -> dict:
@@ -1976,7 +1951,7 @@ def switch_check() -> dict:
             cwd = _expand(prof.get("cwd"))
             exists = bool(cwd) and Path(cwd).is_dir()
             if not exists:
-                problems.append(f"{mid}: weights directory missing: {cwd or "unset"}.")
+                problems.append(f"{mid}: weights directory missing: {cwd or 'unset'}.")
         else:
             exists = p is not None and (p.is_file() or (prof["backend"] in ("vllm", "seppia") and p.is_dir()))
             if not exists:

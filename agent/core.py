@@ -105,7 +105,7 @@ def _local_semaphore() -> asyncio.Semaphore:
     sem = _LOCAL_SEMS.get(loop)
     if sem is None or getattr(sem, "_miyori_limit", None) != LOCAL_MAX_CONCURRENT:
         sem = asyncio.Semaphore(LOCAL_MAX_CONCURRENT)
-        setattr(sem, "_miyori_limit", LOCAL_MAX_CONCURRENT)
+        sem._miyori_limit = LOCAL_MAX_CONCURRENT  # type: ignore[attr-defined]
         _LOCAL_SEMS[loop] = sem
     return sem
 
@@ -3603,7 +3603,6 @@ async def _run_turn_inner(
     except (OSError, mcp_mod.McpError) as exc:
         await emit({"type": "note", "text": f"MCP unavailable: {exc}"})
 
-    eff_owner = eff_owner  # already normalized by caller
     allow_legacy = bool(eff_owner and admin_user and eff_owner == admin_user)
     sess_meta = (
         {}

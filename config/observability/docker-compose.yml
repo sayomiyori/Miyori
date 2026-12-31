@@ -6,7 +6,7 @@ name: miyori-observability
 
 services:
   prometheus:
-    image: prom/prometheus:v3.2.1
+    image: prom/prometheus:v3.2.1@sha256:6927e0919a144aa7616fd0137d4816816d42f6b816de3af269ab065250859a62
     container_name: miyori-prometheus
     restart: unless-stopped
     user: "${OBS_UID:-1000}:${OBS_GID:-1000}"
@@ -22,7 +22,7 @@ services:
       - ./data/prometheus:/prometheus
 
   jaeger:
-    image: jaegertracing/all-in-one:1.65.0
+    image: jaegertracing/all-in-one:1.65.0@sha256:12fa17a231abded2c3b5b715bd252a043678495c588cbe772173991fbdcdf7c8
     container_name: miyori-jaeger
     restart: unless-stopped
     environment:
@@ -32,7 +32,7 @@ services:
       - "127.0.0.1:16686:16686"
 
   grafana:
-    image: grafana/grafana-oss:11.5.2
+    image: grafana/grafana-oss:11.5.2@sha256:163be84f32fdf9d204c6b8b2f2cccb04628baa365cf973eb1c32d1faaa8fbfc3
     container_name: miyori-grafana
     restart: unless-stopped
     user: "${OBS_UID:-1000}:${OBS_GID:-1000}"

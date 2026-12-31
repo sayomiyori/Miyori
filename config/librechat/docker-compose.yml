@@ -48,7 +48,7 @@ services:
       start_period: 60s
 
   mongodb:
-    image: mongo:7
+    image: mongo:7@sha256:2e7d41a1f44c2298ee549ab9be485f1e09fc80864b39d55b2a738d7bd8651208
     container_name: miyori-mongo
     restart: unless-stopped
     command: mongod --noauth
@@ -61,7 +61,7 @@ services:
       retries: 10
 
   meilisearch:
-    image: getmeili/meilisearch:v1.12
+    image: getmeili/meilisearch:v1.12@sha256:c9fac23131cca4db95173d41cc50fd5639121ee381795528fdd7522d7978a7b8
     container_name: miyori-meili
     restart: unless-stopped
     environment:

@@ -1,5 +1,5 @@
 # Miyori MCP sidecars — one image, five entrypoints.
-FROM python:3.12-slim
+FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
@@ -14,8 +14,8 @@ RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g; s|http://security.
  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-COPY requirements.txt /app/requirements.txt
-RUN pip install -r /app/requirements.txt
+COPY requirements.lock /app/requirements.lock
+RUN pip install --require-hashes --no-deps -r /app/requirements.lock
 
 COPY miyori_mcp /app/miyori_mcp
 

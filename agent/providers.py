@@ -419,18 +419,7 @@ def resolve_model(model_id: str) -> dict[str, Any] | None:
 
 _is_local_url = security.is_local_url
 
-
-try:
-    from models.registry import _ALWAYS_THINKING_RE, _NO_THINKING_RE
-except ImportError:
-    _ALWAYS_THINKING_RE = re.compile(
-        r"(muse-glimmer|nemochonk|gemini-2\.5-pro|\bo1\b|\bo3\b|\bo4(?:-mini)?\b|deepseek-r1|reasoner|\bqwq\b|\br1\b|-thinking\b)",
-        re.IGNORECASE,
-    )
-    _NO_THINKING_RE = re.compile(
-        r"(gpt-4o|gpt-4\.1|gpt-4-turbo|gpt-3\.5|codestral|whisper|tts-|embedding)",
-        re.IGNORECASE,
-    )
+from models.registry import infer_thinking_mode as _registry_infer_thinking_mode
 
 _OPENAI_REASONING_RE = re.compile(r"(?:^|/)(?:o1|o3|o4|gpt-5)(?:[-.]|$)", re.IGNORECASE)
 
@@ -450,11 +439,7 @@ def infer_thinking_mode(model_id: str, protocol: str = "openai") -> str:
             raw = rest.split("/", 1)[1]
         elif ":" in rest:
             raw = rest.split(":", 1)[1]
-    if _ALWAYS_THINKING_RE.search(raw):
-        return "always"
-    if _NO_THINKING_RE.search(raw):
-        return "none"
-    return "toggle"
+    return _registry_infer_thinking_mode(raw)
 
 
 def as_model_cards() -> list[dict[str, Any]]:
