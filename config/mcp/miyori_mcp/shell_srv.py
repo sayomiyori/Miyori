@@ -49,35 +49,119 @@ def _allow_patterns(env_name: str = "SHELL_ALLOW") -> list[re.Pattern[str]]:
 
 _FORBIDDEN_SHELL_META = re.compile(r"[;&|`<>]|\$[\(\{'\"]|\$[A-Za-z0-9_]")
 _FORBIDDEN_ROOTS = ("/keys", "/proc")
+_FORBIDDEN_SEGMENT_RE = re.compile(r"(?:^|[^A-Za-z0-9_])/(?:keys|proc)(?:/|$)", re.I)
+_URI_SCHEME_RE = re.compile(r"^https?://", re.I)
+
+
+def _extract_path_candidates(token: str) -> list[str]:
+    if not token:
+        return []
+    raw_cands: list[str] = [token]
+    stripped = token.strip().strip("'\"")
+    if stripped.startswith("@") and len(stripped) > 1:
+        raw_cands.append(stripped[1:])
+    if "=" in stripped:
+        eq_val = stripped.split("=", 1)[1].strip().strip("'\"")
+        raw_cands.append(eq_val)
+        if eq_val.startswith("@") and len(eq_val) > 1:
+            raw_cands.append(eq_val[1:])
+    elif ":" in stripped and not _URI_SCHEME_RE.match(stripped):
+        col_val = stripped.split(":", 1)[1].strip().strip("'\"")
+        raw_cands.append(col_val)
+        if col_val.startswith("@") and len(col_val) > 1:
+            raw_cands.append(col_val[1:])
+    if stripped.startswith("-") and not stripped.startswith("--") and len(stripped) > 2:
+        raw_cands.append(stripped[2:])
+        slash_idx = stripped.find("/")
+        if slash_idx > 0:
+            raw_cands.append(stripped[slash_idx:])
+        dots_idx = stripped.find("..")
+        if dots_idx > 0:
+            raw_cands.append(stripped[dots_idx:])
+    out: list[str] = []
+    seen: set[str] = set()
+    for cand in raw_cands:
+        cleaned = cand.strip().strip("'\"")
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            out.append(cleaned)
+    return out
+
+
+def _normalize_posix(raw: str, norm_wd: str) -> str:
+    if raw.startswith("/"):
+        norm = posixpath.normpath("/" + raw.lstrip("/"))
+    else:
+        norm = posixpath.normpath(posixpath.join(norm_wd, raw))
+    if norm.startswith("//"):
+        norm = "/" + norm.lstrip("/")
+    return norm
 
 
 def _is_forbidden_secret_path(token: str, workdir: str) -> bool:
     if not token:
         return False
-    cands = [token]
-    if "=" in token:
-        cands.append(token.split("=", 1)[1])
-    norm_wd = workdir.replace("\\", "/") if workdir else "/workspace"
-    for cand in cands:
-        raw = cand.strip().replace("\\", "/")
-        if not raw:
+    norm_wd = (workdir.replace("\\", "/") if workdir else "/workspace").rstrip("/") or "/"
+    for cand in _extract_path_candidates(token):
+        raw = cand.replace("\\", "/")
+        if _URI_SCHEME_RE.match(raw):
             continue
-        # Check normalized POSIX path (catches //keys, /./proc, ../keys, /workspace/../proc)
-        if raw.startswith("/"):
-            norm = posixpath.normpath("/" + raw.lstrip("/"))
-        else:
-            norm = posixpath.normpath(posixpath.join(norm_wd, raw))
-        if norm.startswith("//"):
-            norm = "/" + norm.lstrip("/")
+        if _FORBIDDEN_SEGMENT_RE.search(raw):
+            return True
+        norm = _normalize_posix(raw, norm_wd)
+        if norm == "/":
+            return True
         for root in _FORBIDDEN_ROOTS:
-            if norm == root or norm.startswith(root + "/"):
+            if norm == root or norm.startswith(root + "/") or root.startswith(norm.rstrip("/") + "/"):
                 return True
-        # Also resolve symlinks on disk when running on POSIX containers
         if os.name != "nt":
             try:
                 real = os.path.realpath(os.path.join(workdir or "/workspace", raw))
+                if real == "/":
+                    return True
                 for root in _FORBIDDEN_ROOTS:
-                    if real == root or real.startswith(root + "/"):
+                    if real == root or real.startswith(root + "/") or root.startswith(real.rstrip("/") + "/"):
+                        return True
+            except OSError:
+                pass
+    return False
+
+
+def _is_outside_allowed_roots(token: str, workdir: str) -> bool:
+    if not token:
+        return False
+    norm_wd = (workdir.replace("\\", "/") if workdir else "/workspace").rstrip("/") or "/workspace"
+    allowed_posix: list[str] = [norm_wd, "/tmp"]
+    ws_env = env("WORKSPACE", "/workspace").replace("\\", "/").rstrip("/")
+    if ws_env and ws_env not in allowed_posix:
+        allowed_posix.append(ws_env)
+    for extra in env("DOCS_ROOTS").split(","):
+        cleaned = extra.strip().replace("\\", "/").rstrip("/")
+        if cleaned and cleaned not in allowed_posix:
+            allowed_posix.append(cleaned)
+    allowed_real: list[str] = []
+    if os.name != "nt":
+        for root in allowed_posix:
+            try:
+                r_real = os.path.realpath(root).rstrip("/") or "/"
+                if r_real not in allowed_real:
+                    allowed_real.append(r_real)
+            except OSError:
+                pass
+    for cand in _extract_path_candidates(token):
+        raw = cand.replace("\\", "/")
+        if _URI_SCHEME_RE.match(raw):
+            continue
+        if raw.startswith("/") or ".." in raw.split("/"):
+            norm = _normalize_posix(raw, norm_wd)
+            if not any(norm == root or norm.startswith(root + "/") for root in allowed_posix):
+                return True
+        if os.name != "nt" and not raw.startswith("-"):
+            try:
+                joined = raw if raw.startswith("/") else os.path.join(workdir or "/workspace", raw)
+                if os.path.lexists(joined):
+                    real = os.path.realpath(joined).rstrip("/") or "/"
+                    if not any(real == r or real.startswith(r + "/") for r in allowed_real):
                         return True
             except OSError:
                 pass
@@ -111,6 +195,8 @@ def _gate(command: str, workdir: str = "") -> list[list[str]]:
         for tok in argv[1:]:
             if _is_forbidden_secret_path(tok, eff_wd):
                 raise PermissionError("access to /keys or /proc is forbidden in SHELL_MODE=allow")
+            if _is_outside_allowed_roots(tok, eff_wd):
+                raise PermissionError(f"path outside allowed workspace/docs roots: {tok}")
         parsed_commands.append(argv)
     if not parsed_commands:
         raise ValueError("empty command")

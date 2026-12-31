@@ -325,22 +325,47 @@ def _split_text_into_pages(text: str) -> list[tuple[int, str]]:
     return pages or [(1, text.strip())]
 
 
+_MAX_PDF_EMBED_IMAGE_BYTES = 16 * 1024 * 1024
+
+
+def _pdf_max_pages() -> int:
+    return max(1, min(_env_int("MIYORI_DOC_MAX_PAGES", 300), 1000))
+
+
+def _pdf_max_ocr_pages() -> int:
+    return max(1, min(_env_int("MIYORI_DOC_MAX_OCR_PAGES", 300), 500))
+
+
+def _pdf_max_pixels() -> int:
+    return max(1_000_000, _env_int("MIYORI_DOC_MAX_PIXELS", 16_000_000))
+
+
+def _clamped_render_scale(width_pt: float, height_pt: float, *, default_scale: float = 2.0) -> float:
+    w = max(1.0, float(width_pt or 612.0))
+    h = max(1.0, float(height_pt or 792.0))
+    max_px = float(_pdf_max_pixels())
+    max_scale = (max_px / (w * h)) ** 0.5
+    return max(1e-3, min(default_scale, max_scale))
+
+
 def _extract_pdf_pages(
     path: Path,
     *,
     page_start: int = 1,
     page_end: int = 0,
 ) -> tuple[list[tuple[int, str, bytes | None]], str]:
-    """Extract per-page text and optional rendered PNG bytes for PDFs."""
+    """Extract per-page text and optional embedded image bytes for PDFs (bounded pages)."""
     start = max(1, int(page_start or 1))
     end = int(page_end or 0)
+    max_pages = _pdf_max_pages()
 
     try:
         import pypdf  # type: ignore
 
         reader = pypdf.PdfReader(str(path))
         total = len(reader.pages)
-        last = min(total, end) if end > 0 else total
+        req_last = min(total, end) if end > 0 else total
+        last = min(req_last, start + max_pages - 1)
         out: list[tuple[int, str, bytes | None]] = []
         for pno in range(start, last + 1):
             page = reader.pages[pno - 1]
@@ -349,10 +374,16 @@ def _extract_pdf_pages(
             try:
                 imgs = list(getattr(page, "images", []) or [])
                 if imgs:
-                    img_blob = bytes(imgs[0].data)
+                    blob = bytes(imgs[0].data)
+                    if len(blob) <= _MAX_PDF_EMBED_IMAGE_BYTES:
+                        img_blob = blob
             except Exception:
                 img_blob = None
             out.append((pno, txt, img_blob))
+        if req_last > last and out:
+            pno_last, txt_last, blob_last = out[-1]
+            notice = f"[PDF page limit reached ({max_pages} pages, showing {start}-{last} of {total}); pass page_start/page_end to read more]"
+            out[-1] = (pno_last, f"{txt_last}\n\n{notice}".strip(), blob_last)
         return (out, "pypdf")
     except ImportError:
         pass
@@ -363,13 +394,18 @@ def _extract_pdf_pages(
         doc = fitz.open(str(path))
         try:
             total = len(doc)
-            last = min(total, end) if end > 0 else total
+            req_last = min(total, end) if end > 0 else total
+            last = min(req_last, start + max_pages - 1)
             out = []
             for pno in range(start, last + 1):
                 page = doc[pno - 1]
                 txt = (page.get_text("text") or "").strip()
-                pix = page.get_pixmap(dpi=150)
-                out.append((pno, txt, pix.tobytes("png")))
+                # Render pixmaps lazily in _render_pdf_page_png only when OCR is actually needed.
+                out.append((pno, txt, None))
+            if req_last > last and out:
+                pno_last, txt_last, blob_last = out[-1]
+                notice = f"[PDF page limit reached ({max_pages} pages, showing {start}-{last} of {total}); pass page_start/page_end to read more]"
+                out[-1] = (pno_last, f"{txt_last}\n\n{notice}".strip(), blob_last)
             return (out, "pymupdf")
         finally:
             doc.close()
@@ -378,17 +414,15 @@ def _extract_pdf_pages(
 
     pdftotext = shutil.which("pdftotext")
     if pdftotext:
-        cmd = [pdftotext, "-f", str(start)]
-        if end > 0:
-            cmd.extend(["-l", str(end)])
-        cmd.extend([str(path), "-"])
+        eff_end = min(end, start + max_pages - 1) if end > 0 else (start + max_pages - 1)
+        cmd = [pdftotext, "-f", str(start), "-l", str(eff_end), str(path), "-"]
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
         if proc.returncode != 0:
             raise RuntimeError(f"pdftotext failed: {proc.stderr[:300]}")
         raw_pages = (proc.stdout or "").split("\f")
         if raw_pages and not raw_pages[-1].strip():
             raw_pages.pop()
-        out = [(start + i, txt.strip(), None) for i, txt in enumerate(raw_pages)]
+        out = [(start + i, txt.strip(), None) for i, txt in enumerate(raw_pages[:max_pages])]
         return (out or [(start, "", None)], "pdftotext")
 
     raise RuntimeError(
@@ -404,12 +438,29 @@ def _render_pdf_page_png(path: Path, page_num: int) -> bytes | None:
         pdf = pdfium.PdfDocument(str(path))
         try:
             page = pdf[page_num - 1]
-            pil_img = page.render(scale=2.0).to_pil()
+            w_pt, h_pt = page.get_size()
+            scale = _clamped_render_scale(w_pt, h_pt, default_scale=2.0)
+            pil_img = page.render(scale=scale).to_pil()
             buf = io.BytesIO()
             pil_img.save(buf, format="PNG")
             return buf.getvalue()
         finally:
             pdf.close()
+    except Exception:
+        pass
+
+    try:
+        import fitz  # type: ignore
+
+        doc = fitz.open(str(path))
+        try:
+            page = doc[page_num - 1]
+            rect = page.rect
+            scale = _clamped_render_scale(rect.width, rect.height, default_scale=150.0 / 72.0)
+            pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale))
+            return pix.tobytes("png")
+        finally:
+            doc.close()
     except Exception:
         pass
 
@@ -632,11 +683,17 @@ def ingest_document(
             raw_pdf_pages, pdf_backend = _extract_pdf_pages(target, page_start=page_start, page_end=page_end)
             backend = pdf_backend
             min_chars = _env_int("MIYORI_OCR_MIN_CHARS", 40)
+            max_ocr_pages = _pdf_max_ocr_pages()
             ocr_failures: list[str] = []
             all_empty_before_ocr = bool(raw_pdf_pages) and all(not (t or "").strip() for _, t, _ in raw_pdf_pages)
             for pno, txt, img_blob in raw_pdf_pages:
                 needs_ocr = (ocr_mode == "force") or (ocr_mode == "auto" and len(txt.strip()) < min_chars)
                 if needs_ocr:
+                    if pages_ocr >= max_ocr_pages:
+                        limit_msg = f"[OCR page limit reached ({max_ocr_pages} pages); pass page_start/page_end to OCR remaining pages]"
+                        txt = f"{txt}\n\n{limit_msg}".strip() if txt else limit_msg
+                        pages_out.append((pno, txt))
+                        continue
                     blob = img_blob if img_blob is not None else _render_pdf_page_png(target, pno)
                     if blob is not None:
                         ocr_txt, ocr_backend = _run_ocr(blob, _sniff_image_mime(blob), pno)

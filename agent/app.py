@@ -177,6 +177,11 @@ def _require_reader(user: str) -> None:
         raise HTTPException(403, "EIS employee authorization required")
 
 
+def auth_info_checked(info: dict[str, Any] = Depends(auth_info)) -> dict[str, Any]:
+    _require_reader(str(info["username"]))
+    return info
+
+
 def auth(info: dict[str, Any] = Depends(auth_info)) -> str:
     user = str(info["username"])
     _require_reader(user)
@@ -711,7 +716,9 @@ async def api_delete_user(username: str, info: dict[str, Any] = Depends(auth_inf
 
 @app.get("/v1/models")
 async def v1_models(request: Request) -> JSONResponse:
-    await asyncio.to_thread(auth_openai, request)
+    caller = await asyncio.to_thread(auth_openai, request)
+    owner = USER if caller == "api" else caller
+    _require_reader(owner)
     return JSONResponse({"object": "list", "data": [{
         "id": AGENT_MODEL_ID, "object": "model", "created": 0,
         "owned_by": "miyori", "name": "Miyori Agent"}, {
@@ -719,7 +726,15 @@ async def v1_models(request: Request) -> JSONResponse:
         "owned_by": "miyori", "name": "Miyori Host Report"}]})
 
 
-def _normalize_content(content: object, user: str = "") -> tuple[str, str | list[dict] | None]:
+_MAX_V1_IMAGES = 16
+
+
+def _normalize_content(
+    content: object,
+    user: str = "",
+    *,
+    image_counter: list[int] | None = None,
+) -> tuple[str, str | list[dict] | None]:
     """Extract plain text for storage while preserving and validating multimodal image_url blocks."""
     if isinstance(content, str):
         return content, content
@@ -734,6 +749,10 @@ def _normalize_content(content: object, user: str = "") -> tuple[str, str | list
             if ptype == "image_url" and isinstance(part.get("image_url"), dict):
                 url = part["image_url"].get("url")
                 if isinstance(url, str) and url:
+                    if image_counter is not None:
+                        image_counter[0] += 1
+                        if image_counter[0] > _MAX_V1_IMAGES:
+                            raise HTTPException(400, f"request cannot exceed {_MAX_V1_IMAGES} images")
                     hydrated = _hydrate_chat_image_url(url, user)
                     has_image = True
                     img = {"url": hydrated}
@@ -748,27 +767,42 @@ def _normalize_content(content: object, user: str = "") -> tuple[str, str | list
     return "", None
 
 
+_MAX_V1_CHAT_BYTES = 24 * 1024 * 1024
+_MAX_V1_MESSAGES = 500
+_MAX_CHAT_TEXT_CHARS = 2_500_000
+
+
 @app.post("/v1/chat/completions")
 async def v1_chat(request: Request) -> StreamingResponse:
     caller = await asyncio.to_thread(auth_openai, request)
+    raw_body = await _read_body_capped(request, _MAX_V1_CHAT_BYTES, label="chat payload")
     try:
-        body = await request.json()
+        body = json.loads(raw_body or b"{}")
     except ValueError:
         raise HTTPException(400, "bad json") from None
+    if not isinstance(body, dict):
+        raise HTTPException(400, "bad json")
     if body.get("model") == status_report.MODEL_ID:
         return await status_report.completion(bool(body.get("stream")))
     owner = USER if caller == "api" else caller
     _require_reader(owner)
     allow_leg = _allow_legacy(owner)
     messages = body.get("messages") or []
+    if not isinstance(messages, list):
+        raise HTTPException(400, "messages must be a list")
+    if len(messages) > _MAX_V1_MESSAGES:
+        raise HTTPException(400, f"messages cannot exceed {_MAX_V1_MESSAGES} items")
     history: list[dict] = []
     text = ""
     last_user_content: str | list[dict] | None = None
+    img_counter = [0]
     for msg in messages:
         if not isinstance(msg, dict):
             continue
         role = msg.get("role")
-        plain, normalized = await asyncio.to_thread(_normalize_content, msg.get("content"), user=owner)
+        plain, normalized = await asyncio.to_thread(
+            _normalize_content, msg.get("content"), user=owner, image_counter=img_counter
+        )
         if normalized is None:
             continue
         if role in ("user", "assistant"):
@@ -962,7 +996,7 @@ async def api_mcp(_: str = Depends(auth)) -> JSONResponse:
 
 
 @app.get("/api/mcp/status")
-async def api_mcp_status(probe: bool = False, info: dict[str, Any] = Depends(auth_info)) -> JSONResponse:
+async def api_mcp_status(probe: bool = False, info: dict[str, Any] = Depends(auth_info_checked)) -> JSONResponse:
     if probe:
         _require_admin(info)
     return JSONResponse(await core.mcp_status(probe=bool(probe)))
@@ -977,14 +1011,14 @@ async def api_mcp_sandbox(_: str = Depends(auth)) -> JSONResponse:
 async def api_mcp_logs(
     server: str | None = None,
     limit: int = 50,
-    info: dict[str, Any] = Depends(auth_info),
+    info: dict[str, Any] = Depends(auth_info_checked),
 ) -> JSONResponse:
     _require_admin(info)
     return JSONResponse({"logs": core.mcp_logs(server=server, limit=limit)})
 
 
 @app.post("/api/mcp/{name}/reset")
-async def api_mcp_reset(name: str, info: dict[str, Any] = Depends(auth_info)) -> JSONResponse:
+async def api_mcp_reset(name: str, info: dict[str, Any] = Depends(auth_info_checked)) -> JSONResponse:
     _require_admin(info)
     res = await core.mcp_reset(name)
     if res is None:
@@ -1064,7 +1098,7 @@ async def api_skills_history(
 async def api_skills_rollback(
     name: str,
     body: SkillRollbackIn,
-    info: dict[str, Any] = Depends(auth_info),
+    info: dict[str, Any] = Depends(auth_info_checked),
 ) -> JSONResponse:
     _require_admin(info)
     try:
@@ -1154,7 +1188,7 @@ async def api_devices_reply(request: Request, req_id: str, body: DeviceReplyIn) 
 
 
 @app.post("/api/skills")
-async def api_skills_save(body: SkillIn, info: dict[str, Any] = Depends(auth_info)) -> JSONResponse:
+async def api_skills_save(body: SkillIn, info: dict[str, Any] = Depends(auth_info_checked)) -> JSONResponse:
     _require_admin(info)
     try:
         saved = await asyncio.to_thread(core.skills_mod.save_skill, body.name, body.description, body.body)
@@ -1165,7 +1199,7 @@ async def api_skills_save(body: SkillIn, info: dict[str, Any] = Depends(auth_inf
 
 
 @app.delete("/api/skills/{name}")
-async def api_skills_delete(name: str, info: dict[str, Any] = Depends(auth_info)) -> JSONResponse:
+async def api_skills_delete(name: str, info: dict[str, Any] = Depends(auth_info_checked)) -> JSONResponse:
     _require_admin(info)
     if not await asyncio.to_thread(core.skills_mod.delete_skill, name):
         raise HTTPException(404, "skill not found")
@@ -1278,7 +1312,7 @@ async def api_prompts_catalog(
 @app.post("/api/prompts/defaults")
 async def api_prompts_defaults_save(
     body: PromptDefaultsIn,
-    info: dict[str, Any] = Depends(auth_info),
+    info: dict[str, Any] = Depends(auth_info_checked),
 ) -> JSONResponse:
     _require_admin(info)
     saved = prompts_mod.save_server_prompts(body.account_prompts, body.model_prompts)
@@ -1295,7 +1329,7 @@ async def api_plugins_list(_: str = Depends(auth)) -> JSONResponse:
 async def api_plugins_toggle(
     plugin_id: str,
     body: ToggleIn,
-    info: dict[str, Any] = Depends(auth_info),
+    info: dict[str, Any] = Depends(auth_info_checked),
 ) -> JSONResponse:
     _require_admin(info)
     try:
@@ -1344,7 +1378,7 @@ async def api_mcp_catalog(_: str = Depends(auth)) -> JSONResponse:
 async def api_mcp_catalog_toggle(
     name: str,
     body: ToggleIn,
-    info: dict[str, Any] = Depends(auth_info),
+    info: dict[str, Any] = Depends(auth_info_checked),
 ) -> JSONResponse:
     _require_admin(info)
     ws_cfg = core.WORKSPACE / "mcp" / "servers.json"
@@ -1391,6 +1425,7 @@ def _auth_telemetry_prom(request: Request, cred: HTTPBasicCredentials | None = D
     if tok:
         uname = store.resolve_auth_token(tok)
         if uname:
+            _require_reader(uname)
             return uname
     header = request.headers.get("authorization", "")
     if header.lower().startswith("bearer "):
@@ -1399,6 +1434,7 @@ def _auth_telemetry_prom(request: Request, cred: HTTPBasicCredentials | None = D
         auth_limiter.check(request, rate_key)
         if _verify_env_bearer_pass(raw_tok):
             auth_limiter.record_success(request, rate_key)
+            _require_reader(USER)
             return USER
         auth_limiter.record_failure(request, rate_key)
         raise HTTPException(401, "bad token")
@@ -1407,7 +1443,9 @@ def _auth_telemetry_prom(request: Request, cred: HTTPBasicCredentials | None = D
         user_obj = store.verify_user_credentials(cred.username, cred.password, admin_user=USER, admin_pass=PASS)
         if user_obj is not None:
             auth_limiter.record_success(request, cred.username)
-            return str(user_obj["username"])
+            uname = str(user_obj["username"])
+            _require_reader(uname)
+            return uname
         auth_limiter.record_failure(request, cred.username)
     raise _unauthorized(request)
 
@@ -1428,7 +1466,7 @@ async def api_langfuse_status(user: str = Depends(auth)) -> JSONResponse:
 
 
 @app.post("/api/observability/langfuse/score")
-async def api_langfuse_score(request: Request, info: dict[str, Any] = Depends(auth_info)) -> JSONResponse:
+async def api_langfuse_score(request: Request, info: dict[str, Any] = Depends(auth_info_checked)) -> JSONResponse:
     check_csrf(request)
     try:
         body = await request.json()
@@ -1469,7 +1507,7 @@ async def api_langfuse_score(request: Request, info: dict[str, Any] = Depends(au
 
 
 @app.get("/api/observability/langfuse/prompt/{name}")
-async def api_langfuse_prompt(name: str, label: str = "production", info: dict[str, Any] = Depends(auth_info)) -> JSONResponse:
+async def api_langfuse_prompt(name: str, label: str = "production", info: dict[str, Any] = Depends(auth_info_checked)) -> JSONResponse:
     _require_admin(info)
     res = await asyncio.to_thread(observability.langfuse_get_prompt, name, label=label)
     if not res.get("ok"):
@@ -1922,7 +1960,7 @@ async def api_fs_dirs(
     path: str = "",
     kind: str = "local",
     ssh_host: str = "",
-    info: dict[str, Any] = Depends(auth_info),
+    info: dict[str, Any] = Depends(auth_info_checked),
 ) -> JSONResponse:
     eff_kind = "remote" if kind == "remote" else "local"
     eff_path = _enforce_member_fs_scope(info, eff_kind, path, default_if_empty=True)
@@ -1941,7 +1979,7 @@ async def api_fs_dirs(
 
 
 @app.post("/api/fs/mkdir")
-async def api_fs_mkdir(body: MkdirIn, info: dict[str, Any] = Depends(auth_info)) -> JSONResponse:
+async def api_fs_mkdir(body: MkdirIn, info: dict[str, Any] = Depends(auth_info_checked)) -> JSONResponse:
     eff_kind = "remote" if body.kind == "remote" else "local"
     eff_path = _enforce_member_fs_scope(info, eff_kind, body.path)
     try:
@@ -1959,7 +1997,7 @@ async def api_projects(user: str = Depends(auth)) -> JSONResponse:
 
 
 @app.post("/api/projects")
-async def api_create_project(body: ProjectIn, info: dict[str, Any] = Depends(auth_info)) -> JSONResponse:
+async def api_create_project(body: ProjectIn, info: dict[str, Any] = Depends(auth_info_checked)) -> JSONResponse:
     user = str(info["username"])
     kind = "remote" if body.kind == "remote" else "local"
     ssh_host = body.ssh_host.strip()
@@ -2006,7 +2044,7 @@ async def api_create_project(body: ProjectIn, info: dict[str, Any] = Depends(aut
 
 
 @app.patch("/api/projects/{pid}")
-async def api_update_project(pid: str, body: ProjectPatch, info: dict[str, Any] = Depends(auth_info)) -> JSONResponse:
+async def api_update_project(pid: str, body: ProjectPatch, info: dict[str, Any] = Depends(auth_info_checked)) -> JSONResponse:
     user = str(info["username"])
     existing = store.get_project(pid, owner=user, allow_legacy=_allow_legacy(user))
     if not existing:
@@ -2086,11 +2124,14 @@ def _raw_file_response(raw: bytes, path: str, *, download: int = 0, inline: int 
             "Content-Disposition": "inline",
             "Cache-Control": "no-store",
             "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "no-referrer",
         }
         if not mime.startswith("application/pdf"):
             headers["Content-Security-Policy"] = (
                 "sandbox allow-scripts allow-forms; frame-ancestors 'self'; "
-                "default-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob: https:;"
+                "default-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob:; "
+                "connect-src 'self' data: blob:; "
+                "form-action 'none';"
             )
         return Response(content=raw, media_type=mime, headers=headers)
     return JSONResponse({"ok": True, "path": path, "content": raw.decode("utf-8", errors="replace"), "size": len(raw)})
@@ -2148,13 +2189,16 @@ def _preview_response(raw: bytes, relpath: str) -> Response:
     headers = {
         "Cache-Control": "no-store",
         "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "no-referrer",
     }
     if mime == "application/pdf":
         headers["Content-Disposition"] = "inline"
     else:
         headers["Content-Security-Policy"] = (
             "sandbox allow-scripts allow-forms; frame-ancestors 'self'; "
-            "default-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob: https:;"
+            "default-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob:; "
+            "connect-src 'self' data: blob:; "
+            "form-action 'none';"
         )
     return Response(
         content=raw,
@@ -2397,7 +2441,7 @@ async def api_providers(_: str = Depends(auth)) -> JSONResponse:
 
 
 @app.post("/api/providers")
-async def api_save_provider(body: ProviderIn, info: dict[str, Any] = Depends(auth_info)) -> JSONResponse:
+async def api_save_provider(body: ProviderIn, info: dict[str, Any] = Depends(auth_info_checked)) -> JSONResponse:
     _require_admin(info)
     try:
         saved = await asyncio.to_thread(providers_mod.upsert_provider, body.model_dump(exclude_none=True))
@@ -2407,7 +2451,7 @@ async def api_save_provider(body: ProviderIn, info: dict[str, Any] = Depends(aut
 
 
 @app.delete("/api/providers/{pid}")
-async def api_delete_provider(pid: str, info: dict[str, Any] = Depends(auth_info)) -> JSONResponse:
+async def api_delete_provider(pid: str, info: dict[str, Any] = Depends(auth_info_checked)) -> JSONResponse:
     _require_admin(info)
     if not await asyncio.to_thread(providers_mod.delete_provider, pid):
         raise HTTPException(404, "provider not found")
@@ -2415,7 +2459,7 @@ async def api_delete_provider(pid: str, info: dict[str, Any] = Depends(auth_info
 
 
 @app.post("/api/providers/{pid}/test")
-async def api_test_provider(pid: str, info: dict[str, Any] = Depends(auth_info)) -> JSONResponse:
+async def api_test_provider(pid: str, info: dict[str, Any] = Depends(auth_info_checked)) -> JSONResponse:
     _require_admin(info)
     try:
         res = await providers_mod.test_provider_connection(pid)
@@ -2427,7 +2471,7 @@ async def api_test_provider(pid: str, info: dict[str, Any] = Depends(auth_info))
 
 
 @app.post("/api/providers/orchestrator")
-async def api_set_orchestrator(body: OrchestratorIn, info: dict[str, Any] = Depends(auth_info)) -> JSONResponse:
+async def api_set_orchestrator(body: OrchestratorIn, info: dict[str, Any] = Depends(auth_info_checked)) -> JSONResponse:
     _require_admin(info)
     try:
         res = providers_mod.set_orchestrator(body.model, body.enabled)
@@ -2437,7 +2481,7 @@ async def api_set_orchestrator(body: OrchestratorIn, info: dict[str, Any] = Depe
 
 
 @app.post("/api/providers/review")
-async def api_set_review_model(body: ReviewModelIn, info: dict[str, Any] = Depends(auth_info)) -> JSONResponse:
+async def api_set_review_model(body: ReviewModelIn, info: dict[str, Any] = Depends(auth_info_checked)) -> JSONResponse:
     _require_admin(info)
     try:
         res = providers_mod.set_review_model(body.model)
@@ -2688,10 +2732,29 @@ async def _call_tool_scoped(user: str, tool_name: str, args: dict[str, Any]) -> 
     return await core._run_in_tool_pool(_run)
 
 
+def _worker_auth_headers(specific_env: str) -> dict[str, str]:
+    tok = (os.environ.get(specific_env) or os.environ.get("MIYORI_WORKER_TOKEN") or "").strip()
+    return {"Authorization": f"Bearer {tok}"} if tok else {}
+
+
 @app.post("/api/media/generate")
-async def api_media_generate(body: MediaGenIn, info: dict[str, Any] = Depends(auth_info)) -> JSONResponse:
+async def api_media_generate(body: MediaGenIn, info: dict[str, Any] = Depends(auth_info_checked)) -> JSONResponse:
     user = str(info["username"])
     admin = _is_admin(info)
+    if not (64 <= int(body.width) <= 2048 and 64 <= int(body.height) <= 2048):
+        raise HTTPException(400, "width and height must be between 64 and 2048")
+    if body.mode == "video" and (
+        int(body.width) > 1920 or int(body.height) > 1920 or int(body.width) * int(body.height) > 1920 * 1080
+    ):
+        raise HTTPException(400, "video width/height must fit within 1920x1080")
+    if not (0 <= int(body.steps) <= 100):
+        raise HTTPException(400, "steps must be between 0 and 100")
+    if not (0 <= int(body.frames) <= 161):
+        raise HTTPException(400, "frames must be between 0 and 161")
+    if not (1 <= int(body.variants) <= 4):
+        raise HTTPException(400, "variants must be between 1 and 4")
+    if not (1 <= int(body.scale) <= 4):
+        raise HTTPException(400, "scale must be between 1 and 4")
     if body.mode == "upscale":
         src = (body.source_image or body.prompt).strip()
         if not src:
@@ -2754,7 +2817,7 @@ async def api_media_remove_bg(
     request: Request,
     pad: int = 1,
     pad_ratio: float = 0.07,
-    _info: dict[str, Any] = Depends(auth_info),
+    _info: dict[str, Any] = Depends(auth_info_checked),
 ) -> Response:
     import httpx
 
@@ -2765,12 +2828,16 @@ async def api_media_remove_bg(
     worker_base = _bg_worker_base()
     clamped_ratio = max(0.0, min(float(pad_ratio), 0.25))
     target = f"{worker_base}/remove-bg?pad={1 if pad else 0}&pad_ratio={clamped_ratio:.4f}"
+    bg_headers = {
+        "Content-Type": request.headers.get("content-type") or "application/octet-stream",
+        **_worker_auth_headers("MIYORI_BG_TOKEN"),
+    }
     try:
         async with httpx.AsyncClient(timeout=60.0, trust_env=False) as client:
             resp = await client.post(
                 target,
                 content=raw,
-                headers={"Content-Type": request.headers.get("content-type") or "application/octet-stream"},
+                headers=bg_headers,
             )
     except httpx.HTTPError as exc:
         raise HTTPException(503, f"Background removal worker unavailable: {type(exc).__name__}") from exc
@@ -2817,7 +2884,7 @@ def _resolve_user_media_file(raw: str, user: str) -> Path:
 
 
 @app.get("/api/media/studioflow/status")
-async def api_media_studioflow_status(_info: dict[str, Any] = Depends(auth_info)) -> JSONResponse:
+async def api_media_studioflow_status(_info: dict[str, Any] = Depends(auth_info_checked)) -> JSONResponse:
     import httpx
 
     worker_base = _studioflow_worker_url()
@@ -2844,7 +2911,7 @@ async def api_media_studioflow_status(_info: dict[str, Any] = Depends(auth_info)
 
 
 @app.post("/api/media/studioflow")
-async def api_media_studioflow(body: StudioFlowIn, info: dict[str, Any] = Depends(auth_info)) -> JSONResponse:
+async def api_media_studioflow(body: StudioFlowIn, info: dict[str, Any] = Depends(auth_info_checked)) -> JSONResponse:
     import httpx
 
     user = str(info["username"])
@@ -2900,7 +2967,11 @@ async def api_media_studioflow(body: StudioFlowIn, info: dict[str, Any] = Depend
                 "creativity": creativity,
             }
             try:
-                resp = await client.post(f"{worker_base}/process", json=payload)
+                resp = await client.post(
+                    f"{worker_base}/process",
+                    json=payload,
+                    headers=_worker_auth_headers("MIYORI_STUDIOFLOW_TOKEN"),
+                )
             except httpx.HTTPError as exc:
                 raise HTTPException(
                     503,
@@ -3275,14 +3346,35 @@ def _hydrate_chat_image_url(raw: str, user: str) -> str:
     return clean
 
 
+async def _parse_chat_body_capped(request: Request) -> ChatIn:
+    from fastapi.encoders import jsonable_encoder
+    from pydantic import ValidationError
+
+    raw = await _read_body_capped(request, _MAX_V1_CHAT_BYTES, label="chat payload")
+    try:
+        data = json.loads(raw or b"{}")
+    except ValueError:
+        raise HTTPException(400, "bad json") from None
+    try:
+        return ChatIn.model_validate(data)
+    except ValidationError as exc:
+        raise HTTPException(422, jsonable_encoder(exc.errors())) from exc
+
+
 @app.post("/api/chat")
-async def api_chat(request: Request, body: ChatIn, user: str = Depends(auth)) -> StreamingResponse:
+async def api_chat(
+    request: Request,
+    body: ChatIn = Depends(_parse_chat_body_capped),
+    user: str = Depends(auth),
+) -> StreamingResponse:
     if eis_catalog.enabled() and (body.images or body.attachments):
         raise HTTPException(422, "Catalog checks require text")
     pid = (body.project_id or "").strip()
     if pid and not store.get_project(pid, owner=user, allow_legacy=_allow_legacy(user)):
         raise HTTPException(404, "project not found")
     tone = (body.tone or "balanced").strip()
+    if len(body.custom_tone or "") > 2000:
+        raise HTTPException(400, "custom_tone exceeds length limit")
     is_ephemeral = bool(body.ephemeral)
     clean_history: list[dict[str, Any]] | None = None
     if is_ephemeral:
@@ -3292,6 +3384,8 @@ async def api_chat(request: Request, body: ChatIn, user: str = Depends(auth)) ->
             for m in (body.history or [])[-60:]
             if isinstance(m, dict) and m.get("role") in ("user", "assistant") and isinstance(m.get("content"), str)
         ]
+        if sum(len(m["content"]) for m in clean_history) > 500_000:
+            raise HTTPException(413, "ephemeral history exceeds size limit")
     elif body.session_id:
         if not store.get_session(body.session_id, owner=user, allow_legacy=_allow_legacy(user)):
             raise HTTPException(404, "session not found")
@@ -3299,6 +3393,14 @@ async def api_chat(request: Request, body: ChatIn, user: str = Depends(auth)) ->
     else:
         sid = store.new_session(body.model or default_model(), project_id=pid, tone=tone, owner=user)
 
+    if len(body.text) > _MAX_CHAT_TEXT_CHARS:
+        raise HTTPException(413, "message text exceeds limit")
+    if len(body.disabled_tools) > 200:
+        raise HTTPException(400, "too many disabled_tools entries")
+    if len(body.model_prompts) > 50 or any(len(str(v or "")) > 16000 for v in body.model_prompts.values()):
+        raise HTTPException(400, "model_prompts exceeds size limit")
+    if len(body.about_user or "") > 8000:
+        raise HTTPException(400, "about_user exceeds length limit")
     if not body.text.strip() and not body.images and not body.attachments:
         raise HTTPException(400, "empty request")
     raw_images = [img.strip() for img in body.images[:6] if isinstance(img, str) and img.strip()]
@@ -3306,6 +3408,7 @@ async def api_chat(request: Request, body: ChatIn, user: str = Depends(auth)) ->
     clean_attachments: list[dict[str, Any]] = []
     chat_user_info = store.get_user_public(user, admin_user=USER)
     member_roots = None if _is_admin(chat_user_info) else _member_allowed_roots(user)
+    ws_root = core.WORKSPACE.resolve()
     for raw_att in (body.attachments or [])[:8]:
         if not isinstance(raw_att, dict):
             continue
@@ -3318,14 +3421,30 @@ async def api_chat(request: Request, body: ChatIn, user: str = Depends(auth)) ->
             for cand_raw in (ws_p, rel_p):
                 if not cand_raw:
                     continue
-                norm_parts = Path(cand_raw.replace("\\", "/")).parts
-                if ".." in norm_parts:
+                norm_str = cand_raw.replace("\\", "/")
+                norm_parts = Path(norm_str).parts
+                p_obj = Path(cand_raw).expanduser()
+                if ".." in norm_parts or (norm_str.startswith("/") and not p_obj.is_absolute()):
                     raise HTTPException(403, "attachment path outside member sandbox")
-                p_obj = Path(cand_raw)
                 if p_obj.is_absolute():
-                    resolved_att = p_obj.expanduser().resolve()
-                    if not any(resolved_att == r or resolved_att.is_relative_to(r) for r in member_roots):
-                        raise HTTPException(403, "attachment path outside member sandbox")
+                    resolved_att = p_obj.resolve()
+                else:
+                    norm_rel = norm_str.lstrip("/")
+                    top_seg = norm_rel.split("/", 1)[0].lower()
+                    if top_seg in ("users", "projects", "mcp", "skills"):
+                        resolved_att = (ws_root / norm_rel).resolve()
+                    else:
+                        resolved_att = (ws_root / "users" / user / "scratch" / norm_rel).resolve()
+                if not resolved_att.is_relative_to(ws_root) or not any(
+                    resolved_att == r or resolved_att.is_relative_to(r) for r in member_roots
+                ):
+                    raise HTTPException(403, "attachment path outside member sandbox")
+        raw_preview = str(raw_att.get("preview_url") or "").strip()[:300]
+        safe_preview = raw_preview if raw_preview.startswith(("/agent/api/", "api/")) else ""
+        try:
+            att_size = max(0, int(raw_att.get("size") or 0))
+        except (TypeError, ValueError):
+            att_size = 0
         clean_attachments.append({
             "name": att_name,
             "saved_name": str(raw_att.get("saved_name") or Path(ws_p).name).strip()[:160],
@@ -3333,8 +3452,8 @@ async def api_chat(request: Request, body: ChatIn, user: str = Depends(auth)) ->
             "workspace_path": ws_p,
             "rel_path": rel_p,
             "mime": str(raw_att.get("mime") or "application/octet-stream").strip()[:100],
-            "size": int(raw_att.get("size") or 0),
-            "preview_url": str(raw_att.get("preview_url") or "").strip()[:300],
+            "size": att_size,
+            "preview_url": safe_preview,
         })
 
     extra_dict: dict[str, Any] = {}
@@ -3504,7 +3623,7 @@ async def api_chat(request: Request, body: ChatIn, user: str = Depends(auth)) ->
 if models_api is not None:
     _MODEL_FITS_PATH_RE = re.compile(r"^/api/models/context/[A-Za-z0-9._:/-]+/fits$")
 
-    def _auth_models(request: Request, info: dict[str, Any] = Depends(auth_info)) -> str:
+    def _auth_models(request: Request, info: dict[str, Any] = Depends(auth_info_checked)) -> str:
         method = request.method.upper()
         if method not in ("GET", "HEAD", "OPTIONS") and not (
             method == "POST" and _MODEL_FITS_PATH_RE.fullmatch(request.url.path)

@@ -378,6 +378,16 @@ def gen_image(
                 image_path=ref_image,
             )
         neg = (negative or negative_prompt).strip()
+        req_w = int(width)
+        req_h = int(height)
+        req_steps = int(steps)
+        req_cfg = float(cfg)
+        if not (64 <= req_w <= 2048 and 64 <= req_h <= 2048):
+            return fail("width and height must be between 64 and 2048", width=req_w, height=req_h)
+        if not (0 <= req_steps <= 100):
+            return fail("steps must be between 0 and 100", steps=req_steps)
+        if not (0.0 <= req_cfg <= 30.0):
+            return fail("cfg must be between 0.0 and 30.0", cfg=req_cfg)
         n_variants = max(1, min(int(variants or 1), 4))
         resolved_seed = random.randint(0, 2**31 - 1) if seed < 0 else int(seed)
         blobs: list[bytes] = []
@@ -509,6 +519,19 @@ def gen_video(
                 image_path=ref_image,
             )
         neg = (negative or negative_prompt).strip()
+        v_w = int(width)
+        v_h = int(height)
+        v_frames = int(frames)
+        v_steps = int(steps)
+        v_cfg = float(cfg)
+        if not (64 <= v_w <= 1920 and 64 <= v_h <= 1920 and (v_w * v_h) <= (1920 * 1080)):
+            return fail("video width/height must be 64..1920 and within 1080p pixel budget", width=v_w, height=v_h)
+        if not (0 <= v_frames <= 161):
+            return fail("frames must be between 0 and 161", frames=v_frames)
+        if not (0 <= v_steps <= 100):
+            return fail("steps must be between 0 and 100", steps=v_steps)
+        if not (0.0 <= v_cfg <= 30.0):
+            return fail("cfg must be between 0.0 and 30.0", cfg=v_cfg)
         resolved_seed = random.randint(0, 2**31 - 1) if seed < 0 else int(seed)
         with httpx.Client(timeout=max(COMFY_TIMEOUT, 600.0)) as client:
             mode = _detect_mode(client)
@@ -678,6 +701,14 @@ def upscale_image(
         max_output_edge: Cap longest output side in pixels (default 4096, 0 = unlimited).
     """
     try:
+        req_scale = int(scale)
+        if not (1 <= req_scale <= 4):
+            return fail("scale must be between 1 and 4", scale=req_scale)
+        req_edge = int(max_output_edge)
+        if req_edge == 0:
+            req_edge = 4096
+        if not (256 <= req_edge <= 4096):
+            return fail("max_output_edge must be between 256 and 4096", max_output_edge=req_edge)
         target = _resolve_media_input(path)
         size = target.stat().st_size
         if size > _MAX_UPSCALE_INPUT_BYTES:
@@ -695,9 +726,9 @@ def upscale_image(
         m = (model or DEFAULT_UPSCALE_MODEL).strip()
         payload = {
             "model": m,
-            "scale": int(scale),
+            "scale": req_scale,
             "restore_blurry": bool(restore_blurry),
-            "max_output_edge": int(max_output_edge),
+            "max_output_edge": req_edge,
             "image_b64": base64.b64encode(raw).decode("ascii"),
             "return_b64": True,
         }

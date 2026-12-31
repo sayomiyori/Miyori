@@ -30,6 +30,7 @@ import threading
 import time
 from typing import Any
 from urllib.parse import urljoin, urlsplit, urlunsplit
+import zlib
 
 import httpx
 from fastapi import HTTPException, Request
@@ -550,8 +551,10 @@ def guarded_get(url: str, max_bytes: int = 512_000, timeout: float = 30.0,
                 return {"ok": False, "error": f"destination blocked: {exc}"}
 
             target = _pinned_url(parts, address, port)
+            eff_max_bytes = max(1024, min(int(max_bytes or 65536), 4 * 1024 * 1024))
             hop_headers = dict(headers)
             hop_headers["Host"] = _host_header(host, port, parts.scheme)
+            hop_headers.setdefault("Accept-Encoding", "identity")
             extensions = {"sni_hostname": host} if parts.scheme == "https" else {}
             try:
                 if hasattr(client, "stream"):
@@ -559,17 +562,57 @@ def guarded_get(url: str, max_bytes: int = 512_000, timeout: float = 30.0,
                         if response.is_redirect and response.headers.get("location"):
                             current = urljoin(current, response.headers["location"])
                             continue
+                        cenc = (response.headers.get("content-encoding") or "").strip().lower()
                         chunks: list[bytes] = []
                         collected = 0
-                        for chunk in response.iter_bytes():
-                            if not chunk:
-                                continue
-                            take = chunk[: max(0, max_bytes - collected)]
-                            if take:
-                                chunks.append(take)
-                                collected += len(take)
-                            if collected >= max_bytes:
-                                break
+                        if cenc in ("gzip", "x-gzip", "deflate") and hasattr(response, "iter_raw"):
+                            wbits = (16 + zlib.MAX_WBITS) if "gzip" in cenc else zlib.MAX_WBITS
+                            decomp = zlib.decompressobj(wbits)
+                            raw_read = 0
+                            first_chunk = True
+                            try:
+                                for raw_chunk in response.iter_raw():
+                                    if not raw_chunk:
+                                        continue
+                                    raw_read += len(raw_chunk)
+                                    room = eff_max_bytes - collected
+                                    if room <= 0:
+                                        break
+                                    try:
+                                        out_part = decomp.decompress(raw_chunk, room)
+                                    except zlib.error:
+                                        if first_chunk and cenc == "deflate":
+                                            decomp = zlib.decompressobj(-zlib.MAX_WBITS)
+                                            out_part = decomp.decompress(raw_chunk, room)
+                                        else:
+                                            raise
+                                    first_chunk = False
+                                    if out_part:
+                                        take = out_part[:room]
+                                        chunks.append(take)
+                                        collected += len(take)
+                                    if collected >= eff_max_bytes or raw_read >= eff_max_bytes:
+                                        break
+                                room = eff_max_bytes - collected
+                                if room > 0:
+                                    tail_part = decomp.flush(room)[:room]
+                                    if tail_part:
+                                        chunks.append(tail_part)
+                                        collected += len(tail_part)
+                            except zlib.error as exc:
+                                return {"ok": False, "error": f"invalid compressed body: {exc}"}
+                        elif cenc and cenc != "identity" and hasattr(response, "iter_raw"):
+                            return {"ok": False, "error": f"unsupported content-encoding: {cenc}"}
+                        else:
+                            for chunk in response.iter_bytes():
+                                if not chunk:
+                                    continue
+                                take = chunk[: max(0, eff_max_bytes - collected)]
+                                if take:
+                                    chunks.append(take)
+                                    collected += len(take)
+                                if collected >= eff_max_bytes:
+                                    break
                         body = b"".join(chunks)
                         encoding = response.encoding or "utf-8"
                         status_code = response.status_code
@@ -580,7 +623,7 @@ def guarded_get(url: str, max_bytes: int = 512_000, timeout: float = 30.0,
                     if response.is_redirect and response.headers.get("location"):
                         current = urljoin(current, response.headers["location"])
                         continue
-                    body = (response.content or b"")[:max_bytes]
+                    body = (response.content or b"")[:eff_max_bytes]
                     encoding = response.encoding or "utf-8"
                     status_code = response.status_code
                     resp_url = str(response.url)

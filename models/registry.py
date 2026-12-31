@@ -358,25 +358,128 @@ _ALLOWED_BACKENDS = frozenset({"llamacpp", "vllm", "seppia", "command", "externa
 _HTTP_LOCKED_PROFILE_KEYS = ("bin", "env", "systemd_unit", "systemd_scope", "subcmd")
 _HTTP_COMMAND_LOCKED_KEYS = ("args", "model_path", "cwd")
 _HTTP_TOKEN_ENV_RE = re.compile(r"^MIYORI_MODEL_TOKEN_[A-Z0-9_]+$")
-_HTTP_FORBIDDEN_ARG_FLAGS = frozenset({
-    "--host",
-    "--port",
-    "--trust-remote-code",
-    "--api-key",
-    "--api-key-file",
-    "--ssl-keyfile",
-    "--ssl-certfile",
-    "--ssl-key-file",
-    "--ssl-cert-file",
-    "--tool-parser-plugin",
-    "--reasoning-parser-plugin",
-    "--middleware",
-    "--logits-processors",
-    "--config",
-    "--config-file",
-    "--path",
-    "--log-file",
-})
+_HTTP_SAFE_ARG_VALUE_RE = re.compile(r"^[A-Za-z0-9._:,+-]+$")
+_HTTP_OPT_BOOL_VALUES = frozenset({"on", "off", "auto", "true", "false", "1", "0"})
+_HTTP_ALLOWED_ARG_SPECS: dict[str, dict[str, Any]] = {
+    "llamacpp": {
+        "bool": frozenset({
+            "--jinja",
+            "--flash-attn",
+            "-fa",
+            "--no-mmap",
+            "--mlock",
+            "--no-kv-offload",
+            "--cont-batching",
+            "--no-cont-batching",
+            "--metrics",
+            "--slots",
+            "--no-slots",
+            "--no-warmup",
+            "--swa-full",
+        }),
+        "opt_value": {
+            "--flash-attn": _HTTP_OPT_BOOL_VALUES,
+            "-fa": _HTTP_OPT_BOOL_VALUES,
+        },
+        "value": frozenset({
+            "--reasoning-format",
+            "--reasoning-budget",
+            "--cache-type-k",
+            "--cache-type-v",
+            "-ctk",
+            "-ctv",
+            "--ctx-size",
+            "-c",
+            "--batch-size",
+            "-b",
+            "--ubatch-size",
+            "-ub",
+            "--threads",
+            "-t",
+            "--threads-batch",
+            "-tb",
+            "--parallel",
+            "-np",
+            "--n-gpu-layers",
+            "-ngl",
+            "--split-mode",
+            "-sm",
+            "--tensor-split",
+            "-ts",
+            "--main-gpu",
+            "-mg",
+            "--rope-scaling",
+            "--rope-freq-base",
+            "--rope-freq-scale",
+            "--temp",
+            "--top-k",
+            "--top-p",
+            "--min-p",
+            "--repeat-penalty",
+            "--seed",
+            "--defrag-thold",
+            "--cache-reuse",
+            "--fit-ctx",
+        }),
+    },
+    "vllm": {
+        "bool": frozenset({
+            "--language-model-only",
+            "--enable-prefix-caching",
+            "--no-enable-prefix-caching",
+            "--enable-auto-tool-choice",
+            "--enforce-eager",
+            "--enable-chunked-prefill",
+            "--no-enable-chunked-prefill",
+            "--disable-log-requests",
+            "--disable-log-stats",
+        }),
+        "opt_value": {},
+        "value": frozenset({
+            "--max-num-batched-tokens",
+            "--max-num-seqs",
+            "--max-model-len",
+            "--gpu-memory-utilization",
+            "--tool-call-parser",
+            "--reasoning-parser",
+            "--dtype",
+            "--kv-cache-dtype",
+            "--quantization",
+            "--tensor-parallel-size",
+            "--pipeline-parallel-size",
+            "--swap-space",
+            "--cpu-offload-gb",
+            "--block-size",
+            "--seed",
+            "--generation-config",
+            "--max-logprobs",
+        }),
+    },
+    "seppia": {
+        "bool": frozenset({
+            "--embed-host",
+            "--flash-attn",
+            "--jinja",
+            "--no-warmup",
+        }),
+        "opt_value": {
+            "--flash-attn": _HTTP_OPT_BOOL_VALUES,
+        },
+        "value": frozenset({
+            "--kv-quant",
+            "--vision-quant",
+            "--n-ctx",
+            "--ctx-size",
+            "--max-tokens",
+            "--batch-size",
+            "--threads",
+            "--temperature",
+            "--top-p",
+            "--top-k",
+            "--seed",
+        }),
+    },
+}
 _CLOUD_METADATA_HOSTS = frozenset({
     "metadata.google.internal",
     "metadata.goog",
@@ -544,10 +647,28 @@ def _url_origin(url: str) -> tuple[str, str, int] | None:
     return scheme, host, port
 
 
-def _validate_http_args(raw_args: Any) -> list[str]:
+_HTTP_NEG_NUMBER_RE = re.compile(r"^-[0-9]+(?:\.[0-9]+)?$")
+
+
+def _is_safe_http_arg_value(val: str) -> bool:
+    if not val or ".." in val or "/" in val or "\\" in val:
+        return False
+    if val.startswith("-"):
+        return bool(_HTTP_NEG_NUMBER_RE.fullmatch(val))
+    return bool(_HTTP_SAFE_ARG_VALUE_RE.fullmatch(val))
+
+
+def _validate_http_args(raw_args: Any, backend: str = "llamacpp") -> list[str]:
     if not isinstance(raw_args, list):
         raise RegistryError("args must be a list of strings")
+    spec = _HTTP_ALLOWED_ARG_SPECS.get((backend or "").strip().lower())
+    bool_flags: frozenset[str] = spec["bool"] if spec else frozenset()
+    value_flags: frozenset[str] = spec["value"] if spec else frozenset()
+    opt_value_flags: dict[str, frozenset[str]] = spec["opt_value"] if spec else {}
+
     cleaned: list[str] = []
+    expect_value_for: str | None = None
+    prev_opt_flag: str | None = None
     for item in raw_args:
         if not isinstance(item, str):
             raise RegistryError("args entries must be strings")
@@ -556,15 +677,47 @@ def _validate_http_args(raw_args: Any) -> list[str]:
         tok = item.strip()
         if not tok:
             continue
-        raw_flag = tok.split("=", 1)[0]
-        norm_flag = raw_flag.lower().replace("_", "-")
-        if (
-            raw_flag in ("-H", "-p")
-            or (tok.startswith(("-H", "-p")) and len(tok) > 2)
-            or norm_flag in _HTTP_FORBIDDEN_ARG_FLAGS
-        ):
+        if expect_value_for is not None:
+            if not _is_safe_http_arg_value(tok):
+                raise RegistryError(f"argument value is forbidden over HTTP for {expect_value_for}: {tok}")
+            cleaned.append(tok)
+            expect_value_for = None
+            prev_opt_flag = None
+            continue
+        if prev_opt_flag is not None and not tok.startswith("-"):
+            if tok.lower() in opt_value_flags.get(prev_opt_flag, frozenset()):
+                cleaned.append(tok)
+                prev_opt_flag = None
+                continue
+            raise RegistryError(f"argument flag is forbidden over HTTP: {tok}")
+        prev_opt_flag = None
+        if not tok.startswith("-"):
+            raise RegistryError(f"argument flag is forbidden over HTTP: {tok}")
+        has_eq = "=" in tok
+        raw_flag, eq_val = tok.split("=", 1) if has_eq else (tok, "")
+        flag_key = raw_flag.lower().replace("_", "-") if raw_flag.startswith("--") else raw_flag
+        if has_eq:
+            if flag_key in value_flags:
+                if not _is_safe_http_arg_value(eq_val):
+                    raise RegistryError(f"argument value is forbidden over HTTP for {raw_flag}: {eq_val}")
+                cleaned.append(tok)
+                continue
+            if flag_key in opt_value_flags and eq_val.lower() in opt_value_flags[flag_key]:
+                cleaned.append(tok)
+                continue
             raise RegistryError(f"argument flag is forbidden over HTTP: {raw_flag}")
-        cleaned.append(tok)
+        if flag_key in value_flags:
+            cleaned.append(tok)
+            expect_value_for = raw_flag
+            continue
+        if flag_key in bool_flags:
+            cleaned.append(tok)
+            if flag_key in opt_value_flags:
+                prev_opt_flag = flag_key
+            continue
+        raise RegistryError(f"argument flag is forbidden over HTTP: {raw_flag}")
+    if expect_value_for is not None:
+        raise RegistryError(f"argument flag requires a value over HTTP: {expect_value_for}")
     return cleaned
 
 
@@ -647,7 +800,9 @@ def upsert_profile(model: str, spec: dict, *, from_http: bool = False) -> dict:
             if new_backend == "command" and (not exists or cur_backend != "command"):
                 raise RegistryError("command backend profiles must be declared in profiles.json on disk")
             if "args" in clean and clean["args"] != current.get("args"):
-                clean["args"] = _validate_http_args(clean["args"])
+                clean["args"] = _validate_http_args(clean["args"], backend=new_backend)
+            elif exists and new_backend != cur_backend and current.get("args"):
+                _validate_http_args(current["args"], backend=new_backend)
             for pkey in ("model_path", "cwd", "mmproj", "drafter_path", "chat_template"):
                 if pkey in clean and clean[pkey] != current.get(pkey):
                     _validate_http_path(pkey, clean[pkey])

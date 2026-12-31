@@ -45,7 +45,7 @@ services:
     environment:
       MCP_HOST: '0.0.0.0'
       DOCS_PORT: '${DOCS_PORT:-9101}'
-      MIYORI_MCP_TOKEN: '${MIYORI_MCP_TOKEN:-}'
+      MIYORI_MCP_TOKEN: '${MIYORI_MCP_TOKEN:?set MIYORI_MCP_TOKEN in .env}'
       MCP_ALLOWED_HOSTS: '${MCP_ALLOWED_HOSTS:-}'
       WORKSPACE: '${WORKSPACE:-/workspace}'
       MAX_OUTPUT_CHARS: '${MAX_OUTPUT_CHARS:-60000}'
@@ -95,7 +95,7 @@ services:
     environment:
       MCP_HOST: '127.0.0.1'
       COMFY_PORT: '${COMFY_PORT:-9102}'
-      MIYORI_MCP_TOKEN: '${MIYORI_MCP_TOKEN:-}'
+      MIYORI_MCP_TOKEN: '${MIYORI_MCP_TOKEN:?set MIYORI_MCP_TOKEN in .env}'
       MCP_ALLOWED_HOSTS: '${MCP_ALLOWED_HOSTS:-}'
       WORKSPACE: '${WORKSPACE:-/workspace}'
       DOCS_ROOTS: '${DOCS_ROOTS:-}'
@@ -144,7 +144,7 @@ services:
     environment:
       MCP_HOST: '127.0.0.1'
       ONEC_PORT: '${ONEC_PORT:-9103}'
-      MIYORI_MCP_TOKEN: '${MIYORI_MCP_TOKEN:-}'
+      MIYORI_MCP_TOKEN: '${MIYORI_MCP_TOKEN:?set MIYORI_MCP_TOKEN in .env}'
       MCP_ALLOWED_HOSTS: '${MCP_ALLOWED_HOSTS:-}'
       MAX_OUTPUT_CHARS: '${MAX_OUTPUT_CHARS:-60000}'
       ONEC_READER_CONFIG: '${ONEC_READER_CONFIG:-/onec-link/reader.json}'
@@ -191,7 +191,7 @@ services:
     environment:
       MCP_HOST: '127.0.0.1'
       MEDIA_PORT: '${MEDIA_PORT:-9104}'
-      MIYORI_MCP_TOKEN: '${MIYORI_MCP_TOKEN:-}'
+      MIYORI_MCP_TOKEN: '${MIYORI_MCP_TOKEN:?set MIYORI_MCP_TOKEN in .env}'
       MCP_ALLOWED_HOSTS: '${MCP_ALLOWED_HOSTS:-}'
       WORKSPACE: '${WORKSPACE:-/workspace}'
       DOCS_ROOTS: '${DOCS_ROOTS:-}'
@@ -236,7 +236,7 @@ services:
     environment:
       MCP_HOST: '0.0.0.0'
       SHELL_PORT: '${SHELL_PORT:-9105}'
-      MIYORI_MCP_TOKEN: '${MIYORI_MCP_TOKEN:-}'
+      MIYORI_MCP_TOKEN: '${MIYORI_MCP_TOKEN:?set MIYORI_MCP_TOKEN in .env}'
       MCP_ALLOWED_HOSTS: '${MCP_ALLOWED_HOSTS:-}'
       WORKSPACE: '${WORKSPACE:-/workspace}'
       DOCS_ROOTS: '${DOCS_ROOTS:-}'
@@ -319,7 +319,7 @@ services:
     environment:
       MCP_HOST: '127.0.0.1'
       EIS_MCP_PORT: '${EIS_MCP_PORT:-9106}'
-      MIYORI_MCP_TOKEN: '${MIYORI_MCP_TOKEN:-}'
+      MIYORI_MCP_TOKEN: '${MIYORI_MCP_TOKEN:?set MIYORI_MCP_TOKEN in .env}'
       MCP_ALLOWED_HOSTS: '${MCP_ALLOWED_HOSTS:-}'
       MAX_OUTPUT_CHARS: '${MAX_OUTPUT_CHARS:-60000}'
       EIS_BASE_URL: '${EIS_BASE_URL:-}'

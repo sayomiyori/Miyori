@@ -909,6 +909,30 @@ DEFAULT_MAX_CONCURRENT = max(1, _env_int("MIYORI_STUDIOFLOW_MAX_CONCURRENT", 2))
 DEFAULT_QUEUE_TIMEOUT_S = max(0.05, _env_float("MIYORI_STUDIOFLOW_QUEUE_TIMEOUT_S", 15.0))
 
 
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _configured_worker_token() -> str:
+    return (os.environ.get("MIYORI_STUDIOFLOW_TOKEN") or os.environ.get("MIYORI_WORKER_TOKEN") or "").strip()
+
+
+def _check_worker_auth(handler: BaseHTTPRequestHandler) -> tuple[int, str] | None:
+    import hmac
+
+    expected = _configured_worker_token()
+    if not expected:
+        if (os.environ.get("MIYORI_WORKER_REQUIRE_AUTH") or "").strip().lower() in {"1", "true", "yes"}:
+            return (503, "MIYORI_STUDIOFLOW_TOKEN is not configured")
+        return None
+    auth_hdr = (handler.headers.get("Authorization") or "").strip()
+    if not auth_hdr.lower().startswith("bearer "):
+        return (401, "Unauthorized")
+    supplied = auth_hdr[7:].strip()
+    if not supplied or not hmac.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8")):
+        return (401, "Unauthorized")
+    return None
+
+
 def _make_handler(
     engine: _StudioFlowEngine,
     *,
@@ -948,6 +972,10 @@ def _make_handler(
         def do_POST(self) -> None:  # noqa: N802
             if urlsplit(self.path).path != "/process":
                 self._send_json(404, {"ok": False, "error": "Not found"}, close=True)
+                return
+            auth_err = _check_worker_auth(self)
+            if auth_err is not None:
+                self._send_json(auth_err[0], {"ok": False, "error": auth_err[1]}, close=True)
                 return
             if self.headers.get_all("Transfer-Encoding"):
                 self._send_json(400, {"ok": False, "error": "Transfer-Encoding is not supported"}, close=True)
@@ -1065,6 +1093,8 @@ def main() -> None:
         default=_env_int("MIYORI_STUDIOFLOW_MIN_FREE_MIB", 2500),
     )
     args = parser.parse_args()
+    if args.host.strip().lower() not in _LOOPBACK_HOSTS and not _configured_worker_token():
+        raise SystemExit("Refusing to bind non-loopback host without MIYORI_STUDIOFLOW_TOKEN or MIYORI_WORKER_TOKEN")
 
     engine = _StudioFlowEngine(
         preferred_gpu=args.gpu,

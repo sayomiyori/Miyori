@@ -10,11 +10,13 @@ import base64
 import html
 import mimetypes
 from pathlib import Path
+import re
+import zipfile
 
 import httpx
 from mcp.server.fastmcp import FastMCP
 
-from .common import clip, env, env_int, fail, mcp_transport_security, ok, resolve_path, run_mcp_http
+from .common import MAX_OUTPUT_CHARS, clip, env, env_int, fail, mcp_transport_security, ok, resolve_path, run_mcp_http
 
 mcp = FastMCP(
     "miyori-docs",
@@ -121,6 +123,86 @@ def _format_size_limit(size_limit: int):
     return f"{int(mb)} MB" if size_limit % (1024 * 1024) == 0 else f"{mb:.2f} MB"
 
 
+_ZIP_BASED_EXTS = frozenset({".docx", ".xlsx", ".pptx", ".epub"})
+_UNSAFE_XML_DTD_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+_MAX_EMBED_IMAGE_BYTES = 16 * 1024 * 1024
+
+
+def _reject_xml_dtd_or_entity(raw_xml: bytes, member_name: str) -> None:
+    import xml.parsers.expat as expat
+
+    for enc in ("utf-8", "utf-16"):
+        try:
+            decoded = raw_xml.decode(enc, errors="ignore")
+        except UnicodeError:
+            continue
+        if _UNSAFE_XML_DTD_RE.search(decoded):
+            raise ValueError(f"unsafe XML DTD/ENTITY declaration in {member_name!r}")
+
+    parser = expat.ParserCreate()
+
+    def _forbid(*_args, **_kwargs):
+        raise ValueError(f"unsafe XML DTD/ENTITY declaration in {member_name!r}")
+
+    parser.StartDoctypeDeclHandler = _forbid
+    parser.EntityDeclHandler = _forbid
+    parser.UnparsedEntityDeclHandler = _forbid
+    try:
+        parser.Parse(raw_xml, True)
+    except ValueError:
+        raise
+    except expat.ExpatError:
+        pass
+
+
+def _check_zip_archive_safety(target: Path) -> None:
+    """Reject ZIP bombs (streaming actual bytes) and XML DTD/ENTITY payloads before MarkItDown."""
+    if target.suffix.lower() not in _ZIP_BASED_EXTS and not zipfile.is_zipfile(target):
+        return
+    max_entries = env_int("DOCS_MAX_ZIP_ENTRIES", 2000)
+    max_uncompressed = env_int("DOCS_MAX_UNCOMPRESSED_BYTES", 100 * 1024 * 1024)
+    max_xml_entry = env_int("DOCS_MAX_XML_ENTRY_BYTES", 20 * 1024 * 1024)
+    try:
+        zf = zipfile.ZipFile(target, "r")
+    except zipfile.BadZipFile:
+        return
+    with zf:
+        infos = zf.infolist()
+        if len(infos) > max_entries:
+            raise ValueError(f"archive has too many entries ({len(infos)} > {max_entries})")
+        total_actual = 0
+        total_compressed = 0
+        for info in infos:
+            total_compressed += max(0, int(info.compress_size))
+            if info.is_dir():
+                continue
+            low_name = info.filename.lower()
+            is_xml = low_name.endswith((".xml", ".rels"))
+            member_buf: bytearray | None = bytearray() if is_xml else None
+            member_actual = 0
+            with zf.open(info, "r") as fh:
+                while True:
+                    chunk = fh.read(65536)
+                    if not chunk:
+                        break
+                    member_actual += len(chunk)
+                    total_actual += len(chunk)
+                    if total_actual > max_uncompressed:
+                        raise ValueError(
+                            f"archive uncompressed size exceeds {_format_size_limit(max_uncompressed)} limit"
+                        )
+                    if is_xml:
+                        if member_actual > max_xml_entry:
+                            raise ValueError(f"XML member {info.filename!r} exceeds safe size limit")
+                        assert member_buf is not None
+                        member_buf.extend(chunk)
+            if is_xml and member_buf:
+                _reject_xml_dtd_or_entity(bytes(member_buf), info.filename)
+        if total_actual > 10 * 1024 * 1024 and total_compressed > 0:
+            if (total_actual / total_compressed) > 100.0:
+                raise ValueError("archive compression ratio exceeds safe decompression limit")
+
+
 @mcp.tool()
 def doc_read(path: str, max_chars: int = 0) -> str:
     """Read a document and return its text.
@@ -145,11 +227,13 @@ def doc_read(path: str, max_chars: int = 0) -> str:
         if target.suffix.lower() in {".txt", ".md", ".rst", ".log", ".ini", ".toml", ".yaml", ".yml", ".json", ".xml", ".csv"}:
             text = target.read_text(encoding="utf-8", errors="replace")
         else:
+            _check_zip_archive_safety(target)
             text = _converter().convert(str(target)).text_content or ""
 
+        eff_max = min(max(1, int(max_chars)), MAX_OUTPUT_CHARS) if max_chars and int(max_chars) > 0 else MAX_OUTPUT_CHARS
         return clip(
             f"# {target.name}\n\n{text}",
-            max_chars or None,
+            eff_max,
         )
     except Exception as exc:  # noqa: BLE001 - the model reads the error and retries
         return fail(f"{type(exc).__name__}: {exc}", path=path)
@@ -302,6 +386,7 @@ def doc_convert(source: str, destination: str, overwrite: bool = False) -> str:
 
         suffix = dst.suffix.lower()
         if suffix in {".md", ".txt", ".html"}:
+            _check_zip_archive_safety(src)
             text = _converter().convert(str(src)).text_content or ""
             if suffix == ".html":
                 text = f"<!doctype html><meta charset=\"utf-8\">\n<pre>{html.escape(text)}</pre>"
@@ -339,6 +424,12 @@ def doc_parse(
 
         start = max(1, int(page_start or 1))
         req_end = int(page_end or 0)
+        eff_max_chars = (
+            min(max(1, int(max_chars)), MAX_OUTPUT_CHARS)
+            if max_chars and int(max_chars) > 0
+            else MAX_OUTPUT_CHARS
+        )
+        max_pages = max(1, min(env_int("DOCS_MAX_PAGES", 300), 1000))
         max_ocr_pages = max(1, env_int("DOCS_OCR_MAX_PAGES", 25))
         cap_end = start + max_ocr_pages - 1
         eff_end = (min(req_end, cap_end) if req_end > 0 else cap_end) if ocr == "force" else req_end
@@ -355,12 +446,12 @@ def doc_parse(
                         f"\n\n[OCR page cap reached: processed pages {start}..{eff_end}; "
                         f"pass page_start={eff_end + 1} to continue]"
                     )
-            return clip(f"# {target.name}\n\n{parsed}{parser_notice}", max_chars or None)
+            return clip(f"# {target.name}\n\n{parsed}{parser_notice}", eff_max_chars)
 
         if ext in _IMAGE_EXTS:
             mime = mimetypes.guess_type(target.name)[0] or "image/png"
             txt = "[OCR skipped on page 1 (ocr=off)]" if ocr == "off" else _ocr_bytes(target.read_bytes(), mime, 1)[0]
-            return clip(f"# {target.name}\n\n--- Page 1 ---\n{txt}", max_chars or None)
+            return clip(f"# {target.name}\n\n--- Page 1 ---\n{txt}", eff_max_chars)
 
         if ext == ".pdf":
             try:
@@ -368,8 +459,14 @@ def doc_parse(
 
                 reader = pypdf.PdfReader(str(target))
                 total = len(reader.pages)
-                last = min(total, req_end) if req_end > 0 else total
+                req_last = min(total, req_end) if req_end > 0 else total
+                last = min(req_last, start + max_pages - 1)
                 ocr_cap_notice = ""
+                if req_last > last:
+                    ocr_cap_notice = (
+                        f"\n\n[PDF page cap reached: showing pages {start}..{last} of {total}; "
+                        f"pass page_start={last + 1} to continue]"
+                    )
                 if ocr == "force" and last > cap_end:
                     last = cap_end
                     ocr_cap_notice = (
@@ -390,6 +487,9 @@ def doc_parse(
                                     first_ocr_skipped = pno
                             else:
                                 img_blob = bytes(imgs[0].data)
+                                if len(img_blob) > _MAX_EMBED_IMAGE_BYTES:
+                                    blocks.append(f"--- Page {pno} ---\n{txt or '[Embedded image exceeds safe size limit]'}")
+                                    continue
                                 if img_blob.startswith(b"\xff\xd8\xff"):
                                     img_mime = "image/jpeg"
                                 elif img_blob.startswith(b"\x89PNG\r\n\x1a\n"):
@@ -412,12 +512,13 @@ def doc_parse(
                         f"OCR skipped starting at page {first_ocr_skipped} of {total} "
                         f"(plain text still extracted); pass page_start={first_ocr_skipped} to continue OCR]"
                     )
-                return clip(f"# {target.name}\n\n" + "\n\n".join(blocks) + ocr_cap_notice, max_chars or None)
+                return clip(f"# {target.name}\n\n" + "\n\n".join(blocks) + ocr_cap_notice, eff_max_chars)
             except ImportError:
                 pass
 
+        _check_zip_archive_safety(target)
         text = _converter().convert(str(target)).text_content or ""
-        return clip(f"# {target.name}\n\n--- Page 1 ---\n{text}", max_chars or None)
+        return clip(f"# {target.name}\n\n--- Page 1 ---\n{text}", eff_max_chars)
     except Exception as exc:  # noqa: BLE001
         return fail(f"{type(exc).__name__}: {exc}", path=path)
 

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import contextvars
 import html
+from html.parser import HTMLParser
 import inspect
 import json
 import os
@@ -619,21 +620,77 @@ def grep(pattern: str, path: str = ".", glob: str = "*", limit: int = 120) -> di
     return {"ok": True, "matches": len(lines), "content": _clip("\n".join(lines))}
 
 
+_HTTP_FETCH_MAX_CHARS = 100_000
+_HTTP_FETCH_MAX_BYTES = 1_048_576
+
+
+class _HtmlTextExtractor(HTMLParser):
+    _SKIP_TAGS = frozenset({"script", "style", "noscript"})
+    _BLOCK_TAGS = frozenset({"p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "section", "article"})
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._skip_depth = 0
+        self._parts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        low = tag.lower()
+        if low in self._SKIP_TAGS:
+            self._skip_depth += 1
+        elif self._skip_depth == 0 and low in self._BLOCK_TAGS:
+            self._parts.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        low = tag.lower()
+        if low in self._SKIP_TAGS and self._skip_depth > 0:
+            self._skip_depth -= 1
+        elif self._skip_depth == 0 and low in self._BLOCK_TAGS:
+            self._parts.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth == 0 and data:
+            self._parts.append(data)
+
+    def get_text(self) -> str:
+        raw = "".join(self._parts)
+        lines = [" ".join(line.split()) for line in raw.splitlines()]
+        out_lines: list[str] = []
+        blank = False
+        for line in lines:
+            if not line:
+                if out_lines and not blank:
+                    out_lines.append("")
+                blank = True
+            else:
+                out_lines.append(line)
+                blank = False
+        return "\n".join(out_lines).strip()
+
+
+def _extract_html_text(body: str) -> str:
+    parser = _HtmlTextExtractor()
+    parser.feed(body)
+    parser.close()
+    return parser.get_text()
+
+
 def http_fetch(url: str, max_chars: int = 12000) -> dict:
     """Fetch a public URL. Private, loopback and link-local destinations are refused."""
     from .security import guarded_get
 
-    result = guarded_get(url, max_bytes=max(max_chars * 4, 65536))
+    try:
+        eff_chars = max(1, min(int(max_chars or 12000), _HTTP_FETCH_MAX_CHARS))
+    except (TypeError, ValueError):
+        eff_chars = 12000
+    eff_bytes = min(max(eff_chars * 4, 65536), _HTTP_FETCH_MAX_BYTES)
+    result = guarded_get(url, max_bytes=eff_bytes)
     if "error" in result:
         return {"ok": False, "error": result["error"]}
     body = result["text"]
-    if "html" in (result.get("content_type") or ""):
-        body = re.sub(r"(?is)<(script|style|noscript).*?</\1>", " ", body)
-        body = re.sub(r"(?s)<[^>]+>", " ", body)
-        body = html.unescape(re.sub(r"[ \t\r\f\v]+", " ", body))
-        body = re.sub(r"\n\s*\n+", "\n\n", body).strip()
+    if "html" in (result.get("content_type") or "").lower():
+        body = _extract_html_text(body)
     return {"ok": bool(result.get("ok")), "status": result.get("status"),
-            "url": result.get("final_url"), "content": body[:max_chars]}
+            "url": result.get("final_url"), "content": body[:eff_chars]}
 
 
 def web_search(query: str, max_results: int = 8) -> dict:

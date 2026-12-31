@@ -512,6 +512,7 @@ def test_traceproxy_aggregator_auth_strip_and_trace_proxy_honest_status(monkeypa
         async def aclose(self):
             pass
 
+    monkeypatch.setenv("MIYORI_TA_AUTH_TOKEN", "client-secret-leak")
     monkeypatch.setattr(aggregator, "UPSTREAMS", [{"base": "http://127.0.0.1:9444", "token": "up-tok-1"}])
     monkeypatch.setattr(aggregator, "_registry", {"m1": {"base": "http://127.0.0.1:9444", "token": "up-tok-1"}})
     monkeypatch.setattr(aggregator, "_registry_at", time.monotonic())

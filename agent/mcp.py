@@ -46,6 +46,17 @@ def _max_http_response_bytes() -> int:
     return _MAX_HTTP_RESPONSE_BYTES
 
 WORKSPACE = Path(os.environ.get("MIYORI_WORKSPACE", Path.home() / "miyori" / "workspace"))
+_ADMIN_ONLY_MCP_SERVERS = frozenset({"shell", "ssh", "files"})
+DEFAULT_MEMBER_MCP_SERVERS = frozenset({"docs", "media", "comfy"})
+
+
+def member_allowed_mcp_servers() -> frozenset[str]:
+    """Return the allowlist of MCP server names callable by non-admin member accounts."""
+    raw = (os.environ.get("MIYORI_MEMBER_MCP_SERVERS") or "").strip()
+    if not raw:
+        return DEFAULT_MEMBER_MCP_SERVERS
+    parsed = {s.strip().lower() for s in raw.split(",") if s.strip()}
+    return frozenset(parsed - _ADMIN_ONLY_MCP_SERVERS)
 
 
 def _cwd(explicit: str | None) -> str:
@@ -1484,7 +1495,8 @@ class McpServer:
         return snap
 
     def call(self, tool: str, arguments: dict[str, Any], timeout: float | None = None):
-        if eis_reader.get() and (self.name != "eis" or not self._effective_url
+        srv_name = (self.name or "").strip().lower()
+        if eis_reader.get() and (srv_name != "eis" or not self._effective_url
                                 or tool not in {"eis_search_products", "eis_get_product"}):
             raise McpRpcError("Tool unavailable for catalog readers")
         with self._state_lock:
@@ -1504,11 +1516,16 @@ class McpServer:
         )
         call_args = dict(arguments or {})
         if is_member_scope:
-            if self.name in ("shell", "ssh", "files"):
+            is_catalog_reader_call = (
+                bool(eis_reader.get())
+                and srv_name == "eis"
+                and tool in {"eis_search_products", "eis_get_product"}
+            )
+            if not is_catalog_reader_call and srv_name not in member_allowed_mcp_servers():
                 raise McpRpcError(f"{self.name}: tool requires admin permission")
-            if self.name == "comfy" and tool == "comfy_status" and str(call_args.get("switch_profile") or "").strip():
+            if srv_name == "comfy" and tool == "comfy_status" and str(call_args.get("switch_profile") or "").strip():
                 raise McpRpcError("comfy.comfy_status: switch_profile requires admin permission")
-            if self.name in ("docs", "media", "comfy"):
+            if srv_name in ("docs", "media", "comfy"):
                 ws_root = WORKSPACE.resolve()
                 allowed_roots = [
                     (ws_root / "users" / scope_owner).resolve(),
@@ -1517,15 +1534,19 @@ class McpServer:
                 active_root = _tools._active_local_root().expanduser().resolve()
                 if not any(active_root == r or active_root.is_relative_to(r) for r in allowed_roots):
                     active_root = (ws_root / "users" / scope_owner / "scratch").resolve()
-                if self.name == "docs" and tool == "doc_list" and not str(call_args.get("path") or "").strip():
+                if srv_name == "docs" and tool == "doc_list" and not str(call_args.get("path") or "").strip():
                     call_args["path"] = active_root.relative_to(ws_root).as_posix()
 
                 def _validate_member_path(raw_val: str, *, allow_root_dir: bool = False) -> str:
                     clean_val = raw_val.strip()
-                    norm_rel = clean_val.replace("\\", "/").lstrip("/")
-                    top_seg = norm_rel.split("/", 1)[0]
-                    if Path(clean_val).is_absolute():
-                        resolved = Path(clean_val).expanduser().resolve()
+                    norm_str = clean_val.replace("\\", "/")
+                    p_obj = Path(clean_val).expanduser()
+                    if norm_str.startswith("/") and not p_obj.is_absolute():
+                        raise McpRpcError(f"{self.name}.{tool}: path outside member workspace sandbox: {clean_val}")
+                    norm_rel = norm_str.lstrip("/")
+                    top_seg = norm_rel.split("/", 1)[0].lower()
+                    if p_obj.is_absolute():
+                        resolved = p_obj.resolve()
                     elif top_seg in ("users", "projects", "mcp", "skills"):
                         resolved = (ws_root / norm_rel).resolve()
                     else:
@@ -1538,7 +1559,7 @@ class McpServer:
                         raise McpRpcError(f"{self.name}.{tool}: path outside member workspace sandbox: {clean_val}")
                     return resolved.relative_to(ws_root).as_posix()
 
-                allow_root_dir = self.name == "docs" and tool == "doc_list"
+                allow_root_dir = srv_name == "docs" and tool == "doc_list"
                 for key in ("path", "output_path", "input_path", "image_path", "video_path", "source", "destination"):
                     raw_val = call_args.get(key)
                     if not isinstance(raw_val, str) or not raw_val.strip():
@@ -1555,7 +1576,7 @@ class McpServer:
                     call_args["paths"] = safe_paths
                 elif isinstance(raw_paths, str) and raw_paths.strip():
                     call_args["paths"] = _validate_member_path(raw_paths)
-        if self.name == "comfy" and tool == "gen_video":
+        if srv_name == "comfy" and tool == "gen_video":
             call_args.pop("output_subdir", None)
             has_subdir_prop = any(
                 t.get("name") == tool
@@ -1636,7 +1657,7 @@ class McpServer:
             if itype == "text":
                 txt_part = item.get("text", "")
                 if (
-                    self.name == "comfy"
+                    srv_name == "comfy"
                     and tool == "gen_video"
                     and is_member_scope
                     and txt_part.lstrip().startswith("{")

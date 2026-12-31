@@ -187,6 +187,11 @@ def recover_interrupted_workflows() -> int:
     return int(cur_wf.rowcount or 0) + int(cur_st.rowcount or 0)
 
 
+MAX_WORKFLOW_STEPS = 100
+MAX_WORKFLOW_STATE_BYTES = 256 * 1024
+MAX_WORKFLOW_STEP_INPUT_BYTES = 64 * 1024
+
+
 def create_workflow(
     owner: str,
     title: str,
@@ -203,6 +208,11 @@ def create_workflow(
     step_list = list(steps or [])
     if not step_list:
         raise ValueError("workflow requires at least one step")
+    if len(step_list) > MAX_WORKFLOW_STEPS:
+        raise ValueError(f"workflow cannot exceed {MAX_WORKFLOW_STEPS} steps")
+    state_json = json.dumps(state or {}, ensure_ascii=False)
+    if len(state_json.encode("utf-8")) > MAX_WORKFLOW_STATE_BYTES:
+        raise ValueError(f"workflow state exceeds {MAX_WORKFLOW_STATE_BYTES} bytes")
 
     with closing(_con()) as con:
         con.execute("BEGIN IMMEDIATE")
@@ -215,7 +225,7 @@ def create_workflow(
                 (session_id or "").strip(),
                 clean_title,
                 "pending",
-                json.dumps(state or {}, ensure_ascii=False),
+                state_json,
                 eff_conc,
                 now,
                 now,
@@ -229,6 +239,9 @@ def create_workflow(
             name = str(spec.get("name") or f"step-{idx + 1}").strip()[:120]
             max_att = max(1, min(10, int(spec.get("max_attempts") or 2)))
             inp = spec.get("input") if isinstance(spec.get("input"), dict) else {}
+            inp_json = json.dumps(inp, ensure_ascii=False)
+            if len(inp_json.encode("utf-8")) > MAX_WORKFLOW_STEP_INPUT_BYTES:
+                raise ValueError(f"workflow step input exceeds {MAX_WORKFLOW_STEP_INPUT_BYTES} bytes")
             con.execute(
                 "INSERT INTO workflow_steps(id, workflow_id, step_idx, name, status, input_json, output_json, attempts, max_attempts) "
                 "VALUES(?,?,?,?,?,?,?,?,?)",
@@ -238,7 +251,7 @@ def create_workflow(
                     idx,
                     name,
                     "pending",
-                    json.dumps(inp, ensure_ascii=False),
+                    inp_json,
                     "{}",
                     0,
                     max_att,
@@ -490,6 +503,19 @@ async def resume_workflow(
                         step_state = copy.deepcopy(shared_state)
                     out = await executor(step, step_state)
                     t_end = time.time()
+                    changed_items = {
+                        k: copy.deepcopy(v)
+                        for k, v in step_state.items()
+                        if k not in before_snap or before_snap[k] != v
+                    }
+                    removed_keys = [k for k in before_snap.keys() if k not in step_state]
+                    async with state_lock:
+                        preview_state = copy.deepcopy(shared_state)
+                        preview_state.update(changed_items)
+                        for k in removed_keys:
+                            preview_state.pop(k, None)
+                        if len(json.dumps(preview_state, ensure_ascii=False).encode("utf-8")) > MAX_WORKFLOW_STATE_BYTES:
+                            raise ValueError(f"workflow state exceeds {MAX_WORKFLOW_STATE_BYTES} bytes")
                     saved = await asyncio.to_thread(
                         _update_step_status,
                         step["id"],
@@ -502,12 +528,9 @@ async def resume_workflow(
                     if not saved:
                         return False, "cancelled"
                     async with state_lock:
-                        for k, v in step_state.items():
-                            if k not in before_snap or before_snap[k] != v:
-                                shared_state[k] = copy.deepcopy(v)
-                        for k in list(before_snap.keys()):
-                            if k not in step_state:
-                                shared_state.pop(k, None)
+                        shared_state.update(changed_items)
+                        for k in removed_keys:
+                            shared_state.pop(k, None)
                         snapshot_state = copy.deepcopy(shared_state)
                     await asyncio.to_thread(_set_workflow_status, wf_id, "running", error="", state=snapshot_state)
                     return True, ""
