@@ -1861,6 +1861,84 @@ def _tool_result_failed(result: Any) -> bool:
     return False
 
 
+_LEAKED_TOOL_XML_RE = re.compile(
+    r"(?m)^[ \t]*(?:</parameter>|<parameter=[A-Za-z_][A-Za-z0-9_-]*>|</function>|<function=[A-Za-z_][A-Za-z0-9_.-]*>|</tool_call>|<tool_call>)[ \t]*$"
+)
+_SHELL_ERROR_OUTPUT_RE = re.compile(
+    r"(?m)(?:^Traceback \(most recent call last\):|\bcommand not found\b|No module named |\bSyntaxError:|\bIndentationError:|\bAssertionError\b|\bFAILED \(|delimited by end-of-file)"
+)
+
+
+def _detect_leaked_tool_xml(name: str, args: dict[str, Any]) -> str | None:
+    """Reject write_file/edit_file/shell calls when raw XML tool-call tags leak into arguments."""
+    if not isinstance(args, dict):
+        return None
+    if name == "write_file":
+        check_keys: tuple[str, ...] = ("content", "path")
+    elif name == "edit_file":
+        # Deliberately omit old_text/old_string so edit_file can still clean previously corrupted files.
+        check_keys = ("new_text", "new_string", "replacement", "path")
+    elif name == "shell":
+        check_keys = ("cmd", "command")
+    else:
+        return None
+    for key in check_keys:
+        val = args.get(key)
+        if isinstance(val, str):
+            match = _LEAKED_TOOL_XML_RE.search(val)
+            if match:
+                tag = match.group(0).strip()
+                return (
+                    f"malformed_tool_call: raw XML tool-call tag {tag!r} leaked into '{name}.{key}' "
+                    "(likely output truncation or tool-parser boundary error). Nothing was written or executed. "
+                    "Use small targeted edit_file patches instead of rewriting large files."
+                )
+    return None
+
+
+def _shell_output_has_error(result: Any) -> bool:
+    """Detect failed shell runs even when pipes (e.g. `| tail`) mask a non-zero exit status."""
+    if _tool_result_failed(result):
+        return True
+    if not isinstance(result, dict):
+        return False
+    combined = f"{result.get('stdout') or ''}\n{result.get('stderr') or ''}"
+    return bool(_SHELL_ERROR_OUTPUT_RE.search(combined))
+
+
+def _shell_result_hints(result: Any) -> list[str]:
+    """Return concise environment/workflow hints for common shell failure patterns."""
+    if not isinstance(result, dict):
+        return []
+    combined = f"{result.get('stdout') or ''}\n{result.get('stderr') or ''}".lower()
+    hints: list[str] = []
+    if "python: command not found" in combined or "no module named pytest" in combined:
+        hints.append(
+            "Use 'python3' (not 'python') and 'python3 -m unittest' "
+            "(pytest is not installed in the system python3 environment)."
+        )
+    if "here-document" in combined and "delimited by end-of-file" in combined:
+        hints.append(
+            "Your shell heredoc was truncated before its closing delimiter. "
+            "Do not write large files via shell heredoc — use write_file once and then targeted edit_file patches."
+        )
+    return hints
+
+
+def _attach_tool_hint(result: Any, hint: str) -> Any:
+    """Return a shallow copy of a tool result dict with an actionable hint attached."""
+    clean = (hint or "").strip()
+    if not clean or not isinstance(result, dict):
+        return result
+    out = dict(result)
+    existing = str(out.get("hint") or "").strip()
+    if not existing:
+        out["hint"] = clean
+    elif clean not in existing:
+        out["hint"] = f"{existing} {clean}"
+    return out
+
+
 def _format_pinned_state_block(state: dict[str, Any] | None) -> str:
     """Render compact external session state block to prevent constraint drift across compactions."""
     if not isinstance(state, dict):
@@ -2892,6 +2970,8 @@ async def _run_subagent_loop(
                             blocked = _is_tool_blocked(sname, eff_perm, disabled_set, sargs, is_member=is_member)
                             if blocked:
                                 sres = {"ok": False, "error": blocked}
+                            elif (sub_xml_err := _detect_leaked_tool_xml(sname, sargs)):
+                                sres = {"ok": False, "error": sub_xml_err}
                             else:
                                 approved = True
                                 deny_err = ""
@@ -3810,6 +3890,11 @@ async def _run_turn_inner(
     seen_mutations: set[str] = set()
     doom_blocks = 0
     doom_limit = max(2, int(os.environ.get("MIYORI_DOOM_LOOP_LIMIT", "3")))
+    file_rewrite_counts: dict[str, int] = {}
+    file_rewrite_limit = max(3, int(os.environ.get("MIYORI_FILE_REWRITE_LIMIT", "4")))
+    shell_fail_streak = 0
+    shell_total_fails = 0
+    shell_fail_limit = max(3, int(os.environ.get("MIYORI_SHELL_FAIL_LIMIT", "6")))
     schema_toks = float((_TURN_OPTS.get() or {}).get("schema_tokens") or 0.0)
     try:
         for step in range(max_steps):
@@ -4162,6 +4247,15 @@ async def _run_turn_inner(
                         blocked_reason = _is_tool_blocked(name, eff_perm, disabled_set, args, is_member=is_member)
                         if blocked_reason:
                             result = {"ok": False, "error": blocked_reason}
+                        elif (xml_leak_err := _detect_leaked_tool_xml(name, args)):
+                            call_sig = f"{name}:{json.dumps(args, sort_keys=True, ensure_ascii=False)}"
+                            prior_calls = recent_call_sigs.get(call_sig, 0)
+                            prior_fails = recent_fail_sigs.get(call_sig, 0)
+                            recent_call_sigs[call_sig] = prior_calls + 1
+                            recent_fail_sigs[call_sig] = prior_fails + 1
+                            if prior_fails >= doom_limit - 1:
+                                doom_blocks += 1
+                            result = {"ok": False, "error": xml_leak_err}
                         else:
                             approved = True
                             deny_error = ""
@@ -4189,6 +4283,11 @@ async def _run_turn_inner(
                                 call_sig = f"{name}:{json.dumps(args, sort_keys=True, ensure_ascii=False)}"
                                 prior_calls = recent_call_sigs.get(call_sig, 0)
                                 prior_fails = recent_fail_sigs.get(call_sig, 0)
+                                norm_write_path = (
+                                    str(args.get("path") or "").strip().replace("\\", "/")
+                                    if name == "write_file"
+                                    else ""
+                                )
                                 if prior_fails >= doom_limit - 1 or prior_calls >= doom_limit + 1:
                                     doom_blocks += 1
                                     result = {
@@ -4197,6 +4296,32 @@ async def _run_turn_inner(
                                             f"doom_loop_blocked: '{name}' was already called {prior_calls} times "
                                             "with identical arguments. Do NOT repeat the same call — change parameters, "
                                             "switch to another tool, or report the error to the user."
+                                        ),
+                                    }
+                                elif (
+                                    name == "write_file"
+                                    and norm_write_path
+                                    and file_rewrite_counts.get(norm_write_path, 0) >= file_rewrite_limit
+                                ):
+                                    doom_blocks += 1
+                                    result = {
+                                        "ok": False,
+                                        "error": (
+                                            f"rewrite_loop_blocked: '{norm_write_path}' was already overwritten in full "
+                                            f"{file_rewrite_counts[norm_write_path]} times with write_file. Stop rewriting "
+                                            "the entire file — read the failing lines with read_file and apply a targeted "
+                                            "edit_file patch, or report the current state to the user."
+                                        ),
+                                    }
+                                elif name == "shell" and shell_fail_streak >= shell_fail_limit:
+                                    doom_blocks += 1
+                                    result = {
+                                        "ok": False,
+                                        "error": (
+                                            f"shell_fail_loop_blocked: {shell_fail_streak} consecutive shell commands "
+                                            "reported errors without a passing run. Stop running shell commands — inspect "
+                                            "the exact error with read_file, fix via edit_file, or report the remaining "
+                                            "blocker to the user."
                                         ),
                                     }
                                 else:
@@ -4252,7 +4377,37 @@ async def _run_turn_inner(
                                         arg_snip = ", ".join(f"{k}={str(v)[:50]}" for k, v in list(args.items())[:2])
                                         action_log.append(f"{name}({arg_snip}) [ok={res_ok}{res_exit}]{res_snip}")
                                     failed_call = _tool_result_failed(result)
-                                    did_mutate_state = (not failed_call) and (
+                                    shell_failed = name == "shell" and _shell_output_has_error(result)
+                                    effective_failed = failed_call or shell_failed
+                                    if name == "write_file" and not failed_call and norm_write_path:
+                                        new_wcnt = file_rewrite_counts.get(norm_write_path, 0) + 1
+                                        file_rewrite_counts[norm_write_path] = new_wcnt
+                                        if new_wcnt >= file_rewrite_limit - 1:
+                                            result = _attach_tool_hint(
+                                                result,
+                                                f"You have rewritten '{norm_write_path}' in full {new_wcnt} times. "
+                                                "Prefer targeted edit_file patches instead of full write_file rewrites.",
+                                            )
+                                    elif name == "edit_file" and not failed_call:
+                                        if shell_fail_streak >= shell_fail_limit and shell_total_fails < shell_fail_limit * 2:
+                                            shell_fail_streak = shell_fail_limit - 1
+                                    elif name == "shell":
+                                        for sh_hint in _shell_result_hints(result):
+                                            result = _attach_tool_hint(result, sh_hint)
+                                        if shell_failed:
+                                            shell_fail_streak += 1
+                                            shell_total_fails += 1
+                                            if shell_fail_streak in (shell_fail_limit - 2, shell_fail_limit - 1):
+                                                result = _attach_tool_hint(
+                                                    result,
+                                                    f"{shell_fail_streak} consecutive shell commands reported errors. "
+                                                    "Stop brute-forcing shell runs — read the failing lines with read_file "
+                                                    "and apply a focused edit_file patch, or summarize the blocker for the user.",
+                                                )
+                                        else:
+                                            shell_fail_streak = 0
+                                            shell_total_fails = 0
+                                    did_mutate_state = (not effective_failed) and (
                                         (name != "shell" and _is_mutating_tool(name, args))
                                         or (
                                             name == "shell"
@@ -4266,7 +4421,7 @@ async def _run_turn_inner(
                                         doom_blocks = 0
                                     else:
                                         recent_call_sigs[call_sig] = prior_calls + 1
-                                        if failed_call:
+                                        if effective_failed:
                                             recent_fail_sigs[call_sig] = prior_fails + 1
                     result = json_safe(result)
                     full_payload = json.dumps(result, ensure_ascii=False)
@@ -4365,6 +4520,65 @@ async def _run_turn_inner(
 
         if stateful and touched_files:
             store.upsert_session_state(session_id, touched_files=sorted(touched_files))
+        if not eff_cancel.is_set():
+            wrap_messages = list(messages) + [{
+                "role": "user",
+                "content": (
+                    "[Step limit reached: tools are now disabled. Write a concise final response summarizing "
+                    "what was completed, exact paths of any files created or modified, any remaining error, "
+                    "and what will happen next if the user clicks Continue. Do not attempt any tool calls.]"
+                ),
+            }]
+            wrap_budget, wrap_budget_err = _context_budget(
+                active_id if api_ctx_max is not None else model_name,
+                wrap_messages,
+            )
+            if not wrap_budget_err and wrap_budget > 0:
+                wrap_streamed_reasoning = [False]
+                wrap_streamed_content = [False]
+
+                async def _on_wrap_reasoning(chunk: str) -> None:
+                    if chunk:
+                        wrap_streamed_reasoning[0] = True
+                        await emit({"type": "reasoning_delta", "text": chunk})
+
+                async def _on_wrap_content(chunk: str) -> None:
+                    if chunk:
+                        wrap_streamed_content[0] = True
+                        await emit({"type": "assistant_delta", "text": chunk})
+
+                wrap_opts = _TURN_OPTS.get()
+                if isinstance(wrap_opts, dict):
+                    wrap_opts["_on_reasoning"] = _on_wrap_reasoning
+                    wrap_opts["_on_content"] = _on_wrap_content
+                    wrap_opts.pop("_on_tool_prepare", None)
+                wrap_content = ""
+                wrap_reasoning = ""
+                wrap_usage: dict[str, Any] = {}
+                try:
+                    wrap_content, wrap_reasoning, _wrap_calls, wrap_usage = await _chat_stream(
+                        wrap_messages, [], base, model_name, token, max_tokens=min(wrap_budget, 2048),
+                    )
+                except (httpx.HTTPError, RuntimeError, ValueError):
+                    wrap_content, wrap_reasoning, wrap_usage = "", "", {}
+                finally:
+                    if isinstance(wrap_opts, dict):
+                        wrap_opts.pop("_on_reasoning", None)
+                        wrap_opts.pop("_on_content", None)
+                if wrap_reasoning:
+                    ev_wr: dict[str, Any] = {"type": "reasoning", "text": wrap_reasoning[-4000:]}
+                    if wrap_streamed_reasoning[0]:
+                        ev_wr["streamed"] = True
+                    await emit(ev_wr)
+                if wrap_content and wrap_content.strip():
+                    ev_wa: dict[str, Any] = {"type": "assistant", "text": wrap_content}
+                    if wrap_streamed_content[0]:
+                        ev_wa["streamed"] = True
+                    await emit(ev_wa)
+                    if wrap_usage:
+                        await emit({"type": "usage", "text": json.dumps(wrap_usage, ensure_ascii=False)})
+                    if not ephemeral:
+                        remember("assistant", wrap_content, {"usage": wrap_usage, "partial_step_limit": True})
         limit_err = f"step limit {max_steps} reached - work is unfinished"
         await emit({
             "type": "error",
