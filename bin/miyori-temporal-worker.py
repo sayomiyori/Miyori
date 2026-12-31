@@ -13,7 +13,26 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from agent import temporal_bridge  # noqa: E402
+from agent import temporal_bridge, workflows  # noqa: E402
+
+
+async def _connect_with_retry(address: str, namespace: str, *, check_only: bool) -> object:
+    from temporalio.client import Client  # type: ignore
+
+    max_attempts = 1 if check_only else 15
+    delay = 1.0
+    last_exc: Exception | None = None
+    for attempt in range(1, max_attempts + 1):
+        try:
+            return await Client.connect(address, namespace=namespace)
+        except Exception as exc:  # noqa: BLE001
+            last_exc = exc
+            if attempt >= max_attempts:
+                break
+            await asyncio.sleep(delay)
+            delay = min(5.0, delay * 1.5)
+    assert last_exc is not None
+    raise last_exc
 
 
 async def _run(check_only: bool = False) -> int:
@@ -25,14 +44,14 @@ async def _run(check_only: bool = False) -> int:
         print(json.dumps({"ok": False, "error": "temporalio SDK is not installed"}))
         return 1
 
-    from temporalio.client import Client  # type: ignore
     from temporalio.worker import Worker  # type: ignore
 
-    client = await Client.connect(st["address"], namespace=st["namespace"])
+    client = await _connect_with_retry(st["address"], st["namespace"], check_only=check_only)
     if check_only:
         print(json.dumps({"ok": True, **st}))
         return 0
 
+    temporal_bridge.set_step_handler(workflows.default_temporal_step_handler)
     wf_cls, act_fn = temporal_bridge.build_temporal_definitions()
     worker = Worker(
         client,

@@ -424,7 +424,10 @@ async def resume_workflow(
                 if not _update_step_status(step["id"], status="running", attempts=attempts, started_at=t_start, error=""):
                     return False, "cancelled"
                 try:
-                    out = await executor(step, shared_state)
+                    async with state_lock:
+                        before_snap = dict(shared_state)
+                        step_state = dict(shared_state)
+                    out = await executor(step, step_state)
                     t_end = time.time()
                     _update_step_status(
                         step["id"],
@@ -435,6 +438,12 @@ async def resume_workflow(
                         error="",
                     )
                     async with state_lock:
+                        for k, v in step_state.items():
+                            if k not in before_snap or before_snap[k] != v:
+                                shared_state[k] = v
+                        for k in list(before_snap.keys()):
+                            if k not in step_state:
+                                shared_state.pop(k, None)
                         _set_workflow_status(wf_id, "running", error="", state=dict(shared_state))
                     return True, ""
                 except asyncio.CancelledError:
@@ -468,18 +477,133 @@ async def resume_workflow(
         await asyncio.gather(*tasks, return_exceptions=True)
         cur_wf = get_workflow(wf_id, include_all=True)
         if cur_wf and cur_wf["status"] == "running":
-            _set_workflow_status(wf_id, "paused", error="interrupted", state=dict(shared_state))
+            async with state_lock:
+                _set_workflow_status(wf_id, "paused", error="interrupted", state=dict(shared_state))
         raise
     fresh_after = get_workflow(wf_id, include_all=True)
     if fresh_after and fresh_after["status"] == "cancelled":
         return fresh_after
 
     failures = [err for ok_flag, err in results if not ok_flag]
+    async with state_lock:
+        final_state = dict(shared_state)
     if failures:
-        _set_workflow_status(wf_id, "failed", error=failures[0], state=shared_state)
+        _set_workflow_status(wf_id, "failed", error=failures[0], state=final_state)
     else:
-        _set_workflow_status(wf_id, "completed", error="", state=shared_state)
+        _set_workflow_status(wf_id, "completed", error="", state=final_state)
     return get_workflow(wf_id, include_all=True)
+
+
+def make_default_executor(
+    *,
+    owner: str,
+    admin_user: str,
+    session_id: str = "",
+    allow_legacy: bool = False,
+) -> Callable[[dict[str, Any], dict[str, Any]], Awaitable[dict[str, Any]]]:
+    """Build an owner-scoped default executor for durable workflow steps.
+
+    Steps carrying a non-empty ``input.prompt`` run through ``core.run_turn`` under
+    ``SUBAGENT_POOL`` with full RBAC/sandbox enforcement. Declarative steps without
+    ``prompt`` complete with their recorded input payload (never calling raw tools).
+    """
+    eff_owner = (owner or "").strip()
+    eff_admin = (admin_user or "").strip() or os.environ.get("MIYORI_USER", "miyori")
+    base_sid = (session_id or "").strip()
+
+    async def _execute(step: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
+        step_name = str(step.get("name") or "step").strip() or "step"
+        step_input = step.get("input") if isinstance(step.get("input"), dict) else {}
+        prompt = str(step_input.get("prompt") or "").strip()
+        if not prompt:
+            out = {
+                "ok": True,
+                "step": step_name,
+                "input": dict(step_input),
+                "status": "completed",
+            }
+            state[f"step:{step_name}"] = out
+            return out
+
+        from . import core, ctx_index as ctx_index_mod
+
+        eff_model = str(step_input.get("model") or "").strip() or None
+        eff_sid = str(step_input.get("session_id") or base_sid or "").strip()
+        if eff_sid:
+            if not store.get_session(eff_sid, owner=eff_owner, allow_legacy=allow_legacy):
+                eff_sid = ""
+        if not eff_sid:
+            eff_sid = store.new_session(eff_model or core.default_model(), title=f"Workflow: {step_name}"[:60], owner=eff_owner)
+
+        chunks: list[str] = []
+        done_reply = ""
+        fallback_reply = ""
+        err_text = ""
+
+        async def _emit(ev: dict[str, Any]) -> None:
+            nonlocal done_reply, fallback_reply, err_text
+            et = ev.get("type")
+            if et in ("assistant_delta", "delta") and ev.get("text"):
+                chunks.append(str(ev["text"]))
+            elif et == "tool":
+                chunks.clear()
+            elif et == "done" and ev.get("text"):
+                done_reply = str(ev["text"])
+            elif et == "assistant" and ev.get("text"):
+                fallback_reply = str(ev["text"])
+            elif et == "error" and ev.get("text"):
+                err_text = str(ev["text"])
+
+        perm_mode = str(step_input.get("permission_mode") or "").strip() or None
+        async with SUBAGENT_POOL.acquire(label=f"wf:{step_name}"):
+            tok = ctx_index_mod.set_ctx_scope(session_id=eff_sid, owner=eff_owner, allow_legacy=allow_legacy)
+            try:
+                await core.run_turn(
+                    eff_sid,
+                    prompt,
+                    _emit,
+                    model=eff_model,
+                    owner=eff_owner,
+                    admin_user=eff_admin,
+                    permission_mode=perm_mode,
+                )
+            finally:
+                ctx_index_mod.reset_ctx_scope(tok)
+        if err_text:
+            raise RuntimeError(err_text)
+        reply = (done_reply or "".join(chunks) or fallback_reply).strip()
+        out = {"ok": True, "step": step_name, "reply": reply, "session_id": eff_sid}
+        state[f"step:{step_name}"] = out
+        return out
+
+    return _execute
+
+
+async def default_temporal_step_handler(payload: dict[str, Any]) -> dict[str, Any]:
+    """Production Temporal activity handler backed by ``make_default_executor``."""
+    step_id = str(payload.get("id") or "").strip()
+    owner = str(payload.get("owner") or "").strip()
+    admin_user = os.environ.get("MIYORI_USER", "miyori")
+    allow_legacy = bool(owner and owner == admin_user)
+    session_id = str(payload.get("session_id") or "").strip()
+    executor = make_default_executor(
+        owner=owner or admin_user,
+        admin_user=admin_user,
+        session_id=session_id,
+        allow_legacy=allow_legacy,
+    )
+    t_start = time.time()
+    if step_id:
+        _update_step_status(step_id, status="running", started_at=t_start, error="")
+    try:
+        res = await executor(payload, {})
+    except Exception as exc:  # noqa: BLE001
+        if step_id:
+            _update_step_status(step_id, status="failed", finished_at=time.time(), error=f"{type(exc).__name__}: {exc}")
+        raise
+    if step_id:
+        _update_step_status(step_id, status="completed", output=res, finished_at=time.time(), error="")
+    return res
 
 
 def _max_subagents_from_env() -> int:
