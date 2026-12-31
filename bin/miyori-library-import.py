@@ -462,7 +462,7 @@ def export_bundle(
         )
 
         # Include plugin entries for all plugins that contributed skills or MCPs.
-        for pid, (desc, mcps) in _PLUGIN_DESCRIPTIONS.items():
+        for pid, (_desc, mcps) in _PLUGIN_DESCRIPTIONS.items():
             if pid not in plugin_skills and mcps:
                 plugin_skills[pid] = []
         plugins_catalog = {

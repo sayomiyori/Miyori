@@ -107,19 +107,12 @@ def _normalize_ip_str(raw: str) -> str:
     return str(addr).lower()
 
 
+from models.net_utils import is_local_url as _net_is_local_url
+from models.net_utils import is_loopback_host as _net_is_loopback_host
+
+
 def _is_loopback_host(host: str | None) -> bool:
-    clean = (host or "").strip().lower()
-    if not clean:
-        return False
-    if clean == "localhost":
-        return True
-    try:
-        addr = ipaddress.ip_address(clean)
-    except ValueError:
-        return False
-    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
-        addr = addr.ipv4_mapped
-    return bool(addr.is_loopback)
+    return _net_is_loopback_host(host)
 
 
 def _client_ip(request: Request) -> str:
@@ -405,24 +398,7 @@ def _is_blocked_provider_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address)
 
 def is_local_url(url: str) -> bool:
     """True when URL points to localhost, loopback, or RFC1918 private LAN space."""
-    try:
-        parts = urlsplit((url or "").strip())
-    except ValueError:
-        return False
-    if parts.scheme.lower() not in ("http", "https"):
-        return False
-    host = (parts.hostname or "").strip().lower().rstrip(".")
-    if not host:
-        return False
-    if host == "localhost" or host.endswith(".localhost"):
-        return True
-    try:
-        addr = ipaddress.ip_address(host)
-    except ValueError:
-        return False
-    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
-        addr = addr.ipv4_mapped
-    return bool(addr.is_loopback or (addr.is_private and not addr.is_link_local))
+    return _net_is_local_url(url)
 
 
 def validate_provider_base_url(url: str) -> str:
@@ -535,7 +511,7 @@ def guarded_get(url: str, max_bytes: int = 512_000, timeout: float = 30.0,
     current = url
     headers = {"User-Agent": user_agent, "Accept": "*/*"}
     with httpx.Client(timeout=timeout, follow_redirects=False, trust_env=False) as client:
-        for hop in range(MAX_REDIRECTS + 1):
+        for _hop in range(MAX_REDIRECTS + 1):
             try:
                 parts = urlsplit(current)
                 port = parts.port or (443 if parts.scheme == "https" else 80)

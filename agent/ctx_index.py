@@ -297,7 +297,7 @@ def _normalize_vec(vec: list[float]) -> list[float]:
 def _cosine(a: list[float], b: list[float]) -> float:
     if not a or not b or len(a) != len(b):
         return 0.0
-    return sum(x * y for x, y in zip(a, b))
+    return sum(x * y for x, y in zip(a, b, strict=False))
 
 
 def _embed_texts(
@@ -353,7 +353,7 @@ def _rerank_hits(
         scores = rerank_fn(query, hits)
         if isinstance(scores, list) and len(scores) == len(hits):
             scored = []
-            for h, sc in zip(hits, scores):
+            for h, sc in zip(hits, scores, strict=False):
                 item = dict(h)
                 item["rerank_score"] = round(float(sc), 4)
                 scored.append(item)
@@ -510,7 +510,7 @@ def _qdrant_upsert(
                 "body": ch["body"],
             },
         }
-        for idx, (ch, vec) in enumerate(zip(chunks, vecs))
+        for idx, (ch, vec) in enumerate(zip(chunks, vecs, strict=False))
         if vec
     ]
     if not points:
@@ -1152,12 +1152,11 @@ def backfill_qdrant(
                     "VALUES(?,?,?,?,?,?,?,?)",
                     [
                         (sid, int(r["chunk_idx"]), str(src["owner"] or ""), str(src["session_id"] or ""), model_name, len(vec), "", _encode_vec_blob(vec))
-                        for r, vec in zip(batch, vecs)
+                        for r, vec in zip(batch, vecs, strict=False)
                         if vec
                     ],
                 )
                 con.commit()
-                chunks_payload = [{"body": str(r["body"])} for r in batch]
                 # Preserve exact chunk_idx for Qdrant point IDs & payload
                 base = _qdrant_url()
                 first_dim = next((len(v) for v in vecs if v), 0)
@@ -1177,7 +1176,7 @@ def backfill_qdrant(
                                 "body": str(r["body"]),
                             },
                         }
-                        for r, vec in zip(batch, vecs)
+                        for r, vec in zip(batch, vecs, strict=False)
                         if vec
                     ]
                     if points:

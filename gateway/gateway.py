@@ -95,17 +95,7 @@ def _parse_valid_ip(raw: str) -> str:
     return str(addr)
 
 
-def _is_loopback_ip(raw: str) -> bool:
-    clean = (raw or "").strip()
-    if not clean:
-        return False
-    try:
-        addr = ipaddress.ip_address(clean)
-    except ValueError:
-        return False
-    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
-        addr = addr.ipv4_mapped
-    return bool(addr.is_loopback)
+from models.net_utils import is_loopback_ip as _is_loopback_ip
 
 
 def rewrite(header: bytes, client_ip: str = "") -> tuple[bytes, tuple[str, int]] | None:

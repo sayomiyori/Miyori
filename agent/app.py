@@ -3231,7 +3231,7 @@ async def api_workflow_resume(wf_id: str, wait: bool = True, user: str = Depends
         if task.cancelled():
             cur = await asyncio.to_thread(workflows_mod.get_workflow, wf_id, user, allow_legacy=allow_leg)
             if cur is None:
-                raise HTTPException(404, "workflow not found")
+                raise HTTPException(404, "workflow not found") from None
             return JSONResponse({"ok": True, "workflow": cur})
         raise
     if wf is None:

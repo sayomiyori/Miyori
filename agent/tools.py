@@ -759,26 +759,23 @@ def model_list() -> dict:
     return {"ok": True, "backends": out}
 
 
-def _safe_int(val: str) -> int:
-    clean = (val or "").strip()
-    return int(clean) if clean.lstrip("-").isdigit() else 0
-
-
 def gpu_status() -> dict:
+    from models import gpu_info
+
     try:
-        out = subprocess.run(
-            ["nvidia-smi", "--query-gpu=index,name,memory.used,memory.total,utilization.gpu,"
-                            "temperature.gpu", "--format=csv,noheader,nounits"],
-            capture_output=True, text=True, timeout=6,
-        ).stdout.strip()
+        rows = [
+            {
+                "index": g["index"],
+                "name": g["name"],
+                "used_mib": g["used_mib"],
+                "total_mib": g["total_mib"],
+                "util": g["util"],
+                "temp": g["temp"],
+            }
+            for g in gpu_info.query_nvidia_gpus(timeout=6.0, extended=False, raise_on_error=True, runner=subprocess.run)
+        ]
     except (OSError, subprocess.SubprocessError) as exc:
         return {"ok": False, "error": str(exc)}
-    rows = []
-    for line in out.splitlines():
-        p = [x.strip() for x in line.split(",")]
-        if len(p) == 6:
-            rows.append({"index": _safe_int(p[0]), "name": p[1], "used_mib": _safe_int(p[2]),
-                         "total_mib": _safe_int(p[3]), "util": _safe_int(p[4]), "temp": _safe_int(p[5])})
     return {"ok": True, "gpus": rows}
 
 

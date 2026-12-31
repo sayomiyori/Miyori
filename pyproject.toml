@@ -52,10 +52,38 @@ Issues = "https://github.com/sayomiyori/Miyori/issues"
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
+docs = [
+    "pypdf>=5.0",
+    "python-docx>=1.1",
+    "openpyxl>=3.1",
+    "python-pptx>=1.0",
+]
+temporal = [
+    "temporalio>=1.7",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "ruff>=0.11",
+    "ty>=0.0.1a1",
+]
 
 [tool.setuptools]
 packages = ["agent", "gateway", "models", "hub", "traceproxy"]
 py-modules = []
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+src = ["agent", "gateway", "models", "hub", "traceproxy", "bin"]
+
+[tool.ruff.lint]
+select = ["E9", "F", "B", "PLW0127"]
+ignore = ["B008", "B023", "B039"]
+
+[tool.ty.environment]
+python-version = "3.11"
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

@@ -45,58 +45,22 @@ def _to_int(val: str) -> int | None:
 
 
 def _read_gpus_nvidia_smi() -> list[dict[str, Any]]:
-    try:
-        proc = subprocess.run(
-            [
-                "nvidia-smi",
-                "--query-gpu=index,name,utilization.gpu,memory.used,memory.total,"
-                "temperature.gpu,power.draw,power.limit",
-                "--format=csv,noheader,nounits",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=3,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return []
-    if proc.returncode != 0 or not proc.stdout.strip():
-        return []
-    gpus: list[dict[str, Any]] = []
-    for line in proc.stdout.splitlines():
-        if not line.strip() or "," not in line:
-            continue
-        idx_s, rest = line.split(",", 1)
-        idx = _to_int(idx_s)
-        if idx is None:
-            continue
-        tail = [p.strip() for p in rest.rsplit(",", 6)]
-        if len(tail) == 7:
-            name, util_s, used_s, total_s, temp_s, pwr_s, lim_s = tail
-        else:
-            parts = [p.strip() for p in line.split(",")]
-            if len(parts) < 5:
-                continue
-            name = parts[1]
-            util_s = parts[2]
-            used_s = parts[3]
-            total_s = parts[4]
-            temp_s = parts[5] if len(parts) > 5 else ""
-            pwr_s = parts[6] if len(parts) > 6 else ""
-            lim_s = parts[7] if len(parts) > 7 else ""
-        used_mib = _to_int(used_s) or 0
-        total_mib = _to_int(total_s) or 0
-        gpus.append({
-            "index": idx,
-            "name": name,
-            "util_pct": _to_float(util_s),
-            "used_mib": used_mib,
-            "total_mib": total_mib,
-            "temp_c": _to_float(temp_s) if temp_s else None,
-            "power_w": _to_float(pwr_s) if pwr_s else None,
-            "power_limit_w": _to_float(lim_s) if lim_s else None,
-        })
-    return gpus
+    from models import gpu_info
+
+    rows = gpu_info.query_nvidia_gpus(timeout=3.0, extended=True, runner=subprocess.run)
+    return [
+        {
+            "index": r["index"],
+            "name": r["name"],
+            "util_pct": r["util_pct"],
+            "used_mib": r["used_mib"],
+            "total_mib": r["total_mib"],
+            "temp_c": r["temp_c"],
+            "power_w": r["power_w"],
+            "power_limit_w": r["power_limit_w"],
+        }
+        for r in rows
+    ]
 
 
 def _read_linux_cpu_pct() -> float | None:
