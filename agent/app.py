@@ -716,7 +716,9 @@ async def api_delete_user(username: str, info: dict[str, Any] = Depends(auth_inf
 
 @app.get("/v1/models")
 async def v1_models(request: Request) -> JSONResponse:
-    await asyncio.to_thread(auth_openai, request)
+    caller = await asyncio.to_thread(auth_openai, request)
+    owner = USER if caller == "api" else caller
+    _require_reader(owner)
     return JSONResponse({"object": "list", "data": [{
         "id": AGENT_MODEL_ID, "object": "model", "created": 0,
         "owned_by": "miyori", "name": "Miyori Agent"}, {
@@ -724,7 +726,15 @@ async def v1_models(request: Request) -> JSONResponse:
         "owned_by": "miyori", "name": "Miyori Host Report"}]})
 
 
-def _normalize_content(content: object, user: str = "") -> tuple[str, str | list[dict] | None]:
+_MAX_V1_IMAGES = 16
+
+
+def _normalize_content(
+    content: object,
+    user: str = "",
+    *,
+    image_counter: list[int] | None = None,
+) -> tuple[str, str | list[dict] | None]:
     """Extract plain text for storage while preserving and validating multimodal image_url blocks."""
     if isinstance(content, str):
         return content, content
@@ -739,6 +749,10 @@ def _normalize_content(content: object, user: str = "") -> tuple[str, str | list
             if ptype == "image_url" and isinstance(part.get("image_url"), dict):
                 url = part["image_url"].get("url")
                 if isinstance(url, str) and url:
+                    if image_counter is not None:
+                        image_counter[0] += 1
+                        if image_counter[0] > _MAX_V1_IMAGES:
+                            raise HTTPException(400, f"request cannot exceed {_MAX_V1_IMAGES} images")
                     hydrated = _hydrate_chat_image_url(url, user)
                     has_image = True
                     img = {"url": hydrated}
@@ -781,11 +795,14 @@ async def v1_chat(request: Request) -> StreamingResponse:
     history: list[dict] = []
     text = ""
     last_user_content: str | list[dict] | None = None
+    img_counter = [0]
     for msg in messages:
         if not isinstance(msg, dict):
             continue
         role = msg.get("role")
-        plain, normalized = await asyncio.to_thread(_normalize_content, msg.get("content"), user=owner)
+        plain, normalized = await asyncio.to_thread(
+            _normalize_content, msg.get("content"), user=owner, image_counter=img_counter
+        )
         if normalized is None:
             continue
         if role in ("user", "assistant"):
@@ -1408,6 +1425,7 @@ def _auth_telemetry_prom(request: Request, cred: HTTPBasicCredentials | None = D
     if tok:
         uname = store.resolve_auth_token(tok)
         if uname:
+            _require_reader(uname)
             return uname
     header = request.headers.get("authorization", "")
     if header.lower().startswith("bearer "):
@@ -1416,6 +1434,7 @@ def _auth_telemetry_prom(request: Request, cred: HTTPBasicCredentials | None = D
         auth_limiter.check(request, rate_key)
         if _verify_env_bearer_pass(raw_tok):
             auth_limiter.record_success(request, rate_key)
+            _require_reader(USER)
             return USER
         auth_limiter.record_failure(request, rate_key)
         raise HTTPException(401, "bad token")
@@ -1424,7 +1443,9 @@ def _auth_telemetry_prom(request: Request, cred: HTTPBasicCredentials | None = D
         user_obj = store.verify_user_credentials(cred.username, cred.password, admin_user=USER, admin_pass=PASS)
         if user_obj is not None:
             auth_limiter.record_success(request, cred.username)
-            return str(user_obj["username"])
+            uname = str(user_obj["username"])
+            _require_reader(uname)
+            return uname
         auth_limiter.record_failure(request, cred.username)
     raise _unauthorized(request)
 
@@ -2103,11 +2124,14 @@ def _raw_file_response(raw: bytes, path: str, *, download: int = 0, inline: int 
             "Content-Disposition": "inline",
             "Cache-Control": "no-store",
             "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "no-referrer",
         }
         if not mime.startswith("application/pdf"):
             headers["Content-Security-Policy"] = (
                 "sandbox allow-scripts allow-forms; frame-ancestors 'self'; "
-                "default-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob: https:;"
+                "default-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob:; "
+                "connect-src 'self' data: blob:; "
+                "form-action 'none';"
             )
         return Response(content=raw, media_type=mime, headers=headers)
     return JSONResponse({"ok": True, "path": path, "content": raw.decode("utf-8", errors="replace"), "size": len(raw)})
@@ -2719,6 +2743,10 @@ async def api_media_generate(body: MediaGenIn, info: dict[str, Any] = Depends(au
     admin = _is_admin(info)
     if not (64 <= int(body.width) <= 2048 and 64 <= int(body.height) <= 2048):
         raise HTTPException(400, "width and height must be between 64 and 2048")
+    if body.mode == "video" and (
+        int(body.width) > 1920 or int(body.height) > 1920 or int(body.width) * int(body.height) > 1920 * 1080
+    ):
+        raise HTTPException(400, "video width/height must fit within 1920x1080")
     if not (0 <= int(body.steps) <= 100):
         raise HTTPException(400, "steps must be between 0 and 100")
     if not (0 <= int(body.frames) <= 161):
@@ -3318,14 +3346,35 @@ def _hydrate_chat_image_url(raw: str, user: str) -> str:
     return clean
 
 
+async def _parse_chat_body_capped(request: Request) -> ChatIn:
+    from fastapi.encoders import jsonable_encoder
+    from pydantic import ValidationError
+
+    raw = await _read_body_capped(request, _MAX_V1_CHAT_BYTES, label="chat payload")
+    try:
+        data = json.loads(raw or b"{}")
+    except ValueError:
+        raise HTTPException(400, "bad json") from None
+    try:
+        return ChatIn.model_validate(data)
+    except ValidationError as exc:
+        raise HTTPException(422, jsonable_encoder(exc.errors())) from exc
+
+
 @app.post("/api/chat")
-async def api_chat(request: Request, body: ChatIn, user: str = Depends(auth)) -> StreamingResponse:
+async def api_chat(
+    request: Request,
+    body: ChatIn = Depends(_parse_chat_body_capped),
+    user: str = Depends(auth),
+) -> StreamingResponse:
     if eis_catalog.enabled() and (body.images or body.attachments):
         raise HTTPException(422, "Catalog checks require text")
     pid = (body.project_id or "").strip()
     if pid and not store.get_project(pid, owner=user, allow_legacy=_allow_legacy(user)):
         raise HTTPException(404, "project not found")
     tone = (body.tone or "balanced").strip()
+    if len(body.custom_tone or "") > 2000:
+        raise HTTPException(400, "custom_tone exceeds length limit")
     is_ephemeral = bool(body.ephemeral)
     clean_history: list[dict[str, Any]] | None = None
     if is_ephemeral:
@@ -3335,6 +3384,8 @@ async def api_chat(request: Request, body: ChatIn, user: str = Depends(auth)) ->
             for m in (body.history or [])[-60:]
             if isinstance(m, dict) and m.get("role") in ("user", "assistant") and isinstance(m.get("content"), str)
         ]
+        if sum(len(m["content"]) for m in clean_history) > 500_000:
+            raise HTTPException(413, "ephemeral history exceeds size limit")
     elif body.session_id:
         if not store.get_session(body.session_id, owner=user, allow_legacy=_allow_legacy(user)):
             raise HTTPException(404, "session not found")
@@ -3372,14 +3423,14 @@ async def api_chat(request: Request, body: ChatIn, user: str = Depends(auth)) ->
                     continue
                 norm_str = cand_raw.replace("\\", "/")
                 norm_parts = Path(norm_str).parts
-                if ".." in norm_parts:
+                p_obj = Path(cand_raw).expanduser()
+                if ".." in norm_parts or (norm_str.startswith("/") and not p_obj.is_absolute()):
                     raise HTTPException(403, "attachment path outside member sandbox")
-                p_obj = Path(cand_raw)
                 if p_obj.is_absolute():
-                    resolved_att = p_obj.expanduser().resolve()
+                    resolved_att = p_obj.resolve()
                 else:
                     norm_rel = norm_str.lstrip("/")
-                    top_seg = norm_rel.split("/", 1)[0]
+                    top_seg = norm_rel.split("/", 1)[0].lower()
                     if top_seg in ("users", "projects", "mcp", "skills"):
                         resolved_att = (ws_root / norm_rel).resolve()
                     else:
@@ -3390,6 +3441,10 @@ async def api_chat(request: Request, body: ChatIn, user: str = Depends(auth)) ->
                     raise HTTPException(403, "attachment path outside member sandbox")
         raw_preview = str(raw_att.get("preview_url") or "").strip()[:300]
         safe_preview = raw_preview if raw_preview.startswith(("/agent/api/", "api/")) else ""
+        try:
+            att_size = max(0, int(raw_att.get("size") or 0))
+        except (TypeError, ValueError):
+            att_size = 0
         clean_attachments.append({
             "name": att_name,
             "saved_name": str(raw_att.get("saved_name") or Path(ws_p).name).strip()[:160],
@@ -3397,7 +3452,7 @@ async def api_chat(request: Request, body: ChatIn, user: str = Depends(auth)) ->
             "workspace_path": ws_p,
             "rel_path": rel_p,
             "mime": str(raw_att.get("mime") or "application/octet-stream").strip()[:100],
-            "size": int(raw_att.get("size") or 0),
+            "size": att_size,
             "preview_url": safe_preview,
         })
 

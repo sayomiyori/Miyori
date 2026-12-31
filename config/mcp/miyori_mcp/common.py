@@ -95,7 +95,8 @@ def wrap_bearer_auth_asgi(app: Any, token_env: str = "MIYORI_MCP_TOKEN") -> Any:
 
 def run_mcp_http(mcp_instance: Any, *, host: str, port: int, token_env: str = "MIYORI_MCP_TOKEN") -> None:
     """Run a FastMCP streamable-http server wrapped with fail-closed Bearer auth."""
-    if not env(token_env) and not env_flag("MIYORI_MCP_ALLOW_UNAUTH", False):
+    allow_unauth = env_flag("MIYORI_MCP_ALLOW_UNAUTH", False)
+    if not env(token_env) and not allow_unauth:
         raise RuntimeError(
             f"{token_env} is required for streamable-http MCP (set MIYORI_MCP_ALLOW_UNAUTH=1 only for local dev)"
         )
@@ -105,6 +106,10 @@ def run_mcp_http(mcp_instance: Any, *, host: str, port: int, token_env: str = "M
         app = wrap_bearer_auth_asgi(mcp_instance.streamable_http_app(), token_env=token_env)
         uvicorn.run(app, host=host, port=port, log_level="warning")
         return
+    if not allow_unauth:
+        raise RuntimeError(
+            "FastMCP instance lacks streamable_http_app; refusing unauthenticated streamable-http fallback"
+        )
     mcp_instance.run(transport="streamable-http")
 
 
@@ -166,11 +171,17 @@ def resolve_path(raw: str, *, must_exist: bool = False) -> Path:
 
 
 def clip(text: str, limit: int | None = None) -> str:
-    limit = limit or MAX_OUTPUT_CHARS
-    if len(text) <= limit:
+    try:
+        req = int(limit) if limit is not None else MAX_OUTPUT_CHARS
+    except (TypeError, ValueError):
+        req = MAX_OUTPUT_CHARS
+    eff_limit = MAX_OUTPUT_CHARS if req <= 0 else min(req, MAX_OUTPUT_CHARS)
+    if len(text) <= eff_limit:
         return text
-    head = text[: limit // 2]
-    tail = text[-limit // 4 :]
+    head_len = max(1, eff_limit // 2)
+    tail_len = eff_limit // 4
+    head = text[:head_len]
+    tail = text[-tail_len:] if tail_len > 0 else ""
     dropped = len(text) - len(head) - len(tail)
     return f"{head}\n\n... [{dropped} chars dropped by MAX_OUTPUT_CHARS] ...\n\n{tail}"
 

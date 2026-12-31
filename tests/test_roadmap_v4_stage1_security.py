@@ -607,3 +607,188 @@ def test_fail_closed_mcp_sidecars_retrieval_chunked_gpu_workers_and_device(
     )
     assert sh_res["ok"] is True
     assert sh_res["result"]["stdout"].strip() == "visible_ok"
+
+
+def test_adversarial_review_regressions_all_10_findings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _ensure_mcp_stub(monkeypatch)
+    from miyori_mcp import comfy_srv, common, docs_srv, shell_srv
+
+    # 1. shell_srv: legitimate flags/URLs pass; @/etc/passwd and -rf.. rejected
+    monkeypatch.setattr(shell_srv, "MODE", "allow")
+    monkeypatch.setenv("SHELL_ALLOW", r"^(?:rg|git|curl|rm)\s+.*$")
+    monkeypatch.setenv("WORKSPACE", "/workspace")
+    monkeypatch.delenv("DOCS_ROOTS", raising=False)
+    assert shell_srv._gate("rg --file=sub/pat.txt .", workdir="/workspace") == [["rg", "--file=sub/pat.txt", "."]]
+    assert shell_srv._gate("rg --glob=src/*.py foo", workdir="/workspace") == [["rg", "--glob=src/*.py", "foo"]]
+    assert shell_srv._gate("git log --grep=foo/bar", workdir="/workspace") == [["git", "log", "--grep=foo/bar"]]
+    assert shell_srv._gate("curl https://example.com/api", workdir="/workspace") == [["curl", "https://example.com/api"]]
+    with pytest.raises(PermissionError, match="outside allowed"):
+        shell_srv._gate("curl @/etc/passwd", workdir="/workspace")
+    with pytest.raises(PermissionError, match="/keys|/proc|outside allowed"):
+        shell_srv._gate("rm -rf..", workdir="/workspace")
+
+    # 2. docs_srv doc_parse ZIP/XML-DTD (after >64KB padding), clip negative/huge, DOCS_MAX_PAGES
+    monkeypatch.setattr(docs_srv, "resolve_path", lambda p, must_exist=False: (tmp_path / Path(p).name).resolve())
+    padded_dtd_docx = tmp_path / "padded_dtd.docx"
+    with zipfile.ZipFile(padded_dtd_docx, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("word/document.xml", (" " * 70_000) + '<!DOCTYPE foo [<!ENTITY a "b">]><doc/>')
+    parsed_dtd = json.loads(docs_srv.doc_parse("padded_dtd.docx"))
+    assert parsed_dtd["ok"] is False
+    assert "DTD/ENTITY" in parsed_dtd["error"]
+
+    clipped_neg = common.clip("0123456789" * 10, -10)
+    assert len(clipped_neg) == 100
+    clipped_big = common.clip("X" * (common.MAX_OUTPUT_CHARS + 500), 999_999_999)
+    assert "MAX_OUTPUT_CHARS" in clipped_big
+
+    # 3. _raw_file_response inline CSP + Referrer-Policy
+    raw_resp = agent_app._raw_file_response(b"<html></html>", "a.html", inline=1)
+    raw_csp = raw_resp.headers.get("Content-Security-Policy", "")
+    assert "https:" not in raw_csp
+    assert "connect-src 'self' data: blob:" in raw_csp
+    assert "form-action 'none'" in raw_csp
+    assert raw_resp.headers.get("Referrer-Policy") == "no-referrer"
+
+    # 4. Uppercase MCP server name still enforces member switch_profile and sandbox
+    monkeypatch.setattr(store, "DB", tmp_path / "mcp_case.sqlite")
+    store.create_user("bob", secrets.token_urlsafe(16), role="member")
+    scope_tok = ctx_index.set_ctx_scope(owner="bob", allow_legacy=False)
+    try:
+        comfy_upper = mcp.McpServer(name="Comfy", url="http://127.0.0.1:9102/mcp")
+        with pytest.raises(mcp.McpRpcError, match="switch_profile requires admin"):
+            comfy_upper.call("comfy_status", {"switch_profile": "wan22"})
+        docs_upper = mcp.McpServer(name="Docs", url="http://127.0.0.1:9101/mcp")
+        with pytest.raises(mcp.McpRpcError, match="outside member workspace sandbox"):
+            docs_upper.call("doc_read", {"path": "Users/admin/secret.pdf"})
+    finally:
+        ctx_index.reset_ctx_scope(scope_tok)
+
+    # 5. comfy_srv upscale_image bounds
+    assert json.loads(comfy_srv.upscale_image("a.png", scale=99))["ok"] is False
+    assert json.loads(comfy_srv.upscale_image("a.png", scale=0))["ok"] is False
+    assert json.loads(comfy_srv.upscale_image("a.png", max_output_edge=9999))["ok"] is False
+
+    # 6. common.run_mcp_http refuses fallback without streamable_http_app even when token is set
+    monkeypatch.setenv("MIYORI_MCP_TOKEN", secrets.token_hex(16))
+    monkeypatch.delenv("MIYORI_MCP_ALLOW_UNAUTH", raising=False)
+    with pytest.raises(RuntimeError, match="streamable_http_app"):
+        common.run_mcp_http(object(), host="127.0.0.1", port=9199)
+
+    # 7. retrieval server Content-Length latin-1 digit returns 400, not 500
+    ret_mod = _load_script("miyori_ret_v4_rev", "config/retrieval/server.py")
+    ret_tok = secrets.token_hex(16)
+    monkeypatch.setenv("MIYORI_RETRIEVAL_TOKEN", ret_tok)
+
+    async def _raw_asgi_lat() -> int:
+        sent: list[dict] = []
+
+        async def receive():
+            return {"type": "http.request", "body": b"{}", "more_body": False}
+
+        async def send(msg):
+            sent.append(msg)
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/v1/embeddings",
+            "raw_path": b"/v1/embeddings",
+            "query_string": b"",
+            "headers": [
+                (b"authorization", f"Bearer {ret_tok}".encode("ascii")),
+                (b"content-length", b"\xb2"),
+            ],
+            "client": ("127.0.0.1", 12345),
+            "server": ("127.0.0.1", 9110),
+        }
+        await ret_mod.app(scope, receive, send)
+        return int(sent[0]["status"])
+
+    assert asyncio.run(_raw_asgi_lat()) == 400
+
+    # 8. registry blocks leading -- in arg values, accepts negative numbers, re-validates on backend change
+    cat = tmp_path / "reg_rev.json"
+    cat.write_text(
+        json.dumps(
+            {
+                "policy": {"excluded_gpus": [1]},
+                "defaults": {"backend": "llamacpp"},
+                "roles": {},
+                "profiles": {
+                    "p1": {"backend": "llamacpp", "port": 8055, "gpus": [0], "args": ["--jinja"]},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(registry, "CATALOG", cat)
+    monkeypatch.setattr(registry, "LOCK", tmp_path / "reg_rev.lock")
+    with pytest.raises(registry.RegistryError, match="forbidden over HTTP"):
+        registry.upsert_profile("p1", {"args": ["--reasoning-format", "--trust-remote-code"]}, from_http=True)
+    ok_neg = registry.upsert_profile("p1", {"args": ["--seed", "-1", "--jinja"]}, from_http=True)
+    assert ok_neg["args"] == ["--seed", "-1", "--jinja"]
+    with pytest.raises(registry.RegistryError, match="forbidden over HTTP"):
+        registry.upsert_profile("p1", {"backend": "vllm"}, from_http=True)
+
+    # 9. app.py: /v1/models & /api/telemetry/prometheus EIS reader gate, api_chat caps & Windows attachment escapes, v1_chat image cap, video 1080p
+    ws = tmp_path / "ws_rev"
+    ws.mkdir()
+    monkeypatch.setattr(store, "DB", tmp_path / "app_rev.sqlite")
+    monkeypatch.setattr(core, "WORKSPACE", ws)
+    monkeypatch.setattr(tools, "WORKSPACE", ws)
+    admin_pw = secrets.token_urlsafe(16)
+    monkeypatch.setattr(agent_app, "USER", "admin")
+    monkeypatch.setattr(agent_app, "PASS", admin_pw)
+    monkeypatch.delenv("MIYORI_EIS_READER_TOKENS", raising=False)
+    store.create_user("bob", secrets.token_urlsafe(16), role="member")
+
+    cli = TestClient(agent_app.app, headers={"X-Miyori-Request": "1"})
+    cli.cookies.set(agent_app.COOKIE_NAME, store.issue_auth_token("bob"))
+
+    assert cli.post("/api/chat", json={"text": "hi", "custom_tone": "t" * 2100}).status_code == 400
+    assert cli.post(
+        "/api/chat",
+        json={"text": "hi", "ephemeral": True, "history": [{"role": "user", "content": "x" * 100_000}] * 6},
+    ).status_code == 413
+    for bad_att in ("/etc/passwd", "Users/admin/secret.pdf", "~/secret.txt"):
+        assert cli.post(
+            "/api/chat",
+            json={"text": "hi", "attachments": [{"name": "a", "workspace_path": bad_att, "rel_path": bad_att}]},
+        ).status_code == 403
+
+    assert cli.post(
+        "/api/media/generate",
+        json={"mode": "video", "prompt": "cat", "width": 2048, "height": 2048},
+    ).status_code == 400
+
+    # v1_chat >16 images rejected before OOM amplification
+    many_imgs = [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}} for _ in range(17)]
+    assert cli.post(
+        "/v1/chat/completions",
+        auth=("admin", admin_pw),
+        json={"model": "m", "messages": [{"role": "user", "content": many_imgs}]},
+    ).status_code == 400
+
+    # EIS reader gate on /v1/models and /api/telemetry/prometheus
+    monkeypatch.setenv("MIYORI_EIS_READER_TOKENS", json.dumps({"reader_only": secrets.token_hex(12)}))
+    assert cli.get("/v1/models", auth=("admin", admin_pw)).status_code == 403
+    assert cli.get("/api/telemetry/prometheus").status_code == 403
+    monkeypatch.delenv("MIYORI_EIS_READER_TOKENS", raising=False)
+
+    # 10. workflows state overflow fails step cleanly instead of marking completed then cancelled
+    monkeypatch.setattr(store, "DB", tmp_path / "wf_rev.sqlite")
+    wf = workflows.create_workflow("admin", "overflow", [{"name": "s1", "max_attempts": 1}])
+
+    async def _overflow_exec(_step, st):
+        st["huge"] = "A" * (workflows.MAX_WORKFLOW_STATE_BYTES + 1024)
+        return {"ok": True}
+
+    done_wf = asyncio.run(workflows.resume_workflow(wf["id"], _overflow_exec, include_all=True))
+    assert done_wf is not None
+    assert done_wf["status"] == "failed"
+    assert "workflow state exceeds" in done_wf["error"]

@@ -647,9 +647,14 @@ def _url_origin(url: str) -> tuple[str, str, int] | None:
     return scheme, host, port
 
 
+_HTTP_NEG_NUMBER_RE = re.compile(r"^-[0-9]+(?:\.[0-9]+)?$")
+
+
 def _is_safe_http_arg_value(val: str) -> bool:
     if not val or ".." in val or "/" in val or "\\" in val:
         return False
+    if val.startswith("-"):
+        return bool(_HTTP_NEG_NUMBER_RE.fullmatch(val))
     return bool(_HTTP_SAFE_ARG_VALUE_RE.fullmatch(val))
 
 
@@ -796,6 +801,8 @@ def upsert_profile(model: str, spec: dict, *, from_http: bool = False) -> dict:
                 raise RegistryError("command backend profiles must be declared in profiles.json on disk")
             if "args" in clean and clean["args"] != current.get("args"):
                 clean["args"] = _validate_http_args(clean["args"], backend=new_backend)
+            elif exists and new_backend != cur_backend and current.get("args"):
+                _validate_http_args(current["args"], backend=new_backend)
             for pkey in ("model_path", "cwd", "mmproj", "drafter_path", "chat_template"):
                 if pkey in clean and clean[pkey] != current.get(pkey):
                     _validate_http_path(pkey, clean[pkey])

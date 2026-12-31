@@ -569,6 +569,7 @@ def guarded_get(url: str, max_bytes: int = 512_000, timeout: float = 30.0,
                             wbits = (16 + zlib.MAX_WBITS) if "gzip" in cenc else zlib.MAX_WBITS
                             decomp = zlib.decompressobj(wbits)
                             raw_read = 0
+                            first_chunk = True
                             try:
                                 for raw_chunk in response.iter_raw():
                                     if not raw_chunk:
@@ -577,14 +578,24 @@ def guarded_get(url: str, max_bytes: int = 512_000, timeout: float = 30.0,
                                     room = eff_max_bytes - collected
                                     if room <= 0:
                                         break
-                                    out_part = decomp.decompress(raw_chunk, room)
+                                    try:
+                                        out_part = decomp.decompress(raw_chunk, room)
+                                    except zlib.error:
+                                        if first_chunk and cenc == "deflate":
+                                            decomp = zlib.decompressobj(-zlib.MAX_WBITS)
+                                            out_part = decomp.decompress(raw_chunk, room)
+                                        else:
+                                            raise
+                                    first_chunk = False
                                     if out_part:
-                                        chunks.append(out_part)
-                                        collected += len(out_part)
+                                        take = out_part[:room]
+                                        chunks.append(take)
+                                        collected += len(take)
                                     if collected >= eff_max_bytes or raw_read >= eff_max_bytes:
                                         break
-                                if collected < eff_max_bytes:
-                                    tail_part = decomp.flush(eff_max_bytes - collected)
+                                room = eff_max_bytes - collected
+                                if room > 0:
+                                    tail_part = decomp.flush(room)[:room]
                                     if tail_part:
                                         chunks.append(tail_part)
                                         collected += len(tail_part)

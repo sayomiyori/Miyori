@@ -26,11 +26,12 @@ async def _body_size_cap(request: Request, call_next):
 
     raw_cl = (request.headers.get("content-length") or "").strip()
     if raw_cl:
-        if not raw_cl.isdigit():
+        if not (raw_cl.isascii() and raw_cl.isdigit()):
             return JSONResponse({"detail": "invalid content-length"}, status_code=400)
         if int(raw_cl) > MAX_BODY_BYTES:
             return JSONResponse({"detail": f"request body exceeds {MAX_BODY_BYTES} bytes"}, status_code=413)
     if request.method.upper() in ("POST", "PUT", "PATCH"):
+        orig_receive = request._receive  # type: ignore[attr-defined]
         chunks: list[bytes] = []
         total = 0
         async for chunk in request.stream():
@@ -49,7 +50,7 @@ async def _body_size_cap(request: Request, call_next):
             if not sent:
                 sent = True
                 return {"type": "http.request", "body": body_bytes, "more_body": False}
-            return {"type": "http.request", "body": b"", "more_body": False}
+            return await orig_receive()
 
         request._receive = _replay_receive  # type: ignore[attr-defined]
     return await call_next(request)

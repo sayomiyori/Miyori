@@ -701,6 +701,14 @@ def upscale_image(
         max_output_edge: Cap longest output side in pixels (default 4096, 0 = unlimited).
     """
     try:
+        req_scale = int(scale)
+        if not (1 <= req_scale <= 4):
+            return fail("scale must be between 1 and 4", scale=req_scale)
+        req_edge = int(max_output_edge)
+        if req_edge == 0:
+            req_edge = 4096
+        if not (256 <= req_edge <= 4096):
+            return fail("max_output_edge must be between 256 and 4096", max_output_edge=req_edge)
         target = _resolve_media_input(path)
         size = target.stat().st_size
         if size > _MAX_UPSCALE_INPUT_BYTES:
@@ -718,9 +726,9 @@ def upscale_image(
         m = (model or DEFAULT_UPSCALE_MODEL).strip()
         payload = {
             "model": m,
-            "scale": int(scale),
+            "scale": req_scale,
             "restore_blurry": bool(restore_blurry),
-            "max_output_edge": int(max_output_edge),
+            "max_output_edge": req_edge,
             "image_b64": base64.b64encode(raw).decode("ascii"),
             "return_b64": True,
         }

@@ -3618,7 +3618,11 @@ async def _run_turn_inner(
     if is_member and eff_perm not in ("safe_read", "no_shell", "ask"):
         eff_perm = "no_shell"
     disabled_set = {str(n).strip() for n in (disabled_tools or []) if str(n).strip()}
-    eff_ext_chars = max(2048, int(ctx_externalize_chars)) if ctx_externalize_chars is not None else CTX_EXTERNALIZE_CHARS
+    eff_ext_chars = (
+        max(2048, min(64000, int(ctx_externalize_chars)))
+        if ctx_externalize_chars is not None
+        else CTX_EXTERNALIZE_CHARS
+    )
 
     messages: list[dict] = [{
         "role": "system",

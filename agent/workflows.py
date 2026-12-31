@@ -503,6 +503,19 @@ async def resume_workflow(
                         step_state = copy.deepcopy(shared_state)
                     out = await executor(step, step_state)
                     t_end = time.time()
+                    changed_items = {
+                        k: copy.deepcopy(v)
+                        for k, v in step_state.items()
+                        if k not in before_snap or before_snap[k] != v
+                    }
+                    removed_keys = [k for k in before_snap.keys() if k not in step_state]
+                    async with state_lock:
+                        preview_state = copy.deepcopy(shared_state)
+                        preview_state.update(changed_items)
+                        for k in removed_keys:
+                            preview_state.pop(k, None)
+                        if len(json.dumps(preview_state, ensure_ascii=False).encode("utf-8")) > MAX_WORKFLOW_STATE_BYTES:
+                            raise ValueError(f"workflow state exceeds {MAX_WORKFLOW_STATE_BYTES} bytes")
                     saved = await asyncio.to_thread(
                         _update_step_status,
                         step["id"],
@@ -515,17 +528,9 @@ async def resume_workflow(
                     if not saved:
                         return False, "cancelled"
                     async with state_lock:
-                        merged_state = copy.deepcopy(shared_state)
-                        for k, v in step_state.items():
-                            if k not in before_snap or before_snap[k] != v:
-                                merged_state[k] = copy.deepcopy(v)
-                        for k in list(before_snap.keys()):
-                            if k not in step_state:
-                                merged_state.pop(k, None)
-                        if len(json.dumps(merged_state, ensure_ascii=False).encode("utf-8")) > MAX_WORKFLOW_STATE_BYTES:
-                            raise ValueError(f"workflow state exceeds {MAX_WORKFLOW_STATE_BYTES} bytes")
-                        shared_state.clear()
-                        shared_state.update(merged_state)
+                        shared_state.update(changed_items)
+                        for k in removed_keys:
+                            shared_state.pop(k, None)
                         snapshot_state = copy.deepcopy(shared_state)
                     await asyncio.to_thread(_set_workflow_status, wf_id, "running", error="", state=snapshot_state)
                     return True, ""
