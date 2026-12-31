@@ -966,7 +966,6 @@ export function AppShell() {
   );
 
   const handleNewThread = (forProjectId?: string) => {
-    runIdRef.current += 1;
     queuedPayloadRef.current = null;
     setQueuedFollowUp("");
     detachActiveStream();
@@ -982,10 +981,9 @@ export function AppShell() {
   };
 
   const handleOpenSession = async (session: SessionSummary) => {
-    const openRun = ++runIdRef.current;
     queuedPayloadRef.current = null;
     setQueuedFollowUp("");
-    detachActiveStream();
+    const openRun = detachActiveStream();
     setIsRunning(false);
     setTab("chat");
     setDrawerOpen(false);

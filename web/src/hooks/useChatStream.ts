@@ -95,13 +95,14 @@ export function useChatStream({
   );
 
   const detachActiveStream = useCallback(() => {
-    runIdRef.current += 1;
+    const nextRun = ++runIdRef.current;
     abortRef.current?.abort();
     abortRef.current = null;
     activeTurnIdRef.current = "";
     setBgTurnId("");
     setPendingApprovals([]);
     useRuntimeStore.getState().patchLiveStream({ active: false });
+    return nextRun;
   }, [abortRef, activeTurnIdRef, runIdRef, setBgTurnId, setPendingApprovals]);
 
   const cancelActiveRun = useCallback(

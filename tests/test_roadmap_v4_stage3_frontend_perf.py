@@ -80,6 +80,7 @@ def test_app_shell_avoids_waterfalls_and_render_body_serialization():
     assert "mediaLoadedRef" in shell
     assert "mediaInFlightRef" in shell
     assert "resetRuntime()" in shell
+    assert "const openRun = detachActiveStream();" in shell
     assert "Promise.all([" in shell
     assert "api.getMessages(" in shell
     assert "api.listApprovals(" in shell
