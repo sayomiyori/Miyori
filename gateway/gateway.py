@@ -19,6 +19,15 @@ import os
 import signal
 import sys
 import weakref
+from pathlib import Path
+
+try:
+    from models.net_utils import is_loopback_ip as _is_loopback_ip
+except ImportError:  # running directly as `python gateway/gateway.py` under systemd
+    _REPO_ROOT = str(Path(__file__).resolve().parents[1])
+    if _REPO_ROOT not in sys.path:
+        sys.path.insert(0, _REPO_ROOT)
+    from models.net_utils import is_loopback_ip as _is_loopback_ip
 
 LISTEN_HOST = os.environ.get("MIYORI_GW_HOST", "127.0.0.1")
 LISTEN_PORT = int(os.environ.get("MIYORI_GW_PORT", "8775"))
@@ -93,9 +102,6 @@ def _parse_valid_ip(raw: str) -> str:
     if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
         addr = addr.ipv4_mapped
     return str(addr)
-
-
-from models.net_utils import is_loopback_ip as _is_loopback_ip
 
 
 def rewrite(header: bytes, client_ip: str = "") -> tuple[bytes, tuple[str, int]] | None:

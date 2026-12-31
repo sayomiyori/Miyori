@@ -6,14 +6,14 @@ Last reviewed: 2026-12-31 (post Roadmap v4 hardening).
 
 Miyori runs as a self-hosted single-host AI workspace behind a TLS/loopback reverse proxy:
 
-1. **External / LAN Client Boundary (`gateway/gateway.py` on `:8443`):**
+1. **External / LAN Client Boundary (`gateway/gateway.py` on `:8775`, behind TLS `:8443`):**
    - Terminates client sessions, enforces HTTP framing caps, connection/idle limits, security headers (`X-Frame-Options`, `Content-Security-Policy`, `X-Content-Type-Options`, `Referrer-Policy`, `Permissions-Policy`), `AuthRateLimiter`, and `Secure`/`HttpOnly`/`SameSite` cookies.
-   - Proxies requests to local services on `127.0.0.1` only: Miyori Studio PWA (`web/` on `:8080`), Agent API (`agent/app.py` on `:9444`), and Model Hub (`hub/app.py` on `:9445`).
+   - Proxies requests to local services on `127.0.0.1` only: Miyori Studio PWA (`web/` on `:8080`), Agent API (`agent/app.py` on `:9444`), and Model Hub (`hub/app.py` on `:9443`).
 2. **Application and Session Boundary (`agent/`, `hub/`, `web/`):**
    - Separates `admin` and `member` accounts with per-user SQLite ownership checks (`sessions`, `messages`, `memories`, `projects`, `turns`, `device_pairings`) and per-user workspace/media sandboxes.
    - Enforces the 524K context policy (ADR-0002): requests that exceed the active model window are rejected explicitly rather than silently truncated.
 3. **Loopback Engine and Tool Sidecar Boundary (`models/`, `config/mcp/`, `traceproxy/`, `bin/`):**
-   - Local LLM engines (`seppia` / `vllm` / `llama-server` on GPU 0 `:8003`), Media Router (`:8180` on GPU 2), StudioFlow/BiRefNet workers (`:8190`, `:8191`), Retrieval (`:9110`), Traceproxy (`:9090`), and Dockerized Streamable-HTTP MCP sidecars (`:9100-9106`) bind strictly to `127.0.0.1` (never `0.0.0.0` on host network).
+   - Local LLM engines (`seppia` / `vllm` / `llama-server` on GPU 0 `:8003`), Media Router (`:8180` on GPU 2), BiRefNet BG (`:8189`), StudioFlow-2K (`:8190`), `qwen3-tts` (`:8191`), Retrieval (`:9110`), Traceproxy (`:9090`), and Dockerized Streamable-HTTP MCP sidecars (`:9100-9106`) bind strictly to `127.0.0.1` (never `0.0.0.0` on host network).
    - GPU 1 is hardware-excluded by policy (ADR-0009) across `models/registry.py`, `profiles.json`, Hub UI, and GPU workers.
 
 ## 2. Protected Assets
@@ -47,7 +47,7 @@ Miyori runs as a self-hosted single-host AI workspace behind a TLS/loopback reve
 
 ### 3.5 Supply Chain
 - `web/package.json` pins exact semver ranges (zero `"latest"`) with `postcss` security override `>= 8.5.23`.
-- All Dockerfiles and `docker-compose.yml` files under `config/` pin images by immutable `@sha256` digests; MCP containers drop all Linux capabilities (`cap_drop: [ALL]`), run non-root, and set `no-new-privileges`, `mem_limit`, `pids_limit`, and `healthcheck`.
+- All Dockerfiles and `docker-compose.yml` files under `config/` pin images by immutable `@sha256` digests; the 6 Miyori Python MCP sidecars run non-root with `cap_drop: [ALL]`, `no-new-privileges`, `mem_limit`, `pids_limit`, and `healthcheck`, while `mcp-browser` uses the digest-pinned upstream Playwright MCP image with capability and resource limits.
 - `config/mcp/servers.json` avoids host runtime `npx -y` package downloads.
 - Secret redaction covers case-insensitive env/token patterns across logs, approvals, and `.gitguardian.yaml` tracks repository scanning hygiene.
 

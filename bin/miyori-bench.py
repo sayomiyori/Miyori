@@ -477,13 +477,17 @@ def render_markdown(report: dict[str, Any]) -> str:
 
 def _load_default_env() -> None:
     """Load MIYORI_ENV_FILE or standard miyori.env defaults so CLI works outside systemd."""
-    if os.environ.get("PYTEST_CURRENT_TEST") and not os.environ.get("MIYORI_ENV_FILE"):
+    explicit_env = os.environ.get("MIYORI_ENV_FILE")
+    if os.environ.get("PYTEST_CURRENT_TEST") and not explicit_env:
         return
-    candidates = [
-        os.environ.get("MIYORI_ENV_FILE"),
-        ROOT / "config" / "miyori" / "miyori.env",
-        ROOT / "config" / "miyori.env",
-    ]
+    candidates: list[str | Path] = (
+        [explicit_env]
+        if explicit_env
+        else [
+            ROOT / "config" / "miyori" / "miyori.env",
+            ROOT / "config" / "miyori.env",
+        ]
+    )
     for item in candidates:
         if not item:
             continue

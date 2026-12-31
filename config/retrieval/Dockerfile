@@ -14,7 +14,7 @@ RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g; s|http://security.
 
 WORKDIR /app
 COPY requirements.lock /app/requirements.lock
-RUN pip install --require-hashes -r /app/requirements.lock
+RUN pip install --require-hashes --no-deps -r /app/requirements.lock
 
 COPY server.py /app/server.py
 
