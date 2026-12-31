@@ -108,29 +108,40 @@ export async function proxyToUpstream(
     return proxyErrorJson("origin not allowed", 403);
   }
 
-  for (const seg of pathParts) {
-    let decoded = seg;
+  const incomingUrl = new URL(req.url);
+  const rawSegments = incomingUrl.pathname.split("/").filter(Boolean);
+  for (const rawSeg of rawSegments) {
+    let singleDecoded = rawSeg;
     try {
-      decoded = decodeURIComponent(seg);
+      singleDecoded = decodeURIComponent(rawSeg);
     } catch {
       return proxyErrorJson("invalid path segment", 400);
     }
+    if (
+      rawSeg === "." ||
+      rawSeg === ".." ||
+      singleDecoded === "." ||
+      singleDecoded === ".." ||
+      singleDecoded.includes("/") ||
+      singleDecoded.includes("\\") ||
+      singleDecoded.includes("\0")
+    ) {
+      return proxyErrorJson("invalid path segment", 400);
+    }
+  }
+  for (const seg of pathParts) {
     if (
       seg === "." ||
       seg === ".." ||
       seg.includes("/") ||
       seg.includes("\\") ||
-      decoded === "." ||
-      decoded === ".." ||
-      decoded.includes("/") ||
-      decoded.includes("\\")
+      seg.includes("\0")
     ) {
       return proxyErrorJson("invalid path segment", 400);
     }
   }
 
   const base = (process.env[envKey] || fallback).replace(/\/$/, "");
-  const incomingUrl = new URL(req.url);
   const subPath = pathParts.length > 0 ? "/" + pathParts.map(encodeURIComponent).join("/") : "/";
   const target = `${base}${subPath}${incomingUrl.search}`;
 
