@@ -5,8 +5,9 @@ Runs behind a LAN bind or a reverse proxy with HTTP Basic auth.
 from __future__ import annotations
 
 import asyncio
-from contextlib import closing
+from contextlib import asynccontextmanager, closing, suppress
 import hmac
+import http.cookiejar
 import ipaddress
 import json
 import os
@@ -38,13 +39,23 @@ except ImportError:  # running as a script, outside the package
     import model_tests  # type: ignore[no-redef]
 
 try:
-    from agent.security import auth_limiter, check_csrf, is_local_url as _is_local_url
+    from agent.security import auth_limiter, check_csrf, is_local_url as _is_local_url, noop_cookie_jar as _noop_cookie_jar
 except ImportError:  # running as a script from hub/, not as a module
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     try:
-        from agent.security import auth_limiter, check_csrf, is_local_url as _is_local_url  # type: ignore[no-redef]
+        from agent.security import auth_limiter, check_csrf, is_local_url as _is_local_url, noop_cookie_jar as _noop_cookie_jar  # type: ignore[no-redef]
     except ImportError:
         from agent.security import auth_limiter, check_csrf  # type: ignore[no-redef]
+
+        class _LocalNoopCookiePolicy(http.cookiejar.DefaultCookiePolicy):
+            def set_ok(self, cookie, request) -> bool:
+                return False
+
+            def return_ok(self, cookie, request) -> bool:
+                return False
+
+        def _noop_cookie_jar() -> http.cookiejar.CookieJar:
+            return http.cookiejar.CookieJar(policy=_LocalNoopCookiePolicy())
 
         def _is_local_url(url: str) -> bool:
             try:
@@ -73,6 +84,49 @@ HUB_SCHEMA_VERSION = 1
 _DB_LOCK = threading.Lock()
 _INITIALIZED_DBS: set[str] = set()
 _BENCH_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = weakref.WeakKeyDictionary()
+_ORIG_ASYNC_CLIENT = httpx.AsyncClient
+_HTTP_CLIENTS: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, dict[tuple[bool, str], httpx.AsyncClient]
+] = weakref.WeakKeyDictionary()
+
+
+@asynccontextmanager
+async def _http_client(base: str, kind: str = "probe"):
+    trust_env = not _is_local_url(base)
+    timeout: float | httpx.Timeout = 4.0 if kind == "probe" else httpx.Timeout(10, read=240)
+    if httpx.AsyncClient is not _ORIG_ASYNC_CLIENT:
+        async with httpx.AsyncClient(timeout=timeout, trust_env=trust_env) as cli:
+            yield cli
+        return
+    loop = asyncio.get_running_loop()
+    pool = _HTTP_CLIENTS.get(loop)
+    if pool is None:
+        pool = {}
+        _HTTP_CLIENTS[loop] = pool
+    key = (trust_env, kind)
+    cli = pool.get(key)
+    if cli is None or cli.is_closed:
+        cli = _ORIG_ASYNC_CLIENT(
+            timeout=timeout,
+            trust_env=trust_env,
+            cookies=_noop_cookie_jar(),
+            limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
+        )
+        pool[key] = cli
+    yield cli
+
+
+async def shutdown_http_clients() -> None:
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    pool = _HTTP_CLIENTS.pop(loop, None)
+    if not pool:
+        return
+    for cli in list(pool.values()):
+        with suppress(Exception):
+            await cli.aclose()
 
 
 def _bench_lock() -> asyncio.Lock:
@@ -126,7 +180,15 @@ BENCH_PROMPT = (
     "handling and a docstring."
 )
 
-app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    try:
+        yield
+    finally:
+        await shutdown_http_clients()
+
+
+app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=_lifespan)
 security = HTTPBasic(auto_error=False)
 
 
@@ -286,7 +348,7 @@ async def probe(target: dict) -> dict:
     headers = _target_headers(target)
     base = str(target["base"]).rstrip("/")
     try:
-        async with httpx.AsyncClient(timeout=4, trust_env=not _is_local_url(base)) as cli:
+        async with _http_client(base, "probe") as cli:
             r = await cli.get(f"{base}/v1/models", headers=headers)
             if r.status_code == 200:
                 info["online"] = True
@@ -341,10 +403,7 @@ async def bench(target: dict) -> dict:
 
         async def _stream_once(req_payload: dict) -> None:
             nonlocal ttft, chunks, text, prompt_tps, predicted_tps, usage
-            async with httpx.AsyncClient(
-                timeout=httpx.Timeout(10, read=240),
-                trust_env=not _is_local_url(base),
-            ) as cli:
+            async with _http_client(base, "bench") as cli:
                 async with cli.stream("POST", f"{base}/v1/chat/completions",
                                       json=req_payload, headers=headers) as resp:
                     if resp.status_code != 200:
@@ -437,9 +496,11 @@ async def healthz() -> dict:
 
 @app.get("/api/state")
 async def api_state(_: str = Depends(auth)) -> JSONResponse:
-    cards = [await probe(t) for t in TARGETS]
-    gpu_rows = await asyncio.to_thread(gpu)
-    return JSONResponse({"cards": cards, "gpu": gpu_rows, "links": LINKS,
+    cards, gpu_rows = await asyncio.gather(
+        asyncio.gather(*(probe(t) for t in TARGETS)),
+        asyncio.to_thread(gpu),
+    )
+    return JSONResponse({"cards": list(cards), "gpu": gpu_rows, "links": LINKS,
                          "workspace": {}, "ts": time.time()})
 
 

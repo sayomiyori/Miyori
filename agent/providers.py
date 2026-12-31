@@ -14,10 +14,55 @@ import threading
 import time
 from pathlib import Path
 from typing import Any, Awaitable, Callable
+import weakref
 
 import httpx
 
 from . import security
+
+_ORIG_ASYNC_CLIENT = httpx.AsyncClient
+_HTTP_CLIENTS: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, dict[tuple[bool, str], httpx.AsyncClient]
+] = weakref.WeakKeyDictionary()
+
+
+@contextlib.asynccontextmanager
+async def _http_client(base: str, kind: str = "stream"):
+    trust_env = not _is_local_url(base)
+    timeout: float | httpx.Timeout = 20.0 if kind == "probe" else httpx.Timeout(20, read=600)
+    if httpx.AsyncClient is not _ORIG_ASYNC_CLIENT:
+        async with httpx.AsyncClient(timeout=timeout, trust_env=trust_env) as cli:
+            yield cli
+        return
+    loop = asyncio.get_running_loop()
+    pool = _HTTP_CLIENTS.get(loop)
+    if pool is None:
+        pool = {}
+        _HTTP_CLIENTS[loop] = pool
+    key = (trust_env, kind)
+    cli = pool.get(key)
+    if cli is None or cli.is_closed:
+        cli = _ORIG_ASYNC_CLIENT(
+            timeout=timeout,
+            trust_env=trust_env,
+            cookies=security.noop_cookie_jar(),
+            limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
+        )
+        pool[key] = cli
+    yield cli
+
+
+async def shutdown_http_clients() -> None:
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    pool = _HTTP_CLIENTS.pop(loop, None)
+    if not pool:
+        return
+    for cli in list(pool.values()):
+        with contextlib.suppress(Exception):
+            await cli.aclose()
 
 ROOT = Path(os.environ.get("MIYORI_ROOT", Path.home() / "miyori"))
 
@@ -497,7 +542,7 @@ async def test_provider_connection(provider_id: str) -> dict[str, Any]:
                 return list(fresh_prov["models"])
         return trimmed
 
-    async with httpx.AsyncClient(timeout=20, trust_env=not _is_local_url(base)) as cli:
+    async with _http_client(base, "probe") as cli:
         if protocol == "anthropic":
             headers = {"anthropic-version": "2023-06-01"}
             if api_key:
@@ -753,10 +798,13 @@ async def stream_anthropic(
     reasoning_buf_len = 0
     last_r_flush = time.perf_counter()
     tool_blocks: dict[int, dict] = {}
+    tool_arg_chunks: dict[int, list[str]] = {}
     thinking_blocks_map: dict[int, dict] = {}
+    thinking_chunks: dict[int, list[str]] = {}
+    signature_chunks: dict[int, list[str]] = {}
     usage: dict[str, Any] = {}
 
-    async with httpx.AsyncClient(timeout=httpx.Timeout(20, read=600), trust_env=not _is_local_url(base)) as cli:
+    async with _http_client(base, "stream") as cli:
         async with cli.stream("POST", url, json=body, headers=headers) as resp:
             if resp.status_code != 200:
                 raw = (await resp.aread())[:400].decode("utf-8", "replace")
@@ -793,15 +841,22 @@ async def stream_anthropic(
                             "type": "function",
                             "function": {"name": tool_name, "arguments": ""},
                         }
+                        tool_arg_chunks[idx] = []
                         if on_tool_prepare is not None and tool_name:
                             await on_tool_prepare(tool_name)
                     elif cb_type == "thinking":
+                        init_thinking = str(cb.get("thinking") or "")
+                        init_sig = str(cb.get("signature") or "")
                         thinking_blocks_map[idx] = {
                             "type": "thinking",
-                            "thinking": str(cb.get("thinking") or ""),
-                            "signature": str(cb.get("signature") or ""),
+                            "thinking": "",
+                            "signature": "",
                         }
+                        thinking_chunks[idx] = [init_thinking] if init_thinking else []
+                        signature_chunks[idx] = [init_sig] if init_sig else []
                     elif cb_type == "redacted_thinking":
+                        thinking_chunks.pop(idx, None)
+                        signature_chunks.pop(idx, None)
                         thinking_blocks_map[idx] = {
                             "type": "redacted_thinking",
                             "data": str(cb.get("data") or ""),
@@ -825,8 +880,8 @@ async def stream_anthropic(
                                     last_c_flush = now_c
                     elif dtype == "thinking_delta":
                         tpiece = str(delta.get("thinking") or "")
-                        if idx in thinking_blocks_map and thinking_blocks_map[idx].get("type") == "thinking":
-                            thinking_blocks_map[idx]["thinking"] += tpiece
+                        if idx in thinking_chunks and tpiece:
+                            thinking_chunks[idx].append(tpiece)
                         if tpiece:
                             reasoning.append(tpiece)
                             if on_reasoning is not None:
@@ -838,11 +893,14 @@ async def stream_anthropic(
                                     reasoning_buf.clear()
                                     reasoning_buf_len = 0
                                     last_r_flush = now_r
-                    elif dtype == "signature_delta" and idx in thinking_blocks_map:
-                        if thinking_blocks_map[idx].get("type") == "thinking":
-                            thinking_blocks_map[idx]["signature"] += str(delta.get("signature") or "")
-                    elif dtype == "input_json_delta" and idx in tool_blocks:
-                        tool_blocks[idx]["function"]["arguments"] += str(delta.get("partial_json") or "")
+                    elif dtype == "signature_delta" and idx in signature_chunks:
+                        sig_piece = str(delta.get("signature") or "")
+                        if sig_piece:
+                            signature_chunks[idx].append(sig_piece)
+                    elif dtype == "input_json_delta" and idx in tool_arg_chunks:
+                        arg_piece = str(delta.get("partial_json") or "")
+                        if arg_piece:
+                            tool_arg_chunks[idx].append(arg_piece)
 
     if on_reasoning is not None and reasoning_buf:
         await on_reasoning("".join(reasoning_buf))
@@ -850,6 +908,16 @@ async def stream_anthropic(
     if on_content is not None and content_buf:
         await on_content("".join(content_buf))
         content_buf.clear()
+
+    for k, chunks in tool_arg_chunks.items():
+        if chunks:
+            tool_blocks[k]["function"]["arguments"] = "".join(chunks)
+    for k, chunks in thinking_chunks.items():
+        if chunks:
+            thinking_blocks_map[k]["thinking"] = "".join(chunks)
+    for k, chunks in signature_chunks.items():
+        if chunks:
+            thinking_blocks_map[k]["signature"] = "".join(chunks)
 
     calls = [tool_blocks[k] for k in sorted(tool_blocks)]
     signed_thinking = [

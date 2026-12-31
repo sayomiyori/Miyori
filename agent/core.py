@@ -59,6 +59,45 @@ APPROVAL_TIMEOUT = max(0.05, float(os.environ.get("MIYORI_APPROVAL_TIMEOUT", "12
 LOCAL_MAX_CONCURRENT = max(1, int(os.environ.get("MIYORI_LOCAL_CONCURRENCY", "5")))
 BUSY_RETRY_MAX = max(0, int(os.environ.get("MIYORI_BUSY_RETRY_MAX", "4")))
 _LOCAL_SEMS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = weakref.WeakKeyDictionary()
+_ORIG_ASYNC_CLIENT = httpx.AsyncClient
+_HTTP_CLIENTS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[bool, httpx.AsyncClient]] = weakref.WeakKeyDictionary()
+
+
+@contextlib.asynccontextmanager
+async def _http_client(url: str):
+    trust_env = not providers_mod._is_local_url(url)
+    if httpx.AsyncClient is not _ORIG_ASYNC_CLIENT:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(20, read=900), trust_env=trust_env) as cli:
+            yield cli
+        return
+    loop = asyncio.get_running_loop()
+    pool = _HTTP_CLIENTS.get(loop)
+    if pool is None:
+        pool = {}
+        _HTTP_CLIENTS[loop] = pool
+    cli = pool.get(trust_env)
+    if cli is None or cli.is_closed:
+        cli = _ORIG_ASYNC_CLIENT(
+            timeout=httpx.Timeout(20, read=900),
+            trust_env=trust_env,
+            cookies=providers_mod.security.noop_cookie_jar(),
+            limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
+        )
+        pool[trust_env] = cli
+    yield cli
+
+
+async def shutdown_http_clients() -> None:
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    pool = _HTTP_CLIENTS.pop(loop, None)
+    if not pool:
+        return
+    for cli in list(pool.values()):
+        with contextlib.suppress(Exception):
+            await cli.aclose()
 
 
 def _local_semaphore() -> asyncio.Semaphore:
@@ -1339,6 +1378,7 @@ async def _chat_stream(messages: list[dict], schema: list[dict],
     think_splitter = _InlineThinkSplitter(allow_unopened_close=allow_unopened)
     saw_structured_think = False
     calls: list[dict] = []
+    call_arg_chunks: list[list[str]] = []
     announced_tools: set[int] = set()
     usage: dict[str, Any] = {}
     t_req = time.perf_counter()
@@ -1384,7 +1424,7 @@ async def _chat_stream(messages: list[dict], schema: list[dict],
         tp = observability.current_traceparent()
         if tp:
             headers["traceparent"] = tp
-        async with httpx.AsyncClient(timeout=httpx.Timeout(20, read=900), trust_env=not providers_mod._is_local_url(url)) as cli:
+        async with _http_client(url) as cli:
             for attempt in range(BUSY_RETRY_MAX + 1):
                 if cancel_ev is not None and cancel_ev.is_set():
                     raise asyncio.CancelledError()
@@ -1466,7 +1506,7 @@ async def _chat_stream(messages: list[dict], schema: list[dict],
                                     elif (
                                         fn_name
                                         and calls[-1]["function"]["name"]
-                                        and (calls[-1]["function"]["arguments"] or len(delta_tcs) > 1)
+                                        and (call_arg_chunks[-1] or len(delta_tcs) > 1)
                                     ):
                                         idx = len(calls)
                                     else:
@@ -1474,13 +1514,14 @@ async def _chat_stream(messages: list[dict], schema: list[dict],
                                 while len(calls) <= idx:
                                     calls.append({"id": "", "type": "function",
                                                   "function": {"name": "", "arguments": ""}})
+                                    call_arg_chunks.append([])
                                 slot = calls[idx]
                                 if tc.get("id"):
                                     slot["id"] = tc["id"]
                                 if fn.get("name"):
                                     slot["function"]["name"] += fn["name"]
                                 if fn.get("arguments"):
-                                    slot["function"]["arguments"] += fn["arguments"]
+                                    call_arg_chunks[idx].append(fn["arguments"])
                                 if (
                                     eff_on_tool_prepare is not None
                                     and idx not in announced_tools
@@ -1491,6 +1532,8 @@ async def _chat_stream(messages: list[dict], schema: list[dict],
                                     await eff_on_tool_prepare(slot["function"]["name"])
                     break
     for i, slot in enumerate(calls):
+        if call_arg_chunks[i]:
+            slot["function"]["arguments"] = "".join(call_arg_chunks[i])
         if not slot.get("id"):
             slot["id"] = f"call_{i}"
     if think_splitter._buf:
@@ -1578,7 +1621,19 @@ def _estimate_text_tokens(text: str) -> float:
     )
 
 
-def estimate_tokens(messages: list[dict], schema: list[dict] | None = None) -> int:
+def _estimate_schema_tokens(schema: list[dict] | None) -> float:
+    """Estimate tool-schema tokens once per turn to avoid repeated json.dumps(schema)."""
+    if not schema:
+        return 0.0
+    return _estimate_text_tokens(json.dumps(schema, ensure_ascii=False))
+
+
+def estimate_tokens(
+    messages: list[dict],
+    schema: list[dict] | None = None,
+    *,
+    schema_tokens: float | int | None = None,
+) -> int:
     """Conservative prompt size estimate, used for the context policy only."""
     tok_est = 0.0
     images = 0
@@ -1597,8 +1652,10 @@ def estimate_tokens(messages: list[dict], schema: list[dict] | None = None) -> i
             tok_est += _estimate_text_tokens(json.dumps(rest, ensure_ascii=False)) + (16.0 / max(CHARS_PER_TOKEN, 1.0))
         else:
             tok_est += _estimate_text_tokens(json.dumps(msg, ensure_ascii=False))
-    if schema:
-        tok_est += _estimate_text_tokens(json.dumps(schema, ensure_ascii=False))
+    if schema_tokens is not None:
+        tok_est += float(schema_tokens)
+    elif schema:
+        tok_est += _estimate_schema_tokens(schema)
     return int(tok_est) + images * IMAGE_TOKENS_ESTIMATE + 16
 
 
@@ -1629,7 +1686,9 @@ def _working_context_for(model: str, api_ctx_max: int | None = None) -> int:
 def _context_budget(model: str, messages: list[dict],
                     desired_max_tokens: int | None = None,
                     api_ctx_max: int | None = None,
-                    schema: list[dict] | None = None) -> tuple[int, str | None]:
+                    schema: list[dict] | None = None,
+                    prompt_tokens: int | None = None,
+                    schema_tokens: float | int | None = None) -> tuple[int, str | None]:
     """Return (max_tokens_we_may_ask_for, error). Enforces the 512K platform policy.
 
     A model's capacity can be higher or lower than the normal working window.
@@ -1640,9 +1699,21 @@ def _context_budget(model: str, messages: list[dict],
     eff_desired = opts.get("desired_max_tokens") if desired_max_tokens is None else desired_max_tokens
     eff_api_ctx = opts.get("api_ctx_max") if api_ctx_max is None else api_ctx_max
     eff_schema = opts.get("schema") if schema is None else schema
+    eff_schema_toks = opts.get("schema_tokens") if (schema is None and schema_tokens is None) else schema_tokens
     eff_max = MAX_TOKENS if eff_desired is None else int(eff_desired)
     ctx_max = _working_context_for(model, api_ctx_max=eff_api_ctx)
-    prompt = estimate_tokens(messages, schema=eff_schema) if eff_schema else estimate_tokens(messages)
+    if prompt_tokens is not None:
+        prompt = int(prompt_tokens)
+    else:
+        cached = opts.get("_cached_est") if schema is None and schema_tokens is None else None
+        if cached is not None and cached[0] is messages and cached[1] == len(messages):
+            prompt = int(cached[2])
+        elif eff_schema_toks is not None:
+            prompt = estimate_tokens(messages, schema_tokens=eff_schema_toks)
+        elif eff_schema:
+            prompt = estimate_tokens(messages, schema=eff_schema)
+        else:
+            prompt = estimate_tokens(messages)
     available = ctx_max - prompt
     if available < 256:
         return 0, (f"context_exceeds_model_limit: prompt about {prompt} tokens, "
@@ -1746,9 +1817,14 @@ def _effective_prompt_tokens(
     last_prompt_tokens: int,
     last_est_tokens: int,
     schema: list[dict] | None = None,
+    *,
+    precomputed_est: int | None = None,
+    schema_tokens: float | int | None = None,
 ) -> int:
     """Calibrate char-based token estimate using the latest engine-reported prompt_tokens."""
-    est = estimate_tokens(messages, schema=schema)
+    est = int(precomputed_est) if precomputed_est is not None else estimate_tokens(
+        messages, schema=schema, schema_tokens=schema_tokens,
+    )
     if last_prompt_tokens > 0 and last_est_tokens > 0:
         return max(est, last_prompt_tokens + max(0, est - last_est_tokens))
     return est
@@ -2004,13 +2080,18 @@ async def compact_session(session_id: str, model: str | None = None, mode: str =
         raise RuntimeError("compaction is already in progress for this session")
     _active_compactions.add(session_id)
     try:
-        eis_chat = (
-            bool(preserve_eis_transcript)
-            if preserve_eis_transcript is not None
-            else store.is_eis_session(session_id)
-        )
-        snap_max_id = store.max_message_id(session_id)
-        hist = store.history(session_id, limit=100_000, eis_chat=eis_chat)
+        def _load_compact_inputs() -> tuple[bool, int, list[dict], dict[str, Any] | None]:
+            eis = (
+                bool(preserve_eis_transcript)
+                if preserve_eis_transcript is not None
+                else store.is_eis_session(session_id)
+            )
+            max_id = store.max_message_id(session_id)
+            hist_rows = store.history(session_id, limit=100_000, eis_chat=eis)
+            state_row = store.get_session_state(session_id)
+            return eis, max_id, hist_rows, state_row
+
+        eis_chat, snap_max_id, hist, sstate = await asyncio.to_thread(_load_compact_inputs)
         older, tail = _split_preserving_tool_pairs(hist, keep_tail=keep_tail)
         if not older:
             return {"ok": True, "compacted": False, "before": len(hist), "after": len(hist), "saved_memories": []}
@@ -2023,7 +2104,6 @@ async def compact_session(session_id: str, model: str | None = None, mode: str =
             except model_registry.RegistryError:
                 pass
         before_tokens = estimate_tokens(hist)
-        sstate = store.get_session_state(session_id)
         opts_tok = _TURN_OPTS.set({
             "session_id": session_id,
             "protocol": protocol,
@@ -2039,43 +2119,47 @@ async def compact_session(session_id: str, model: str | None = None, mode: str =
         pinned_block = _format_pinned_state_block(_preview_session_state(sstate, extracted))
         summary = "[Manual /compact checkpoint]\n" + (pinned_block + "\n\n" if pinned_block else "") + (parsed_summary or "(empty summary)")
         after_tokens = estimate_tokens([{"role": "assistant", "content": summary}, *tail])
-        if eis_chat:
-            counts = store.save_eis_compaction_checkpoint(
-                session_id, summary, keep_tail=len(tail), max_id=snap_max_id,
+
+        def _commit_compact_outputs() -> dict[str, Any]:
+            if eis_chat:
+                counts = store.save_eis_compaction_checkpoint(
+                    session_id, summary, keep_tail=len(tail), max_id=snap_max_id,
+                )
+            else:
+                counts = store.replace_with_summary(
+                    session_id, summary, keep_tail=len(tail),
+                    extra_meta={"mode": mode, "tier": "summary", "before_tokens": before_tokens, "after_tokens": after_tokens},
+                    max_id=snap_max_id,
+                )
+            did_compact = bool(counts.get("compacted", counts["after"] < counts["before"]))
+            if not did_compact:
+                return {
+                    "ok": True, "compacted": False, "before": counts["before"], "after": counts["after"],
+                    "saved_memories": [],
+                }
+            store.upsert_session_state(
+                session_id,
+                constraints=extracted["constraints"] or None,
+                next_steps=extracted["next_steps"] or None,
+                increment_compactions=True,
             )
-        else:
-            counts = store.replace_with_summary(
-                session_id, summary, keep_tail=len(tail),
-                extra_meta={"mode": mode, "tier": "summary", "before_tokens": before_tokens, "after_tokens": after_tokens},
-                max_id=snap_max_id,
-            )
-        did_compact = bool(counts.get("compacted", counts["after"] < counts["before"]))
-        if not did_compact:
+            sess = store.get_session(session_id) or {}
+            scope = (sess.get("project_id") or "").strip() or "global"
+            sess_owner = str(sess.get("owner") or "")
+            sess_allow_leg = (not sess_owner) or (sess_owner == os.environ.get("MIYORI_USER", "miyori"))
+            saved_mems = [
+                m for f in candidates
+                if (m := store.add_memory_if_new(f, scope=scope, owner=sess_owner, allow_legacy=sess_allow_leg)) is not None
+            ]
+            store.save_compaction_snapshot(session_id, mode, "summary", before_tokens, after_tokens, summary, older)
             return {
-                "ok": True, "compacted": False, "before": counts["before"], "after": counts["after"],
-                "saved_memories": [],
+                "ok": True, "compacted": True, "mode": mode, "tier": "summary",
+                "before_tokens": before_tokens, "after_tokens": after_tokens,
+                "saved_memories": saved_mems, "summary": summary,
+                "before": counts["before"], "after": counts["after"],
             }
-        store.upsert_session_state(
-            session_id,
-            constraints=extracted["constraints"] or None,
-            next_steps=extracted["next_steps"] or None,
-            increment_compactions=True,
-        )
-        sess = store.get_session(session_id) or {}
-        scope = (sess.get("project_id") or "").strip() or "global"
-        sess_owner = str(sess.get("owner") or "")
-        sess_allow_leg = (not sess_owner) or (sess_owner == os.environ.get("MIYORI_USER", "miyori"))
-        saved_mems = [
-            m for f in candidates
-            if (m := store.add_memory_if_new(f, scope=scope, owner=sess_owner, allow_legacy=sess_allow_leg)) is not None
-        ]
-        store.save_compaction_snapshot(session_id, mode, "summary", before_tokens, after_tokens, summary, older)
-        return {
-            "ok": True, "compacted": True, "mode": mode, "tier": "summary",
-            "before_tokens": before_tokens, "after_tokens": after_tokens,
-            "saved_memories": saved_mems, "summary": summary,
-            "before": counts["before"], "after": counts["after"],
-        }
+
+        return await asyncio.to_thread(_commit_compact_outputs)
     finally:
         _active_compactions.discard(session_id)
 
@@ -2090,14 +2174,19 @@ async def _auto_compress_if_needed(session_id: str, messages: list[dict], emit: 
                                     tier_override: str | None = None,
                                     schema: list[dict] | None = None,
                                     extra_touched_files: Iterable[str] | None = None,
-                                    compact_state: dict[str, int] | None = None) -> list[dict]:
+                                    compact_state: dict[str, int] | None = None,
+                                    precomputed_est: int | None = None,
+                                    schema_tokens: float | int | None = None) -> list[dict]:
     """Multi-tier non-silent auto-compression above threshold; never alters index-0 system prompt."""
     if not AUTO_COMPACT_ENABLED or len(messages) < 3:
         return messages
     max_ctx = _working_context_for(model_name, api_ctx_max=api_ctx_max)
     if max_ctx is None:
         return messages
-    est_tokens = estimate_tokens(messages, schema=schema)
+    eff_schema_toks = _estimate_schema_tokens(schema) if (schema_tokens is None and schema) else schema_tokens
+    est_tokens = int(precomputed_est) if precomputed_est is not None else estimate_tokens(
+        messages, schema=schema, schema_tokens=eff_schema_toks,
+    )
     before_tokens = max(est_tokens, int(effective_tokens or 0))
     opts = _TURN_OPTS.get()
     opt_thresh = opts.get("auto_compact_threshold")
@@ -2120,7 +2209,11 @@ async def _auto_compress_if_needed(session_id: str, messages: list[dict], emit: 
     preserve_transcript = opts.get("preserve_eis_transcript", False)
     if masked_count > 0 and stateful and not preserve_transcript:
         store.mask_stored_tool_outputs(session_id, keep_tail=AUTO_COMPACT_KEEP_TAIL, min_chars=MASK_TOOL_MIN_CHARS)
-    after_t1 = estimate_tokens(masked_msgs, schema=schema)
+    after_t1 = (
+        estimate_tokens(masked_msgs, schema=schema, schema_tokens=eff_schema_toks)
+        if masked_count > 0
+        else est_tokens
+    )
     est_after_t1 = max(after_t1, before_tokens - max(0, est_tokens - after_t1))
     t1_shrank_enough = (
         (est_after_t1 < trigger and (max_ctx - est_after_t1) >= 256)
@@ -2142,9 +2235,10 @@ async def _auto_compress_if_needed(session_id: str, messages: list[dict], emit: 
         return masked_msgs
 
     # Tier 2 + 3: Structured handoff summary + Pinned Session State + durable memories + snapshot
+    unchanged_fallback = messages if masked_count == 0 else masked_msgs
     older, tail = _split_preserving_tool_pairs(masked_msgs[1:], keep_tail=AUTO_COMPACT_KEEP_TAIL)
     if len(older) < 2:
-        return masked_msgs
+        return unchanged_fallback
     snap_max_id = store.max_message_id(session_id) if stateful else None
     sstate = store.get_session_state(session_id) if stateful else None
     merged_touched = sorted({
@@ -2158,9 +2252,9 @@ async def _auto_compress_if_needed(session_id: str, messages: list[dict], emit: 
             older, base, model_name, token, max_ctx, session_state=sstate,
         )
     except (httpx.HTTPError, RuntimeError):
-        return masked_msgs
+        return unchanged_fallback
     if not parsed_summary:
-        return masked_msgs
+        return unchanged_fallback
 
     scope = (project_id or "").strip() or "global"
     saved_mems: list[dict[str, Any]] = []
@@ -2173,7 +2267,7 @@ async def _auto_compress_if_needed(session_id: str, messages: list[dict], emit: 
         + parsed_summary
     )
     compacted_msgs = [messages[0], {"role": "assistant", "content": summary_block}, *tail]
-    after_t2 = estimate_tokens(compacted_msgs, schema=schema)
+    after_t2 = estimate_tokens(compacted_msgs, schema=schema, schema_tokens=eff_schema_toks)
     if isinstance(compact_state, dict):
         if after_t2 >= int(est_tokens * 0.90):
             compact_state["min_next_tokens"] = before_tokens + max(512, int(max_ctx * 0.05))
@@ -3688,6 +3782,7 @@ async def _run_turn_inner(
         "desired_max_tokens": desired_tok,
         "api_ctx_max": api_ctx_max,
         "schema": schema,
+        "schema_tokens": _estimate_schema_tokens(schema),
         "temperature": temperature,
         "top_p": top_p,
         "cache_prompt": cache_prompt,
@@ -3716,6 +3811,7 @@ async def _run_turn_inner(
     seen_mutations: set[str] = set()
     doom_blocks = 0
     doom_limit = max(2, int(os.environ.get("MIYORI_DOOM_LOOP_LIMIT", "3")))
+    schema_toks = float((_TURN_OPTS.get() or {}).get("schema_tokens") or 0.0)
     try:
         for step in range(max_steps):
             if eff_cancel.is_set():
@@ -3723,21 +3819,27 @@ async def _run_turn_inner(
             steps_box[0] = step + 1
             if not ephemeral:
                 store.update_turn(tid, steps=steps_box[0])
+            step_est = estimate_tokens(messages, schema_tokens=schema_toks)
             if auto_compact:
-                prev_len = len(messages)
-                prev_est = estimate_tokens(messages, schema=schema)
-                messages = await _auto_compress_if_needed(
+                eff_toks = _effective_prompt_tokens(
+                    messages, last_prompt_tokens, last_est_tokens, precomputed_est=step_est,
+                )
+                new_messages = await _auto_compress_if_needed(
                     session_id, messages, emit, model_name, base, token, eff_project_id, stateful,
                     owner=eff_owner or "", allow_legacy=allow_legacy,
                     api_ctx_max=api_ctx_max,
-                    effective_tokens=_effective_prompt_tokens(messages, last_prompt_tokens, last_est_tokens, schema=schema),
+                    effective_tokens=eff_toks,
                     schema=schema,
                     extra_touched_files=touched_files,
                     compact_state=compact_state,
+                    precomputed_est=step_est,
+                    schema_tokens=schema_toks,
                 )
-                if len(messages) != prev_len or estimate_tokens(messages, schema=schema) < prev_est:
+                if new_messages is not messages:
+                    messages = new_messages
                     last_prompt_tokens = 0
                     last_est_tokens = 0
+                    step_est = estimate_tokens(messages, schema_tokens=schema_toks)
             if max_steps >= 4 and step == max_steps - 2 and not soft_warned:
                 messages.append({
                     "role": "user",
@@ -3747,6 +3849,10 @@ async def _run_turn_inner(
                     ),
                 })
                 soft_warned = True
+                step_est = estimate_tokens(messages, schema_tokens=schema_toks)
+            cur_opts = _TURN_OPTS.get()
+            if isinstance(cur_opts, dict):
+                cur_opts["_cached_est"] = (messages, len(messages), step_est)
             budget, budget_error = _context_budget(
                 active_id if api_ctx_max is not None else model_name,
                 messages,
@@ -3778,7 +3884,6 @@ async def _run_turn_inner(
                 if tname:
                     await emit({"type": "tool_prepare", "name": tname})
 
-            cur_opts = _TURN_OPTS.get()
             if isinstance(cur_opts, dict):
                 cur_opts["_on_reasoning"] = _on_reasoning_delta
                 cur_opts["_on_content"] = _on_content_delta
@@ -3790,7 +3895,7 @@ async def _run_turn_inner(
                     )
                 except (httpx.HTTPError, RuntimeError) as exc:
                     if auto_compact and _is_context_overflow_error(exc):
-                        pre_react_est = estimate_tokens(messages, schema=schema)
+                        pre_react_est = step_est
                         compacted = await _auto_compress_if_needed(
                             session_id, messages, emit, model_name, base, token, eff_project_id, stateful,
                             owner=eff_owner or "", allow_legacy=allow_legacy,
@@ -3801,11 +3906,16 @@ async def _run_turn_inner(
                             schema=schema,
                             extra_touched_files=touched_files,
                             compact_state=compact_state,
+                            precomputed_est=pre_react_est,
+                            schema_tokens=schema_toks,
                         )
-                        if len(compacted) < len(messages) or estimate_tokens(compacted, schema=schema) < pre_react_est:
+                        if compacted is not messages:
                             messages = compacted
                             last_prompt_tokens = 0
                             last_est_tokens = 0
+                            step_est = estimate_tokens(messages, schema_tokens=schema_toks)
+                            if isinstance(cur_opts, dict):
+                                cur_opts["_cached_est"] = (messages, len(messages), step_est)
                             budget, budget_error = _context_budget(
                                 active_id if api_ctx_max is not None else model_name,
                                 messages,
@@ -3897,7 +4007,7 @@ async def _run_turn_inner(
                     cur_opts.pop("_on_tool_prepare", None)
             if isinstance(usage, dict) and int(usage.get("prompt_tokens") or 0) > 0:
                 last_prompt_tokens = int(usage["prompt_tokens"])
-                last_est_tokens = estimate_tokens(messages, schema=schema)
+                last_est_tokens = step_est
             if metrics_box is not None:
                 last_m = (_TURN_OPTS.get() or {}).get("_last_metrics") or {}
                 if last_m.get("ttft_ms") is not None and metrics_box.get("ttft_ms") is None:

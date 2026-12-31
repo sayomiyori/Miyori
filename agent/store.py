@@ -22,8 +22,24 @@ DB = Path(os.environ.get("MIYORI_SESSIONS_DB", ROOT / "agent" / "sessions.sqlite
 _VALID_USER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,46}[A-Za-z0-9]$")
 _SCHEMA_LOCK = threading.Lock()
 _INITIALIZED_DBS: set[str] = set()
+_DB_FILE_SIGS: dict[str, tuple[int, int]] = {}
+_DB_SCHEMA_GENERATION: dict[str, int] = {}
 _SQLITE_POOL_ENABLED = os.environ.get("MIYORI_SQLITE_POOL", "0" if os.name == "nt" else "1") not in ("0", "false", "no")
 _TLS = threading.local()
+
+
+def _db_file_sig(db_path: Path) -> tuple[int, int] | None:
+    try:
+        st = db_path.stat()
+    except OSError:
+        return None
+    return (int(st.st_dev), int(st.st_ino))
+
+
+def db_init_token(db_key: str) -> tuple[int, tuple[int, int] | None]:
+    """Return a monotonic schema generation + file identity token for dependent modules."""
+    with _SCHEMA_LOCK:
+        return (_DB_SCHEMA_GENERATION.get(db_key, 0), _DB_FILE_SIGS.get(db_key))
 
 
 class _PooledConn:
@@ -63,6 +79,7 @@ def _evict_tls_conn(raw: sqlite3.Connection):
     if getattr(_TLS, "con", None) is raw:
         _TLS.con = None
         _TLS.db_key = None
+        _TLS.db_sig = None
 
 
 def close_thread_connections():
@@ -73,10 +90,7 @@ def close_thread_connections():
             prev.close()
         _TLS.con = None
         _TLS.db_key = None
-    ctx_mod = sys.modules.get(f"{__package__}.ctx_index")
-    if ctx_mod is not None and hasattr(ctx_mod, "close_thread_connections"):
-        with suppress(Exception):
-            ctx_mod.close_thread_connections()
+        _TLS.db_sig = None
 
 
 def _apply_fast_pragmas(con: sqlite3.Connection) -> None:
@@ -214,6 +228,14 @@ def _init_schema(con: sqlite3.Connection) -> None:
             con.execute(f"ALTER TABLE turns ADD COLUMN {col} {ddl}")
     con.execute("CREATE INDEX IF NOT EXISTS turns_session ON turns(session_id, started DESC)")
     con.execute("CREATE INDEX IF NOT EXISTS turns_status ON turns(status)")
+    con.execute("CREATE INDEX IF NOT EXISTS sess_owner_upd ON sessions(owner, updated DESC)")
+    con.execute("CREATE INDEX IF NOT EXISTS sess_project ON sessions(project_id, updated DESC)")
+    con.execute("CREATE INDEX IF NOT EXISTS mem_owner_scope ON memories(owner, enabled, scope, updated DESC)")
+    con.execute("CREATE INDEX IF NOT EXISTS proj_owner_upd ON projects(owner, updated DESC)")
+    con.execute("CREATE INDEX IF NOT EXISTS turns_owner_started ON turns(owner, started DESC)")
+    con.execute("CREATE INDEX IF NOT EXISTS turns_trace_id ON turns(trace_id)")
+    con.execute("CREATE INDEX IF NOT EXISTS auth_sess_expires ON auth_sessions(expires)")
+    con.execute("CREATE INDEX IF NOT EXISTS auth_sess_user ON auth_sessions(username)")
     con.commit()
 
 
@@ -242,31 +264,53 @@ def _chmod_private_db(db_path: Path) -> None:
 def _con() -> sqlite3.Connection | _PooledConn:
     DB.parent.mkdir(parents=True, exist_ok=True)
     db_key = str(DB.resolve())
+    cur_sig = _db_file_sig(DB)
     if _SQLITE_POOL_ENABLED:
         pooled = getattr(_TLS, "con", None)
-        if pooled is not None and getattr(_TLS, "db_key", None) == db_key and DB.exists() and db_key in _INITIALIZED_DBS:
+        if (
+            pooled is not None
+            and getattr(_TLS, "db_key", None) == db_key
+            and cur_sig is not None
+            and getattr(_TLS, "db_sig", None) == cur_sig
+            and db_key in _INITIALIZED_DBS
+            and _DB_FILE_SIGS.get(db_key) == cur_sig
+        ):
             return _PooledConn(pooled, on_evict=_evict_tls_conn)
         if pooled is not None:
             close_thread_connections()
 
-    need_init = db_key not in _INITIALIZED_DBS or not DB.exists()
+    need_init = (
+        db_key not in _INITIALIZED_DBS
+        or cur_sig is None
+        or _DB_FILE_SIGS.get(db_key) != cur_sig
+    )
     _ensure_private_db_file(DB)
     con = sqlite3.connect(DB, timeout=15)
     try:
         con.row_factory = sqlite3.Row
+        con.create_function("CFOLD", 1, lambda s: str(s or "").casefold())
         _apply_fast_pragmas(con)
         if need_init:
             with _SCHEMA_LOCK:
+                post_sig = _db_file_sig(DB)
                 has_turns = con.execute(
                     "select 1 from sqlite_master where type='table' and name='turns'"
                 ).fetchone()
-                if has_turns is None or db_key not in _INITIALIZED_DBS:
+                if (
+                    has_turns is None
+                    or db_key not in _INITIALIZED_DBS
+                    or _DB_FILE_SIGS.get(db_key) != post_sig
+                ):
                     _init_schema(con)
                     _INITIALIZED_DBS.add(db_key)
+                    if post_sig is not None:
+                        _DB_FILE_SIGS[db_key] = post_sig
+                    _DB_SCHEMA_GENERATION[db_key] = _DB_SCHEMA_GENERATION.get(db_key, 0) + 1
                 _chmod_private_db(DB)
         if _SQLITE_POOL_ENABLED:
             _TLS.con = con
             _TLS.db_key = db_key
+            _TLS.db_sig = _db_file_sig(DB)
             return _PooledConn(con, on_evict=_evict_tls_conn)
         return con
     except Exception:
@@ -536,6 +580,55 @@ def resolve_auth_token(raw_token: str) -> str | None:
             con.commit()
             return None
         return str(row["username"])
+
+
+def resolve_auth_user(
+    raw_token: str,
+    admin_user: str = "",
+    *,
+    include_prefs: bool = False,
+) -> dict[str, Any] | None:
+    """Resolve cookie auth token and public user record in a single SQLite query."""
+    if not raw_token:
+        return None
+    now = time.time()
+    digest = _token_digest(raw_token)
+    cols = (
+        "a.username, a.expires, u.username AS u_exists, u.role, u.display_name, u.prefs_json"
+        if include_prefs
+        else "a.username, a.expires, u.username AS u_exists, u.role, u.display_name"
+    )
+    with closing(_con()) as con:
+        row = con.execute(
+            f"select {cols} from auth_sessions a "
+            "left join users u on u.username = a.username "
+            "where a.token_hash=?",
+            (digest,),
+        ).fetchone()
+        if not row:
+            return None
+        if float(row["expires"]) < now:
+            con.execute("delete from auth_sessions where token_hash=?", (digest,))
+            con.commit()
+            return None
+        uname = str(row["username"])
+        has_user = row["u_exists"] is not None
+        role = "admin" if uname == admin_user else ((row["role"] or "member") if has_user else "member")
+        display_name = (row["display_name"] or uname) if has_user else uname
+        prefs: dict[str, Any] = {}
+        if include_prefs and has_user:
+            try:
+                parsed = json.loads(row["prefs_json"] or "{}")
+                if isinstance(parsed, dict):
+                    prefs = parsed
+            except ValueError:
+                prefs = {}
+        return {
+            "username": uname,
+            "role": role,
+            "display_name": display_name,
+            "prefs": prefs,
+        }
 
 
 def revoke_auth_token(raw_token: str) -> None:

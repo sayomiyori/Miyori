@@ -8,6 +8,9 @@ and zero violation of Miyori's 524K non-truncation policy (ADR-0002).
 """
 from __future__ import annotations
 
+import array
+import atexit
+import contextlib
 from contextlib import closing
 import contextvars
 import json
@@ -15,6 +18,7 @@ import math
 import os
 import re
 import sqlite3
+import sys
 import threading
 import time
 import uuid
@@ -50,47 +54,92 @@ def current_ctx_scope() -> dict[str, Any]:
 
 _INIT_LOCK = threading.Lock()
 _INITIALIZED_DBS: set[str] = set()
-_CTX_TLS = threading.local()
+_INITIALIZED_TOKENS: dict[str, Any] = {}
+_ORIG_SYNC_CLIENT = httpx.Client
+_SYNC_HTTP_LOCK = threading.Lock()
+_SYNC_HTTP_CLIENTS: dict[tuple[bool, float], httpx.Client] = {}
 
 
-def _evict_ctx_conn(raw: sqlite3.Connection):
-    if getattr(_CTX_TLS, "con", None) is raw:
-        _CTX_TLS.con = None
-        _CTX_TLS.db_key = None
+@contextlib.contextmanager
+def _sync_http_client(url: str, *, timeout: float = 15.0):
+    trust_env = not security.is_local_url(url)
+    eff_timeout = float(timeout)
+    if httpx.Client is not _ORIG_SYNC_CLIENT:
+        with httpx.Client(trust_env=trust_env, timeout=eff_timeout) as cli:
+            yield cli
+        return
+    key = (trust_env, eff_timeout)
+    with _SYNC_HTTP_LOCK:
+        cli = _SYNC_HTTP_CLIENTS.get(key)
+        if cli is None or cli.is_closed:
+            cli = _ORIG_SYNC_CLIENT(
+                trust_env=trust_env,
+                timeout=eff_timeout,
+                cookies=security.noop_cookie_jar(),
+                limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
+            )
+            _SYNC_HTTP_CLIENTS[key] = cli
+    yield cli
+
+
+def shutdown_http_clients() -> None:
+    with _SYNC_HTTP_LOCK:
+        clients = list(_SYNC_HTTP_CLIENTS.values())
+        _SYNC_HTTP_CLIENTS.clear()
+    for cli in clients:
+        with contextlib.suppress(Exception):
+            cli.close()
+
+
+atexit.register(shutdown_http_clients)
+
+
+def _encode_vec_blob(vec: list[float]) -> bytes:
+    arr = array.array("f", vec)
+    if sys.byteorder != "little":
+        arr.byteswap()
+    return arr.tobytes()
+
+
+def _decode_vec_row(vec_blob: Any, vec_json: Any) -> array.array | list[float] | None:
+    if vec_blob:
+        raw = bytes(vec_blob)
+        if len(raw) >= 4 and len(raw) % 4 == 0:
+            arr = array.array("f")
+            arr.frombytes(raw)
+            if sys.byteorder != "little":
+                arr.byteswap()
+            return arr
+    if vec_json:
+        try:
+            parsed = json.loads(vec_json)
+            if isinstance(parsed, list) and parsed:
+                return parsed
+        except ValueError:
+            return None
+    return None
 
 
 def close_thread_connections():
-    """Close any thread-local pooled SQLite connection held by ctx_index on this thread."""
-    prev = getattr(_CTX_TLS, "con", None)
-    if prev is not None:
-        try:
-            prev.close()
-        except Exception:
-            pass
-        _CTX_TLS.con = None
-        _CTX_TLS.db_key = None
+    """Close any thread-local pooled SQLite connection held on this thread."""
+    store.close_thread_connections()
+
+
+def __getattr__(name: str):
+    if name == "_CTX_TLS":
+        return store._TLS
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _con():
     db_path = Path(store.DB)
-    db_path.parent.mkdir(parents=True, exist_ok=True)
     resolved = str(db_path.resolve())
-    if store._SQLITE_POOL_ENABLED:
-        pooled = getattr(_CTX_TLS, "con", None)
-        if pooled is not None and getattr(_CTX_TLS, "db_key", None) == resolved and db_path.exists() and resolved in _INITIALIZED_DBS:
-            return store._PooledConn(pooled, on_evict=_evict_ctx_conn)
-        if pooled is not None:
-            close_thread_connections()
-
-    store._ensure_private_db_file(db_path)
-    con = sqlite3.connect(db_path, timeout=15)
+    con = store._con()
+    cur_tok = store.db_init_token(resolved)
     try:
-        con.row_factory = sqlite3.Row
-        store._apply_fast_pragmas(con)
-        if resolved not in _INITIALIZED_DBS:
+        if resolved not in _INITIALIZED_DBS or _INITIALIZED_TOKENS.get(resolved) != cur_tok:
             with _INIT_LOCK:
-                if resolved not in _INITIALIZED_DBS:
-                    con.execute("PRAGMA journal_mode=WAL")
+                if resolved not in _INITIALIZED_DBS or _INITIALIZED_TOKENS.get(resolved) != cur_tok:
                     con.execute("""CREATE TABLE IF NOT EXISTS ctx_sources(
                         id TEXT PRIMARY KEY,
                         session_id TEXT NOT NULL DEFAULT '',
@@ -116,17 +165,36 @@ def _con():
                     con.execute("""CREATE TABLE IF NOT EXISTS ctx_chunk_vec(
                         source_id TEXT NOT NULL,
                         chunk_idx INTEGER NOT NULL,
+                        owner TEXT NOT NULL DEFAULT '',
+                        session_id TEXT NOT NULL DEFAULT '',
                         model TEXT NOT NULL DEFAULT '',
                         dim INTEGER NOT NULL DEFAULT 0,
-                        vec_json TEXT NOT NULL,
+                        vec_json TEXT NOT NULL DEFAULT '',
+                        vec_blob BLOB,
                         PRIMARY KEY(source_id, chunk_idx))""")
+                    vec_cols = {r[1] for r in con.execute("PRAGMA table_info(ctx_chunk_vec)").fetchall()}
+                    added_scope_col = False
+                    for col, ddl in (
+                        ("owner", "TEXT NOT NULL DEFAULT ''"),
+                        ("session_id", "TEXT NOT NULL DEFAULT ''"),
+                        ("vec_blob", "BLOB"),
+                    ):
+                        if col not in vec_cols:
+                            con.execute(f"ALTER TABLE ctx_chunk_vec ADD COLUMN {col} {ddl}")
+                            if col in ("owner", "session_id"):
+                                added_scope_col = True
+                    if added_scope_col:
+                        con.execute(
+                            "UPDATE ctx_chunk_vec "
+                            "SET owner = COALESCE((SELECT s.owner FROM ctx_sources s WHERE s.id = ctx_chunk_vec.source_id), ''), "
+                            "    session_id = COALESCE((SELECT s.session_id FROM ctx_sources s WHERE s.id = ctx_chunk_vec.source_id), '') "
+                            "WHERE owner = '' AND session_id = '' "
+                            "  AND EXISTS (SELECT 1 FROM ctx_sources s WHERE s.id = ctx_chunk_vec.source_id AND (s.owner != '' OR s.session_id != ''))"
+                        )
+                    con.execute("CREATE INDEX IF NOT EXISTS ctx_vec_scope ON ctx_chunk_vec(owner, session_id, source_id)")
                     con.commit()
                     _INITIALIZED_DBS.add(resolved)
-                    store._chmod_private_db(db_path)
-        if store._SQLITE_POOL_ENABLED:
-            _CTX_TLS.con = con
-            _CTX_TLS.db_key = resolved
-            return store._PooledConn(con, on_evict=_evict_ctx_conn)
+                    _INITIALIZED_TOKENS[resolved] = cur_tok
         return con
     except Exception:
         con.close()
@@ -254,7 +322,7 @@ def _embed_texts(
         headers["authorization"] = f"Bearer {api_key}"
     url = base if base.endswith("/embeddings") else f"{base}/embeddings"
     try:
-        with httpx.Client(trust_env=not security.is_local_url(url), timeout=15.0) as client:
+        with _sync_http_client(url, timeout=15.0) as client:
             resp = client.post(url, json={"model": model, "input": texts}, headers=headers)
             if resp.status_code >= 400:
                 return None
@@ -304,7 +372,7 @@ def _rerank_hits(
     url = base if base.endswith("/rerank") else f"{base}/rerank"
     docs = [str(h.get("snippet") or "") for h in hits]
     try:
-        with httpx.Client(trust_env=not security.is_local_url(url), timeout=15.0) as client:
+        with _sync_http_client(url, timeout=15.0) as client:
             resp = client.post(
                 url,
                 json={"model": model, "query": query, "documents": docs, "top_n": len(docs)},
@@ -448,7 +516,7 @@ def _qdrant_upsert(
     if not points:
         return False
     try:
-        with httpx.Client(trust_env=not security.is_local_url(base), timeout=15.0) as client:
+        with _sync_http_client(base, timeout=15.0) as client:
             if not _qdrant_ensure_collection(client, base, col, first_dim, headers):
                 return False
             resp = client.put(
@@ -489,7 +557,7 @@ def _qdrant_search(
     if q_filter is not None:
         body["filter"] = q_filter
     try:
-        with httpx.Client(trust_env=not security.is_local_url(base), timeout=15.0) as client:
+        with _sync_http_client(base, timeout=15.0) as client:
             resp = client.post(
                 f"{base}/collections/{col}/points/search",
                 json=body,
@@ -537,7 +605,7 @@ def _qdrant_delete(
     )
     body: dict[str, Any] = {"filter": q_filter} if q_filter is not None else {"filter": {"must": []}}
     try:
-        with httpx.Client(trust_env=not security.is_local_url(base), timeout=15.0) as client:
+        with _sync_http_client(base, timeout=15.0) as client:
             resp = client.post(
                 f"{base}/collections/{col}/points/delete?wait=true",
                 json=body,
@@ -581,9 +649,10 @@ def index_text(
             if emb_res is not None:
                 model_name, vecs = emb_res
                 con.executemany(
-                    "insert into ctx_chunk_vec(source_id, chunk_idx, model, dim, vec_json) values(?,?,?,?,?)",
+                    "insert into ctx_chunk_vec(source_id, chunk_idx, owner, session_id, model, dim, vec_json, vec_blob) "
+                    "values(?,?,?,?,?,?,?,?)",
                     [
-                        (sid, idx, model_name, len(vec), json.dumps(vec))
+                        (sid, idx, owner or "", session_id or "", model_name, len(vec), "", _encode_vec_blob(vec))
                         for idx, vec in enumerate(vecs)
                         if vec
                     ],
@@ -770,36 +839,54 @@ def search(
                     mode = "hybrid"
                     vec_scored = q_hits[:pool_lim]
 
-        if vector_backend == "none":
-            vec_filter_sql = (
-                filter_sql
-                .replace("source_id=?", "f.source_id=?")
-                .replace("session_id=?", "f.session_id=?")
-                .replace("owner=?", "f.owner=?")
-            )
+        if vector_backend == "none" and q_emb is not None and q_emb[1] and q_emb[1][0]:
+            q_vec = q_emb[1][0]
             vec_rows = con.execute(
-                f"SELECT v.source_id, v.chunk_idx, v.vec_json, f.label, f.body "
-                f"FROM ctx_chunk_vec v "
-                f"JOIN ctx_fts f ON f.source_id = v.source_id AND f.chunk_idx = v.chunk_idx "
-                f"WHERE {vec_filter_sql} LIMIT 2000",
+                f"SELECT source_id, chunk_idx, vec_blob, vec_json "
+                f"FROM ctx_chunk_vec WHERE {filter_sql} LIMIT 2000",
                 fargs,
             ).fetchall()
             if vec_rows:
-                if q_emb is None:
-                    q_emb = _embed_texts([query], embed_fn=embed_fn)
-                if q_emb is not None and q_emb[1] and q_emb[1][0]:
-                    q_vec = q_emb[1][0]
-                    mode = "hybrid"
-                    vector_backend = "sqlite"
-                    for vr in vec_rows:
-                        try:
-                            c_vec = json.loads(vr["vec_json"])
-                        except ValueError:
-                            continue
-                        sim = _cosine(q_vec, c_vec)
-                        vec_scored.append((sim, vr))
-                    vec_scored.sort(key=lambda x: x[0], reverse=True)
-                    vec_scored = vec_scored[:pool_lim]
+                scored_ids: list[tuple[float, str, int]] = []
+                for vr in vec_rows:
+                    c_vec = _decode_vec_row(vr["vec_blob"], vr["vec_json"])
+                    if not c_vec:
+                        continue
+                    sim = _cosine(q_vec, c_vec)
+                    scored_ids.append((sim, str(vr["source_id"]), int(vr["chunk_idx"])))
+                scored_ids.sort(key=lambda x: x[0], reverse=True)
+                top_scored = scored_ids[:pool_lim]
+                if top_scored:
+                    bm25_text = {
+                        (str(r["source_id"]), int(r["chunk_idx"])): (str(r["label"]), str(r["body"]))
+                        for r in rows
+                    }
+                    missing_pairs = [(sid, cidx) for _, sid, cidx in top_scored if (sid, cidx) not in bm25_text]
+                    if missing_pairs:
+                        miss_sids = sorted({sid for sid, _ in missing_pairs})
+                        miss_set = set(missing_pairs)
+                        ph = ",".join("?" for _ in miss_sids)
+                        fts_rows = con.execute(
+                            f"SELECT source_id, chunk_idx, label, body FROM ctx_fts "
+                            f"WHERE source_id IN ({ph}) AND {filter_sql}",
+                            [*miss_sids, *fargs],
+                        ).fetchall()
+                        for fr in fts_rows:
+                            k = (str(fr["source_id"]), int(fr["chunk_idx"]))
+                            if k in miss_set:
+                                bm25_text[k] = (str(fr["label"]), str(fr["body"]))
+                    for sim, sid, cidx in top_scored:
+                        tb = bm25_text.get((sid, cidx))
+                        if tb is not None:
+                            vec_scored.append((sim, {
+                                "source_id": sid,
+                                "chunk_idx": cidx,
+                                "label": tb[0],
+                                "body": tb[1],
+                            }))
+                    if vec_scored:
+                        mode = "hybrid"
+                        vector_backend = "sqlite"
 
         if mode == "hybrid" and vec_scored:
             rrf_scores: dict[tuple[str, int], float] = {}
@@ -1061,9 +1148,10 @@ def backfill_qdrant(
                     }
                 model_name, vecs = emb_res
                 con.executemany(
-                    "INSERT OR REPLACE INTO ctx_chunk_vec(source_id, chunk_idx, model, dim, vec_json) VALUES(?,?,?,?,?)",
+                    "INSERT OR REPLACE INTO ctx_chunk_vec(source_id, chunk_idx, owner, session_id, model, dim, vec_json, vec_blob) "
+                    "VALUES(?,?,?,?,?,?,?,?)",
                     [
-                        (sid, int(r["chunk_idx"]), model_name, len(vec), json.dumps(vec))
+                        (sid, int(r["chunk_idx"]), str(src["owner"] or ""), str(src["session_id"] or ""), model_name, len(vec), "", _encode_vec_blob(vec))
                         for r, vec in zip(batch, vecs)
                         if vec
                     ],
@@ -1093,7 +1181,7 @@ def backfill_qdrant(
                         if vec
                     ]
                     if points:
-                        with httpx.Client(trust_env=not security.is_local_url(base), timeout=30.0) as client:
+                        with _sync_http_client(base, timeout=30.0) as client:
                             if not _qdrant_ensure_collection(client, base, col, first_dim, headers):
                                 return {"ok": False, "error": "failed to ensure Qdrant collection"}
                             resp = client.put(
