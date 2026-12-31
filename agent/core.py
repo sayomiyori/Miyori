@@ -1082,6 +1082,60 @@ class _InlineThinkSplitter:
         return "", rem
 
 
+def _merge_msg_content(a: Any, b: Any) -> Any:
+    if isinstance(a, str) and isinstance(b, str):
+        if not a:
+            return b
+        if not b:
+            return a
+        return f"{a}\n\n{b}"
+    parts: list[Any] = []
+    for val in (a, b):
+        if isinstance(val, list):
+            parts.extend(val)
+        elif isinstance(val, str) and val:
+            parts.append({"type": "text", "text": val})
+    return parts
+
+
+def _normalize_openai_messages(messages: list[dict]) -> list[dict]:
+    """Ensure strict role alternation for OpenAI/Jinja templates without mutating caller dicts."""
+    system_msgs: list[dict] = []
+    body_msgs: list[dict] = []
+    for m in messages:
+        if not isinstance(m, dict):
+            continue
+        cleaned = {k: v for k, v in m.items() if k != "thinking_blocks"} if "thinking_blocks" in m else dict(m)
+        if cleaned.get("role") == "system" and not body_msgs:
+            system_msgs.append(cleaned)
+        else:
+            body_msgs.append(cleaned)
+
+    # Drop orphaned leading tool outputs before any assistant tool_calls turn
+    while body_msgs and body_msgs[0].get("role") == "tool":
+        body_msgs.pop(0)
+
+    out: list[dict] = list(system_msgs)
+    if body_msgs and body_msgs[0].get("role") == "assistant":
+        out.append({"role": "user", "content": "[Conversation history checkpoint]"})
+
+    for msg in body_msgs:
+        role = msg.get("role")
+        prev = out[-1] if out and out[-1].get("role") != "system" else None
+        if prev is not None and role == "user" and prev.get("role") == "user":
+            prev["content"] = _merge_msg_content(prev.get("content", ""), msg.get("content", ""))
+            continue
+        if prev is not None and role == "assistant" and prev.get("role") == "assistant":
+            if prev.get("tool_calls") or msg.get("tool_calls"):
+                out.append({"role": "user", "content": "[Continue]"})
+                out.append(msg)
+            else:
+                prev["content"] = _merge_msg_content(prev.get("content", ""), msg.get("content", ""))
+            continue
+        out.append(msg)
+    return out
+
+
 async def _chat_stream(messages: list[dict], schema: list[dict],
                        base: str, name: str, token: str = "",
                        max_tokens: int | None = None,
@@ -1162,10 +1216,7 @@ async def _chat_stream(messages: list[dict], schema: list[dict],
     eff_temp = TEMPERATURE if opt_temp is None else max(0.0, min(2.0, float(opt_temp)))
     eff_top_p = 0.95 if opt_top_p is None else max(0.05, min(1.0, float(opt_top_p)))
 
-    outbound_messages = [
-        ({k: v for k, v in m.items() if k != "thinking_blocks"} if isinstance(m, dict) and "thinking_blocks" in m else m)
-        for m in messages
-    ]
+    outbound_messages = _normalize_openai_messages(messages)
     body: dict[str, Any] = {
         "model": name,
         "messages": outbound_messages,
@@ -1559,14 +1610,26 @@ async def _ensure_model_ready(name: str) -> str | None:
 
 
 def _split_preserving_tool_pairs(items: list[dict], keep_tail: int) -> tuple[list[dict], list[dict]]:
-    """Split non-system history into (older, tail) without orphaning tool-result messages."""
+    """Split non-system history into (older, tail) without orphaning tool-result or assistant turns."""
     n = len(items)
     if n <= keep_tail + 1:
         return [], items
     split = max(0, n - max(1, keep_tail))
     while split > 0 and items[split].get("role") == "tool":
         split -= 1
-    if split < 2:
+    if split < n and items[split].get("role") == "assistant":
+        fwd = split + 1
+        while fwd < n and items[fwd].get("role") != "user":
+            fwd += 1
+        if fwd < n:
+            split = fwd
+        else:
+            back = split - 1
+            while back >= 2 and items[back].get("role") != "user":
+                back -= 1
+            if back >= 2:
+                split = back
+    if split < 2 or split >= n:
         return [], items
     return items[:split], items[split:]
 
