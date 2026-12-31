@@ -20,35 +20,39 @@ _INIT_LOCK = threading.Lock()
 _INITIALIZED_DBS: set[str] = set()
 
 
-def _con() -> sqlite3.Connection:
+def _con() -> sqlite3.Connection | store._PooledConn:
     db_path = Path(store.DB)
-    db_path.parent.mkdir(parents=True, exist_ok=True)
     resolved = str(db_path.resolve())
-    store._ensure_private_db_file(db_path)
-    con = sqlite3.connect(db_path, timeout=15)
+    existed = db_path.exists()
+    con = store._con()
     try:
-        con.row_factory = sqlite3.Row
-        con.create_function("CFOLD", 1, lambda s: str(s or "").casefold())
-        con.execute("PRAGMA journal_mode=WAL")
-        con.execute("PRAGMA busy_timeout=15000")
-        if resolved not in _INITIALIZED_DBS:
+        if resolved not in _INITIALIZED_DBS or not existed:
             with _INIT_LOCK:
-                if resolved not in _INITIALIZED_DBS:
+                if resolved not in _INITIALIZED_DBS or not existed:
                     con.execute("""CREATE TABLE IF NOT EXISTS kg_entities(
                         id TEXT PRIMARY KEY,
                         owner TEXT NOT NULL DEFAULT '',
                         name TEXT NOT NULL,
+                        name_cf TEXT NOT NULL DEFAULT '',
                         kind TEXT NOT NULL DEFAULT 'concept',
                         summary TEXT NOT NULL DEFAULT '',
                         first_seen REAL NOT NULL,
                         last_seen REAL NOT NULL,
                         UNIQUE(owner, name))""")
+                    ent_cols = {r[1] for r in con.execute("PRAGMA table_info(kg_entities)").fetchall()}
+                    if "name_cf" not in ent_cols:
+                        con.execute("ALTER TABLE kg_entities ADD COLUMN name_cf TEXT NOT NULL DEFAULT ''")
+                    con.execute("UPDATE kg_entities SET name_cf = CFOLD(name) WHERE name_cf = '' AND name != ''")
+                    con.execute("CREATE INDEX IF NOT EXISTS kg_ent_owner_cf ON kg_entities(owner, name_cf)")
+
                     con.execute("""CREATE TABLE IF NOT EXISTS kg_facts(
                         id TEXT PRIMARY KEY,
                         owner TEXT NOT NULL DEFAULT '',
                         subject_id TEXT NOT NULL,
                         subject_name TEXT NOT NULL,
+                        subject_cf TEXT NOT NULL DEFAULT '',
                         predicate TEXT NOT NULL,
+                        predicate_cf TEXT NOT NULL DEFAULT '',
                         object_value TEXT NOT NULL,
                         citation TEXT NOT NULL DEFAULT '',
                         confidence REAL NOT NULL DEFAULT 1.0,
@@ -56,11 +60,20 @@ def _con() -> sqlite3.Connection:
                         valid_to REAL,
                         superseded_by TEXT NOT NULL DEFAULT '',
                         created REAL NOT NULL)""")
+                    fact_cols = {r[1] for r in con.execute("PRAGMA table_info(kg_facts)").fetchall()}
+                    if "subject_cf" not in fact_cols:
+                        con.execute("ALTER TABLE kg_facts ADD COLUMN subject_cf TEXT NOT NULL DEFAULT ''")
+                    if "predicate_cf" not in fact_cols:
+                        con.execute("ALTER TABLE kg_facts ADD COLUMN predicate_cf TEXT NOT NULL DEFAULT ''")
+                    con.execute(
+                        "UPDATE kg_facts SET subject_cf = CFOLD(subject_name), predicate_cf = CFOLD(predicate) "
+                        "WHERE (subject_cf = '' AND subject_name != '') OR (predicate_cf = '' AND predicate != '')"
+                    )
                     con.execute("CREATE INDEX IF NOT EXISTS kg_facts_subj ON kg_facts(owner, subject_name, predicate)")
                     con.execute("CREATE INDEX IF NOT EXISTS kg_facts_time ON kg_facts(owner, valid_from, valid_to)")
+                    con.execute("CREATE INDEX IF NOT EXISTS kg_facts_owner_cf ON kg_facts(owner, subject_cf, predicate_cf, valid_to)")
                     con.commit()
                     _INITIALIZED_DBS.add(resolved)
-                    store._chmod_private_db(db_path)
     except Exception:
         con.close()
         raise
@@ -122,15 +135,15 @@ def assert_fact(
     with closing(_con()) as con:
         con.execute("BEGIN IMMEDIATE")
         ent = con.execute(
-            "SELECT id FROM kg_entities WHERE owner=? AND CFOLD(name)=?",
+            "SELECT id FROM kg_entities WHERE owner=? AND name_cf=?",
             (clean_owner, subj_cf),
         ).fetchone()
         if ent is None:
             ent_id = "kge_" + uuid.uuid4().hex[:12]
             con.execute(
-                "INSERT INTO kg_entities(id, owner, name, kind, summary, first_seen, last_seen) "
-                "VALUES(?,?,?,?,?,?,?)",
-                (ent_id, clean_owner, clean_subj, clean_kind, "", eff_from, eff_from),
+                "INSERT INTO kg_entities(id, owner, name, name_cf, kind, summary, first_seen, last_seen) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (ent_id, clean_owner, clean_subj, subj_cf, clean_kind, "", eff_from, eff_from),
             )
         else:
             ent_id = str(ent["id"])
@@ -143,21 +156,23 @@ def assert_fact(
         if supersede:
             cur = con.execute(
                 "UPDATE kg_facts SET valid_to=?, superseded_by=? "
-                "WHERE owner=? AND CFOLD(subject_name)=? AND CFOLD(predicate)=? AND valid_to IS NULL",
+                "WHERE owner=? AND subject_cf=? AND predicate_cf=? AND valid_to IS NULL",
                 (eff_from, fact_id, clean_owner, subj_cf, pred_cf),
             )
             superseded_count = int(cur.rowcount or 0)
 
         con.execute(
-            "INSERT INTO kg_facts(id, owner, subject_id, subject_name, predicate, object_value, "
-            "citation, confidence, valid_from, valid_to, superseded_by, created) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO kg_facts(id, owner, subject_id, subject_name, subject_cf, predicate, predicate_cf, "
+            "object_value, citation, confidence, valid_from, valid_to, superseded_by, created) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 fact_id,
                 clean_owner,
                 ent_id,
                 clean_subj,
+                subj_cf,
                 clean_pred,
+                pred_cf,
                 clean_obj,
                 clean_cit,
                 eff_conf,
@@ -212,19 +227,19 @@ def query_graph(
 
     clean_subj = " ".join((subject or "").split())
     if clean_subj:
-        wheres.append("CFOLD(subject_name) = ?")
+        wheres.append("subject_cf = ?")
         args.append(clean_subj.casefold())
 
     clean_pred = " ".join((predicate or "").split())
     if clean_pred:
-        wheres.append("CFOLD(predicate) = ?")
+        wheres.append("predicate_cf = ?")
         args.append(clean_pred.casefold())
 
     clean_q = (query or "").strip().casefold()
     if clean_q:
         like = f"%{clean_q}%"
         wheres.append(
-            "(CFOLD(subject_name) LIKE ? OR CFOLD(predicate) LIKE ? "
+            "(subject_cf LIKE ? OR predicate_cf LIKE ? "
             "OR CFOLD(object_value) LIKE ? OR CFOLD(citation) LIKE ?)"
         )
         args.extend([like, like, like, like])

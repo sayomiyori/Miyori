@@ -35,19 +35,15 @@ _INITIALIZED_DBS: set[str] = set()
 ONLINE_TTL_S = 90.0
 
 
-def _con() -> sqlite3.Connection:
+def _con() -> sqlite3.Connection | store._PooledConn:
     db_path = Path(store.DB)
-    db_path.parent.mkdir(parents=True, exist_ok=True)
     resolved = str(db_path.resolve())
-    store._ensure_private_db_file(db_path)
-    con = sqlite3.connect(db_path, timeout=15)
+    existed = db_path.exists()
+    con = store._con()
     try:
-        con.row_factory = sqlite3.Row
-        con.execute("PRAGMA journal_mode=WAL")
-        con.execute("PRAGMA busy_timeout=15000")
-        if resolved not in _INITIALIZED_DBS:
+        if resolved not in _INITIALIZED_DBS or not existed:
             with _INIT_LOCK:
-                if resolved not in _INITIALIZED_DBS:
+                if resolved not in _INITIALIZED_DBS or not existed:
                     con.execute("""CREATE TABLE IF NOT EXISTS devices(
                         id TEXT PRIMARY KEY,
                         name TEXT NOT NULL,
@@ -70,7 +66,6 @@ def _con() -> sqlite3.Connection:
                         used INTEGER NOT NULL DEFAULT 0)""")
                     con.commit()
                     _INITIALIZED_DBS.add(resolved)
-                    store._chmod_private_db(db_path)
     except Exception:
         con.close()
         raise
