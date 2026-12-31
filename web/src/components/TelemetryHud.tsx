@@ -20,15 +20,16 @@ import type {
   UiLang,
 } from "@/lib/types";
 import { workingContextTokens } from "@/lib/model-context";
+import { useRuntimeStore } from "@/store/runtime";
 
 interface TelemetryHudProps {
   lang: UiLang;
   mode: TelemetryHudMode;
   collapsed: boolean;
   pos: { x: number; y: number };
-  snapshot: TelemetrySnapshot | null;
-  history: TelemetrySample[];
-  liveStream: LiveStreamStats;
+  snapshot?: TelemetrySnapshot | null;
+  history?: TelemetrySample[];
+  liveStream?: LiveStreamStats;
   selectedModel?: string;
   models?: ModelCard[];
   promptTokens?: number;
@@ -87,9 +88,9 @@ export function TelemetryHud({
   mode,
   collapsed,
   pos,
-  snapshot,
-  history,
-  liveStream,
+  snapshot: snapshotProp,
+  history: historyProp,
+  liveStream: liveStreamProp,
   selectedModel = "",
   models = [],
   promptTokens = 0,
@@ -102,6 +103,12 @@ export function TelemetryHud({
   onOpenFullPage,
   onClose,
 }: TelemetryHudProps) {
+  const storeSnapshot = useRuntimeStore((s) => s.telemetrySnapshot);
+  const storeHistory = useRuntimeStore((s) => s.telemetryHistory);
+  const storeLiveStream = useRuntimeStore((s) => s.liveStream);
+  const snapshot = snapshotProp !== undefined ? snapshotProp : storeSnapshot;
+  const history = historyProp !== undefined ? historyProp : storeHistory;
+  const liveStream = liveStreamProp !== undefined ? liveStreamProp : storeLiveStream;
   const ru = lang !== "en";
   const gradId = useId().replace(/[:]/g, "_");
   const cardRef = useRef<HTMLDivElement>(null);

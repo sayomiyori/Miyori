@@ -24,25 +24,39 @@ function usePrefersReducedMotion(): boolean {
 
 /**
  * Adaptive requestAnimationFrame reveal buffer for streaming LLM text.
- * Smooths bursty speculative-decoding chunks into a steady 60fps flow while
- * snapping instantly once streaming ends or when reduced motion is requested.
+ * Keeps a single persistent RAF loop running as targetText grows at 60-600 tok/s
+ * without self-cancelling on every incoming token, snapping instantly once
+ * streaming ends or when reduced motion is requested.
  */
 export function useSmoothStream(targetText: string, active: boolean): string {
   const reduced = usePrefersReducedMotion();
   const [shown, setShown] = useState(targetText);
   const shownLenRef = useRef(targetText.length);
   const targetRef = useRef(targetText);
+  const activeRef = useRef(active);
+  const reducedRef = useRef(reduced);
   const rafRef = useRef<number | null>(null);
 
   targetRef.current = targetText;
+  activeRef.current = active;
+  reducedRef.current = reduced;
+
+  // Cancel any pending RAF only on unmount, never on incoming targetText deltas.
+  useEffect(() => {
+    return () => {
+      if (rafRef.current !== null) {
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
-    if (rafRef.current !== null) {
-      cancelAnimationFrame(rafRef.current);
-      rafRef.current = null;
-    }
-
     if (!active || reduced) {
+      if (rafRef.current !== null) {
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
       shownLenRef.current = targetText.length;
       setShown(targetText);
       return;
@@ -50,6 +64,10 @@ export function useSmoothStream(targetText: string, active: boolean): string {
 
     // If a new message or reset shrinks the text, snap down immediately.
     if (targetText.length < shownLenRef.current) {
+      if (rafRef.current !== null) {
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
       shownLenRef.current = targetText.length;
       setShown(targetText);
       return;
@@ -59,7 +77,16 @@ export function useSmoothStream(targetText: string, active: boolean): string {
       return;
     }
 
+    // Never cancel an already-scheduled RAF loop when new tokens arrive.
+    if (rafRef.current !== null) {
+      return;
+    }
+
     const tick = () => {
+      if (!activeRef.current || reducedRef.current) {
+        rafRef.current = null;
+        return;
+      }
       const target = targetRef.current;
       const cur = shownLenRef.current;
       if (cur >= target.length) {
@@ -87,13 +114,6 @@ export function useSmoothStream(targetText: string, active: boolean): string {
     };
 
     rafRef.current = requestAnimationFrame(tick);
-
-    return () => {
-      if (rafRef.current !== null) {
-        cancelAnimationFrame(rafRef.current);
-        rafRef.current = null;
-      }
-    };
   }, [targetText, active, reduced]);
 
   return !active || reduced ? targetText : shown;

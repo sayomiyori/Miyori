@@ -2,16 +2,7 @@
 
 import React, { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import dynamic from "next/dynamic";
-import {
-  AssistantRuntimeProvider,
-  ComposerPrimitive,
-  MessagePrimitive,
-  ThreadPrimitive,
-  useAuiState,
-  useExternalStoreRuntime,
-  type AppendMessage,
-  type ThreadMessageLike,
-} from "@assistant-ui/react";
+import { useShallow } from "zustand/react/shallow";
 import {
   BookmarkPlus,
   Brain,
@@ -69,12 +60,19 @@ import type {
   UiChatMessage,
   UiLang,
 } from "@/lib/types";
+import { usePrefsStore } from "@/store/prefs";
+import { extractMcpWidgetsFromText } from "@/lib/mcp-widgets";
+import type { HoloReaction, HoloSphereMetrics } from "@/lib/holo-progress";
 import { useBrand } from "./BrandProvider";
-import { HoloProgressBar, MorphOrb, type HoloReaction, type HoloSphereMetrics } from "./HoloProgressBar";
+import { DynamicHoloProgressBar, DynamicMorphOrb } from "./HoloDynamic";
 import { MarkdownView } from "./MarkdownView";
-import { McpWidgetRenderer, extractMcpWidgetsFromText } from "./McpWidgetRenderer";
 import { ModelPicker } from "./ModelPicker";
 import { CatalogFilters, CatalogStatus, RequestStage } from "./CatalogStatus";
+
+const McpWidgetRenderer = dynamic(
+  () => import("./McpWidgetRenderer").then((m) => m.McpWidgetRenderer),
+  { ssr: false },
+);
 
 const ImageAnnotatorModal = dynamic(
   () => import("./ImageAnnotatorModal").then((m) => m.ImageAnnotatorModal),
@@ -84,7 +82,6 @@ const ImageAnnotatorModal = dynamic(
 interface ChatViewProps {
   catalogUrl?: string;
   sessionKey: string;
-  lang: UiLang;
   messages: UiChatMessage[];
   isRunning: boolean;
   isCompacting?: boolean;
@@ -94,38 +91,11 @@ interface ChatViewProps {
   isAdmin?: boolean;
   switchingModelId?: string;
   onSwitchLocalModel?: (id: string) => Promise<void>;
-  thinking: boolean;
-  onToggleThinking: () => void;
-  effort: EffortLevel;
-  onChangeEffort: (e: EffortLevel) => void;
   onContinueStepLimit?: () => void;
-  useOrchestrator: boolean;
-  orchestratorModel: string;
-  agentMode: AgentMode;
-  onChangeAgentMode: (m: AgentMode) => void;
-  onChangeOrchestratorModel: (m: string) => void;
-  workerModel: string;
-  onChangeWorkerModel: (m: string) => void;
-  reviewModel: string;
-  onChangeReviewModel: (m: string) => void;
-  autoReviewTrigger: AutoReviewTrigger;
-  onChangeAutoReviewTrigger: (t: AutoReviewTrigger) => void;
-  autoReviewMaxRounds: 1 | 2 | 3;
-  onChangeAutoReviewMaxRounds: (r: 1 | 2 | 3) => void;
   onOpenProvidersSettings: () => void;
   activeProject?: ProjectItem | null;
-  chatWidth: number;
-  sendKey: SendKeyMode;
-  autoScroll: boolean;
-  autoExpandThinking: boolean;
-  permissionMode: PermissionMode;
   ephemeralChat: boolean;
-  sttAutoSend: boolean;
-  ttsEnabled: boolean;
-  ttsRate: number;
-  ttsVoice: string;
   onOpenPermissionSettings: () => void;
-  promptHistory: string[];
   queuedFollowUp: string;
   onQueueFollowUp: (txt: string, images?: string[], attachments?: ChatAttachment[]) => void;
   onSendNow?: (text?: string) => void;
@@ -1191,16 +1161,15 @@ function useMessageSnapshot(id: string): MsgSnap {
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }
 
-const StableUserMessage = React.memo(function StableUserMessage() {
+const StableUserMessage = React.memo(function StableUserMessage({ id }: { id: string }) {
   const ctx = useContext(ChatStableContext);
-  const id = useAuiState((s) => s.message.id);
   const snap = useMessageSnapshot(id);
   if (!ctx) return null;
   const raw = snap.msg;
   const cleanText = raw?.text || "";
   const isDeferred = !snap.isLast && !snap.isStreaming;
   return (
-    <MessagePrimitive.Root
+    <div
       className={`group mb-2.5 flex flex-col items-end gap-1 sm:mb-4 ${isDeferred ? "miyori-msg-deferred" : ""}`}
     >
       <div className="miyori-card max-w-[88%] border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3 py-2 text-[var(--text)] sm:max-w-[85%] sm:px-4 sm:py-2.5">
@@ -1253,7 +1222,7 @@ const StableUserMessage = React.memo(function StableUserMessage() {
           </div>
         )}
         <div className="miyori-chat-prose whitespace-pre-wrap break-words text-[15px]">
-          <MessagePrimitive.Parts />
+          {cleanText || raw?.error || " "}
         </div>
       </div>
       <div className="flex items-center gap-1 opacity-100 transition-opacity lg:opacity-0 lg:group-hover:opacity-100 lg:group-focus-within:opacity-100">
@@ -1286,31 +1255,12 @@ const StableUserMessage = React.memo(function StableUserMessage() {
           <span className="hidden sm:inline">{ctx.t.editResend}</span>
         </button>
       </div>
-    </MessagePrimitive.Root>
+    </div>
   );
 });
 
-const FallbackAssistantTextPart = React.memo(function FallbackAssistantTextPart({ text }: { text: string }) {
+const StableAssistantMessage = React.memo(function StableAssistantMessage({ id }: { id: string }) {
   const ctx = useContext(ChatStableContext);
-  const id = useAuiState((s) => s.message.id);
-  const snap = useMessageSnapshot(id);
-  return (
-    <MarkdownView
-      text={text}
-      streaming={snap.isStreaming}
-      lang={ctx?.lang ?? "ru"}
-      onOpenArtifact={ctx?.onOpenArtifact}
-    />
-  );
-});
-
-const FALLBACK_ASSISTANT_PARTS = {
-  Text: FallbackAssistantTextPart,
-};
-
-const StableAssistantMessage = React.memo(function StableAssistantMessage() {
-  const ctx = useContext(ChatStableContext);
-  const id = useAuiState((s) => s.message.id);
   const snap = useMessageSnapshot(id);
   if (!ctx) return null;
   const raw = snap.msg;
@@ -1318,15 +1268,20 @@ const StableAssistantMessage = React.memo(function StableAssistantMessage() {
   const isDeferred = !snap.isLast && !isStreaming;
   if (!raw) {
     return (
-      <MessagePrimitive.Root className={`mb-3 sm:mb-4 ${isDeferred ? "miyori-msg-deferred" : ""}`}>
+      <div className={`mb-3 sm:mb-4 ${isDeferred ? "miyori-msg-deferred" : ""}`}>
         <div className="miyori-card border border-[var(--border)] border-l-2 border-l-[var(--accent)] bg-[var(--surface)] px-4 py-3">
-          <MessagePrimitive.Parts components={FALLBACK_ASSISTANT_PARTS} />
+          <MarkdownView
+            text=""
+            streaming={isStreaming}
+            lang={ctx.lang}
+            onOpenArtifact={ctx.onOpenArtifact}
+          />
         </div>
-      </MessagePrimitive.Root>
+      </div>
     );
   }
   return (
-    <MessagePrimitive.Root className={`mb-3 sm:mb-4 ${isDeferred ? "miyori-msg-deferred" : ""}`}>
+    <div className={`mb-3 sm:mb-4 ${isDeferred ? "miyori-msg-deferred" : ""}`}>
       <MiyoriAssistantMessage
         msg={raw}
         lang={ctx.lang}
@@ -1342,14 +1297,9 @@ const StableAssistantMessage = React.memo(function StableAssistantMessage() {
         onOpenArtifact={ctx.onOpenArtifact}
         onOpenProjectFiles={ctx.onOpenProjectFiles}
       />
-    </MessagePrimitive.Root>
+    </div>
   );
 });
-
-const THREAD_MESSAGE_COMPONENTS = {
-  UserMessage: StableUserMessage,
-  AssistantMessage: StableAssistantMessage,
-};
 
 const SUGGESTION_AIMS: ReadonlyArray<{ x: number; y: number }> = [
   { x: -0.35, y: 0.2 },
@@ -1361,7 +1311,6 @@ const SUGGESTION_AIMS: ReadonlyArray<{ x: number; y: number }> = [
 export function ChatView(props: ChatViewProps) {
   const {
     sessionKey,
-    lang,
     messages,
     isRunning,
     isCompacting = false,
@@ -1371,38 +1320,11 @@ export function ChatView(props: ChatViewProps) {
     isAdmin = false,
     switchingModelId = "",
     onSwitchLocalModel,
-    thinking,
-    onToggleThinking,
-    effort,
-    onChangeEffort,
     onContinueStepLimit,
-    useOrchestrator,
-    orchestratorModel,
-    agentMode,
-    onChangeAgentMode,
-    onChangeOrchestratorModel,
-    workerModel,
-    onChangeWorkerModel,
-    reviewModel,
-    onChangeReviewModel,
-    autoReviewTrigger,
-    onChangeAutoReviewTrigger,
-    autoReviewMaxRounds,
-    onChangeAutoReviewMaxRounds,
     onOpenProvidersSettings,
     activeProject,
-    chatWidth,
-    sendKey,
-    autoScroll,
-    autoExpandThinking,
-    permissionMode,
     ephemeralChat,
-    sttAutoSend,
-    ttsEnabled,
-    ttsRate,
-    ttsVoice,
     onOpenPermissionSettings,
-    promptHistory,
     queuedFollowUp,
     onQueueFollowUp,
     onSendNow,
@@ -1416,8 +1338,106 @@ export function ChatView(props: ChatViewProps) {
     onSlashCommand,
   } = props;
 
+  const {
+    lang,
+    thinking,
+    effort,
+    useOrchestrator,
+    orchestratorModel,
+    agentMode,
+    workerModel,
+    reviewModel,
+    autoReviewTrigger,
+    autoReviewMaxRounds,
+    chatWidth,
+    sendKey,
+    autoScroll,
+    autoExpandThinking,
+    permissionMode,
+    sttAutoSend,
+    ttsEnabled,
+    ttsRate,
+    ttsVoice,
+    promptHistory,
+  } = usePrefsStore(
+    useShallow((s) => ({
+      lang: s.lang,
+      thinking: s.thinking,
+      effort: s.effort,
+      useOrchestrator: s.useOrchestrator,
+      orchestratorModel: s.orchestratorModel,
+      agentMode: s.agentMode,
+      workerModel: s.workerModel,
+      reviewModel: s.reviewModel,
+      autoReviewTrigger: s.autoReviewTrigger,
+      autoReviewMaxRounds: s.autoReviewMaxRounds,
+      chatWidth: s.chatWidth,
+      sendKey: s.sendKey,
+      autoScroll: s.autoScroll,
+      autoExpandThinking: s.autoExpandThinking,
+      permissionMode: s.permissionMode,
+      sttAutoSend: s.sttAutoSend,
+      ttsEnabled: s.ttsEnabled,
+      ttsRate: s.ttsRate,
+      ttsVoice: s.ttsVoice,
+      promptHistory: s.promptHistory,
+    })),
+  );
+
   const t = useMemo(() => dict(lang), [lang]);
   const ru = lang !== "en";
+
+  const onToggleThinking = useCallback(() => {
+    const st = usePrefsStore.getState();
+    st.setPref("thinking", !st.thinking);
+  }, []);
+  const onChangeEffort = useCallback((lv: EffortLevel) => {
+    usePrefsStore.getState().setPref("effort", lv);
+  }, []);
+  const onChangeAgentMode = useCallback(
+    (m: AgentMode) => {
+      const st = usePrefsStore.getState();
+      st.patchPrefs({ agentMode: m, useOrchestrator: m === "orchestrator" });
+      if (isAdmin && st.orchestratorModel) {
+        void api.setOrchestrator(st.orchestratorModel, m === "orchestrator").catch((err) => {
+          toast.error(err instanceof Error ? err.message : ru ? "Ошибка сохранения оркестратора" : "Failed to save orchestrator");
+        });
+      }
+    },
+    [isAdmin, ru],
+  );
+  const onChangeOrchestratorModel = useCallback(
+    (m: string) => {
+      const st = usePrefsStore.getState();
+      st.setPref("orchestratorModel", m);
+      if (isAdmin) {
+        void api.setOrchestrator(m, Boolean(m) && st.agentMode === "orchestrator").catch((err) => {
+          toast.error(err instanceof Error ? err.message : ru ? "Ошибка сохранения оркестратора" : "Failed to save orchestrator");
+        });
+      }
+    },
+    [isAdmin, ru],
+  );
+  const onChangeWorkerModel = useCallback((m: string) => {
+    usePrefsStore.getState().setPref("workerModel", m);
+  }, []);
+  const onChangeReviewModel = useCallback(
+    (m: string) => {
+      usePrefsStore.getState().setPref("reviewModel", m);
+      if (isAdmin) {
+        void api.setReviewModel(m).catch((err) => {
+          toast.error(err instanceof Error ? err.message : ru ? "Ошибка сохранения ревьюера" : "Failed to save reviewer");
+        });
+      }
+    },
+    [isAdmin, ru],
+  );
+  const onChangeAutoReviewTrigger = useCallback((tr: AutoReviewTrigger) => {
+    usePrefsStore.getState().setPref("autoReviewTrigger", tr);
+  }, []);
+  const onChangeAutoReviewMaxRounds = useCallback((r: 1 | 2 | 3) => {
+    usePrefsStore.getState().setPref("autoReviewMaxRounds", r);
+  }, []);
   const brand = useBrand();
   const activeModelCard = useMemo(
     () => models.find((m) => m.id === selectedModel) || null,
@@ -1741,22 +1761,19 @@ export function ChatView(props: ChatViewProps) {
     }
   }, [messages, isRunning]);
 
-  const threadMsgCacheRef = useRef<WeakMap<UiChatMessage, ThreadMessageLike>>(new WeakMap());
-  const threadMessages = useMemo<ThreadMessageLike[]>(
-    () =>
-      messages.map((m) => {
-        const cached = threadMsgCacheRef.current.get(m);
-        if (cached) return cached;
-        const created: ThreadMessageLike = {
-          id: m.id,
-          role: m.role,
-          content: [{ type: "text", text: m.text || (m.error ? m.error : " ") }],
-        };
-        threadMsgCacheRef.current.set(m, created);
-        return created;
-      }),
-    [messages],
-  );
+  const msgDescriptorsRef = useRef<Array<{ id: string; role: UiChatMessage["role"] }>>([]);
+  const messageDescriptors = useMemo(() => {
+    const prev = msgDescriptorsRef.current;
+    if (
+      prev.length === messages.length &&
+      prev.every((d, i) => d.id === messages[i].id && d.role === messages[i].role)
+    ) {
+      return prev;
+    }
+    const next = messages.map((m) => ({ id: m.id, role: m.role }));
+    msgDescriptorsRef.current = next;
+    return next;
+  }, [messages]);
 
   const triggerSend = async (explicitText?: string) => {
     let raw = (explicitText !== undefined ? explicitText : draft).trim();
@@ -1828,23 +1845,6 @@ export function ChatView(props: ChatViewProps) {
     setAimOffset(null);
     await onSendMessage(prompt, []);
   };
-
-  const runtime = useExternalStoreRuntime<ThreadMessageLike>({
-    messages: threadMessages,
-    isRunning,
-    convertMessage: (m) => m,
-    onNew: async (append: AppendMessage) => {
-      const txt = append.content
-        .filter((p): p is { type: "text"; text: string } => p.type === "text")
-        .map((p) => p.text)
-        .join("\n")
-        .trim();
-      await triggerSend(txt || draft);
-    },
-    onCancel: async () => {
-      onCancelRun();
-    },
-  });
 
   const handleFiles = async (input: FileList | File[] | null) => {
     if (!input) return;
@@ -2102,14 +2102,36 @@ export function ChatView(props: ChatViewProps) {
     setListening(true);
   };
 
+  const scrollRafRef = useRef<number | null>(null);
+  useEffect(() => {
+    return () => {
+      if (scrollRafRef.current !== null) {
+        cancelAnimationFrame(scrollRafRef.current);
+        scrollRafRef.current = null;
+      }
+    };
+  }, []);
+
   useEffect(() => {
     const prevCount = prevMsgCountRef.current;
     prevMsgCountRef.current = messages.length;
     if (!autoScroll || !viewportRef.current) return;
     const addedMessage = messages.length > prevCount;
     if (!addedMessage && !(isRunning && isNearBottomRef.current)) return;
+    if (isRunning) {
+      if (scrollRafRef.current === null) {
+        scrollRafRef.current = requestAnimationFrame(() => {
+          scrollRafRef.current = null;
+          const el = viewportRef.current;
+          if (el && isNearBottomRef.current) {
+            el.scrollTop = el.scrollHeight;
+          }
+        });
+      }
+      return;
+    }
     const el = viewportRef.current;
-    el.scrollTo({ top: el.scrollHeight, behavior: isRunning ? "auto" : "smooth" });
+    el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
   }, [messages, autoScroll, isRunning]);
 
   const chatStableCtxValue = useMemo<ChatStableContextValue>(
@@ -2191,13 +2213,12 @@ export function ChatView(props: ChatViewProps) {
   }, [messages, isRunning, lang, ru, sessionKey]);
 
   return (
-    <AssistantRuntimeProvider runtime={runtime}>
-      <ChatMsgStoreContext.Provider value={msgStoreRef.current}>
+    <ChatMsgStoreContext.Provider value={msgStoreRef.current}>
       <ChatStableContext.Provider value={chatStableCtxValue}>
       <div className="sr-only" aria-live="polite" aria-atomic="true">
         {livePhaseAnnouncement}
       </div>
-      <ThreadPrimitive.Root
+      <div
         className="relative flex h-full min-h-0 flex-col bg-transparent"
         onDragEnter={(e) => {
           if (e.dataTransfer?.types?.includes("Files")) {
@@ -2239,7 +2260,7 @@ export function ChatView(props: ChatViewProps) {
             ref={heroStageWrapRef}
             className="absolute inset-0 z-0 overflow-hidden"
           >
-            <MorphOrb
+            <DynamicMorphOrb
               fullStage
               centerYRatio={0.39}
               sphereMetricsRef={heroMetricsRef}
@@ -2252,9 +2273,8 @@ export function ChatView(props: ChatViewProps) {
             />
           </div>
         )}
-        <ThreadPrimitive.Viewport
+        <div
           ref={viewportRef}
-          autoScroll={false}
           onScroll={(e) => {
             const el = e.currentTarget;
             const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
@@ -2269,7 +2289,7 @@ export function ChatView(props: ChatViewProps) {
             className={`mx-auto w-full ${isHeroStage ? "mt-auto" : ""}`}
             style={{ maxWidth: `${chatWidth}px` }}
           >
-            <ThreadPrimitive.Empty>
+            {messages.length === 0 && (
               <div className="pointer-events-auto mx-auto flex w-full max-w-2xl flex-col items-center rounded-2xl px-2 pt-3 pb-1 text-center">
                 <div className="mb-2 inline-flex max-w-full items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--surface)]/80 px-3 py-1 font-mono text-[11px] text-[var(--text-2)] backdrop-blur-md sm:text-xs">
                   <span
@@ -2306,11 +2326,17 @@ export function ChatView(props: ChatViewProps) {
                   ))}
                 </div>
               </div>
-            </ThreadPrimitive.Empty>
+            )}
 
-            <ThreadPrimitive.Messages components={THREAD_MESSAGE_COMPONENTS} />
+            {messageDescriptors.map((item) =>
+              item.role === "user" ? (
+                <StableUserMessage key={item.id} id={item.id} />
+              ) : (
+                <StableAssistantMessage key={item.id} id={item.id} />
+              ),
+            )}
           </div>
-        </ThreadPrimitive.Viewport>
+        </div>
 
         {/* Unified Composer */}
         <div className="relative z-20 px-2.5 pb-[max(8px,env(safe-area-inset-bottom))] pt-1 sm:px-6 sm:pb-[calc(12px+env(safe-area-inset-bottom))] sm:pt-2">
@@ -2492,9 +2518,9 @@ export function ChatView(props: ChatViewProps) {
               </div>
             )}
 
-            <ComposerPrimitive.Root className="@container miyori-card miyori-composer-box border border-[var(--border-strong)] bg-[var(--surface)] p-2 shadow-sm transition-colors focus-within:border-[var(--accent)] sm:p-2.5">
+            <div className="@container miyori-card miyori-composer-box border border-[var(--border-strong)] bg-[var(--surface)] p-2 shadow-sm transition-colors focus-within:border-[var(--accent)] sm:p-2.5">
               {!isHeroStage && (
-                <HoloProgressBar
+                <DynamicHoloProgressBar
                   embedded
                   orbSlotRef={composerOrbSlotRef}
                   orbHidden={Boolean(flightState)}
@@ -3078,10 +3104,10 @@ export function ChatView(props: ChatViewProps) {
                   )}
                 </div>
               </div>
-            </ComposerPrimitive.Root>
+            </div>
           </div>
         </div>
-      </ThreadPrimitive.Root>
+      </div>
 
       {/* Seamless FLIP glide overlay from Full-Page Hero Sphere to Composer Progress Bar */}
       {flightState && (
@@ -3097,7 +3123,7 @@ export function ChatView(props: ChatViewProps) {
           }}
           className="pointer-events-none fixed z-50 flex items-center justify-center"
         >
-          <MorphOrb
+          <DynamicMorphOrb
             mode="solving"
             size={flightState.canvasSize}
             variant="hero"
@@ -3118,7 +3144,6 @@ export function ChatView(props: ChatViewProps) {
         />
       )}
       </ChatStableContext.Provider>
-      </ChatMsgStoreContext.Provider>
-    </AssistantRuntimeProvider>
+    </ChatMsgStoreContext.Provider>
   );
 }
