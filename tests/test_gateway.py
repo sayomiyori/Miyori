@@ -1,4 +1,53 @@
+import asyncio
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+
 from gateway import gateway
+
+
+@pytest.mark.parametrize("interval", [0, 1, 4], ids=["fast", "active", "idle"])
+def test_http_upload_idle_timeout_tracks_both_directions(monkeypatch, interval):
+    async def exercise():
+        loop = asyncio.get_running_loop()
+        clock = loop.time
+        offset = 0
+        monkeypatch.setattr(loop, "time", lambda: clock() + offset)
+        monkeypatch.setattr(gateway, "IDLE_TIMEOUT", 3.0)
+        reader, upstream = asyncio.StreamReader(), asyncio.StreamReader()
+        client, server = Mock(spec=asyncio.StreamWriter), Mock(spec=asyncio.StreamWriter)
+        client.get_extra_info.return_value = ("127.0.0.1", 1234)
+        monkeypatch.setattr(asyncio, "open_connection", AsyncMock(return_value=(upstream, server)))
+        reader.feed_data(b"POST /agent/upload HTTP/1.1\r\nHost: test\r\nContent-Length: 6\r\n\r\n")
+        upload = bytearray()
+        response = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+
+        def send_byte():
+            nonlocal offset
+            # Advance the actual timer queue without sleeping between chunks.
+            offset += interval
+            loop.call_soon(reader.feed_data, b"x")
+
+        def receive(chunk):
+            if chunk == b"x":
+                upload.extend(chunk)
+            if len(upload) == 6:
+                upstream.feed_data(response)
+                upstream.feed_eof()
+            else:
+                loop.call_soon(send_byte)
+
+        server.write.side_effect = receive
+        await asyncio.wait_for(gateway._handle_acquired(reader, client), timeout=30)
+        client.close.assert_called_once()
+        server.close.assert_called_once()
+        if interval < gateway.IDLE_TIMEOUT:
+            assert upload == b"xxxxxx"
+            client.write.assert_called_once_with(response)
+        else:
+            client.write.assert_not_called()
+
+    asyncio.run(exercise())
 
 
 def test_known_prefixes_route_to_backends():

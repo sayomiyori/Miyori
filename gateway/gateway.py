@@ -396,8 +396,10 @@ async def _handle_acquired(reader: asyncio.StreamReader, writer: asyncio.StreamW
                         await _drain_with_timeout(writer)
                         rem -= len(chunk)
         else:
-            t_req = asyncio.create_task(pump(reader, up_writer))
-            t_res = asyncio.create_task(pump(up_reader, writer))
+            # A backend may wait for the full upload before sending its first byte.
+            last_active = [asyncio.get_running_loop().time()]
+            t_req = asyncio.create_task(pump(reader, up_writer, last_active=last_active))
+            t_res = asyncio.create_task(pump(up_reader, writer, last_active=last_active))
             # Connection: close ends when upstream finishes the HTTP response;
             # cancel a lingering client upload pump instead of blocking forever.
             await t_res
