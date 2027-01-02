@@ -896,6 +896,9 @@ async def v1_chat(request: Request) -> StreamingResponse:
 
     def _turn_error(item: dict) -> tuple[int, dict]:
         # Provider exception text can contain raw response bodies.
+        if item["type"] == "cancelled":
+            return 409, {"error": {"code": "turn_cancelled", "type": "invalid_request_error",
+                                   "message": "The turn was cancelled before completion."}}
         if str(item.get("text", "")).startswith("context_exceeds_model_limit"):
             return 400, {"error": {"code": "context_exceeds_model_limit", "type": "invalid_request_error",
                                    "message": "The request exceeds the model context limit."}}
@@ -921,9 +924,7 @@ async def v1_chat(request: Request) -> StreamingResponse:
                     final = item.get("text") or final
                     if isinstance(item.get("usage"), dict) and item["usage"]:
                         final_usage = item["usage"]
-                elif item["type"] == "cancelled":
-                    break
-                elif item["type"] == "error":
+                elif item["type"] in ("error", "cancelled") and failure is None:
                     failure = _turn_error(item)
         finally:
             await _cleanup_stream_task()
@@ -981,9 +982,7 @@ async def v1_chat(request: Request) -> StreamingResponse:
                 elif kind == "done":
                     if isinstance(item.get("usage"), dict) and item["usage"]:
                         final_usage = item["usage"]
-                elif kind == "cancelled":
-                    break
-                elif kind == "error":
+                elif kind in ("error", "cancelled"):
                     # Let the worker persist its terminal state before cleanup.
                     _, failure = _turn_error(item)
         except asyncio.CancelledError:

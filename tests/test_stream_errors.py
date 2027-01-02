@@ -96,6 +96,7 @@ def test_normal_stream_allows_null_error_and_usage(monkeypatch):
 @pytest.mark.parametrize("error,code,status", [
     ("raw backend detail", "turn_failed", 502),
     ("context_exceeds_model_limit: prompt too long", "context_exceeds_model_limit", 400),
+    (None, "turn_cancelled", 409),
 ])
 def test_v1_failed_turn_is_not_a_successful_completion(monkeypatch, tmp_path, stream, error, code, status):
     monkeypatch.setattr(store, "DB", tmp_path / "chat.sqlite")
@@ -104,7 +105,7 @@ def test_v1_failed_turn_is_not_a_successful_completion(monkeypatch, tmp_path, st
 
     async def fail(sid, text, emit, *args, **kwargs):
         await emit({"type": "assistant", "text": "unfinished"})
-        await emit({"type": "error", "text": error})
+        await emit({"type": "cancelled"} if error is None else {"type": "error", "text": error})
 
     monkeypatch.setattr(core, "run_turn", fail)
     with TestClient(app.app) as client:
