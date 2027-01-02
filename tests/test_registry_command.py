@@ -6,6 +6,7 @@ import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -20,6 +21,7 @@ def _setup_registry(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, data: dict)
     monkeypatch.setattr(registry, "CATALOG", cat)
     monkeypatch.setattr(registry, "STATE", tmp_path / "state.json")
     monkeypatch.setattr(registry, "LOCK", tmp_path / "state.lock")
+    monkeypatch.setattr(registry, "SWITCH_LOCK_FILE", tmp_path / "switch.lock")
     monkeypatch.setattr(registry, "LOG_DIR", tmp_path / "logs")
     monkeypatch.setattr(registry, "_health", lambda port, timeout=3.0: False)
     monkeypatch.setattr(registry, "gpus", lambda: [])
@@ -106,6 +108,53 @@ def test_command_backend_check_reports_missing_bin_and_model(
     assert any("model missing" in p for p in chk["problems"])
     with pytest.raises(registry.RegistryError, match="no command binary"):
         registry._cmd(registry.profiles()["bad-cmd"])
+
+
+@pytest.mark.parametrize("backend,field,reason", [
+    ("command", "model_path", "model missing"),
+    ("command", "cwd", "working directory missing"),
+    ("llamacpp", "model_path", "model file missing"),
+    ("seppia", "model_path", "model missing"),
+    ("vllm", "model_path", "model missing"),
+])
+def test_invalid_replacement_does_not_evict_running_model(monkeypatch, tmp_path, backend, field, reason):
+    _setup_registry(monkeypatch, tmp_path, {
+        "policy": {"evict": True}, "defaults": {}, "roles": {"agent": "live"},
+        "profiles": {
+            "live": {"backend": "command", "bin": sys.executable, "gpus": [0], "port": 8003},
+            "new": {"backend": backend, "bin": sys.executable, "gpus": [0], "port": 8004,
+                    field: str(tmp_path / "missing")},
+        },
+    })
+    stop = Mock(return_value={"ok": True, "stopped": False})
+    monkeypatch.setattr(registry, "running", lambda: {"live": {"pid": 42}})
+    monkeypatch.setattr(registry, "stop", stop)
+    monkeypatch.setattr(registry, "_vram_check", lambda prof: {"ok": True})
+    monkeypatch.setattr(registry.subprocess, "Popen", lambda *a, **kw: pytest.fail("unexpected launch"))
+    with pytest.raises(registry.RegistryError, match=reason):
+        registry.switch("agent", "new")
+    stop.assert_not_called()
+    assert registry.model_for_role("agent") == "live"
+
+
+@pytest.mark.parametrize("backend", ["command", "llamacpp", "seppia", "vllm"])
+def test_relative_weights_resolve_in_the_child_working_directory(monkeypatch, tmp_path, backend):
+    child = tmp_path / "engine"
+    child.mkdir()
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "parent.gguf").touch()
+    (child / "child.gguf").touch()
+    _setup_registry(monkeypatch, tmp_path, {
+        "profiles": {key: {"backend": backend, "bin": sys.executable, "cwd": str(child),
+                           "model_path": f"{key}.gguf", "port": port, "gpus": [0]}
+                     for key, port in (("parent", 8003), ("child", 8004))},
+    })
+    profiles = registry.profiles()
+    with pytest.raises(registry.RegistryError, match="missing"):
+        registry._cmd(profiles["parent"])
+    assert registry._cmd(profiles["child"])[0] == sys.executable
+    assert {m["id"]: m["model_exists"] for m in registry.status()["models"]} == {"child": True, "parent": False}
+    assert registry.switch_check()["problems"] == ["parent: model missing at parent.gguf"]
 
 
 def test_health_respects_loaded_flag() -> None:

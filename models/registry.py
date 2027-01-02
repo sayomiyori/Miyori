@@ -1195,13 +1195,18 @@ def online(model: str) -> bool:
     return _health(int(raw_port))
 
 
+def _weights_path(prof: dict, path: str) -> Path:
+    # Resolve relative model arguments exactly as the launched process will.
+    return Path(_expand(prof.get("cwd")) or ROOT) / path
+
+
 def _cmd_command(prof: dict) -> list[str]:
     """Arbitrary local OpenAI server command (e.g. Maya or Strata Python serve scripts)."""
     binary = str(_expand(prof.get("bin")) or "")
     if not binary or not (Path(binary).is_file() or shutil.which(binary)):
         raise RegistryError(f"no command binary: {binary}")
     path = _expand(prof.get("model_path"))
-    if path and not Path(path).exists():
+    if path and not _weights_path(prof, path).exists():
         raise RegistryError(f"model missing: {path}")
     extra = prof.get("args") or []
     return [binary, *(str(a) for a in extra)] if isinstance(extra, list) else [binary]
@@ -1219,7 +1224,7 @@ def _cmd(prof: dict) -> list[str]:
     path = _expand(prof.get("model_path"))
     if not path:
         raise RegistryError(f"{prof['id']} has no model_path")
-    if not Path(path).is_file():
+    if not _weights_path(prof, path).is_file():
         raise RegistryError(f"model file missing: {path}")
     cmd = [str(_expand(prof.get("bin")) or LLAMA)]
     if prof.get("subcmd"):  # newer llama.cpp layout: `llama serve ...`
@@ -1266,6 +1271,8 @@ def _cmd_seppia(prof: dict) -> list[str]:
     cmd = [binary, "serve"]
     path = _expand(prof.get("model_path"))
     if path:
+        if not _weights_path(prof, path).exists():
+            raise RegistryError(f"model missing: {path}")
         cmd.append(path)
     drafter = prof.get("drafter")
     if drafter:
@@ -1318,7 +1325,7 @@ def _cmd_vllm(prof: dict) -> list[str]:
     path = _expand(prof.get("model_path"))
     if not path:
         raise RegistryError(f"{prof['id']} has no model_path")
-    p = Path(path)
+    p = _weights_path(prof, path)
     if not (p.is_dir() or p.is_file()):
         raise RegistryError(f"model missing: {path}")
     vllm_bin = str(_expand(prof.get("bin")) or VLLM)
@@ -1483,6 +1490,11 @@ def launch(model: str, evict: bool | None = None, wait: bool = True) -> dict:
                 binary, bin_env, bin_name = _binary_for(prof)
                 if not Path(binary).is_file() and not shutil.which(binary):
                     raise RegistryError(f"missing {bin_name}: {binary} ({bin_env})")
+                # Reject an invalid replacement while the current model is still serving.
+                cmd = _cmd(prof)
+                cwd = str(_expand(prof.get("cwd")) or ROOT)
+                if not Path(cwd).is_dir():
+                    raise RegistryError(f"{prof['id']}: working directory missing: {cwd}")
 
             # Evict the neighbours on the same cards or port before measuring free VRAM:
             # otherwise the switch fails on memory that eviction is about to release.
@@ -1540,7 +1552,6 @@ def launch(model: str, evict: bool | None = None, wait: bool = True) -> dict:
                             "gpus": prof["gpus"], "evicted": evicted, "loading": True}
                 started_systemd = True
             else:
-                cmd = _cmd(prof)
                 env = os.environ.copy()
                 if isinstance(prof.get("env"), dict):
                     for k, v in prof["env"].items():
@@ -1553,9 +1564,6 @@ def launch(model: str, evict: bool | None = None, wait: bool = True) -> dict:
                 else:
                     env["CUDA_VISIBLE_DEVICES"] = ""
                 env.setdefault("LLAMA_ARG_NO_WEBUI", "1")
-                cwd = str(_expand(prof.get("cwd")) or ROOT)
-                if not Path(cwd).is_dir():
-                    raise RegistryError(f"{prof['id']}: working directory missing: {cwd}")
                 with open(log, "ab") as fh:
                     fh.write(f"\n=== {time.strftime('%Y-%m-%d %H:%M:%S')} {model} gpus={gpu_ids} "
                              f"port={port}\n{chr(10).join(cmd)}\n".encode())
@@ -1819,9 +1827,10 @@ def status() -> dict:
         is_on, is_sys_active = probed.get(mid, (False, False))
         backend = prof["backend"]
         path = _expand(prof.get("model_path"))
+        weights = _weights_path(prof, path) if path else None
         path_ok = (backend == "command" and not path) or (
-            bool(path) and (Path(path).is_file() or
-                            (backend in ("vllm", "seppia", "command") and Path(path).is_dir()))
+            weights is not None and (weights.is_file() or
+                                     (backend in ("vllm", "seppia", "command") and weights.is_dir()))
         )
         try:
             context = context_limits(mid)
@@ -1936,7 +1945,7 @@ def switch_check() -> dict:
                 notes.append(f"GPU {g} shared by {mid} and {seen_gpu[int(g)]} - they will evict each other")
             seen_gpu[int(g)] = mid
         path = _expand(prof.get("model_path"))
-        p = Path(path) if path else None
+        p = _weights_path(prof, path) if path else None
         if prof["backend"] == "seppia":
             mm = _expand(prof.get("mmproj"))
             if mm and not Path(mm).is_file():
