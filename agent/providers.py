@@ -806,6 +806,8 @@ async def stream_anthropic(
                     ev = json.loads(data)
                 except ValueError:
                     continue
+                if not isinstance(ev, dict) or ev.get("type") == "error" or ev.get("error") is not None:
+                    raise RuntimeError("anthropic stream error")
                 etype = ev.get("type")
                 if etype == "message_start":
                     u = (ev.get("message") or {}).get("usage") or {}

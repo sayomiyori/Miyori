@@ -1454,6 +1454,9 @@ async def _chat_stream(messages: list[dict], schema: list[dict],
                             obj = json.loads(data)
                         except ValueError:
                             continue
+                        # A failed stream invalidates even a fully assembled tool call.
+                        if not isinstance(obj, dict) or obj.get("error") is not None or obj.get("type") == "error":
+                            raise RuntimeError("model stream error")
                         if obj.get("usage"):
                             usage = obj["usage"]
                         timings = obj.get("timings")
