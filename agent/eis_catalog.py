@@ -175,6 +175,7 @@ async def answer(text: str, previous: dict, extract, read) -> dict:
                  or previous.get("action") in ("clarify_size", "clarify_model", "clarify_filters", "fallback_filters")
                  and previous.get("for_check"))
     pending = set(previous.get("pending_filters", []))
+    ambiguous_size = re.search(r"\b\d+\s*(?:oz|унци\w*)?\s*(?:или|/)\s*\d+\s*(?:oz|унци\w*)\b", text, re.I)
     try:
         change = await extract(text)
     except ModelUnavailable:
@@ -182,12 +183,13 @@ async def answer(text: str, previous: dict, extract, read) -> dict:
         filters = resolve(literal, previous.get("filters", {}), text, check=check)
         pending.difference_update(literal.model_dump(exclude_none=True))
         pending.update(invalid_bounds(text))
+        if ambiguous_size:
+            pending.add("oz")
         return _result("fallback_filters", "Модель недоступна. Показываю условия по правилам. "
                        "Наличие не проверено. Откройте каталог или повторите запрос.",
                        filters=filters.model_dump(exclude_none=True, exclude=pending), extractor="rules",
                        for_check=check, pending_filters=sorted(pending))
     parsed = change.model_dump(exclude_none=True)
-    ambiguous_size = re.search(r"\b\d+\s*(?:oz|унци\w*)?\s*(?:или|/)\s*\d+\s*(?:oz|унци\w*)\b", text, re.I)
     bad_bounds = invalid_bounds(text)
     rejected = set(bad_bounds) | set(conflicts(text, change))
     if ambiguous_size:
@@ -217,9 +219,7 @@ async def answer(text: str, previous: dict, extract, read) -> dict:
     if ordinal and not change.model:
         choices = previous.get("choices", [])
         index = int(ordinal[1].lower() == "втор")
-        if index >= len(choices):
-            return _result("clarify_model", "Уточните, какую модель вы имеете в виду.")
-        raw_choice = choices[index] if isinstance(choices[index], dict) else {}
+        raw_choice = choices[index] if index < len(choices) and isinstance(choices[index], dict) else {}
         choice_fields: dict[str, object] = {}
         c_model = str(raw_choice.get("model") or "").strip()
         if c_model and len(c_model) <= 200 and not any(ord(ch) < 32 or ord(ch) == 127 for ch in c_model):
@@ -228,7 +228,11 @@ async def answer(text: str, previous: dict, extract, read) -> dict:
         if isinstance(c_oz, int) and not isinstance(c_oz, bool) and 1 <= c_oz <= 100:
             choice_fields["oz"] = c_oz
         if "model" not in choice_fields:
-            return _result("clarify_model", "Уточните, какую модель вы имеете в виду.")
+            filters = resolve(change, previous.get("filters", {}), text, check=check)
+            exclude = {"model"} if change.oz else {"model", "oz"}
+            return _result("clarify_model", "Уточните, какую модель вы имеете в виду.",
+                           filters=filters.model_dump(exclude_none=True, exclude=exclude),
+                           pending_filters=["model"], for_check=check)
         change = Filters.model_validate({**choice_fields, **parsed})
     filters = resolve(change, previous.get("filters", {}), text, check=check)
     if re.search(r"где магазин|адрес|контакт", text, re.I):

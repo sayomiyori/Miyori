@@ -111,6 +111,29 @@ def test_missing_size_and_check_intent_survive_offline_followup():
     assert calls[0][1]["city"] == "sevastopol"
 
 
+def test_offline_alternatives_do_not_choose_a_size_on_retry():
+    async def unavailable(text):
+        raise cf.ModelUnavailable
+
+    pending, _ = answer("Проверь AA-1 в Севастополе до 9000 ₽")
+    invalid, _ = answer("120 oz", pending)
+    offline = asyncio.run(eis_catalog.answer("14 или 16 oz", invalid, unavailable, None))
+    retry, calls = answer("Повтори", offline)
+    assert not calls and "oz" not in retry["filters"]
+    _, calls = answer("14 oz", retry)
+    assert calls[0][1]["size_oz"] == 14 and calls[0][1]["for_check"]
+
+
+def test_unknown_ordinal_keeps_valid_filters_until_model_is_named():
+    pending, calls = answer("Проверь вторые в Севастополе до 9000 ₽")
+    assert pending["action"] == "clarify_model" and not calls
+    still_pending, calls = answer("16 oz", pending)
+    assert not calls
+    _, calls = answer("AA-1", still_pending)
+    assert calls[0][1] == {"q": "AA-1", "city": "sevastopol", "max_rub": 9000,
+                           "size_oz": 16, "for_check": True}
+
+
 def test_model_round_is_local_and_receives_no_history_tools_or_answers(monkeypatch):
     monkeypatch.setattr(core, "endpoint_info", lambda name: ("http://127.0.0.1:8003", name, "", "local", 4096))
     before = core._TURN_OPTS.get()
