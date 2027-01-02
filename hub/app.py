@@ -342,16 +342,23 @@ async def probe(target: dict) -> dict:
         async with _http_client(base, "probe") as cli:
             r = await cli.get(f"{base}/v1/models", headers=headers)
             if r.status_code == 200:
-                info["online"] = True
-                info["models"] = [m.get("id") or m.get("name") for m in r.json().get("data", [])]
+                payload = r.json()
+                rows = payload.get("data") if isinstance(payload, dict) else None
+                if isinstance(rows, list) and all(isinstance(row, dict) for row in rows):
+                    names = [row.get("id") or row.get("name") for row in rows]
+                    if all(isinstance(name, str) and name.strip() for name in names):
+                        info["models"] = names
+                        info["online"] = True
             if target.get("kind") == "llama.cpp":
                 p = await cli.get(f"{base}/props", headers=headers)
                 if p.status_code == 200:
                     props = p.json()
-                    gen = props.get("default_generation_settings", {})
-                    info["ctx"] = gen.get("n_ctx")
-                    info["model_path"] = props.get("model_path", "")
-                    info["slots"] = props.get("total_slots")
+                    if isinstance(props, dict):
+                        gen = props.get("default_generation_settings")
+                        if isinstance(gen, dict):
+                            info["ctx"] = gen.get("n_ctx")
+                        info["model_path"] = props.get("model_path", "")
+                        info["slots"] = props.get("total_slots")
     except (httpx.HTTPError, ValueError):
         pass
     row = await asyncio.to_thread(_last_run_row, target["id"])
@@ -420,7 +427,7 @@ async def bench(target: dict) -> dict:
                                 predicted_tps = round(float(tim["predicted_per_second"]), 2)
                         if isinstance(obj.get("usage"), dict) and obj["usage"]:
                             usage = obj["usage"]
-                        for ch in obj.get("choices", []):
+                        for ch in model_tests.stream_choices(obj):
                             d = ch.get("delta") or {}
                             piece = (d.get("content") or "") + (d.get("reasoning_content") or "")
                             if piece:
@@ -428,6 +435,8 @@ async def bench(target: dict) -> dict:
                                     ttft = (time.perf_counter() - started) * 1000
                                 text += len(piece)
                                 chunks += 1
+                    if not text:
+                        raise RuntimeError("empty model stream")
 
         try:
             try:
@@ -445,7 +454,7 @@ async def bench(target: dict) -> dict:
                 predicted_tps = None
                 usage = {}
                 await _stream_once(payload)
-        except (httpx.HTTPError, RuntimeError, ValueError) as exc:
+        except (httpx.HTTPError, RuntimeError, ValueError, TypeError, OverflowError) as exc:
             err = f"{type(exc).__name__}: {exc}"[:300]
     elapsed = time.perf_counter() - started
     try:

@@ -213,6 +213,21 @@ class _HttpError(Exception):
         self.body = body
 
 
+def stream_choices(event: dict) -> list[dict]:
+    """Reject failed chunks before partial answers can pass a validator or a benchmark."""
+    if event.get("error") is not None or event.get("type") == "error":
+        raise RuntimeError("model stream error")
+    choices = event.get("choices", [])
+    if not isinstance(choices, list):
+        raise RuntimeError("invalid model choices")
+    for choice in choices:
+        if not isinstance(choice, dict) or choice.get("error") is not None or choice.get("finish_reason") == "error":
+            raise RuntimeError("model stream error")
+        if not isinstance(choice.get("delta") or {}, dict):
+            raise RuntimeError("invalid model delta")
+    return choices
+
+
 async def _post(base: str, body: dict, token: str, timeout: float) -> dict:
     url = f"{base.rstrip('/')}/v1/chat/completions"
     headers = {"Content-Type": "application/json"}
@@ -250,7 +265,7 @@ async def _post(base: str, body: dict, token: str, timeout: float) -> dict:
                     timings = obj["timings"]
                 if isinstance(obj.get("usage"), dict) and obj["usage"]:
                     usage = obj["usage"]
-                for choice in obj.get("choices") or []:
+                for choice in stream_choices(obj):
                     delta = choice.get("delta") or {}
                     piece = delta.get("content") or ""
                     if piece:
