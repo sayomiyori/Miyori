@@ -5,8 +5,9 @@ from unittest.mock import Mock
 
 import httpx
 import pytest
+from fastapi.testclient import TestClient
 
-from agent import core, providers, store
+from agent import app, core, providers, store
 
 
 def _serve(monkeypatch, *events):
@@ -79,3 +80,38 @@ def test_normal_stream_allows_null_error_and_usage(monkeypatch):
            {"choices": [], "usage": {"completion_tokens": 1}})
     text, _, calls, usage = _round("openai")
     assert (text, calls, usage["completion_tokens"]) == ("yes", [], 1)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("error,code,status", [
+    ("raw backend detail", "turn_failed", 502),
+    ("context_exceeds_model_limit: prompt too long", "context_exceeds_model_limit", 400),
+])
+def test_v1_failed_turn_is_not_a_successful_completion(monkeypatch, tmp_path, stream, error, code, status):
+    monkeypatch.setattr(store, "DB", tmp_path / "chat.sqlite")
+    monkeypatch.setattr(app, "auth_openai", lambda request: "admin")
+    monkeypatch.setattr(app, "default_model", lambda: "mock")
+
+    async def fail(sid, text, emit, *args, **kwargs):
+        await emit({"type": "assistant", "text": "unfinished"})
+        await emit({"type": "error", "text": error})
+
+    monkeypatch.setattr(core, "run_turn", fail)
+    with TestClient(app.app) as client:
+        response = client.post("/v1/chat/completions", json={
+            "model": "miyori-agent", "stream": stream, "stream_options": {"include_usage": True},
+            "messages": [{"role": "user", "content": "hello"}],
+        })
+    assert "raw backend detail" not in response.text
+    if stream:
+        assert response.status_code == 200
+        frames = [line[6:] for line in response.text.splitlines() if line.startswith("data: ")]
+        assert frames[-1] == "[DONE]"
+        assert json.loads(frames[-2])["error"]["code"] == code
+        assert all(choice["finish_reason"] is None for frame in frames[:-1]
+                   for choice in json.loads(frame).get("choices", []))
+        assert not any("usage" in json.loads(frame) for frame in frames[:-1])
+    else:
+        assert response.status_code == status
+        assert response.json()["error"]["code"] == code
+        assert "choices" not in response.json()

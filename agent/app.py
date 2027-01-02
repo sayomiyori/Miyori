@@ -894,8 +894,17 @@ async def v1_chat(request: Request) -> StreamingResponse:
         tt = int(raw_u.get("total_tokens") or (pt + ct))
         return {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": tt}
 
+    def _turn_error(item: dict) -> tuple[int, dict]:
+        # Provider exception text can contain raw response bodies.
+        if str(item.get("text", "")).startswith("context_exceeds_model_limit"):
+            return 400, {"error": {"code": "context_exceeds_model_limit", "type": "invalid_request_error",
+                                   "message": "The request exceeds the model context limit."}}
+        return 502, {"error": {"code": "turn_failed", "type": "server_error",
+                               "message": "The agent could not complete this turn."}}
+
     if not stream:
         final = ""
+        failure = None
         final_usage: dict[str, Any] = {}
         try:
             while True:
@@ -915,9 +924,12 @@ async def v1_chat(request: Request) -> StreamingResponse:
                 elif item["type"] == "cancelled":
                     break
                 elif item["type"] == "error":
-                    final = final or f"error: {item.get('text')}"
+                    failure = _turn_error(item)
         finally:
             await _cleanup_stream_task()
+        if failure is not None:
+            status, payload = failure
+            return JSONResponse(payload, status_code=status)
         return JSONResponse({"id": cid, "object": "chat.completion", "created": created,
                              "model": AGENT_MODEL_ID,
                              "choices": [{"index": 0, "finish_reason": "stop",
@@ -933,6 +945,7 @@ async def v1_chat(request: Request) -> StreamingResponse:
             return "data: " + json.dumps(payload, ensure_ascii=False) + "\n\n"
 
         disconnected = False
+        failure = None
         final_usage: dict[str, Any] = {}
         poll_s = min(0.5, max(0.01, float(SSE_KEEPALIVE_S))) if SSE_KEEPALIVE_S > 0 else 0.5
         yield chunk({"role": "assistant", "content": ""})
@@ -952,6 +965,8 @@ async def v1_chat(request: Request) -> StreamingResponse:
                     continue
                 if item is None:
                     break
+                if failure is not None:
+                    continue
                 kind = item["type"]
                 if kind == "tool":
                     if TOOL_NOTES:
@@ -969,8 +984,8 @@ async def v1_chat(request: Request) -> StreamingResponse:
                 elif kind == "cancelled":
                     break
                 elif kind == "error":
-                    yield chunk({"content": f"\nerror: {item['text']}"})
-                    last_emit = time.monotonic()
+                    # Let the worker persist its terminal state before cleanup.
+                    _, failure = _turn_error(item)
         except asyncio.CancelledError:
             disconnected = True
             raise
@@ -978,6 +993,10 @@ async def v1_chat(request: Request) -> StreamingResponse:
             stream_open = False
             await _cleanup_stream_task()
         if not disconnected:
+            if failure is not None:
+                yield "data: " + json.dumps(failure) + "\n\n"
+                yield "data: [DONE]\n\n"
+                return
             yield chunk({}, "stop")
             if include_usage:
                 usage_payload = {
