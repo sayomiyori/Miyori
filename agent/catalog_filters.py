@@ -10,7 +10,10 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from . import security
 
-_BUDGET = re.compile(r"\b(?:до|не дороже)\s*(\d+(?:[ \u00a0\u202f]\d{3})*)", re.I)
+# Keep the full number atomic so rejecting "75 кг" cannot leave a price of 7.
+_BUDGET = re.compile(
+    r"\b(?:до|не дороже)\s*((?>\d+(?:[ \u00a0\u202f]\d{3})*))(?!\s*(?:(?:кг|kg|oz)\b|унци\w*))", re.I
+)
 
 
 class Filters(BaseModel):
@@ -69,9 +72,13 @@ async def model_filters(text: str, model: str, cancel: asyncio.Event) -> Filters
     numbers = {int("".join(n.split())) for n in re.findall(r"\b\d+(?:[ \u00a0\u202f]\d{3})*", text)}
     for key, limit in (("oz", 100), ("weight_kg", 500), ("max_rub", 100_000_000)):
         values = sorted(n for n in numbers if 0 < n <= limit)
-        # A stated upper bound cannot disappear. The model still selects from
-        # all numbers in the utterance and the literal guard verifies its choice.
-        required = key == "max_rub" and values and _BUDGET.search(text)
+        # A stated price ceiling cannot disappear. A weight alone cannot create one.
+        required = False
+        if key == "max_rub":
+            prices = {int("".join(m[1].split())) for m in _BUDGET.finditer(text)}
+            weights = {int(m[1]) for m in _WEIGHT_RE.finditer(text)}
+            values = [n for n in values if n in prices or n not in weights] if prices else []
+            required = bool(values)
         schema["properties"][key] = {"enum": values if required else [None, *values]}
     if not re.search(r"\bмеш(?:ок|к\w*)\b", text, re.I):
         schema["properties"]["usage"] = {"type": "null"}

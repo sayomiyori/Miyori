@@ -10,6 +10,10 @@ from agent import catalog_filters as cf, core, eis_catalog
     ("Перчатки до 10 000 рублей", {"max_rub": 10000}),
     ("Перчатки 14 oz, вешу 75 кг, до 9000 руб.", {"weight_kg": 75, "oz": 14, "max_rub": 9000}),
     ("Перчатки для мешка, 75 кг", {"usage": "bag", "weight_kg": 75}),
+    ("Перчатки до 10 000 ₽ для спортсмена до 75 кг", {"max_rub": 10000, "weight_kg": 75}),
+    ("Спортсмену до 120kg", {"weight_kg": 120}),
+    ("Размер до 16 OZ", {"oz": 16}),
+    ("До 16 унций, до 75 кг и до 9500", {"oz": 16, "weight_kg": 75, "max_rub": 9500}),
     ("Сравни перчатки BGV1 и BGVL-3, покажи вторые", {"model": "BGVL-3"}),
     ("В Севастополе есть 16 унций до 10\u202f000 ₽?", {"city": "sevastopol", "oz": 16, "max_rub": 10000}),
     ("Challenger 3.0 не дороже 11\u00a0500", {"model": "Challenger 3.0", "max_rub": 11500}),
@@ -41,6 +45,26 @@ def test_city_change_and_product_reference_use_one_query_for_both_extractors():
     moved, _ = answer("А теперь в Севастополе", second)
     assert moved["filters"] == {"city": "sevastopol", "oz": 14, "model": "BGVL-3", "max_rub": 10000}
     assert answer("Лучше 16 oz", moved)[0]["filters"]["max_rub"] == 10000
+
+
+def test_non_price_bounds_do_not_become_a_catalog_budget(monkeypatch):
+    text = "Перчатки до 10 000 ₽ для спортсмена до 75 кг"
+    _, calls = answer(text)
+    assert calls[0][1]["max_rub"] == 10000
+    _, model_calls = answer(text, predicted={"weight_kg": 75, "max_rub": 10000})
+    assert calls == model_calls
+    assert cf.invalid_bounds("до 0 кг") == ["weight_kg"]
+    assert cf.invalid_bounds("до 0 oz") == ["oz"]
+    assert cf.invalid_bounds("до 0 ₽, до 75 кг") == ["max_rub"]
+    monkeypatch.setattr(core, "endpoint_info", lambda name: ("http://127.0.0.1:8003", name, "", "local", 4096))
+
+    async def extract(*args, **kwargs):
+        schema = core._TURN_OPTS.get()["response_format"]["json_schema"]["schema"]
+        assert schema["properties"]["max_rub"]["enum"] == [None]
+        return '{"weight_kg":75}', "", [], {}
+
+    monkeypatch.setattr(core, "_chat_stream", extract)
+    assert asyncio.run(cf.model_filters("до 75 кг", "brain", asyncio.Event())).max_rub is None
 
 
 def test_ordinal_is_resolved_from_display_order_then_rechecked():
