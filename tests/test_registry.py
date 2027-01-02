@@ -1,4 +1,5 @@
 import json
+from unittest.mock import Mock
 
 import pytest
 
@@ -29,6 +30,7 @@ def catalog(tmp_path, monkeypatch):
     monkeypatch.setattr(registry, "CATALOG", models_dir / "profiles.json")
     monkeypatch.setattr(registry, "STATE", models_dir / "state.json")
     monkeypatch.setattr(registry, "LOCK", models_dir / "state.lock")
+    monkeypatch.setattr(registry, "SWITCH_LOCK_FILE", models_dir / "switch.lock")
     monkeypatch.setattr(registry, "LOG_DIR", tmp_path / "logs")
     monkeypatch.setattr(registry, "ROOT", tmp_path)
     return data
@@ -84,6 +86,28 @@ def test_role_roundtrip(catalog):
     assert registry.model_for_role("agent") == "plain"
     registry.set_role("agent", "long")
     assert registry.model_for_role("agent") == "long"
+
+
+@pytest.mark.parametrize("ready", [True, False])
+def test_switch_external_uses_one_probe_and_only_binds_when_ready(catalog, monkeypatch, ready):
+    probe = Mock(side_effect=[ready, not ready])
+    monkeypatch.setattr(registry, "_http_ok", probe)
+    result = registry.switch("agent", "remote")
+    assert registry.model_for_role("agent") == ("remote" if ready else "plain")
+    assert result["ok"] is ready
+    assert bool(result["error"]) is not ready
+    probe.assert_called_once()
+
+
+def test_switch_validates_role_before_launch_and_supports_offline_binding(catalog, monkeypatch):
+    launch = Mock(return_value={"ok": True})
+    monkeypatch.setattr(registry, "launch", launch)
+    with pytest.raises(registry.RegistryError, match="role name"):
+        registry.switch("bad role", "remote")
+    assert registry.model_for_role("agent") == "plain"
+    assert registry.switch("agent", "remote", start=False)["ok"]
+    assert registry.model_for_role("agent") == "remote"
+    launch.assert_not_called()
 
 
 def test_drop_profile_refuses_bound_role(catalog):

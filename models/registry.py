@@ -742,9 +742,13 @@ def _as_int_field(name: str, val: Any, *, allow_none: bool = False) -> int | Non
         raise RegistryError(f"{name} must be an integer") from exc
 
 
-def set_role(role: str, model: str) -> dict:
+def _validate_role(role: str) -> None:
     if not role or not re.fullmatch(r"[A-Za-z0-9._-]+", role):
         raise RegistryError("role name: letters, digits, . _ -")
+
+
+def set_role(role: str, model: str) -> dict:
+    _validate_role(role)
     with _lock():
         cat = catalog()
         _profile(cat, model)
@@ -1421,8 +1425,9 @@ def launch(model: str, evict: bool | None = None, wait: bool = True) -> dict:
     cat = catalog()
     prof = _merged(cat, model)
     if prof["backend"] == "external":
-        return {"ok": online(model), "model": model, "external": True,
-                "base": base_for(model), "error": "" if online(model) else "external backend is silent"}
+        ready = online(model)
+        return {"ok": ready, "model": model, "external": True,
+                "base": base_for(model), "error": "" if ready else "external backend is silent"}
     _check_excluded_gpus(
         model,
         list(prof.get("gpus") or []) + _env_cuda_gpu_ids(prof.get("env")),
@@ -1766,18 +1771,16 @@ def switch(role: str, model: str, start: bool = True) -> dict:
     """Bind a role to a model and, by default, start it on its cards."""
     if not role or not model:
         raise RegistryError("role and model are required")
+    _validate_role(role)
     cat = catalog()
     prof = _merged(cat, model)
     out: dict[str, Any] = {"ok": True, "role": role, "model": model, "base": base_for(model),
                            "gpus": prof["gpus"], "port": prof.get("port")}
     if start:
         # Start the model before persisting the role so a failed launch leaves the prior role intact.
-        launch_res = launch(model)
-        with _switch_lock():
-            set_role(role, model)
-        out.update(launch_res)
-        out["role"] = role
-        return out
+        out.update(launch(model))
+        if not out["ok"]:
+            return out
     with _switch_lock():
         set_role(role, model)
     return out
