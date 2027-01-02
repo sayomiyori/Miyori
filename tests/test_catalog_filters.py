@@ -54,6 +54,39 @@ def test_ordinal_is_resolved_from_display_order_then_rechecked():
     assert result["action"] == "clarify_size" and "oz" not in result["filters"] and not calls
 
 
+def test_conflicting_model_values_never_advance_the_search():
+    first, _ = answer("Проверь AA-1 в Севастополе до 9000 ₽")
+    confused, calls = answer("16 oz", first, predicted={"oz": 12, "city": "simferopol", "max_rub": 50000})
+    assert not calls and confused["action"] == "clarify_filters"
+    assert confused["filters"] == first["filters"]
+    _, calls = answer("16 oz", confused)
+    assert calls == [("eis_search_products", {"q": "AA-1", "city": "sevastopol", "size_oz": 16,
+                                              "max_rub": 9000, "for_check": True})]
+
+
+def test_missing_budget_requires_correction_before_another_search():
+    invalid, calls = answer("Проверь AA-1 до 9000 ₽", predicted={"model": "AA-1"})
+    assert not calls and invalid["conflicts"] == ["max_rub"]
+    pending, calls = answer("16 oz", invalid)
+    assert not calls and pending["action"] == "clarify_filters"
+    _, calls = answer("до 9000 ₽", pending)
+    assert calls[0][1] == {"q": "AA-1", "city": "simferopol", "size_oz": 16,
+                           "max_rub": 9000, "for_check": True}
+
+
+def test_missing_size_and_check_intent_survive_offline_followup():
+    async def unavailable(text):
+        raise cf.ModelUnavailable
+
+    pending, _ = answer("Проверь AA-1 в Севастополе до 9000 ₽")
+    invalid, _ = answer("120 oz", pending)
+    offline = asyncio.run(eis_catalog.answer("Повтори", invalid, unavailable, None))
+    assert offline["action"] == "fallback_filters"
+    _, calls = answer("16 oz", offline)
+    assert calls[0][1]["for_check"] is True
+    assert calls[0][1]["city"] == "sevastopol"
+
+
 def test_model_round_is_local_and_receives_no_history_tools_or_answers(monkeypatch):
     monkeypatch.setattr(core, "endpoint_info", lambda name: ("http://127.0.0.1:8003", name, "", "local", 4096))
     before = core._TURN_OPTS.get()

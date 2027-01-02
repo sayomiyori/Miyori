@@ -172,27 +172,47 @@ async def answer(text: str, previous: dict, extract, read) -> dict:
         return _result("offer_handoff", "Чат работает только на чтение. Для изменений обратитесь к менеджеру.",
                        reservation_created=False)
     check = bool(re.search(r"\b(?:почему|причин\w*|проверь|что мешает)\b", text, re.I)
-                 or previous.get("action") in ("clarify_size", "clarify_model") and previous.get("for_check"))
+                 or previous.get("action") in ("clarify_size", "clarify_model", "clarify_filters", "fallback_filters")
+                 and previous.get("for_check"))
+    pending = set(previous.get("pending_filters", []))
     try:
         change = await extract(text)
     except ModelUnavailable:
-        filters = resolve(rules(text), previous.get("filters", {}), text, check=check)
+        literal = rules(text)
+        filters = resolve(literal, previous.get("filters", {}), text, check=check)
+        pending.difference_update(literal.model_dump(exclude_none=True))
+        pending.update(invalid_bounds(text))
         return _result("fallback_filters", "Модель недоступна. Показываю условия по правилам. "
                        "Наличие не проверено. Откройте каталог или повторите запрос.",
-                       filters=filters.model_dump(exclude_none=True), extractor="rules", for_check=check)
+                       filters=filters.model_dump(exclude_none=True, exclude=pending), extractor="rules",
+                       for_check=check, pending_filters=sorted(pending))
     parsed = change.model_dump(exclude_none=True)
-    if re.search(r"\b\d+\s*(?:oz|унци\w*)?\s*(?:или|/)\s*\d+\s*(?:oz|унци\w*)\b", text, re.I):
+    ambiguous_size = re.search(r"\b\d+\s*(?:oz|унци\w*)?\s*(?:или|/)\s*\d+\s*(?:oz|унци\w*)\b", text, re.I)
+    bad_bounds = invalid_bounds(text)
+    rejected = set(bad_bounds) | set(conflicts(text, change))
+    if ambiguous_size:
+        rejected.discard("oz")
+        pending.discard("oz")
+    pending -= parsed.keys() - rejected
+    if rejected or pending:
+        # Only user-stated constraints require correction. An invented model
+        # field must neither overwrite a valid filter nor become mandatory.
+        pending.update(bad_bounds)
+        pending.update(rejected.intersection(rules(text).model_dump(exclude_none=True)))
+        if ambiguous_size:
+            pending.add("oz")
+        accepted = Filters.model_validate(change.model_dump(exclude=rejected | pending))
+        filters = resolve(accepted, previous.get("filters", {}), text, check=check)
+        labels = {"model": "модель", "city": "город", "max_rub": "бюджет", "oz": "размер в oz",
+                  "weight_kg": "вес в кг", "usage": "назначение"}
+        fields = ", ".join(labels[key] for key in sorted(pending or rejected))
+        return _result("clarify_filters", f"Для поиска уточните {fields}.",
+                       filters=filters.model_dump(exclude_none=True, exclude=pending), parsed=parsed,
+                       conflicts=sorted(rejected | pending), pending_filters=sorted(pending), for_check=check)
+    if ambiguous_size:
         return _result("clarify_size", "Укажите один размер перчаток для проверки.",
                        filters=resolve(change, previous.get("filters", {}), text, check=check).model_dump(
                            exclude_none=True, exclude={"oz"}), for_check=check)
-    bad_bounds = invalid_bounds(text)
-    if bad_bounds:
-        return _result("clarify_filters", "Условия содержат недопустимые значения. Уточните запрос перед поиском.",
-                       filters=parsed, parsed=parsed, conflicts=bad_bounds)
-    lost = conflicts(text, change)
-    if lost:
-        return _result("clarify_filters", "Условия распознаны неоднозначно. Уточните запрос перед поиском.",
-                       filters=parsed, parsed=parsed, conflicts=lost)
     ordinal = re.search(r"\b(перв|втор)\w*", text, re.I)
     if ordinal and not change.model:
         choices = previous.get("choices", [])

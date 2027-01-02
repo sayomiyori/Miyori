@@ -112,6 +112,19 @@ def test_size_clarification_and_new_product_require_unambiguous_variant(lab):
     assert len(lab.calls) == 2
 
 
+def test_invalid_size_correction_keeps_check_and_owner_context(lab):
+    sid, first, _ = chat(lab, "Проверь AA-1 в Севастополе до 9000 ₽")
+    assert first["action"] == "clarify_size"
+    _, invalid, _ = chat(lab, "120 oz", session_id=sid)
+    assert invalid["action"] == "clarify_filters" and not lab.calls
+    assert not store.last_catalog_reply(sid, "reader_b")
+    _, final, _ = chat(lab, "16 oz", session_id=sid)
+    assert final["action"] == "check"
+    assert lab.calls[0][2] == {"q": "AA-1", "city": "sevastopol", "max_rub": 9000,
+                               "size_oz": 16, "for_check": True}
+    assert lab.calls[1][1] == "eis_get_product"
+
+
 def test_cross_account_replay_and_general_tool_override(lab):
     sid, _, _ = chat(lab, "Проверь AA-1 16 oz")
     lab.login("reader_b")
