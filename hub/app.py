@@ -407,18 +407,8 @@ async def bench(target: dict) -> dict:
                     if resp.status_code != 200:
                         body = (await resp.aread())[:200].decode("utf-8", "replace")
                         raise _BenchHttpError(resp.status_code, body)
-                    async for line in resp.aiter_lines():
-                        if not line or not line.startswith("data:"):
-                            continue
-                        data = line[5:].strip()
-                        if data == "[DONE]":
-                            break
-                        try:
-                            obj = json.loads(data)
-                        except ValueError:
-                            continue
-                        if not isinstance(obj, dict):
-                            continue
+                    has_output = False
+                    async for obj in model_tests.stream_events(resp):
                         tim = obj.get("timings") or {}
                         if isinstance(tim, dict):
                             if tim.get("prompt_per_second"):
@@ -427,15 +417,16 @@ async def bench(target: dict) -> dict:
                                 predicted_tps = round(float(tim["predicted_per_second"]), 2)
                         if isinstance(obj.get("usage"), dict) and obj["usage"]:
                             usage = obj["usage"]
-                        for ch in model_tests.stream_choices(obj):
+                        for ch in obj.get("choices", []):
                             d = ch.get("delta") or {}
                             piece = (d.get("content") or "") + (d.get("reasoning_content") or "")
                             if piece:
+                                has_output = has_output or bool(piece.strip())
                                 if ttft is None:
                                     ttft = (time.perf_counter() - started) * 1000
                                 text += len(piece)
                                 chunks += 1
-                    if not text:
+                    if not has_output:
                         raise RuntimeError("empty model stream")
 
         try:

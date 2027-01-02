@@ -15,6 +15,7 @@ import ipaddress
 import json
 import re
 import time
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import Any, Callable
 from urllib.parse import urlsplit
@@ -213,19 +214,36 @@ class _HttpError(Exception):
         self.body = body
 
 
-def stream_choices(event: dict) -> list[dict]:
-    """Reject failed chunks before partial answers can pass a validator or a benchmark."""
-    if event.get("error") is not None or event.get("type") == "error":
-        raise RuntimeError("model stream error")
-    choices = event.get("choices", [])
-    if not isinstance(choices, list):
-        raise RuntimeError("invalid model choices")
-    for choice in choices:
-        if not isinstance(choice, dict) or choice.get("error") is not None or choice.get("finish_reason") == "error":
+async def stream_events(response: httpx.Response) -> AsyncIterator[dict]:
+    """A partial answer must never pass a validator or a benchmark."""
+    finished = False
+    async for line in response.aiter_lines():
+        if not line.startswith("data:"):
+            continue
+        data = line[5:].strip()
+        if data == "[DONE]":
+            return
+        if not data:
+            continue
+        event = json.loads(data)
+        if not isinstance(event, dict) or event.get("error") is not None or event.get("type") == "error":
             raise RuntimeError("model stream error")
-        if not isinstance(choice.get("delta") or {}, dict):
-            raise RuntimeError("invalid model delta")
-    return choices
+        choices = event.get("choices", [])
+        if not isinstance(choices, list):
+            raise RuntimeError("invalid model choices")
+        for choice in choices:
+            if not isinstance(choice, dict) or choice.get("error") is not None or choice.get("finish_reason") == "error":
+                raise RuntimeError("model stream error")
+            delta = choice.get("delta") or {}
+            if not isinstance(delta, dict) or any(
+                not isinstance(delta.get(key) or "", str) for key in ("content", "reasoning_content")
+            ):
+                raise RuntimeError("invalid model delta")
+            if choice.get("finish_reason"):
+                finished = True
+        yield event
+    if not finished:
+        raise RuntimeError("incomplete model stream")
 
 
 async def _post(base: str, body: dict, token: str, timeout: float) -> dict:
@@ -248,24 +266,12 @@ async def _post(base: str, body: dict, token: str, timeout: float) -> dict:
             if resp.status_code != 200:
                 raw = (await resp.aread())[:400].decode("utf-8", "replace")
                 raise _HttpError(resp.status_code, raw)
-            async for line in resp.aiter_lines():
-                line = line.strip()
-                if not line.startswith("data:"):
-                    continue
-                data = line[5:].strip()
-                if data == "[DONE]":
-                    break
-                try:
-                    obj = json.loads(data)
-                except ValueError:
-                    continue
-                if not isinstance(obj, dict):
-                    continue
+            async for obj in stream_events(resp):
                 if isinstance(obj.get("timings"), dict):
                     timings = obj["timings"]
                 if isinstance(obj.get("usage"), dict) and obj["usage"]:
                     usage = obj["usage"]
-                for choice in stream_choices(obj):
+                for choice in obj.get("choices", []):
                     delta = choice.get("delta") or {}
                     piece = delta.get("content") or ""
                     if piece:

@@ -40,6 +40,7 @@ def _response(events):
     [ANSWER, {"choices": [{"finish_reason": "error", "delta": {}}]}],
     [ANSWER, {"choices": [{"error": {"message": "provider details"}}]}],
     [ANSWER, {"choices": [None]}],
+    [ANSWER, {"choices": [{"delta": {"content": ["invalid"]}}]}],
 ])
 def test_failed_stream_is_not_a_passing_benchmark_or_model_check(serve, events):
     serve(lambda req: _response(events))
@@ -51,6 +52,23 @@ def test_failed_stream_is_not_a_passing_benchmark_or_model_check(serve, events):
     smoke = asyncio.run(model_tests.run(TARGET["base"], "demo", ["smoke"]))
     assert smoke["summary"]["total"] == 1
     assert smoke["summary"]["passed"] == 0
+
+
+@pytest.mark.parametrize("suffix,passed", [
+    ("", False),
+    ('data: {"error":', False),
+    ('data: {"choices":[{"finish_reason":"stop","delta":{}}]}\n\n', True),
+])
+def test_hub_requires_a_completion_marker(serve, suffix, passed):
+    serve(lambda req: httpx.Response(200, text=f"data: {json.dumps(ANSWER)}\n\n{suffix}"))
+    assert asyncio.run(app.bench(TARGET))["ok"] is passed
+    result = asyncio.run(model_tests.run(TARGET["base"], "demo", ["smoke"]))
+    assert result["results"][0]["ok"] is passed
+
+
+def test_whitespace_is_not_a_benchmark_answer(serve):
+    serve(lambda req: _response([{"choices": [{"delta": {"content": "   "}}]}]))
+    assert not asyncio.run(app.bench(TARGET))["ok"]
 
 
 def test_usage_and_timings_survive_successful_stream(serve):
