@@ -75,6 +75,16 @@ def test_failed_stream_does_not_execute_pending_tool(monkeypatch, tmp_path, prot
     assert not any(ev["type"] in ("tool", "done") for ev in events)
 
 
+@pytest.mark.parametrize("protocol", ["local", "openai"])
+@pytest.mark.parametrize("failure", [{"finish_reason": "error"}, {"error": {"message": "failed"}}])
+def test_choice_error_invalidates_earlier_tool_call(monkeypatch, protocol, failure):
+    call = {"index": 0, "id": "c1", "function": {"name": "read_file", "arguments": "{}"}}
+    _serve(monkeypatch, {"choices": [{"delta": {"tool_calls": [call]}}]},
+           {"choices": [{"index": 0, "delta": {}, **failure}]})
+    with pytest.raises(RuntimeError, match="stream error"):
+        _round(protocol)
+
+
 def test_normal_stream_allows_null_error_and_usage(monkeypatch):
     _serve(monkeypatch, {"error": None, "choices": [{"delta": {"content": "yes"}}]},
            {"choices": [], "usage": {"completion_tokens": 1}})

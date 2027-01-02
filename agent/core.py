@@ -1464,7 +1464,9 @@ async def _chat_stream(messages: list[dict], schema: list[dict],
                             native_tps = timings.get("predicted_per_second")
                             if type(native_tps) in (float, int) and 0 < native_tps < float("inf"):
                                 engine_tps = float(native_tps)
-                        for ch in obj.get("choices", []):
+                        for ch in obj.get("choices") or []:
+                            if not isinstance(ch, dict) or ch.get("error") is not None or ch.get("finish_reason") == "error":
+                                raise RuntimeError("model stream error")
                             delta = ch.get("delta") or {}
                             piece = delta.get("content") or ""
                             think = delta.get("reasoning_content") or delta.get("reasoning") or ""
