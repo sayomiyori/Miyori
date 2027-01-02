@@ -3,6 +3,22 @@
 One bounded task at a time. A task is done when its check is demonstrated, not when
 the code exists.
 
+## Reliability review · 2027-01-02
+
+Baseline `416b892`. Reproduce failures offline, then verify both rejected and successful requests.
+
+| ID | Priority | Acceptance check |
+|---|---|---|
+| MY-01 | P1 | Reject in-band model errors, including errors after partial tool calls, across local, OpenAI and Anthropic streams. |
+| MY-02 | P1 | Surface failed turns as errors on both streaming and JSON chat completions. |
+| MY-03 | P1 | Keep the prior role on a failed launch and reject invalid role names before starting a model. |
+| MY-04 | P1 | Validate the replacement command and working directory before evicting a running model. |
+| MY-05 | P1 | Reject failed or empty benchmark streams and isolate malformed Hub targets. |
+| MY-06 | P1 | Keep active HTTP uploads alive while enforcing the gateway idle timeout. |
+| MY-07 | P1 | Preserve validated EIS filters and the check intent through clarification. |
+| MY-08 | P2 | Keep glove size and athlete weight separate from the price ceiling. |
+| MY-09 | P2 | Check the Studio build and reconcile the architecture and project inventory with the current tree. |
+
 ## M1 — Miyori Web (isolated fixtures only)
 
 | Day | Verified on 2026-12-27 |
